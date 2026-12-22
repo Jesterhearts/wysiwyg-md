@@ -1,18 +1,198 @@
+use std::time::Duration;
+use std::time::Instant;
+
 use crossterm::event::KeyCode;
+use crossterm::event::KeyModifiers;
 use ratatui::style::Modifier;
 
 use crate::Action;
+use crate::Document;
+use crate::Selection;
 use crate::key_action;
-use crate::layout::layout;
 use crate::render::scaled;
-use crate::replace;
+use crate::selection::Clicks;
+
+#[test]
+fn control_arrows_jump_between_unicode_word_starts() {
+    let text = "cafe\u{301},  don't\r\n界";
+    let second = text.find("don't").unwrap();
+    let third = text.find('界').unwrap();
+    for (start, key, expected) in [
+        (0, KeyCode::Left, 0),
+        (0, KeyCode::Right, second),
+        (second + 2, KeyCode::Left, second),
+        (second + 2, KeyCode::Right, third),
+        (third, KeyCode::Left, second),
+        (third, KeyCode::Right, text.len()),
+        (text.len(), KeyCode::Right, text.len()),
+    ] {
+        let page = layout(text, start, 30, 5, false);
+        let action = key_action(
+            key,
+            &page,
+            text,
+            Selection::at(start),
+            "\n",
+            KeyModifiers::CONTROL,
+        );
+        assert!(matches!(action, Action::Move(i) if i == expected));
+    }
+}
+
+#[test]
+fn repeated_clicks_keep_the_first_target_when_markers_appear() {
+    use crossterm::event::MouseButton::Left;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind::*;
+    let source = "before\r\n \r\n**cafe\u{301}** here\r\nnext\r\n\r\nafter";
+    let mut selection = Selection::default();
+    let mut clicks = Clicks::default();
+    let start = Instant::now();
+    for (ms, expected) in [
+        (500, ""),
+        (600, "cafe\u{301}"),
+        (700, "**cafe\u{301}** here\r\nnext"),
+        (800, ""),
+        (1300, ""),
+    ] {
+        for kind in [Down(Left), Up(Left)] {
+            let page = crate::layout::layout(source, selection, 40, 10, false);
+            let m = MouseEvent {
+                kind,
+                column: 1,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            };
+            selection.mouse(
+                m,
+                page.hit(1, 2, 0, 10),
+                source,
+                &mut clicks,
+                start + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(&source[selection.range()], expected);
+    }
+}
+
+#[test]
+fn rope_edit_across_chunks_snaps_to_the_joined_grapheme() {
+    let mut document = Document::new(format!("a{}\n\u{301}b", "界".repeat(5000)));
+    assert!(document.text.chunks().count() > 1);
+    let cursor = document.replace(1..15002, "");
+    assert_eq!(document.source, "a\u{301}b");
+    assert_eq!(document.text, document.source.as_str());
+    assert_eq!(cursor, "a\u{301}".len());
+}
+
+#[test]
+fn mouse_targets_scrolled_text_and_stops_before_the_status_line() {
+    let page = layout("one\ntwo\nthree", 0, 30, 5, false);
+    assert_eq!(page.hit(1, 0, 1, 5), Some((1, 5)));
+    assert_eq!(page.hit(0, 4, 1, 5), Some((2, 13)));
+    assert_eq!(page.hit(0, 5, 1, 5), None);
+}
+
+#[test]
+fn backward_drag_across_scaled_rows_replaces_the_source_range() {
+    use crossterm::event::MouseButton::Left;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind::*;
+
+    let mut document = Document::new("# abcdef\r\n界z".into());
+    let mut selection = Selection::at(document.source.len());
+    let mut clicks = Clicks::default();
+    for (kind, column, row) in [(Down(Left), 2, 6), (Drag(Left), 3, 1), (Up(Left), 3, 1)] {
+        let page = crate::layout::layout(&document.source, selection, 10, 8, true);
+        let event = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(
+            selection
+                .mouse(
+                    event,
+                    page.hit(column, row, 0, 8),
+                    &document.source,
+                    &mut clicks,
+                    Instant::now()
+                )
+                .is_some()
+        );
+    }
+    assert_eq!(&document.source[selection.range()], "bcdef\r\n界");
+    let page = crate::layout::layout(&document.source, selection, 10, 8, true);
+    for key in [KeyCode::Backspace, KeyCode::Delete, KeyCode::Char('x')] {
+        let Action::Replace(range, value) = key_action(
+            key,
+            &page,
+            &document.source,
+            selection,
+            "\r\n",
+            KeyModifiers::NONE,
+        ) else {
+            panic!("expected a replacement")
+        };
+        assert_eq!(range, selection.range());
+        if key == KeyCode::Char('x') {
+            assert_eq!(document.replace(range, &value), 4);
+            assert_eq!(document.text, "# axz");
+            break;
+        }
+        assert!(value.is_empty());
+    }
+}
+
+#[test]
+fn selection_highlights_inline_code_line_breaks_and_scaled_headings() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    let source = "# Hi\n`x`\nend";
+    let selection = Selection {
+        cursor: 9,
+        ..Selection::default()
+    };
+    let page = crate::layout::layout(source, selection, 20, 5, true);
+    let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+    terminal
+        .draw(|frame| crate::render::body(frame, &page, 0, 5, ""))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 3)].bg, Color::Blue);
+    assert!(!buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
+    assert_eq!(buffer[(1, 3)].bg, Color::Blue);
+    assert_eq!(buffer[(0, 4)].bg, Color::Reset);
+    let mut out = Vec::new();
+    scaled(&mut out, &page.rows[0], 0).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("\x1b[97;44m"));
+}
+
+fn layout(
+    text: &str,
+    cursor: usize,
+    width: u16,
+    height: u16,
+    kitty: bool,
+) -> crate::layout::Page<'_> {
+    crate::layout::layout(text, Selection::at(cursor), width, height, kitty)
+}
 
 #[test]
 fn end_and_click_target_the_same_wrap_boundary() {
     for (text, end) in [("hello world", 9), ("# abcdef ghij", 3)] {
         let page = layout(text, 0, 10, 20, true);
         assert_eq!(page.rows[0].hit(9), end);
-        let Action::Move(cursor) = key_action(KeyCode::End, &page, text, 0, "\n") else {
+        let Action::Move(cursor) = key_action(
+            KeyCode::End,
+            &page,
+            text,
+            Selection::default(),
+            "\n",
+            KeyModifiers::NONE,
+        ) else {
             panic!("End should move the cursor");
         };
         assert_eq!(cursor, end);
@@ -34,7 +214,7 @@ fn extra_heading_whitespace_and_inline_markers() {
 
 #[test]
 fn editing_a_heading_updates_source_and_scale() {
-    let mut text = String::new();
+    let mut document = Document::new(String::new());
     let mut cursor = 0;
     for (key, expected, scale) in [
         (KeyCode::Char('#'), "#", 1),
@@ -49,13 +229,24 @@ fn editing_a_heading_updates_source_and_scale() {
         (KeyCode::Char(' '), "## x", 2),
         (KeyCode::Delete, "## ", 2),
     ] {
-        let page = layout(&text, cursor, 80, 24, true);
-        cursor = match key_action(key, &page, &text, cursor, "\n") {
+        let page = layout(&document.source, cursor, 80, 24, true);
+        cursor = match key_action(
+            key,
+            &page,
+            &document.source,
+            Selection::at(cursor),
+            "\n",
+            KeyModifiers::NONE,
+        ) {
+            Action::Ignore => panic!("unexpected ignored key"),
             Action::Move(i) => i,
-            Action::Replace(range, value) => replace(&mut text, range, &value),
+            Action::Replace(range, value) => document.replace(range, &value),
         };
-        assert_eq!(text, expected);
-        assert_eq!(layout(&text, cursor, 80, 24, true).rows[0].scale, scale);
+        assert_eq!(document.text, expected);
+        assert_eq!(
+            layout(&document.source, cursor, 80, 24, true).rows[0].scale,
+            scale
+        );
     }
 }
 
@@ -63,9 +254,9 @@ fn editing_a_heading_updates_source_and_scale() {
 fn saving_keeps_source_markers_and_line_endings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.md");
-    crate::save(&path, "before").unwrap();
+    crate::save(&path, &"before".into()).unwrap();
     let source = "# Hello\r\n_**world**_\r\n";
-    crate::save(&path, source).unwrap();
+    crate::save(&path, &source.into()).unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), source);
 }
 

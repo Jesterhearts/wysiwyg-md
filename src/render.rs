@@ -44,7 +44,7 @@ pub fn draw(
     })?
 }
 
-fn body(
+pub(crate) fn body(
     frame: &mut Frame,
     page: &Page,
     top: usize,
@@ -53,17 +53,24 @@ fn body(
 ) {
     let area = frame.area();
     for (_, y, row) in page.visible(top, height) {
+        if let Some(x) = row.selected_break
+            && x < area.width
+            && y < area.height
+        {
+            frame
+                .buffer_mut()
+                .set_string(x, y, " ", Style::new().bg(Color::Blue));
+        }
         if row.scale > 1 || y >= area.height {
             continue;
         }
         for glyph in &row.glyphs {
             if glyph.x < area.width {
-                frame.buffer_mut().set_string(
-                    glyph.x,
-                    y,
-                    glyph.text,
-                    Style::new().add_modifier(glyph.modifiers),
-                );
+                let mut style = Style::new().add_modifier(glyph.modifiers);
+                if glyph.selected {
+                    style = style.remove_modifier(Modifier::REVERSED).white().on_blue();
+                }
+                frame.buffer_mut().set_string(glyph.x, y, glyph.text, style);
             }
         }
     }
@@ -88,7 +95,8 @@ pub(crate) fn scaled(
     };
     let mut previous = None;
     for glyph in &row.glyphs {
-        if previous != Some(glyph.modifiers) {
+        let style = (glyph.modifiers, glyph.selected);
+        if previous != Some(style) {
             queue!(
                 out,
                 SetAttribute(Attribute::Reset),
@@ -99,11 +107,15 @@ pub(crate) fn scaled(
                 (Modifier::REVERSED, Attribute::Reverse),
                 (Modifier::CROSSED_OUT, Attribute::CrossedOut),
             ] {
-                if glyph.modifiers.contains(flag) {
+                if glyph.modifiers.contains(flag) && !(glyph.selected && flag == Modifier::REVERSED)
+                {
                     queue!(out, SetAttribute(attribute))?;
                 }
             }
-            previous = Some(glyph.modifiers);
+            if glyph.selected {
+                write!(out, "\x1b[97;44m")?;
+            }
+            previous = Some(style);
         }
         queue!(out, MoveTo(glyph.x, y))?;
         write!(

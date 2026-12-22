@@ -18,10 +18,19 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 
 ## Controls
 
-- Click to place the cursor. Scroll with the mouse wheel.
+- Click to place the cursor. Drag with the left mouse button to select text. Scroll with the mouse
+  wheel.
+- Double-click to select a word. Triple-click to select a paragraph, including all lines between
+  blank lines. Click the same cell within 400 milliseconds of each previous click.
+- Press Ctrl-A to select the whole file, including hidden Markdown markers. Press Esc to clear the
+  selection.
 - Use the arrow keys to move and Home or End to jump within a displayed row.
-- Type or paste to insert text. Use Backspace or Delete to remove text.
+- Press Ctrl-Left or Ctrl-Right to jump to the previous or next word start.
+- Hold Shift while moving to extend the selection. Type or paste to replace it. Backspace and Delete
+  remove selected text.
 - Press Ctrl-S to save. Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to
   discard them.
 
-The editor parses and lays out the whole file on each input. It is intended for small notes.
+The editor stores edits in a rope and refreshes a plain text snapshot after each edit for the
+Markdown parser. It parses and lays out the whole file on each input. It is intended for small
+notes.

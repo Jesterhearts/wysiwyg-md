@@ -2,6 +2,7 @@ use ratatui::style::Modifier;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::Selection;
 use crate::markdown::formats;
 
 pub struct Glyph<'a> {
@@ -9,6 +10,7 @@ pub struct Glyph<'a> {
     pub x: u16,
     pub offset: usize,
     pub modifiers: Modifier,
+    pub selected: bool,
 }
 
 pub struct Row<'a> {
@@ -18,6 +20,7 @@ pub struct Row<'a> {
     end: usize,
     width: u16,
     wrapped: bool,
+    pub selected_break: Option<u16>,
 }
 
 impl Row<'_> {
@@ -44,6 +47,7 @@ impl Row<'_> {
             end: 0,
             width: 0,
             wrapped: false,
+            selected_break: None,
         }
     }
 
@@ -69,12 +73,14 @@ pub struct Page<'a> {
 
 pub fn layout(
     text: &str,
-    cursor: usize,
+    selection: Selection,
     width: u16,
     height: u16,
     kitty: bool,
 ) -> Page<'_> {
-    let formats = formats(text, cursor);
+    let cursor = selection.cursor;
+    let selected = selection.range();
+    let formats = formats(text, selection.drag_reveal.unwrap_or(cursor));
     let mut rows = Vec::new();
     let mut row = Row::new(formats[0].heading, kitty, width, height);
     let mut caret = (0, 0);
@@ -83,6 +89,7 @@ pub fn layout(
     for (i, raw) in text.grapheme_indices(true) {
         let format = formats[i];
         if raw.ends_with('\n') {
+            row.selected_break = selected.contains(&i).then_some(row.width);
             if cursor == i {
                 caret = (rows.len(), row.width);
             }
@@ -117,6 +124,7 @@ pub fn layout(
             x: row.width,
             offset: i,
             modifiers: format.modifiers,
+            selected: selected.contains(&i),
         });
         row.width += cells;
     }
@@ -140,6 +148,28 @@ fn printable(raw: &str) -> &str {
 }
 
 impl Page<'_> {
+    pub fn hit(
+        &self,
+        column: u16,
+        line: u16,
+        top: usize,
+        height: u16,
+    ) -> Option<(usize, usize)> {
+        if line >= height {
+            return None;
+        }
+        for (index, y, row) in self.visible(top, height) {
+            if line < y + row.scale {
+                return Some((index, row.hit(column)));
+            }
+            if index + 1 == self.rows.len() {
+                // Dragging into the empty area below the file selects to EOF.
+                return Some((index, row.end));
+            }
+        }
+        None
+    }
+
     // A wrap boundary has two visual positions for the same source offset.
     pub fn prefer_row(
         &mut self,

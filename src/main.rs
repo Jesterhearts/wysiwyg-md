@@ -1,6 +1,7 @@
 mod layout;
 mod markdown;
 mod render;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -8,9 +9,12 @@ use std::env;
 use std::fs;
 use std::io;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 
+use crop::Rope;
 use crossterm::event;
 use crossterm::event::DisableBracketedPaste;
 use crossterm::event::DisableMouseCapture;
@@ -24,6 +28,9 @@ use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::execute;
 use ratatui::DefaultTerminal;
+use selection::Clicks;
+use selection::Selection;
+use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
 struct Capture;
@@ -84,7 +91,7 @@ fn supports_sizing() -> bool {
 
 fn save(
     path: &Path,
-    text: &str,
+    text: &Rope,
 ) -> io::Result<()> {
     let target = if path.try_exists()? {
         path.canonicalize()?
@@ -102,7 +109,9 @@ fn save(
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
     let mut file = builder.tempfile_in(directory)?;
-    file.write_all(text.as_bytes())?;
+    for chunk in text.chunks() {
+        file.write_all(chunk.as_bytes())?;
+    }
     if target.try_exists()? {
         file.as_file()
             .set_permissions(fs::metadata(&target)?.permissions())?;
@@ -112,16 +121,57 @@ fn save(
     Ok(())
 }
 
+struct Document {
+    text: Rope,
+    // The Markdown parser needs contiguous text. Reuse it until the next edit.
+    source: String,
+}
+
+impl Document {
+    fn new(source: String) -> Self {
+        Self {
+            text: Rope::from(source.as_str()),
+            source,
+        }
+    }
+
+    fn replace(
+        &mut self,
+        range: Range<usize>,
+        insert: &str,
+    ) -> usize {
+        let end = range.start + insert.len();
+        self.text.replace(range, insert);
+        self.source.clear();
+        self.source.extend(self.text.chunks());
+        // An edit can join neighboring graphemes, for example around a ZWJ.
+        let mut cursor = GraphemeCursor::new(end, self.source.len(), true);
+        if cursor
+            .is_boundary(&self.source, 0)
+            .expect("complete source")
+        {
+            end
+        } else {
+            cursor
+                .next_boundary(&self.source, 0)
+                .expect("complete source")
+                .unwrap_or(self.source.len())
+        }
+    }
+}
+
 fn edit(
     terminal: &mut DefaultTerminal,
     path: &Path,
-    mut text: String,
+    text: String,
     kitty: bool,
 ) -> io::Result<()> {
     let _capture = Capture;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut cursor = 0;
+    let mut document = Document::new(text);
+    let mut selection = Selection::default();
+    let mut clicks = Clicks::default();
     let mut preferred_row = None;
     let mut top = 0;
     let mut follow = true;
@@ -131,9 +181,9 @@ fn edit(
     loop {
         let size = terminal.size()?;
         let height = size.height.saturating_sub(1);
-        let mut page = layout::layout(&text, cursor, size.width, height, kitty);
+        let mut page = layout::layout(&document.source, selection, size.width, height, kitty);
         if let Some(index) = preferred_row {
-            page.prefer_row(index, cursor);
+            page.prefer_row(index, selection.cursor);
         }
         if follow {
             top = page.follow(top, height);
@@ -142,7 +192,7 @@ fn edit(
             " Unsaved edits. Press Ctrl-Q again to discard or Ctrl-S to save.".into()
         } else if message.is_empty() {
             format!(
-                " {}{}  |  ^S Save  ^Q Quit",
+                " {}{}  |  ^S Save  ^Q Quit  ^A Select all",
                 path.display(),
                 if dirty { " *" } else { "" }
             )
@@ -151,6 +201,12 @@ fn edit(
         };
         render::draw(terminal, &page, top, height, &status)?;
         let input = read_input()?;
+        if !matches!(input, Event::Mouse(m) if is_selection_event(m.kind)) {
+            clicks = Clicks::default();
+            if !matches!(input, Event::Mouse(_)) {
+                selection.drag_reveal = None;
+            }
+        }
         if matches!(
             input,
             Event::Resize(..) | Event::FocusLost | Event::FocusGained
@@ -162,13 +218,14 @@ fn edit(
         follow = true;
         match input {
             Event::Mouse(m) => match m.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some((index, _, row)) = page
-                        .visible(top, height)
-                        .find(|(_, y, row)| (*y..*y + row.scale).contains(&m.row))
+                kind if is_selection_event(kind) => {
+                    let hit = page.hit(m.column, m.row, top, height);
+                    if let Some(index) =
+                        selection.mouse(m, hit, &document.source, &mut clicks, Instant::now())
                     {
-                        cursor = row.hit(m.column);
                         preferred_row = Some(index);
+                    } else {
+                        follow = false;
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -186,27 +243,47 @@ fn edit(
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .replace('\n', newline);
-                cursor = replace(&mut text, cursor..cursor, &normalized);
+                selection = Selection::at(document.replace(selection.range(), &normalized));
                 preferred_row = None;
                 dirty = true;
             }
-            Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) => match k.code {
-                KeyCode::Char('q' | 'c') => {
-                    if !dirty || quitting {
-                        return Ok(());
+            Event::Key(k)
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !matches!(k.code, KeyCode::Left | KeyCode::Right) =>
+            {
+                match k.code {
+                    KeyCode::Char('q' | 'c') => {
+                        if !dirty || quitting {
+                            return Ok(());
+                        }
+                        confirm = true;
                     }
-                    confirm = true;
+                    KeyCode::Char('a' | 'A') => {
+                        selection = Selection {
+                            cursor: document.text.byte_len(),
+                            ..Selection::default()
+                        };
+                        preferred_row = None;
+                    }
+                    KeyCode::Char('s') => match save(path, &document.text) {
+                        Ok(()) => {
+                            dirty = false;
+                            message = format!(" Saved {}", path.display());
+                        }
+                        Err(e) => message = format!(" Save failed: {e}"),
+                    },
+                    _ => {}
                 }
-                KeyCode::Char('s') => match save(path, &text) {
-                    Ok(()) => {
-                        dirty = false;
-                        message = format!(" Saved {}", path.display());
-                    }
-                    Err(e) => message = format!(" Save failed: {e}"),
-                },
-                _ => {}
-            },
-            Event::Key(k) => match key_action(k.code, &page, &text, cursor, newline) {
+            }
+            Event::Key(k) => match key_action(
+                k.code,
+                &page,
+                &document.source,
+                selection,
+                newline,
+                k.modifiers,
+            ) {
+                Action::Ignore => {}
                 Action::Move(offset) => {
                     preferred_row = match k.code {
                         KeyCode::End => Some(page.caret.0),
@@ -214,17 +291,30 @@ fn edit(
                         KeyCode::Down => Some(page.caret.0 + 1),
                         _ => None,
                     };
-                    cursor = offset;
+                    if k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc {
+                        selection.cursor = offset;
+                    } else {
+                        selection = Selection::at(offset);
+                    }
                 }
                 Action::Replace(range, value) => {
                     preferred_row = None;
-                    cursor = replace(&mut text, range, &value);
+                    selection = Selection::at(document.replace(range, &value));
                     dirty = true;
                 }
             },
             _ => {}
         }
     }
+}
+
+fn is_selection_event(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left)
+    )
 }
 
 fn read_input() -> io::Result<Event> {
@@ -236,29 +326,37 @@ fn read_input() -> io::Result<Event> {
             {
                 continue;
             }
-            Event::Mouse(m) => match m.kind {
-                MouseEventKind::Down(MouseButton::Left)
-                | MouseEventKind::ScrollUp
-                | MouseEventKind::ScrollDown => return Ok(Event::Mouse(m)),
-                _ => continue,
-            },
+            Event::Mouse(m)
+                if !is_selection_event(m.kind)
+                    && !matches!(
+                        m.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
+            {
+                continue;
+            }
             input => return Ok(input),
         }
     }
 }
 
 enum Action {
+    Ignore,
     Move(usize),
-    Replace(std::ops::Range<usize>, String),
+    Replace(Range<usize>, String),
 }
 
 fn key_action(
     code: KeyCode,
     page: &layout::Page,
     text: &str,
-    cursor: usize,
+    selection: Selection,
     newline: &str,
+    modifiers: KeyModifiers,
 ) -> Action {
+    let extend = modifiers.contains(KeyModifiers::SHIFT);
+    let cursor = selection.cursor;
+    let range = selection.range();
     let (index, x) = page.caret;
     let row = &page.rows[index];
     let previous = || {
@@ -269,30 +367,26 @@ fn key_action(
     };
     let next = || cursor + text[cursor..].graphemes(true).next().map_or(0, str::len);
     match code {
+        KeyCode::Left | KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::Move(selection::word_jump(text, cursor, code == KeyCode::Right))
+        }
+        KeyCode::Esc => Action::Move(cursor),
+        KeyCode::Left if !extend && !range.is_empty() => Action::Move(range.start),
+        KeyCode::Right if !extend && !range.is_empty() => Action::Move(range.end),
         KeyCode::Left => Action::Move(previous()),
         KeyCode::Right => Action::Move(next()),
         KeyCode::Up if index > 0 => Action::Move(page.rows[index - 1].hit(x)),
         KeyCode::Down if index + 1 < page.rows.len() => Action::Move(page.rows[index + 1].hit(x)),
         KeyCode::Home => Action::Move(row.hit(0)),
         KeyCode::End => Action::Move(row.hit(u16::MAX)),
+        KeyCode::Backspace | KeyCode::Delete if !range.is_empty() => {
+            Action::Replace(range, String::new())
+        }
         KeyCode::Backspace if cursor > 0 => Action::Replace(previous()..cursor, String::new()),
         KeyCode::Delete if cursor < text.len() => Action::Replace(cursor..next(), String::new()),
-        KeyCode::Char(c) if !c.is_control() => Action::Replace(cursor..cursor, c.to_string()),
-        KeyCode::Enter => Action::Replace(cursor..cursor, newline.into()),
-        KeyCode::Tab => Action::Replace(cursor..cursor, "\t".into()),
-        _ => Action::Move(cursor),
+        KeyCode::Char(c) if !c.is_control() => Action::Replace(range, c.to_string()),
+        KeyCode::Enter => Action::Replace(range, newline.into()),
+        KeyCode::Tab => Action::Replace(range, "\t".into()),
+        _ => Action::Ignore,
     }
-}
-
-fn replace(
-    text: &mut String,
-    range: std::ops::Range<usize>,
-    insert: &str,
-) -> usize {
-    let end = range.start + insert.len();
-    text.replace_range(range, insert);
-    // An edit can join neighboring graphemes, for example around a ZWJ.
-    text.grapheme_indices(true)
-        .find(|(i, _)| *i >= end)
-        .map_or(text.len(), |(i, _)| i)
 }
