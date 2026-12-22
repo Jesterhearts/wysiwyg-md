@@ -375,6 +375,47 @@ fn preview(
 }
 
 #[test]
+fn ordered_lists_count_siblings_and_leave_code_alone() {
+    let text = "1. one\n1. **two**\n\n   3) child\n   1) child\n   - bullet\n1. three";
+    assert_eq!(
+        preview(text, 0),
+        "1. one\n2. two\n\n   3) child\n   4) child\n   - bullet\n3. three"
+    );
+    let text = "1. one\n1. two\n\n```\n1. a\n1. b\n```\n\n8. new\n1. next";
+    assert_eq!(
+        preview(text, 0),
+        "1. one\n2. two\n\n```\n1. a\n1. b\n```\n\n8. new\n9. next"
+    );
+}
+
+#[test]
+fn ordered_lists_preserve_indentation_and_quote_prefixes() {
+    assert_eq!(preview("  1. a\n  1. b", 0), "  1. a\n  2. b");
+    assert_eq!(preview("> 1. a\n> 1. b", 0), "> 1. a\n> 2. b");
+}
+
+#[test]
+fn correct_list_numbers_keep_individual_click_targets() {
+    let page = layout("10. a\n11. b", 0, 80, 24, false);
+    assert_eq!(page.rows[1].hit(0), 6);
+    assert_eq!(page.rows[1].hit(1), 7);
+}
+
+#[test]
+fn list_preview_maps_changed_widths_to_source() {
+    let text = "9. a\n1. b\n123. c";
+    assert_eq!(preview(text, 8), "9. a\n10. b\n11. c");
+    let page = layout(text, 8, 80, 24, false);
+    assert_eq!(page.caret, (1, 4));
+    assert_eq!(page.rows[1].hit(1), 5);
+    assert_eq!(page.rows[1].hit(2), 6);
+    assert_eq!(page.rows[2].hit(2), 13);
+    assert_eq!(preview(text, 11), "9. a\n10. b\n123. c");
+    assert_eq!(preview(text, 13), "9. a\n10. b\n123. c");
+    assert_eq!(layout(text, 13, 80, 24, false).caret, (2, 3));
+}
+
+#[test]
 fn nested_delimiters_reveal_as_one_expression() {
     let text = "_**both**_ *one* **two**";
     let page = layout(text, 0, 80, 24, true);

@@ -4,8 +4,12 @@ Open a UTF-8 Markdown file with `cargo run --release -- notes.md`. A new file is
 you leave out the path, the editor opens `untitled.md` in the current directory.
 
 Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or ~~strikethrough~~ to reveal
-the Markdown delimiters. Move outside to preview the style again. Other syntax, such as links,
-lists, and fenced code, keeps its source markers.
+the Markdown delimiters. Move outside to preview the style again. Links and fenced code keep their
+source markers.
+
+Ordered lists count up from the first number, even if you type `1.` for every item. Each nested list
+counts separately. Move the cursor onto a number to edit the original digits. Saving keeps the
+numbers you typed.
 
 ## Headings
 

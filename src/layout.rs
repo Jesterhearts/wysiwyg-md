@@ -104,29 +104,39 @@ pub fn layout(
             }
             continue;
         }
-        let mut symbol = printable(raw);
-        let mut cells = symbol.width() as u16 * row.scale;
-        if cells > limit {
-            symbol = "?";
-            cells = row.scale;
-        }
-        if cells > limit - row.width {
-            row.end = i;
-            row.wrapped = true;
-            rows.push(row);
-            row = Row::new(format.heading, kitty, width, height);
-        }
-        if cursor == i {
-            caret = (rows.len(), row.width);
-        }
-        row.glyphs.push(Glyph {
-            text: symbol,
-            x: row.width,
-            offset: i,
-            modifiers: format.modifiers,
-            selected: selected.contains(&i),
+        let number = format.list_number.map(|n| n.to_string());
+        let digits = number.iter().flat_map(|s| s.bytes()).map(|b| {
+            let digit = (b - b'0') as usize;
+            &"0123456789"[digit..=digit]
         });
-        row.width += cells;
+        // Each generated digit wraps like ordinary text but hits the same
+        // source marker.
+        let original = number.is_none().then_some(raw);
+        for (position, symbol) in original.into_iter().chain(digits).enumerate() {
+            let mut symbol = printable(symbol);
+            let mut cells = symbol.width() as u16 * row.scale;
+            if cells > limit {
+                symbol = "?";
+                cells = row.scale;
+            }
+            if cells > limit - row.width {
+                row.end = i;
+                row.wrapped = true;
+                rows.push(row);
+                row = Row::new(format.heading, kitty, width, height);
+            }
+            if cursor == i && position == 0 {
+                caret = (rows.len(), row.width);
+            }
+            row.glyphs.push(Glyph {
+                text: symbol,
+                x: row.width,
+                offset: i,
+                modifiers: format.modifiers,
+                selected: selected.contains(&i),
+            });
+            row.width += cells;
+        }
     }
     if cursor == text.len() {
         caret = (rows.len(), row.width);

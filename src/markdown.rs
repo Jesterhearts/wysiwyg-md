@@ -4,11 +4,13 @@ use pulldown_cmark::Event;
 use pulldown_cmark::Options;
 use pulldown_cmark::Parser;
 use pulldown_cmark::Tag;
+use pulldown_cmark::TagEnd;
 use ratatui::style::Modifier;
 
 #[derive(Clone, Copy, Default)]
 pub struct Format {
     pub hidden: bool,
+    pub list_number: Option<u64>,
     pub heading: Option<usize>,
     pub modifiers: Modifier,
 }
@@ -20,9 +22,26 @@ pub fn formats(
 ) -> Vec<Format> {
     let mut result = vec![Format::default(); text.len() + 1];
     let mut revealed = 0;
+    // Bullet lists also need a stack entry so they pause the enclosing counter.
+    let mut lists = Vec::new();
     for (event, range) in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
         let source = &text[range.clone()];
         let (width, style) = match event {
+            Event::Start(Tag::List(start)) => {
+                lists.push(start);
+                continue;
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+                continue;
+            }
+            Event::Start(Tag::Item) => {
+                if let Some(Some(next)) = lists.last_mut() {
+                    number_item(&mut result, source, range.start, *next, cursor);
+                    *next += 1;
+                }
+                continue;
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 heading(text, range.start, level as usize, cursor, &mut result);
                 continue;
@@ -54,6 +73,30 @@ pub fn formats(
         }
     }
     result
+}
+
+fn number_item(
+    formats: &mut [Format],
+    source: &str,
+    offset: usize,
+    number: u64,
+    cursor: usize,
+) {
+    // The parser includes optional indentation in the item range.
+    let marker = source.trim_start_matches([' ', '\t']);
+    let start = offset + (source.len() - marker.len());
+    let digits = marker.bytes().take_while(u8::is_ascii_digit).count();
+    let end = start + digits;
+    // Keep the original digits editable, even when the preview is shorter.
+    if digits == 0 || (start..=end).contains(&cursor) {
+        return;
+    }
+    // Preserve individual click targets when the source is already correct.
+    if marker[..digits] == number.to_string() {
+        return;
+    }
+    formats[start].list_number = Some(number);
+    hide(formats, start + 1..end);
 }
 
 fn hide(
