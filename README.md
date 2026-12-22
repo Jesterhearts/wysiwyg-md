@@ -28,6 +28,11 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 - Press Ctrl-Left or Ctrl-Right to jump to the previous or next word start.
 - Hold Shift while moving to extend the selection. Type or paste to replace it. Backspace and Delete
   remove selected text.
+- Press Ctrl-Z to undo and Ctrl-Y to redo. Ctrl-Shift-Z also redoes if your terminal sends it
+  separately. Consecutive characters count as one edit until you pause for 750 milliseconds, move
+  the cursor, or use another command. Each paste, deletion, Enter, or Tab is a separate edit. The
+  editor keeps up to 1,000 edits for the current session. Saving keeps the history. Making a new
+  edit after undo clears the redo history.
 - Press Ctrl-S to save. Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to
   discard them.
 

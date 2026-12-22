@@ -5,6 +5,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io;
@@ -12,6 +13,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 use std::time::Instant;
 
 use crop::Rope;
@@ -55,8 +57,8 @@ fn main() -> io::Result<()> {
             Some("--plain") => kitty = Some(false),
             Some("-h" | "--help") => {
                 println!(
-                    "{} [--kitty|--plain] [FILE]\nCtrl-S saves. Ctrl-Q quits. Default file: \
-                     untitled.md",
+                    "{} [--kitty|--plain] [FILE]\nCtrl-Z undoes. Ctrl-Y redoes. Ctrl-S saves. \
+                     Ctrl-Q quits. Default file: untitled.md",
                     env!("CARGO_PKG_NAME")
                 );
                 return Ok(());
@@ -121,29 +123,136 @@ fn save(
     Ok(())
 }
 
+const HISTORY_LIMIT: usize = 1000;
+const TYPING_PAUSE: Duration = Duration::from_millis(750);
+
+struct Change {
+    before: Rope,
+    selection: Selection,
+    after: Rope,
+    cursor: usize,
+}
+
+enum History {
+    Undo,
+    Redo,
+}
+
 struct Document {
     text: Rope,
+    saved: Rope,
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    last_typed: Option<Instant>,
     // The Markdown parser needs contiguous text. Reuse it until the next edit.
     source: String,
 }
 
 impl Document {
     fn new(source: String) -> Self {
+        let text = Rope::from(source.as_str());
         Self {
-            text: Rope::from(source.as_str()),
+            saved: text.clone(),
+            text,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            last_typed: None,
             source,
         }
     }
 
+    fn save(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<()> {
+        self.last_typed = None;
+        save(path, &self.text)?;
+        self.saved = self.text.clone();
+        Ok(())
+    }
+
+    fn dirty(&self) -> bool {
+        self.text != self.saved
+    }
+
+    fn restore(
+        &mut self,
+        direction: History,
+    ) -> Option<Selection> {
+        self.last_typed = None;
+        let selection = match direction {
+            History::Undo => {
+                let change = self.undo.pop_back()?;
+                self.text = change.before.clone();
+                let selection = change.selection;
+                self.redo.push(change);
+                selection
+            }
+            History::Redo => {
+                let change = self.redo.pop()?;
+                self.text = change.after.clone();
+                let selection = Selection::at(change.cursor);
+                self.undo.push_back(change);
+                selection
+            }
+        };
+        self.refresh_source();
+        Some(selection)
+    }
+
     fn replace(
         &mut self,
+        selection: Selection,
         range: Range<usize>,
         insert: &str,
+        typed_at: Option<Instant>,
     ) -> usize {
+        let previous = self.last_typed.take();
         let end = range.start + insert.len();
+        if &self.source[range.clone()] == insert {
+            return end;
+        }
+        let continuing = range.is_empty()
+            && previous
+                .zip(typed_at)
+                .is_some_and(|(last, now)| now.duration_since(last) < TYPING_PAUSE);
+        self.last_typed = typed_at;
+        // Rope snapshots share unchanged text. Keep the contiguous copy only
+        // for the current edit.
+        let before = self.text.clone();
         self.text.replace(range, insert);
+        self.refresh_source();
+        let cursor = self.snap_cursor(end);
+        self.redo.clear();
+        if continuing
+            && let Some(change) = self.undo.back_mut()
+            && change.cursor == selection.cursor
+        {
+            change.after = self.text.clone();
+            change.cursor = cursor;
+            return cursor;
+        }
+        if self.undo.len() == HISTORY_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(Change {
+            before,
+            selection,
+            after: self.text.clone(),
+            cursor,
+        });
+        cursor
+    }
+
+    fn refresh_source(&mut self) {
         self.source.clear();
         self.source.extend(self.text.chunks());
+    }
+
+    fn snap_cursor(
+        &self,
+        end: usize,
+    ) -> usize {
         // An edit can join neighboring graphemes, for example around a ZWJ.
         let mut cursor = GraphemeCursor::new(end, self.source.len(), true);
         if cursor
@@ -175,7 +284,6 @@ fn edit(
     let mut preferred_row = None;
     let mut top = 0;
     let mut follow = true;
-    let mut dirty = false;
     let mut confirm = false;
     let mut message = String::new();
     loop {
@@ -188,11 +296,12 @@ fn edit(
         if follow {
             top = page.follow(top, height);
         }
+        let dirty = document.dirty();
         let status = if confirm {
             " Unsaved edits. Press Ctrl-Q again to discard or Ctrl-S to save.".into()
         } else if message.is_empty() {
             format!(
-                " {}{}  |  ^S Save  ^Q Quit  ^A Select all",
+                " {}{}  |  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
                 path.display(),
                 if dirty { " *" } else { "" }
             )
@@ -201,6 +310,18 @@ fn edit(
         };
         render::draw(terminal, &page, top, height, &status)?;
         let input = read_input()?;
+        let typed_at = match input {
+            Event::Key(k)
+                if matches!(k.code, KeyCode::Char(_))
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                Some(Instant::now())
+            }
+            _ => {
+                document.last_typed = None;
+                None
+            }
+        };
         if !matches!(input, Event::Mouse(m) if is_selection_event(m.kind)) {
             clicks = Clicks::default();
             if !matches!(input, Event::Mouse(_)) {
@@ -243,9 +364,13 @@ fn edit(
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .replace('\n', newline);
-                selection = Selection::at(document.replace(selection.range(), &normalized));
+                selection = Selection::at(document.replace(
+                    selection,
+                    selection.range(),
+                    &normalized,
+                    None,
+                ));
                 preferred_row = None;
-                dirty = true;
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -265,9 +390,19 @@ fn edit(
                         };
                         preferred_row = None;
                     }
-                    KeyCode::Char('s') => match save(path, &document.text) {
+                    KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
+                        let direction = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
+                            History::Undo
+                        } else {
+                            History::Redo
+                        };
+                        if let Some(restored) = document.restore(direction) {
+                            selection = restored;
+                            preferred_row = None;
+                        }
+                    }
+                    KeyCode::Char('s') => match document.save(path) {
                         Ok(()) => {
-                            dirty = false;
                             message = format!(" Saved {}", path.display());
                         }
                         Err(e) => message = format!(" Save failed: {e}"),
@@ -299,8 +434,7 @@ fn edit(
                 }
                 Action::Replace(range, value) => {
                     preferred_row = None;
-                    selection = Selection::at(document.replace(range, &value));
-                    dirty = true;
+                    selection = Selection::at(document.replace(selection, range, &value, typed_at));
                 }
             },
             _ => {}

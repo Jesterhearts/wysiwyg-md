@@ -7,6 +7,7 @@ use ratatui::style::Modifier;
 
 use crate::Action;
 use crate::Document;
+use crate::History;
 use crate::Selection;
 use crate::key_action;
 use crate::render::scaled;
@@ -79,10 +80,103 @@ fn repeated_clicks_keep_the_first_target_when_markers_appear() {
 fn rope_edit_across_chunks_snaps_to_the_joined_grapheme() {
     let mut document = Document::new(format!("a{}\n\u{301}b", "界".repeat(5000)));
     assert!(document.text.chunks().count() > 1);
-    let cursor = document.replace(1..15002, "");
+    let cursor = document.replace(Selection::at(15002), 1..15002, "", None);
     assert_eq!(document.source, "a\u{301}b");
     assert_eq!(document.text, document.source.as_str());
     assert_eq!(cursor, "a\u{301}".len());
+    assert_eq!(document.restore(History::Undo).unwrap().cursor, 15002);
+    assert!(!document.dirty());
+    assert_eq!(document.restore(History::Redo).unwrap().cursor, cursor);
+    assert_eq!(document.source, "a\u{301}b");
+}
+
+#[test]
+fn typing_pause_is_measured_from_the_last_character() {
+    let mut doc = Document::new("old".into());
+    let start = Instant::now();
+    let mut selection = Selection {
+        anchor: 3,
+        cursor: 0,
+        drag_reveal: None,
+    };
+    for (ms, value) in [(0, "a"), (500, " "), (1000, "界"), (1750, "!")] {
+        let now = start + Duration::from_millis(ms);
+        let cursor = doc.replace(selection, selection.range(), value, Some(now));
+        selection = Selection::at(cursor);
+    }
+    assert_eq!(doc.source, "a 界!");
+    assert_eq!(doc.restore(History::Undo).unwrap().cursor, "a 界".len());
+    assert_eq!(doc.source, "a 界");
+    let restored = doc.restore(History::Undo).unwrap();
+    assert_eq!((restored.anchor, restored.cursor), (3, 0));
+    assert_eq!(doc.source, "old");
+    assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界".len());
+    assert_eq!(doc.source, "a 界");
+    assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界!".len());
+    assert_eq!(doc.source, "a 界!");
+}
+
+#[test]
+fn saving_pasting_and_restoring_end_typing_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new(String::new());
+    let now = Some(Instant::now());
+    doc.replace(Selection::at(0), 0..0, "a", now);
+    doc.save(&dir.path().join("notes.md")).unwrap();
+    doc.replace(Selection::at(1), 1..1, "b", now);
+    doc.replace(Selection::at(2), 2..2, "paste", None);
+    doc.replace(Selection::at(7), 7..7, "c", now);
+    assert!(doc.restore(History::Undo).is_some());
+    assert_eq!(doc.source, "abpaste");
+    assert!(doc.restore(History::Undo).is_some());
+    assert_eq!(doc.source, "ab");
+    assert!(doc.restore(History::Undo).is_some());
+    assert!(!doc.dirty());
+    assert!(doc.restore(History::Redo).is_some());
+    doc.replace(Selection::at(2), 2..2, "d", now);
+    assert!(doc.restore(History::Undo).is_some());
+    assert_eq!(doc.source, "ab");
+}
+
+#[test]
+fn history_tracks_saved_text_across_undo_redo_and_new_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let mut doc = Document::new(String::new());
+    assert!(doc.restore(History::Undo).is_none());
+    doc.replace(Selection::at(0), 0..0, "a", Some(Instant::now()));
+    doc.save(&path).unwrap();
+    doc.replace(Selection::at(1), 1..1, "\r\n**paste**", None);
+    assert!(doc.save(&dir.path().join("missing/file")).is_err());
+    assert!(doc.dirty());
+    assert_eq!(doc.restore(History::Undo).unwrap().cursor, 1);
+    assert_eq!(doc.source, "a");
+    assert!(!doc.dirty());
+    assert_eq!(doc.restore(History::Undo).unwrap().cursor, 0);
+    assert!(doc.dirty());
+    doc.replace(Selection::at(0), 0..0, "", None);
+    assert_eq!(doc.restore(History::Redo).unwrap().cursor, 1);
+    assert!(!doc.dirty());
+    assert!(doc.restore(History::Redo).is_some());
+    assert_eq!(doc.source, "a\r\n**paste**");
+    assert!(doc.restore(History::Undo).is_some());
+    assert!(doc.restore(History::Undo).is_some());
+    doc.replace(Selection::at(0), 0..0, "b", None);
+    assert!(doc.dirty());
+    assert!(doc.restore(History::Redo).is_none());
+    assert_eq!(doc.source, "b");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "a");
+}
+
+#[test]
+fn history_discards_the_oldest_edit_at_capacity() {
+    let mut doc = Document::new(String::new());
+    for i in 0..=crate::HISTORY_LIMIT {
+        doc.replace(Selection::at(i), i..i, "x", None);
+    }
+    while doc.restore(History::Undo).is_some() {}
+    assert_eq!(doc.source, "x");
+    assert!(doc.dirty());
 }
 
 #[test]
@@ -137,8 +231,14 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
         };
         assert_eq!(range, selection.range());
         if key == KeyCode::Char('x') {
-            assert_eq!(document.replace(range, &value), 4);
+            assert_eq!(document.replace(selection, range, &value, None), 4);
             assert_eq!(document.text, "# axz");
+            let restored = document.restore(History::Undo).unwrap();
+            assert_eq!(restored.anchor, selection.anchor);
+            assert_eq!(restored.cursor, selection.cursor);
+            assert_eq!(document.source, "# abcdef\r\n界z");
+            assert_eq!(document.restore(History::Redo).unwrap().cursor, 4);
+            assert_eq!(document.source, "# axz");
             break;
         }
         assert!(value.is_empty());
@@ -240,7 +340,9 @@ fn editing_a_heading_updates_source_and_scale() {
         ) {
             Action::Ignore => panic!("unexpected ignored key"),
             Action::Move(i) => i,
-            Action::Replace(range, value) => document.replace(range, &value),
+            Action::Replace(range, value) => {
+                document.replace(Selection::at(cursor), range, &value, None)
+            }
         };
         assert_eq!(document.text, expected);
         assert_eq!(
