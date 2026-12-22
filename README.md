@@ -37,8 +37,13 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
   the cursor, or use another command. Each paste, deletion, Enter, or Tab is a separate edit. The
   editor keeps up to 1,000 edits for the current session. Saving keeps the history. Making a new
   edit after undo clears the redo history.
-- Press Ctrl-S to save. Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to
-  discard them.
+- Press Ctrl-S to save. If the file changed on disk, press Ctrl-O to overwrite it or Esc to cancel.
+  Moving the cursor, scrolling, or editing also cancels the prompt. If the file changes again before
+  you confirm, the editor warns you again.
+- If the editor cannot read the file as UTF-8, it stops the save. Move the file aside or fix its
+  encoding, then press Ctrl-S again. If a symbolic link points to a missing file, repair the link
+  before saving.
+- Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to discard them.
 
 The editor stores edits in a rope and refreshes a plain text snapshot after each edit for the
 Markdown parser. It parses and lays out the whole file on each input. It is intended for small

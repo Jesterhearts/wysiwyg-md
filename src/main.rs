@@ -76,12 +76,19 @@ fn main() -> io::Result<()> {
         }
     }
     let path = path.unwrap_or_else(|| PathBuf::from("untitled.md"));
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let document = match fs::read_to_string(&path) {
+        Ok(text) => Document::new(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
         Err(e) => return Err(e),
     };
-    ratatui::run(|terminal| edit(terminal, &path, text, kitty.unwrap_or_else(supports_sizing)))
+    ratatui::run(|terminal| {
+        edit(
+            terminal,
+            &path,
+            document,
+            kitty.unwrap_or_else(supports_sizing),
+        )
+    })
 }
 
 fn supports_sizing() -> bool {
@@ -91,11 +98,20 @@ fn supports_sizing() -> bool {
     io::stdout().write_all(probe).is_ok() && matches!(crossterm::cursor::position(), Ok((2, 0)))
 }
 
+#[derive(Debug, PartialEq)]
+enum SaveOutcome {
+    Saved,
+    Conflict(String),
+}
+
 fn save(
     path: &Path,
     text: &Rope,
-) -> io::Result<()> {
-    let target = if path.try_exists()? {
+    saved: Option<&Rope>,
+    confirmed: Option<&str>,
+) -> io::Result<SaveOutcome> {
+    let exists = path.try_exists()?;
+    let target = if exists {
         path.canonicalize()?
     } else {
         path.to_owned()
@@ -106,7 +122,7 @@ fn save(
         .unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    if !target.try_exists()? {
+    if !exists {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
@@ -114,13 +130,26 @@ fn save(
     for chunk in text.chunks() {
         file.write_all(chunk.as_bytes())?;
     }
-    if target.try_exists()? {
+    if exists {
         file.as_file()
             .set_permissions(fs::metadata(&target)?.permissions())?;
     }
     file.as_file().sync_all()?;
+    if !exists {
+        file.persist_noclobber(target)?;
+        return Ok(SaveOutcome::Saved);
+    }
+
+    // Check after syncing to minimize the time between comparison and rename.
+    let disk = fs::read_to_string(&target)?;
+    if !saved.is_some_and(|previous| previous == disk.as_str())
+        && confirmed != Some(disk.as_str())
+        && text != disk.as_str()
+    {
+        return Ok(SaveOutcome::Conflict(disk));
+    }
     file.persist(target)?;
-    Ok(())
+    Ok(SaveOutcome::Saved)
 }
 
 const HISTORY_LIMIT: usize = 1000;
@@ -140,7 +169,7 @@ enum History {
 
 struct Document {
     text: Rope,
-    saved: Rope,
+    saved: Option<Rope>,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     last_typed: Option<Instant>,
@@ -149,10 +178,17 @@ struct Document {
 }
 
 impl Document {
+    fn untitled() -> Self {
+        Self {
+            saved: None,
+            ..Self::new(String::new())
+        }
+    }
+
     fn new(source: String) -> Self {
         let text = Rope::from(source.as_str());
         Self {
-            saved: text.clone(),
+            saved: Some(text.clone()),
             text,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -164,15 +200,21 @@ impl Document {
     fn save(
         &mut self,
         path: &Path,
-    ) -> io::Result<()> {
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
         self.last_typed = None;
-        save(path, &self.text)?;
-        self.saved = self.text.clone();
-        Ok(())
+        let outcome = save(path, &self.text, self.saved.as_ref(), confirmed)?;
+        if outcome == SaveOutcome::Saved {
+            self.saved = Some(self.text.clone());
+        }
+        Ok(outcome)
     }
 
     fn dirty(&self) -> bool {
-        self.text != self.saved
+        match &self.saved {
+            Some(saved) => self.text != *saved,
+            None => self.text.byte_len() != 0,
+        }
     }
 
     fn restore(
@@ -272,19 +314,23 @@ impl Document {
 fn edit(
     terminal: &mut DefaultTerminal,
     path: &Path,
-    text: String,
+    mut document: Document,
     kitty: bool,
 ) -> io::Result<()> {
     let _capture = Capture;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut document = Document::new(text);
+    let newline = if document.source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut selection = Selection::default();
     let mut clicks = Clicks::default();
     let mut preferred_row = None;
     let mut top = 0;
     let mut follow = true;
     let mut confirm = false;
+    let mut conflict = None;
     let mut message = String::new();
     loop {
         let size = terminal.size()?;
@@ -306,7 +352,7 @@ fn edit(
                 if dirty { " *" } else { "" }
             )
         } else {
-            std::mem::take(&mut message)
+            message.clone()
         };
         render::draw(terminal, &page, top, height, &status)?;
         let input = read_input()?;
@@ -336,6 +382,8 @@ fn edit(
             continue;
         }
         let quitting = std::mem::take(&mut confirm);
+        let pending = conflict.take();
+        message.clear();
         follow = true;
         match input {
             Event::Mouse(m) => match m.kind {
@@ -401,12 +449,24 @@ fn edit(
                             preferred_row = None;
                         }
                     }
-                    KeyCode::Char('s') => match document.save(path) {
-                        Ok(()) => {
-                            message = format!(" Saved {}", path.display());
+                    KeyCode::Char('o') if pending.is_none() => {}
+                    KeyCode::Char('s' | 'o') => {
+                        let confirmed = pending.as_deref().filter(|_| k.code == KeyCode::Char('o'));
+                        match document.save(path, confirmed) {
+                            Ok(SaveOutcome::Saved) => {
+                                message = format!(" Saved {}", path.display())
+                            }
+                            Ok(SaveOutcome::Conflict(disk)) => {
+                                let again = if confirmed.is_some() { " again" } else { "" };
+                                message = format!(
+                                    " File changed{again} on disk. Ctrl-O to overwrite, Esc to \
+                                     cancel."
+                                );
+                                conflict = Some(disk);
+                            }
+                            Err(e) => message = format!(" Save failed: {e}"),
                         }
-                        Err(e) => message = format!(" Save failed: {e}"),
-                    },
+                    }
                     _ => {}
                 }
             }

@@ -8,6 +8,7 @@ use ratatui::style::Modifier;
 use crate::Action;
 use crate::Document;
 use crate::History;
+use crate::SaveOutcome;
 use crate::Selection;
 use crate::key_action;
 use crate::render::scaled;
@@ -122,7 +123,7 @@ fn saving_pasting_and_restoring_end_typing_groups() {
     let mut doc = Document::new(String::new());
     let now = Some(Instant::now());
     doc.replace(Selection::at(0), 0..0, "a", now);
-    doc.save(&dir.path().join("notes.md")).unwrap();
+    doc.save(&dir.path().join("notes.md"), None).unwrap();
     doc.replace(Selection::at(1), 1..1, "b", now);
     doc.replace(Selection::at(2), 2..2, "paste", None);
     doc.replace(Selection::at(7), 7..7, "c", now);
@@ -145,9 +146,9 @@ fn history_tracks_saved_text_across_undo_redo_and_new_edits() {
     let mut doc = Document::new(String::new());
     assert!(doc.restore(History::Undo).is_none());
     doc.replace(Selection::at(0), 0..0, "a", Some(Instant::now()));
-    doc.save(&path).unwrap();
+    doc.save(&path, None).unwrap();
     doc.replace(Selection::at(1), 1..1, "\r\n**paste**", None);
-    assert!(doc.save(&dir.path().join("missing/file")).is_err());
+    assert!(doc.save(&dir.path().join("missing/file"), None).is_err());
     assert!(doc.dirty());
     assert_eq!(doc.restore(History::Undo).unwrap().cursor, 1);
     assert_eq!(doc.source, "a");
@@ -356,10 +357,72 @@ fn editing_a_heading_updates_source_and_scale() {
 fn saving_keeps_source_markers_and_line_endings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.md");
-    crate::save(&path, &"before".into()).unwrap();
+    let mut doc = Document::new("before".into());
+    assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
     let source = "# Hello\r\n_**world**_\r\n";
-    crate::save(&path, &source.into()).unwrap();
+    doc.replace(Selection::at(0), 0..6, source, None);
+    assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
     assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn overwrite_confirmation_only_applies_to_the_version_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let mut doc = Document::new("old".into());
+    doc.replace(Selection::at(0), 0..3, "local", None);
+    std::fs::write(&path, "one").unwrap();
+    assert_eq!(
+        doc.save(&path, None).unwrap(),
+        SaveOutcome::Conflict("one".into())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+    assert!(doc.dirty());
+    std::fs::write(&path, "two").unwrap();
+    assert_eq!(
+        doc.save(&path, Some("one")).unwrap(),
+        SaveOutcome::Conflict("two".into())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    assert_eq!(doc.save(&path, Some("two")).unwrap(), SaveOutcome::Saved);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "local");
+    assert!(!doc.dirty());
+    doc.restore(History::Undo).unwrap();
+    assert!(doc.dirty());
+    assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
+}
+
+#[test]
+fn save_preserves_unreadable_text_and_accepts_matching_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let mut doc = Document::new("old".into());
+    doc.replace(Selection::at(0), 0..3, "local", None);
+    std::fs::write(&path, [0xff]).unwrap();
+    let error = doc.save(&path, None).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+    assert!(doc.dirty());
+
+    std::fs::write(&path, "local").unwrap();
+    assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
+    assert!(!doc.dirty());
+}
+
+#[test]
+fn first_save_protects_even_an_empty_file_created_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let mut doc = Document::untitled();
+    assert!(!doc.dirty());
+    doc.replace(Selection::at(0), 0..0, "local", None);
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(
+        doc.save(&path, None).unwrap(),
+        SaveOutcome::Conflict(String::new())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    assert!(doc.dirty());
 }
 
 fn preview(
