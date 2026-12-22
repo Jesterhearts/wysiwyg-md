@@ -1,0 +1,194 @@
+use ratatui::style::Modifier;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::markdown::formats;
+
+pub struct Glyph<'a> {
+    pub text: &'a str,
+    pub x: u16,
+    pub offset: usize,
+    pub modifiers: Modifier,
+}
+
+pub struct Row<'a> {
+    pub glyphs: Vec<Glyph<'a>>,
+    pub scale: u16,
+    pub heading: Option<usize>,
+    end: usize,
+    width: u16,
+    wrapped: bool,
+}
+
+impl Row<'_> {
+    fn new(
+        heading: Option<usize>,
+        kitty: bool,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        let scale = match heading {
+            Some(1) => 3,
+            Some(_) => 2,
+            None => 1,
+        };
+        let scale = if kitty && width > scale * 2 && height >= scale {
+            scale
+        } else {
+            1
+        };
+        Self {
+            glyphs: Vec::new(),
+            scale,
+            heading,
+            end: 0,
+            width: 0,
+            wrapped: false,
+        }
+    }
+
+    pub fn hit(
+        &self,
+        column: u16,
+    ) -> usize {
+        if column >= self.width {
+            return self.end;
+        }
+        self.glyphs
+            .iter()
+            .rev()
+            .find(|g| g.x <= column)
+            .map_or(self.end, |g| g.offset)
+    }
+}
+
+pub struct Page<'a> {
+    pub rows: Vec<Row<'a>>,
+    pub caret: (usize, u16),
+}
+
+pub fn layout(
+    text: &str,
+    cursor: usize,
+    width: u16,
+    height: u16,
+    kitty: bool,
+) -> Page<'_> {
+    let formats = formats(text, cursor);
+    let mut rows = Vec::new();
+    let mut row = Row::new(formats[0].heading, kitty, width, height);
+    let mut caret = (0, 0);
+    // Keep the last column free for the insertion point at end of line.
+    let limit = width.saturating_sub(1).max(1);
+    for (i, raw) in text.grapheme_indices(true) {
+        let format = formats[i];
+        if raw.ends_with('\n') {
+            if cursor == i {
+                caret = (rows.len(), row.width);
+            }
+            row.end = i;
+            rows.push(row);
+            row = Row::new(formats[i + raw.len()].heading, kitty, width, height);
+            continue;
+        }
+        if format.hidden {
+            if cursor == i {
+                caret = (rows.len(), row.width);
+            }
+            continue;
+        }
+        let mut symbol = printable(raw);
+        let mut cells = symbol.width() as u16 * row.scale;
+        if cells > limit {
+            symbol = "?";
+            cells = row.scale;
+        }
+        if cells > limit - row.width {
+            row.end = i;
+            row.wrapped = true;
+            rows.push(row);
+            row = Row::new(format.heading, kitty, width, height);
+        }
+        if cursor == i {
+            caret = (rows.len(), row.width);
+        }
+        row.glyphs.push(Glyph {
+            text: symbol,
+            x: row.width,
+            offset: i,
+            modifiers: format.modifiers,
+        });
+        row.width += cells;
+    }
+    if cursor == text.len() {
+        caret = (rows.len(), row.width);
+    }
+    row.end = text.len();
+    rows.push(row);
+    Page { rows, caret }
+}
+
+fn printable(raw: &str) -> &str {
+    // Never allow input bytes to terminate an OSC sequence or issue commands.
+    match raw {
+        "\t" => "    ",
+        s if s.len() > 4096 || s.chars().any(char::is_control) || !(1..=7).contains(&s.width()) => {
+            "?"
+        }
+        s => s,
+    }
+}
+
+impl Page<'_> {
+    // A wrap boundary has two visual positions for the same source offset.
+    pub fn prefer_row(
+        &mut self,
+        index: usize,
+        cursor: usize,
+    ) {
+        if let Some(row) = self.rows.get(index)
+            && row.wrapped
+            && row.end == cursor
+        {
+            self.caret = (index, row.width);
+        }
+    }
+
+    pub fn visible(
+        &self,
+        top: usize,
+        height: u16,
+    ) -> impl Iterator<Item = (usize, u16, &Row<'_>)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .skip(top)
+            .scan(0u16, move |y, (index, row)| {
+                let start = *y;
+                *y = y.checked_add(row.scale)?;
+                (*y <= height).then_some((index, start, row))
+            })
+    }
+
+    pub fn first_visible_above(
+        &self,
+        bottom: usize,
+        height: u16,
+    ) -> usize {
+        let mut start = bottom;
+        let mut used = self.rows[start].scale;
+        while start > 0 && self.rows[start - 1].scale <= height.saturating_sub(used) {
+            start -= 1;
+            used += self.rows[start].scale;
+        }
+        start
+    }
+
+    pub fn follow(
+        &self,
+        top: usize,
+        height: u16,
+    ) -> usize {
+        top.clamp(self.first_visible_above(self.caret.0, height), self.caret.0)
+    }
+}

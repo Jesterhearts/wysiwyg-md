@@ -1,0 +1,12 @@
+[package]
+name    = "md-edit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crossterm            = "0.29.0"
+pulldown-cmark       = { version = "0.13.6", default-features = false }
+ratatui              = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+tempfile             = "3.27.0"
+unicode-segmentation = "1.14.0"
+unicode-width        = "0.2.3"
