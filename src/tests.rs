@@ -511,7 +511,7 @@ fn end_and_click_target_the_same_wrap_boundary() {
         assert_eq!(cursor, end);
         let mut page = layout(text, cursor, 10, 20, true);
         assert_eq!(page.caret, (1, 0));
-        page.prefer_row(0, cursor);
+        page.prefer_position((0, u16::MAX), cursor);
         assert_eq!(page.caret, (0, 9));
     }
 }
@@ -647,6 +647,273 @@ fn preview(
         .map(|row| row.glyphs.iter().map(|g| g.text).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn wide_tables_wrap_cells_and_keep_shared_columns() {
+    let text = "| ID | Notes |\n| --- | --- |\n| 1 | alpha beta gamma |\n| 2 | end |\n\nafter";
+    let beta = text.find("beta").unwrap();
+    let page = layout(text, beta, 16, 24, false);
+    let lines: Vec<_> = page
+        .rows
+        .iter()
+        .map(|row| {
+            let mut line = String::new();
+            for g in &row.glyphs {
+                while line.chars().count() < g.x as usize {
+                    line.push(' ');
+                }
+                line.push_str(g.text);
+            }
+            line
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "│ID │Notes    │",
+            "├───┼─────────┤",
+            "│1  │alpha    │",
+            "│   │beta     │",
+            "│   │gamma    │",
+            "│2  │end      │",
+            "",
+            "after",
+        ]
+    );
+    assert_eq!(page.caret, (3, 5));
+    assert_eq!(page.hit(6, 3, 0, 24), Some((3, beta + 1)));
+    let wide = layout(text, beta, 80, 24, false);
+    assert_eq!(wide.caret, (2, 11));
+    assert_eq!(wide.rows[2].glyphs[0].text, "│");
+}
+
+#[test]
+fn table_cells_keep_unicode_styles_and_links() {
+    use unicode_width::UnicodeWidthStr;
+    let text = "a|b\r\n---|---\r\n**界界界**|[long link](x)\r\nx\\|y|z";
+    let page = layout(text, text.len(), 12, 24, false);
+    let mut wide = 0;
+    let mut links = 0;
+    for (y, row) in page.rows.iter().enumerate() {
+        for g in &row.glyphs {
+            assert!(g.x as usize + g.text.width() <= 11);
+            if g.text == "界" {
+                wide += 1;
+                assert!(g.modifiers.contains(Modifier::BOLD));
+                assert_eq!(row.hit(g.x + 1), g.offset);
+            }
+            if g.text == "k" {
+                links += 1;
+                assert_eq!(
+                    page.link(g.x, (y, row.hit(g.x))),
+                    Some(&Target::Url("x".into()))
+                );
+            }
+        }
+    }
+    assert_eq!(wide, 3);
+    assert_eq!(links, 1);
+    assert_eq!(page.rows.last().unwrap().hit(3), text.find("y|").unwrap());
+    assert_eq!(page.caret, (page.rows.len() - 1, 8));
+}
+
+#[test]
+fn table_layout_preserves_enclosing_markers() {
+    for text in [
+        "> |a|b|\n> |-| -|\n> |1|2|",
+        "- |a|b|\n  |-|-|\n  |1|2|",
+        "[^1]: |a|b|\n    |-|-|\n    |1|2|",
+        "|aaaa|b|\n|-|-|\n|c|dddddd|",
+    ] {
+        let page = layout(text, 0, 11, 24, false);
+        let rendered: String = page
+            .rows
+            .iter()
+            .flat_map(|row| &row.glyphs)
+            .map(|g| g.text)
+            .collect();
+        assert_eq!(rendered, text.replace('\n', ""));
+    }
+}
+
+#[test]
+fn end_on_a_closed_table_line_inserts_before_the_next_word() {
+    let text = "| ID | Notes |\n| --- | --- |\n| 1 | alpha beta gamma |";
+    let beta = text.find("beta").unwrap();
+    let page = layout(text, beta, 16, 24, false);
+    let Action::Move(offset) = key_action(
+        KeyCode::End,
+        &page,
+        text,
+        Selection::at(beta),
+        "\n",
+        KeyModifiers::NONE,
+    ) else {
+        panic!("End should move the cursor")
+    };
+    assert_eq!(offset, beta + 4);
+    assert_eq!(page.hit(15, 3, 0, 24), Some((3, offset)));
+    let mut next = layout(text, offset, 16, 24, false);
+    next.prefer_position((3, u16::MAX), offset);
+    assert_eq!(next.caret, (3, 9));
+}
+
+#[test]
+fn unfinished_table_rows_only_show_typed_pipes() {
+    let header = "|one|two|three|\n|---|---|-----|\n";
+    for (source, pipes, x) in [
+        ("|a", 1, 2),
+        ("|a ", 1, 2),
+        ("|a|", 2, 5),
+        ("|a| ", 2, 5),
+        ("|a|b", 2, 6),
+        ("|a|b ", 2, 6),
+        ("|a|b|", 3, 9),
+        ("|a|b| ", 3, 9),
+        ("|a|b|c", 3, 10),
+        ("|a|b|c|", 4, 15),
+        ("a|b|c", 2, 10),
+    ] {
+        let text = format!("{header}{source}");
+        let mut page = layout(&text, text.len(), 80, 24, false);
+        assert_eq!(page.caret, (2, x), "{source}");
+        assert_eq!(page.rows[2].hit(0), header.len(), "{source}");
+        let borders: Vec<_> = page.rows[2]
+            .glyphs
+            .iter()
+            .filter(|g| g.text == "│")
+            .collect();
+        assert_eq!(borders.len(), pipes, "{source}");
+        for border in borders {
+            assert_eq!(text.as_bytes()[border.offset], b'|');
+        }
+        let (row, offset) = page.hit(13, 2, 0, 24).unwrap();
+        if !source.ends_with("c|") {
+            assert_eq!(offset, text.len(), "{source}");
+            page.prefer_position((row, 13), offset);
+            assert_eq!(page.caret, (2, x), "{source}");
+        }
+    }
+}
+
+#[test]
+fn typed_pipe_after_padding_has_its_own_cursor_position() {
+    let text = "|one|two|\n|---|---|\n|ab |c|";
+    let pipe = text.find("|c|").unwrap();
+    assert_eq!(layout(text, pipe - 1, 80, 24, false).caret, (2, 3));
+    let page = layout(text, pipe, 80, 24, false);
+    assert_eq!(page.caret, (2, 4));
+    assert_eq!(page.rows[2].hit(4), pipe);
+}
+
+#[test]
+fn open_wrapped_cell_ends_at_each_visible_word() {
+    let text = "| ID | Notes |\n| --- | --- |\n| 1 | alpha beta gamma";
+    let mut page = layout(text, text.len(), 16, 24, false);
+    assert_eq!(page.caret, (4, 10));
+    for (y, word) in [(2, "alpha"), (3, "beta"), (4, "gamma")] {
+        let (row, offset) = page.hit(14, y, 0, 24).unwrap();
+        assert_eq!(offset, text.find(word).unwrap() + word.len());
+        page.prefer_position((row, 14), offset);
+        assert_eq!(page.caret, (row, 5 + word.len() as u16));
+    }
+}
+
+#[test]
+fn table_caret_tracks_cell_ends_and_repeated_borders() {
+    let text = "|a|b|\n|---|---|\n|abcdefghij|x|\n|y|z|";
+    let first = text.find("abcdefghij").unwrap();
+    let end = first + 10;
+    // Four columns for the long cell, three for the short one.
+    let page = layout(text, end, 11, 24, false);
+    assert_eq!(page.caret, (4, 3));
+    assert_eq!(page.rows[4].hit(3), end);
+    assert_eq!(page.rows[4].hit(7), end + 2);
+    for (y, row) in page.rows.iter().enumerate().skip(2).take(3) {
+        for x in 0..10 {
+            let offset = row.hit(x);
+            let mut next = layout(text, offset, 11, 24, false);
+            next.prefer_position((y, x), offset);
+            assert_eq!(next.caret, (y, x));
+        }
+    }
+}
+
+#[test]
+fn table_caret_follows_text_in_a_short_last_column() {
+    for suffix in ["", "\n", "\r\n"] {
+        let text = format!("a|b\n---|---\nabcdefghij|z{suffix}");
+        let end = text.find('z').unwrap() + 1;
+        let page = layout(&text, end, 9, 24, false);
+        assert_eq!(page.caret, (2, 6));
+        assert_eq!(page.rows[2].hit(6), end);
+        assert_eq!(page.rows[4].hit(6), end);
+    }
+}
+
+#[test]
+fn table_padding_targets_the_end_of_the_current_cell() {
+    let text = "| ID | Notes |\n| --- | --- |\n| 1 | alpha beta gamma |";
+    let page = layout(text, 0, 16, 24, false);
+    let after_one = text.find("1 ").unwrap() + 1;
+    assert_eq!(page.rows[2].hit(3), after_one);
+    assert_eq!(page.rows[4].hit(2), after_one);
+    assert_eq!(page.rows[2].hit(12), text.find(" beta").unwrap());
+    let mut next = layout(text, after_one, 16, 24, false);
+    assert_eq!(next.caret, (2, 2));
+    next.prefer_position((4, 2), after_one);
+    assert_eq!(next.caret, (4, 2));
+}
+
+#[test]
+fn tall_cells_wrap_independently_before_the_next_record() {
+    let text = "|a|b|c|\n|-|-|-|\n|abcdefgh|1234567890|z|\n|d|e|f|";
+    let page = layout(text, text.find('9').unwrap(), 16, 24, false);
+    // Four separators leave 11 cells, shared as 4, 4 and 3.
+    assert_eq!(page.caret, (4, 6));
+    assert_eq!(page.rows[3].hit(1), text.find("efgh").unwrap());
+    assert_eq!(page.rows[3].hit(6), text.find('5').unwrap());
+    assert_eq!(page.rows[5].hit(1), text.rfind('d').unwrap());
+    assert_eq!(page.rows.len(), 6);
+}
+
+#[test]
+fn wrapped_table_rows_keep_selection_and_vertical_navigation() {
+    let text = "before\n\nA|B\n---|---\nx|abcdefghijk\n\nend";
+    let start = text.find("abcdefghijk").unwrap();
+    let selection = Selection {
+        anchor: start + 4,
+        cursor: start + 8,
+        drag_reveal: None,
+    };
+    let page = crate::layout::layout(text, selection, 9, 24, false);
+    assert_eq!(page.caret, (6, 4));
+    assert_eq!(page.rows[5].hit(4), start + 4);
+    let selected: String = page
+        .rows
+        .iter()
+        .flat_map(|r| &r.glyphs)
+        .filter(|g| g.selected)
+        .map(|g| g.text)
+        .collect();
+    assert_eq!(selected, "efgh");
+    for (row, line) in page.rows.iter().enumerate().skip(4).take(3) {
+        let offset = line.hit(0);
+        let mut next = layout(text, offset, 9, 24, false);
+        next.prefer_position((row, 0), offset);
+        assert_eq!(next.caret.0, row);
+    }
+}
+
+#[test]
+fn tiny_screens_and_fenced_tables_keep_normal_wrapping() {
+    let text = "|a|b|\n|---|---|\n|long|word|";
+    let page = layout(text, 0, 5, 24, false);
+    assert_eq!(page.rows[1].hit(0), 4);
+    let fenced = format!("```\n{text}\n```");
+    let page = layout(&fenced, 0, 10, 24, false);
+    assert_eq!(page.rows[4].hit(0), fenced.rfind("d|").unwrap());
 }
 
 #[test]

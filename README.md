@@ -11,6 +11,17 @@ Ordered lists count up from the first number, even if you type `1.` for every it
 counts separately. Move the cursor onto a number to edit the original digits. Saving keeps the
 numbers you typed.
 
+## Tables
+
+The editor shows each pipe you type between cells as a vertical border. It leaves unfinished rows
+open until you type the closing pipe. If a row is too wide, the editor sizes the columns for the
+whole table and wraps long cells inside their columns. The borders and line breaks are for display
+only. Saving keeps the original Markdown.
+
+The editor keeps the source layout if a quote, list or footnote marker precedes the table on the
+same line. It also keeps that layout if aligning the columns would make a fitting table too wide, or
+if the separators and the widest character in each column cannot fit together.
+
 ## Headings
 
 Type one to six hashes followed by a space. The heading grows as you type the space. The hashes

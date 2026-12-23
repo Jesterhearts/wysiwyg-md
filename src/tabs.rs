@@ -14,7 +14,7 @@ pub struct Tab {
     pub path: PathBuf,
     pub document: Document,
     pub selection: Selection,
-    pub preferred_row: Option<usize>,
+    pub preferred_caret: Option<(usize, u16)>,
     pub top: usize,
     pub newline: &'static str,
 }
@@ -34,7 +34,7 @@ impl Tab {
             document,
             newline,
             selection: Selection::default(),
-            preferred_row: None,
+            preferred_caret: None,
             top: 0,
         }
     }
@@ -44,7 +44,7 @@ impl Tab {
         offset: usize,
     ) {
         self.selection = Selection::at(self.document.snap_cursor(offset));
-        self.preferred_row = None;
+        self.preferred_caret = None;
     }
 
     fn anchor(

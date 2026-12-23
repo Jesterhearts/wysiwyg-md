@@ -23,7 +23,7 @@ pub enum Target {
 fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     Parser::new_ext(
         text,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES,
     )
     .into_offset_iter()
 }
@@ -85,11 +85,18 @@ pub struct Format {
     pub modifiers: Modifier,
 }
 
+pub struct Markdown {
+    pub formats: Vec<Format>,
+    pub links: Vec<Link>,
+    pub tables: Vec<Range<usize>>,
+}
+
 // Byte offsets are shared by the parser, the edit buffer and hit testing.
 pub fn formats(
     text: &str,
     cursor: usize,
-) -> (Vec<Format>, Vec<Link>) {
+) -> Markdown {
+    let mut tables = Vec::new();
     let mut links = Vec::new();
     let mut result = vec![Format::default(); text.len() + 1];
     let mut revealed = 0;
@@ -98,6 +105,23 @@ pub fn formats(
     for (event, range) in events(text) {
         let source = &text[range.clone()];
         let (width, style) = match event {
+            Event::Start(Tag::Table(_)) => {
+                // Leave the final line break to the normal page layout.
+                let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                // A quote, list or footnote prefix belongs to the enclosing
+                // block. Keep its source layout until we can lay it out
+                // separately.
+                if !text[start..range.start].trim().is_empty()
+                    || source
+                        .split_inclusive('\n')
+                        .any(|line| line.trim_end_matches("\r\n").contains('\r'))
+                {
+                    continue;
+                }
+                let end = range.start + source.trim_end_matches(['\r', '\n']).len();
+                tables.push(start..end);
+                continue;
+            }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
@@ -180,7 +204,11 @@ pub fn formats(
             format.modifiers |= Modifier::UNDERLINED;
         }
     }
-    (result, links)
+    Markdown {
+        formats: result,
+        links,
+        tables,
+    }
 }
 
 fn number_item(

@@ -336,8 +336,8 @@ fn edit(
         let size = terminal.size()?;
         let height = size.height.saturating_sub(1);
         let mut page = layout::layout(&document.source, *selection, size.width, height, kitty);
-        if let Some(index) = tab.preferred_row {
-            page.prefer_row(index, selection.cursor);
+        if let Some(position) = tab.preferred_caret {
+            page.prefer_position(position, selection.cursor);
         }
         if follow {
             tab.top = page.follow(tab.top, height);
@@ -402,7 +402,7 @@ fn edit(
                     if let Some(index) =
                         selection.mouse(m, hit, &document.source, &mut clicks, Instant::now())
                     {
-                        tab.preferred_row = Some(index);
+                        tab.preferred_caret = Some((index, m.column));
                         if let Some(hit) = hit
                             && let Some(modifiers) = clicks.released(m, hit.1)
                             && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
@@ -443,7 +443,7 @@ fn edit(
                     &normalized,
                     None,
                 ));
-                tab.preferred_row = None;
+                tab.preferred_caret = None;
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -473,7 +473,7 @@ fn edit(
                             cursor: document.text.byte_len(),
                             ..Selection::default()
                         };
-                        tab.preferred_row = None;
+                        tab.preferred_caret = None;
                     }
                     KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
                         let direction = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
@@ -483,7 +483,7 @@ fn edit(
                         };
                         if let Some(restored) = document.restore(direction) {
                             *selection = restored;
-                            tab.preferred_row = None;
+                            tab.preferred_caret = None;
                         }
                     }
                     KeyCode::Char('o') if pending.is_none() => {}
@@ -517,10 +517,12 @@ fn edit(
             ) {
                 Action::Ignore => {}
                 Action::Move(offset) => {
-                    tab.preferred_row = match k.code {
-                        KeyCode::End => Some(page.caret.0),
-                        KeyCode::Up => page.caret.0.checked_sub(1),
-                        KeyCode::Down => Some(page.caret.0 + 1),
+                    let (row, x) = page.caret;
+                    tab.preferred_caret = match k.code {
+                        KeyCode::Home => Some((row, 0)),
+                        KeyCode::End => Some((row, u16::MAX)),
+                        KeyCode::Up => row.checked_sub(1).map(|i| (i, x)),
+                        KeyCode::Down => Some((row + 1, x)),
                         _ => None,
                     };
                     if k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc {
@@ -530,7 +532,7 @@ fn edit(
                     }
                 }
                 Action::Replace(range, value) => {
-                    tab.preferred_row = None;
+                    tab.preferred_caret = None;
                     *selection =
                         Selection::at(document.replace(*selection, range, &value, typed_at));
                 }
