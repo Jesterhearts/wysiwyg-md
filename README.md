@@ -1,7 +1,10 @@
 # md-edit
 
-Open a UTF-8 Markdown file with `cargo run --release -- notes.md`. A new file is created on save. If
-you leave out the path, the editor opens `untitled.md` in the current directory.
+Open one or more UTF-8 Markdown files with `cargo run --release -- notes.md draft.md`. Each distinct
+file opens in a tab, with the first file active. Press Ctrl-N or Ctrl-P to switch tabs.
+
+New files are created on save. If you leave out all paths, the editor opens `untitled.md` in the
+current directory.
 
 Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or ~~strikethrough~~ to reveal
 the Markdown delimiters. Move outside to preview the style again. Links and fenced code keep their
@@ -40,6 +43,9 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 
 ## Links and tabs
 
+- With multiple files open, click a filename in the top row to switch tabs. The active tab is
+  highlighted. An asterisk marks unsaved edits. If the tabs do not fit, click `<` or `>` at the edge
+  of the row to scroll one tab at a time. Scrolling keeps the current file active.
 - Click an underlined Markdown link to follow it. To edit the link, move into it with the arrow keys
   or drag to select text. Shift-click also works if your terminal passes it to the editor.
 - Click a footnote reference such as `[^note]` to jump to its definition. Click the `[^note]:`

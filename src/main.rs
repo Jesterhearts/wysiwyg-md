@@ -7,6 +7,7 @@ mod tabs;
 mod tests;
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -52,45 +53,69 @@ impl Drop for Capture {
 }
 
 fn main() -> io::Result<()> {
+    const USAGE: &str = concat!(env!("CARGO_PKG_NAME"), " [--kitty|--plain] [FILE ...]");
     let mut kitty = None;
-    let mut path = None;
+    let mut paths = Vec::new();
     for arg in env::args_os().skip(1) {
         match arg.to_str() {
             Some("--kitty") => kitty = Some(true),
             Some("--plain") => kitty = Some(false),
             Some("-h" | "--help") => {
                 println!(
-                    "{} [--kitty|--plain] [FILE]\nCtrl-Z undoes. Ctrl-Y redoes. Ctrl-S saves. \
-                     Ctrl-Q quits. Default file: untitled.md",
-                    env!("CARGO_PKG_NAME")
+                    "{USAGE}\nOpen each file in a tab. Default file: untitled.md\nCtrl-N and \
+                     Ctrl-P switch tabs. Ctrl-W closes a tab.\nCtrl-Z undoes. Ctrl-Y redoes. \
+                     Ctrl-S saves. Ctrl-Q quits."
                 );
                 return Ok(());
             }
-            _ if path.is_none() && !arg.to_string_lossy().starts_with('-') => {
-                path = Some(PathBuf::from(arg))
+            _ if arg.to_string_lossy().starts_with('-') => {
+                return Err(io::Error::other(format!("Usage: {USAGE}")));
             }
-            _ => {
-                return Err(io::Error::other(concat!(
-                    "Usage: ",
-                    env!("CARGO_PKG_NAME"),
-                    " [--kitty|--plain] [FILE]"
-                )));
-            }
+            _ => paths.push(PathBuf::from(arg)),
         }
     }
-    let path = path.unwrap_or_else(|| PathBuf::from("untitled.md"));
-    let document = match fs::read_to_string(&path) {
-        Ok(text) => Document::new(text),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
-        Err(e) => return Err(e),
-    };
-    ratatui::run(|terminal| {
-        edit(
-            terminal,
-            Tab::new(path, document),
-            kitty.unwrap_or_else(supports_sizing),
-        )
-    })
+    let tabs = initial_tabs(paths)?;
+    ratatui::run(|terminal| edit(terminal, tabs, kitty.unwrap_or_else(supports_sizing)))
+}
+
+fn initial_tabs(mut paths: Vec<PathBuf>) -> io::Result<Vec<Tab>> {
+    if paths.is_empty() {
+        paths.push(PathBuf::from("untitled.md"));
+    }
+    let mut seen = HashSet::new();
+    let mut tabs = Vec::new();
+    for path in paths {
+        // Keep the first spelling for display and relative links.
+        let key = startup_path_key(&path);
+        if !seen.insert(key) {
+            continue;
+        }
+        let document = match fs::read_to_string(&path) {
+            Ok(text) => Document::new(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        tabs.push(Tab::new(path, document));
+    }
+    Ok(tabs)
+}
+
+fn startup_path_key(path: &Path) -> PathBuf {
+    if let Ok(existing) = path.canonicalize() {
+        return existing;
+    }
+    // A new file may have been named through two paths to the same directory.
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(directory) = directory.canonicalize() {
+            return directory.join(name);
+        }
+    }
+    path.to_owned()
 }
 
 fn supports_sizing() -> bool {
@@ -329,13 +354,13 @@ impl Document {
 
 fn edit(
     terminal: &mut DefaultTerminal,
-    initial: Tab,
+    mut tabs: Vec<Tab>,
     kitty: bool,
 ) -> io::Result<()> {
     let _capture = Capture;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let mut tabs = vec![initial];
     let mut active = 0;
+    let mut first_visible = None;
     let mut clicks = Clicks::default();
     let mut follow = true;
     let mut confirm = None;
@@ -344,13 +369,14 @@ fn edit(
     let mut syntax = markdown::SyntaxCache::default();
     loop {
         let count = tabs.len();
+        let size = terminal.size()?;
+        let bar = render::TabBar::new(&tabs, active, first_visible, size.width, size.height);
         let tab = &mut tabs[active];
         let path = &tab.path;
         let document = &mut tab.document;
         let newline = tab.newline;
         let selection = &mut tab.selection;
-        let size = terminal.size()?;
-        let height = size.height.saturating_sub(1);
+        let height = size.height.saturating_sub(1 + bar.height());
         let dirty = document.dirty();
         let index = document.preview(&mut syntax);
         let view = layout::View {
@@ -391,8 +417,25 @@ fn edit(
         } else {
             message.clone()
         };
-        render::draw(terminal, &page, top, height, &status)?;
+        render::draw(terminal, &page, top, height, &status, &bar)?;
         let input = read_input()?;
+        if let Event::Mouse(m) = input
+            && m.row < bar.height()
+        {
+            if m.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(first) = bar.scroll_target(m.column)
+            {
+                first_visible = Some(first);
+                clicks = Clicks::default();
+                continue;
+            }
+            if m.kind == MouseEventKind::Up(MouseButton::Left) && selection.drag_reveal.is_none() {
+                continue;
+            }
+        }
+        if matches!(input, Event::Resize(..)) {
+            first_visible = None;
+        }
         // Scrolling leaves the editing cursor in place, possibly far outside
         // the displayed window. Keyboard movement needs its neighboring rows.
         let caret_window;
@@ -433,7 +476,19 @@ fn edit(
         match input {
             Event::Mouse(m) => match m.kind {
                 kind if is_selection_event(kind) => {
-                    let hit = page.hit(m.column, m.row, top, height);
+                    if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
+                        clicks = Clicks::default();
+                        selection.drag_reveal = None;
+                        if let Some(index) = bar.hit(m.column) {
+                            first_visible = Some(bar.first);
+                            active = index;
+                        }
+                        continue;
+                    }
+                    let hit = m
+                        .row
+                        .checked_sub(bar.height())
+                        .and_then(|row| page.hit(m.column, row, top, height));
                     if let Some(index) =
                         selection.mouse(m, hit, document.source(), &mut clicks, Instant::now())
                     {
@@ -444,6 +499,7 @@ fn edit(
                             && let Some(target) = page.link(m.column, hit).cloned()
                         {
                             clicks.followed();
+                            first_visible = None;
                             if let Err(e) = tabs::follow(
                                 &mut tabs,
                                 &mut active,
@@ -514,8 +570,14 @@ fn edit(
                         }
                         confirm = Some('q');
                     }
-                    KeyCode::Char('n') | KeyCode::Tab => active = (active + 1) % count,
-                    KeyCode::Char('p') | KeyCode::BackTab => active = (active + count - 1) % count,
+                    KeyCode::Char('n') | KeyCode::Tab => {
+                        first_visible = None;
+                        active = (active + 1) % count;
+                    }
+                    KeyCode::Char('p') | KeyCode::BackTab => {
+                        first_visible = None;
+                        active = (active + count - 1) % count;
+                    }
                     KeyCode::Char('w') => {
                         if dirty && quitting != Some('w') {
                             confirm = Some('w');
@@ -523,6 +585,7 @@ fn edit(
                             return Ok(());
                         } else {
                             tabs.remove(active);
+                            first_visible = None;
                             active = active.min(tabs.len() - 1);
                         }
                     }

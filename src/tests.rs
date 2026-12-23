@@ -324,6 +324,45 @@ fn footnotes_jump_both_ways_and_leave_body_editable() {
 }
 
 #[test]
+fn startup_opens_distinct_files_in_order_and_defers_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("notes.md");
+    let new = dir.path().join("new file.md");
+    let last = dir.path().join("last.md");
+    std::fs::write(&first, "first\r\n").unwrap();
+    std::fs::write(&last, "last").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let tabs = crate::initial_tabs(vec![
+        first.clone(),
+        new.clone(),
+        first.clone(),
+        last.clone(),
+        dir.path().join("sub/../new file.md"),
+    ])
+    .unwrap();
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(tabs[0].path, first);
+    assert_eq!(tabs[0].document.source(), "first\r\n");
+    assert_eq!(tabs[0].newline, "\r\n");
+    assert_eq!(tabs[1].path, new);
+    assert!(tabs[1].document.saved.is_none());
+    assert!(!new.exists());
+    assert_eq!(tabs[2].path, last);
+    assert_eq!(tabs[2].document.source(), "last");
+}
+
+#[test]
+fn startup_identifies_the_unreadable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = dir.path().join("invalid.md");
+    std::fs::write(&invalid, [0xff]).unwrap();
+    let result = crate::initial_tabs(vec![dir.path().join("new.md"), invalid]);
+    let error = result.err().expect("invalid UTF-8 should stop startup");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("invalid.md"));
+}
+
+#[test]
 fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.md");
@@ -629,6 +668,88 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
 }
 
 #[test]
+fn tab_bar_shows_active_and_unsaved_files_above_the_document() {
+    use crate::render::TabBar;
+    let mut tabs = vec![
+        Tab::new("notes/a.md".into(), Document::untitled()),
+        Tab::new("界.md".into(), Document::new("body".into())),
+    ];
+    tabs[0]
+        .document
+        .replace(Selection::at(0), 0..0, "edit", None);
+    let bar = TabBar::new(&tabs, 1, None, 24, 5);
+    let page = selected_layout("body", Selection::default(), 24, 3, false);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 5)).unwrap();
+    terminal
+        .draw(|frame| crate::render::body(frame, &page, 0, 3, "status", &bar))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "*");
+    assert_eq!(buffer[(1, 0)].symbol(), "a");
+    assert_eq!(buffer[(7, 0)].symbol(), "界");
+    assert!(buffer[(7, 0)].modifier.contains(Modifier::REVERSED));
+    assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+    assert_eq!(buffer[(0, 1)].symbol(), "b");
+    assert_eq!(buffer[(0, 4)].symbol(), "s");
+    assert_eq!(bar.hit(5), Some(0));
+    assert_eq!(bar.hit(6), Some(1));
+    assert_eq!(bar.hit(12), Some(1));
+    assert_eq!(bar.hit(13), None);
+    assert_eq!(TabBar::new(&tabs[..1], 0, None, 24, 5).height(), 0);
+    assert_eq!(TabBar::new(&tabs, 0, None, 24, 2).height(), 0);
+}
+
+#[test]
+fn tab_arrows_scroll_one_label_without_selecting_a_file() {
+    use crate::render::TabBar;
+    let tabs: Vec<_> = ["a.md", "b.md", "c.md", "d.md"]
+        .into_iter()
+        .map(|name| Tab::new(name.into(), Document::untitled()))
+        .collect();
+    let page = selected_layout("body", Selection::default(), 15, 3, false);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(15, 5)).unwrap();
+    for (first, left, right) in [
+        (0, None, Some(1)),
+        (1, Some(0), Some(2)),
+        (2, Some(1), None),
+    ] {
+        let bar = TabBar::new(&tabs, 0, Some(first), 15, 5);
+        terminal
+            .draw(|frame| crate::render::body(frame, &page, 0, 3, "", &bar))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].symbol() == "<", left.is_some());
+        assert_eq!(buffer[(14, 0)].symbol() == ">", right.is_some());
+        assert_eq!(bar.scroll_target(0), left);
+        assert_eq!(bar.scroll_target(14), right);
+        assert_eq!(bar.hit(0), (first == 0).then_some(0));
+        assert_eq!(bar.hit(14), None);
+        assert_eq!(bar.hit(13), None);
+        assert_eq!(bar.hit(1), Some(first));
+        assert_eq!(bar.hit(8), Some(first + 1));
+        assert_eq!(
+            buffer[(2, 0)].modifier.contains(Modifier::REVERSED),
+            first == 0
+        );
+    }
+    let exact = TabBar::new(&tabs, 2, None, 24, 5);
+    assert_eq!(exact.hit(0), Some(0));
+    assert_eq!(exact.hit(23), Some(3));
+}
+
+#[test]
+fn narrow_tab_bar_keeps_the_active_tab_clickable() {
+    let tabs: Vec<_> = (0..8)
+        .map(|i| Tab::new(format!("long filename {i}.md").into(), Document::untitled()))
+        .collect();
+    for width in 1..50 {
+        let bar = crate::render::TabBar::new(&tabs, 5, None, width, 6);
+        assert!((0..width).any(|x| bar.hit(x) == Some(5)));
+        assert_eq!(bar.hit(width), None);
+    }
+}
+
+#[test]
 fn fenced_code_uses_terminal_colors_and_selection_takes_priority() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -643,7 +764,7 @@ fn fenced_code_uses_terminal_colors_and_selection_takes_priority() {
     let page = selected_layout(text, selection, 32, 5, true);
     let mut terminal = Terminal::new(TestBackend::new(32, 6)).unwrap();
     terminal
-        .draw(|frame| crate::render::body(frame, &page, 0, 5, ""))
+        .draw(|frame| crate::render::body(frame, &page, 0, 5, "", &Default::default()))
         .unwrap();
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(3, 0)].fg, Color::Reset);
@@ -726,7 +847,7 @@ fn selection_highlights_inline_code_line_breaks_and_scaled_headings() {
     let page = selected_layout(source, selection, 20, 5, true);
     let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
     terminal
-        .draw(|frame| crate::render::body(frame, &page, 0, 5, ""))
+        .draw(|frame| crate::render::body(frame, &page, 0, 5, "", &Default::default()))
         .unwrap();
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(0, 3)].bg, Color::Blue);
