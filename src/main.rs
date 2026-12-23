@@ -326,6 +326,7 @@ fn edit(
     let mut confirm = None;
     let mut conflict = None;
     let mut message = String::new();
+    let mut syntax = markdown::SyntaxCache::default();
     loop {
         let count = tabs.len();
         let tab = &mut tabs[active];
@@ -335,7 +336,14 @@ fn edit(
         let selection = &mut tab.selection;
         let size = terminal.size()?;
         let height = size.height.saturating_sub(1);
-        let mut page = layout::layout(&document.source, *selection, size.width, height, kitty);
+        let mut page = layout::layout(
+            &document.source,
+            *selection,
+            size.width,
+            height,
+            kitty,
+            &mut syntax,
+        );
         if let Some(position) = tab.preferred_caret {
             page.prefer_position(position, selection.cursor);
         }

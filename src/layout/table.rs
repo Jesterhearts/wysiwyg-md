@@ -68,6 +68,7 @@ fn parse_line<'a>(
                 x: 0,
                 offset,
                 modifiers: formats[offset].modifiers,
+                foreground: formats[offset].foreground,
                 selected: selected.contains(&offset),
             });
         }
@@ -181,6 +182,7 @@ pub(super) fn reflow<'a>(
                         x: start,
                         offset: cell.content_end,
                         modifiers: Default::default(),
+                        foreground: Default::default(),
                         selected: false,
                     });
                 }
@@ -199,6 +201,7 @@ pub(super) fn reflow<'a>(
                     x: column,
                     offset,
                     modifiers: Default::default(),
+                    foreground: Default::default(),
                     selected: selected.contains(&offset) && offset < line.end,
                 });
             }
@@ -331,6 +334,7 @@ fn place_cell<'a>(
                 x: column,
                 offset: line_end,
                 modifiers: Default::default(),
+                foreground: Default::default(),
                 selected: false,
             });
         }
@@ -361,6 +365,7 @@ fn delimiter_glyphs(
             x: x + i,
             offset: marker.map_or(cell.range.end, |g| g.offset),
             modifiers: Default::default(),
+            foreground: Default::default(),
             selected: marker.is_some_and(|g| g.selected),
         }
     })

@@ -1,3 +1,4 @@
+use ratatui::style::Color;
 use ratatui::style::Modifier;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -14,6 +15,7 @@ pub struct Glyph<'a> {
     pub x: u16,
     pub offset: usize,
     pub modifiers: Modifier,
+    pub foreground: Color,
     pub selected: bool,
 }
 
@@ -82,16 +84,17 @@ pub struct Page<'a> {
     pub caret: (usize, u16),
 }
 
-pub fn layout(
-    text: &str,
+pub fn layout<'a>(
+    text: &'a str,
     selection: Selection,
     width: u16,
     height: u16,
     kitty: bool,
-) -> Page<'_> {
+    cache: &mut crate::markdown::SyntaxCache,
+) -> Page<'a> {
     let cursor = selection.cursor;
     let selected = selection.range();
-    let markdown = formats(text, selection.drag_reveal.unwrap_or(cursor));
+    let markdown = formats(text, selection.drag_reveal.unwrap_or(cursor), cache);
     let formats = markdown.formats;
     let links = markdown.links;
     let mut tables = markdown.tables.into_iter().peekable();
@@ -160,6 +163,7 @@ pub fn layout(
                 x: row.width,
                 offset: i,
                 modifiers: format.modifiers,
+                foreground: format.foreground,
                 selected: selected.contains(&i),
             });
             row.width += cells;

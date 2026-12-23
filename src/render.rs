@@ -66,7 +66,9 @@ pub(crate) fn body(
         }
         for glyph in &row.glyphs {
             if glyph.x < area.width {
-                let mut style = Style::new().add_modifier(glyph.modifiers);
+                let mut style = Style::new()
+                    .fg(glyph.foreground)
+                    .add_modifier(glyph.modifiers);
                 if glyph.selected {
                     style = style.remove_modifier(Modifier::REVERSED).white().on_blue();
                 }

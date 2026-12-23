@@ -1,12 +1,17 @@
 use std::ops::Range;
 
+use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::Event;
 use pulldown_cmark::LinkType;
 use pulldown_cmark::Options;
 use pulldown_cmark::Parser;
 use pulldown_cmark::Tag;
 use pulldown_cmark::TagEnd;
+use ratatui::style::Color;
 use ratatui::style::Modifier;
+
+mod syntax;
+pub use syntax::SyntaxCache;
 
 pub struct Link {
     pub range: Range<usize>,
@@ -83,6 +88,7 @@ pub struct Format {
     pub list_number: Option<u64>,
     pub heading: Option<usize>,
     pub modifiers: Modifier,
+    pub foreground: Color,
 }
 
 pub struct Markdown {
@@ -95,16 +101,26 @@ pub struct Markdown {
 pub fn formats(
     text: &str,
     cursor: usize,
+    cache: &mut SyntaxCache,
 ) -> Markdown {
+    let mut current = SyntaxCache::default();
     let mut tables = Vec::new();
     let mut links = Vec::new();
     let mut result = vec![Format::default(); text.len() + 1];
     let mut revealed = 0;
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
-    for (event, range) in events(text) {
+    let mut input = events(text);
+    while let Some((event, range)) = input.next() {
         let source = &text[range.clone()];
         let (width, style) = match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let body = input
+                    .by_ref()
+                    .take_while(|(event, _)| !matches!(event, Event::End(TagEnd::CodeBlock)));
+                syntax::highlight(&info, body, &mut result, cache, &mut current);
+                continue;
+            }
             Event::Start(Tag::Table(_)) => {
                 // Leave the final line break to the normal page layout.
                 let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
@@ -204,6 +220,7 @@ pub fn formats(
             format.modifiers |= Modifier::UNDERLINED;
         }
     }
+    *cache = current;
     Markdown {
         formats: result,
         links,

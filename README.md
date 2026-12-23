@@ -11,6 +11,13 @@ Ordered lists count up from the first number, even if you type `1.` for every it
 counts separately. Move the cursor onto a number to edit the original digits. Saving keeps the
 numbers you typed.
 
+## Fenced code
+
+Add a language name or file extension after the opening backticks or tildes, for example
+```` ```rust ```` or `~~~py`. The editor uses the first word to look up a language in Syntect's
+bundled syntax definitions. Colors follow your terminal palette. If the language is missing or
+unknown, the code stays plain. If your shell sets `NO_COLOR`, unset it to see syntax colors.
+
 ## Tables
 
 The editor shows each pipe you type between cells as a vertical border. It leaves unfinished rows
@@ -71,5 +78,5 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 - Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to discard them in all tabs.
 
 The editor stores edits in a rope and refreshes a plain text snapshot after each edit for the
-Markdown parser. It parses and lays out the whole file on each input. It is intended for small
-notes.
+Markdown parser. It parses and lays out the whole file on each input. It reuses syntax colors for
+blocks with the same language and code as in the previous layout. It is intended for small notes.

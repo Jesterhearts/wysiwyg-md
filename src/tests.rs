@@ -270,7 +270,7 @@ fn repeated_clicks_keep_the_first_target_when_markers_appear() {
         (1300, ""),
     ] {
         for kind in [Down(Left), Up(Left)] {
-            let page = crate::layout::layout(source, selection, 40, 10, false);
+            let page = selected_layout(source, selection, 40, 10, false);
             let m = MouseEvent {
                 kind,
                 column: 1,
@@ -410,7 +410,7 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
     let mut selection = Selection::at(document.source.len());
     let mut clicks = Clicks::default();
     for (kind, column, row) in [(Down(Left), 2, 6), (Drag(Left), 3, 1), (Up(Left), 3, 1)] {
-        let page = crate::layout::layout(&document.source, selection, 10, 8, true);
+        let page = selected_layout(&document.source, selection, 10, 8, true);
         let event = MouseEvent {
             kind,
             column,
@@ -430,7 +430,7 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
         );
     }
     assert_eq!(&document.source[selection.range()], "bcdef\r\n界");
-    let page = crate::layout::layout(&document.source, selection, 10, 8, true);
+    let page = selected_layout(&document.source, selection, 10, 8, true);
     for key in [KeyCode::Backspace, KeyCode::Delete, KeyCode::Char('x')] {
         let Action::Replace(range, value) = key_action(
             key,
@@ -459,6 +459,91 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
 }
 
 #[test]
+fn fenced_code_uses_terminal_colors_and_selection_takes_priority() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    let text = "```Rust example\nlet x = \"hi\"; // note\n```\nlet";
+    let selection = Selection {
+        anchor: text.find("hi").unwrap(),
+        cursor: text.find("hi").unwrap() + 1,
+        ..Selection::default()
+    };
+    let page = selected_layout(text, selection, 32, 5, true);
+    let mut terminal = Terminal::new(TestBackend::new(32, 6)).unwrap();
+    terminal
+        .draw(|frame| crate::render::body(frame, &page, 0, 5, ""))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(3, 0)].fg, Color::Reset);
+    assert_eq!(buffer[(0, 1)].fg, Color::Magenta);
+    assert_eq!(buffer[(9, 1)].fg, Color::White);
+    assert_eq!(buffer[(9, 1)].bg, Color::Blue);
+    assert_eq!(buffer[(10, 1)].fg, Color::Green);
+    assert_eq!(buffer[(17, 1)].fg, Color::DarkGray);
+    assert_eq!(buffer[(0, 2)].fg, Color::Reset);
+    assert_eq!(buffer[(0, 3)].fg, Color::Reset);
+}
+
+#[test]
+fn syntax_colors_follow_edits_to_prefixes_language_and_code() {
+    use ratatui::style::Color;
+
+    let mut cache = crate::markdown::SyntaxCache::default();
+    for (text, expected) in [
+        ("```rs\n// 42\n```", Color::DarkGray),
+        ("- ```rs\r\n\t// 42\r\n  ```", Color::DarkGray),
+        ("```rs\r\n// 42\r\n```", Color::DarkGray),
+        ("> ```rs\n> // 42\n> ```", Color::DarkGray),
+        ("```py\n// 42\n```", Color::Yellow),
+        ("```py\n#  42\n```", Color::DarkGray),
+        ("```xx\n#  42\n```", Color::Reset),
+    ] {
+        let markdown = crate::markdown::formats(text, 0, &mut cache);
+        let start = text.find("42").unwrap();
+        assert_eq!(markdown.formats[start].foreground, expected, "{text}");
+        for (i, _) in text.match_indices(['>', '\t']) {
+            assert_eq!(markdown.formats[i].foreground, Color::Reset);
+        }
+    }
+}
+
+#[test]
+fn quoted_code_preserves_source_offsets_and_multiline_state() {
+    use ratatui::style::Color;
+
+    let text = "> ~~~rs\r\n> /*\r\n> 界 */ let x = 1;\r\n> ~~~";
+    let cursor = text.find("let").unwrap();
+    let page = layout(text, cursor, 9, 12, false);
+    assert_eq!(page.rows[2].glyphs[0].foreground, Color::Reset);
+    assert_eq!(page.rows[2].glyphs[2].foreground, Color::DarkGray);
+    let (row, x) = page.caret;
+    assert_eq!((row, x), (3, 0));
+    assert_eq!(page.rows[row].hit(x), cursor);
+    assert_eq!(page.rows[row].glyphs[0].foreground, Color::Magenta);
+}
+
+#[test]
+fn only_recognized_fences_get_colors_even_while_typing() {
+    use ratatui::style::Color;
+
+    let text = "```\n42\n```\n```unknown-lang\n42\n```\n\n    42\n\n~~~py\n42";
+    let page = layout(text, text.len(), 32, 15, false);
+    let code = text.rfind("42").unwrap();
+    for glyph in page.rows.iter().flat_map(|row| &row.glyphs) {
+        assert_eq!(
+            glyph.foreground,
+            if glyph.offset >= code {
+                Color::Yellow
+            } else {
+                Color::Reset
+            }
+        );
+    }
+}
+
+#[test]
 fn selection_highlights_inline_code_line_breaks_and_scaled_headings() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -468,7 +553,7 @@ fn selection_highlights_inline_code_line_breaks_and_scaled_headings() {
         cursor: 9,
         ..Selection::default()
     };
-    let page = crate::layout::layout(source, selection, 20, 5, true);
+    let page = selected_layout(source, selection, 20, 5, true);
     let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
     terminal
         .draw(|frame| crate::render::body(frame, &page, 0, 5, ""))
@@ -490,7 +575,24 @@ fn layout(
     height: u16,
     kitty: bool,
 ) -> crate::layout::Page<'_> {
-    crate::layout::layout(text, Selection::at(cursor), width, height, kitty)
+    selected_layout(text, Selection::at(cursor), width, height, kitty)
+}
+
+fn selected_layout(
+    text: &str,
+    selection: Selection,
+    width: u16,
+    height: u16,
+    kitty: bool,
+) -> crate::layout::Page<'_> {
+    crate::layout::layout(
+        text,
+        selection,
+        width,
+        height,
+        kitty,
+        &mut Default::default(),
+    )
 }
 
 #[test]
@@ -887,7 +989,7 @@ fn wrapped_table_rows_keep_selection_and_vertical_navigation() {
         cursor: start + 8,
         drag_reveal: None,
     };
-    let page = crate::layout::layout(text, selection, 9, 24, false);
+    let page = selected_layout(text, selection, 9, 24, false);
     assert_eq!(page.caret, (6, 4));
     assert_eq!(page.rows[5].hit(4), start + 4);
     let selected: String = page
