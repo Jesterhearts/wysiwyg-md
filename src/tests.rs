@@ -11,8 +11,220 @@ use crate::History;
 use crate::SaveOutcome;
 use crate::Selection;
 use crate::key_action;
+use crate::markdown::Target;
 use crate::render::scaled;
 use crate::selection::Clicks;
+use crate::tabs::Tab;
+use crate::tabs::follow;
+
+#[test]
+fn repeated_click_after_navigation_ignores_the_new_document() {
+    use crossterm::event::MouseButton::Left;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind::*;
+
+    let mut clicks = Clicks::default();
+    let start = Instant::now();
+    let mut mouse = MouseEvent {
+        kind: Down(Left),
+        column: 1,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut selection = Selection::default();
+    let original = "long first line\n[go](next.md)";
+    for kind in [Down(Left), Up(Left)] {
+        mouse.kind = kind;
+        selection.mouse(mouse, Some((1, 17)), original, &mut clicks, start);
+    }
+    clicks.followed();
+    let mut selection = Selection::default();
+    for (ms, expected) in [(100, None), (600, Some(KeyModifiers::NONE))] {
+        for kind in [Down(Left), Up(Left)] {
+            mouse.kind = kind;
+            selection.mouse(
+                mouse,
+                Some((0, 1)),
+                "[x](y)",
+                &mut clicks,
+                start + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(clicks.released(mouse, 1), expected);
+        assert_eq!(selection.cursor, usize::from(expected.is_some()));
+    }
+}
+
+#[test]
+fn scaled_link_jumps_to_a_heading_in_the_same_tab() {
+    let text = "# [go](#next)\n\n## Next";
+    let page = layout(text, text.len(), 40, 12, true);
+    let target = page.link(5, page.hit(5, 2, 0, 12).unwrap()).unwrap();
+    let mut tabs = vec![Tab::new("notes.md".into(), Document::new(text.into()))];
+    let mut active = 0;
+    follow(&mut tabs, &mut active, target.clone(), false).unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].selection.cursor, text.find("##").unwrap());
+}
+
+#[test]
+fn ctrl_click_keeps_press_modifiers_and_drag_cancels_navigation() {
+    use crossterm::event::MouseButton::Left;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind::*;
+
+    let text = "[go](file.md)";
+    let page = layout(text, 0, 30, 3, false);
+    let hit = page.hit(1, 0, 0, 3);
+    for drag in [false, true] {
+        let mut selection = Selection::default();
+        let mut clicks = Clicks::default();
+        let mut mouse = MouseEvent {
+            kind: Down(Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        selection.mouse(mouse, hit, text, &mut clicks, Instant::now());
+        assert_eq!(clicks.released(mouse, 1), None);
+        if drag {
+            mouse.kind = Drag(Left);
+            mouse.column = 2;
+            selection.mouse(
+                mouse,
+                page.hit(2, 0, 0, 3),
+                text,
+                &mut clicks,
+                Instant::now(),
+            );
+        }
+        mouse.kind = Up(Left);
+        mouse.column = 1;
+        mouse.modifiers = KeyModifiers::NONE;
+        selection.mouse(mouse, hit, text, &mut clicks, Instant::now());
+        assert_eq!(
+            clicks.released(mouse, 1),
+            (!drag).then_some(KeyModifiers::CONTROL)
+        );
+    }
+}
+
+#[test]
+fn links_use_markdown_ranges_and_visible_cells() {
+    let text = "a [**go**][ref] `[x](bad)`\n\n[ref]: next.md\n\n<https://example.org>";
+    let page = layout(text, text.len(), 12, 10, false);
+    assert_eq!(
+        page.link(3, page.hit(3, 0, 0, 10).unwrap()),
+        Some(&Target::Url("next.md".into()))
+    );
+    assert_eq!(page.link(11, page.hit(11, 0, 0, 10).unwrap()), None);
+    for (index, row) in page.rows.iter().enumerate() {
+        for glyph in &row.glyphs {
+            let target = page.link(glyph.x, (index, glyph.offset));
+            let expected = match glyph.offset {
+                2..=14 => Some(Target::Url("next.md".into())),
+                i if i >= text.find('<').unwrap() => {
+                    Some(Target::Url("https://example.org".into()))
+                }
+                _ => None,
+            };
+            assert_eq!(target, expected.as_ref());
+            assert_eq!(
+                glyph.modifiers.contains(Modifier::UNDERLINED),
+                expected.is_some()
+            );
+        }
+    }
+}
+
+#[test]
+fn footnotes_jump_both_ways_and_leave_body_editable() {
+    let text = "see [^note]\n\n[^note]: body";
+    let page = layout(text, 0, 40, 10, false);
+    let mut tabs = vec![Tab::new("notes.md".into(), Document::new(text.into()))];
+    let mut active = 0;
+    for (row, column, expected) in [(0, 5, 13), (2, 2, 4)] {
+        let target = page
+            .link(column, page.hit(column, row, 0, 10).unwrap())
+            .unwrap();
+        follow(&mut tabs, &mut active, target.clone(), false).unwrap();
+        assert_eq!(tabs[0].selection.cursor, expected);
+    }
+    assert_eq!(page.link(9, page.hit(9, 2, 0, 10).unwrap()), None);
+}
+
+#[test]
+fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.md");
+    let second = dir.path().join("second file.md");
+    std::fs::write(&first, "first").unwrap();
+    std::fs::write(&second, "intro\r\n# Next *step*\r\n").unwrap();
+    let mut tabs = vec![Tab::new(first.clone(), Document::new("first".into()))];
+    let mut active = 0;
+    let link = Target::Url("second%20file.md#next-step".into());
+    follow(&mut tabs, &mut active, link.clone(), false).unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[active].path, second);
+    assert_eq!(tabs[active].newline, "\r\n");
+    assert_eq!(tabs[active].selection.cursor, 7);
+    follow(
+        &mut tabs,
+        &mut active,
+        Target::Url(format!("file://{}", first.display())),
+        true,
+    )
+    .unwrap();
+    assert_eq!(active, 1);
+    assert_eq!(tabs[active].path, first);
+    tabs[active]
+        .document
+        .replace(Selection::at(0), 0..0, "edit ", None);
+    follow(&mut tabs, &mut active, link, true).unwrap();
+    assert_eq!(active, 0);
+    assert_eq!(tabs.len(), 2);
+    follow(
+        &mut tabs,
+        &mut active,
+        Target::Url("first.md".into()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(tabs[active].document.source, "edit first");
+    std::fs::write(dir.path().join("third.md"), "third").unwrap();
+    follow(
+        &mut tabs,
+        &mut active,
+        Target::Url("third.md".into()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(active, 2);
+    tabs[1].document.restore(History::Undo).unwrap();
+    assert_eq!(tabs[1].document.source, "first");
+}
+
+#[test]
+fn failed_navigation_keeps_the_original_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first.md");
+    std::fs::write(dir.path().join("binary"), [255]).unwrap();
+    let mut tabs = vec![Tab::new(path.clone(), Document::new("# Title".into()))];
+    let mut active = 0;
+    for url in [
+        "missing.md",
+        "binary",
+        ".",
+        "file://remote/path",
+        "javascript:test",
+        "#missing",
+    ] {
+        assert!(follow(&mut tabs, &mut active, Target::Url(url.into()), false).is_err());
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[active].path, path);
+        assert_eq!(tabs[active].document.source, "# Title");
+    }
+}
 
 #[test]
 fn control_arrows_jump_between_unicode_word_starts() {

@@ -2,6 +2,7 @@ mod layout;
 mod markdown;
 mod render;
 mod selection;
+mod tabs;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,7 @@ use crossterm::execute;
 use ratatui::DefaultTerminal;
 use selection::Clicks;
 use selection::Selection;
+use tabs::Tab;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -84,8 +86,7 @@ fn main() -> io::Result<()> {
     ratatui::run(|terminal| {
         edit(
             terminal,
-            &path,
-            document,
+            Tab::new(path, document),
             kitty.unwrap_or_else(supports_sizing),
         )
     })
@@ -313,41 +314,50 @@ impl Document {
 
 fn edit(
     terminal: &mut DefaultTerminal,
-    path: &Path,
-    mut document: Document,
+    initial: Tab,
     kitty: bool,
 ) -> io::Result<()> {
     let _capture = Capture;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let newline = if document.source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut selection = Selection::default();
+    let mut tabs = vec![initial];
+    let mut active = 0;
     let mut clicks = Clicks::default();
-    let mut preferred_row = None;
-    let mut top = 0;
     let mut follow = true;
-    let mut confirm = false;
+    let mut confirm = None;
     let mut conflict = None;
     let mut message = String::new();
     loop {
+        let count = tabs.len();
+        let tab = &mut tabs[active];
+        let path = &tab.path;
+        let document = &mut tab.document;
+        let newline = tab.newline;
+        let selection = &mut tab.selection;
         let size = terminal.size()?;
         let height = size.height.saturating_sub(1);
-        let mut page = layout::layout(&document.source, selection, size.width, height, kitty);
-        if let Some(index) = preferred_row {
+        let mut page = layout::layout(&document.source, *selection, size.width, height, kitty);
+        if let Some(index) = tab.preferred_row {
             page.prefer_row(index, selection.cursor);
         }
         if follow {
-            top = page.follow(top, height);
+            tab.top = page.follow(tab.top, height);
         }
+        let top = tab.top;
         let dirty = document.dirty();
-        let status = if confirm {
-            " Unsaved edits. Press Ctrl-Q again to discard or Ctrl-S to save.".into()
+        let status = if let Some(key) = confirm {
+            if key == 'w' {
+                " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
+            } else {
+                " Unsaved edits. Press Ctrl-Q again to discard edits in ALL tabs.".into()
+            }
         } else if message.is_empty() {
+            let indicator = if count > 1 {
+                format!("[{}/{count}] ^N Next ^P Prev ^W Close | ", active + 1)
+            } else {
+                String::new()
+            };
             format!(
-                " {}{}  |  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
+                " {indicator}{}{}  |  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
                 path.display(),
                 if dirty { " *" } else { "" }
             )
@@ -381,7 +391,7 @@ fn edit(
             follow = true;
             continue;
         }
-        let quitting = std::mem::take(&mut confirm);
+        let quitting = confirm.take();
         let pending = conflict.take();
         message.clear();
         follow = true;
@@ -392,14 +402,29 @@ fn edit(
                     if let Some(index) =
                         selection.mouse(m, hit, &document.source, &mut clicks, Instant::now())
                     {
-                        preferred_row = Some(index);
+                        tab.preferred_row = Some(index);
+                        if let Some(hit) = hit
+                            && let Some(modifiers) = clicks.released(m, hit.1)
+                            && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
+                            && let Some(target) = page.link(m.column, hit).cloned()
+                        {
+                            clicks.followed();
+                            if let Err(e) = tabs::follow(
+                                &mut tabs,
+                                &mut active,
+                                target,
+                                modifiers == KeyModifiers::CONTROL,
+                            ) {
+                                message = format!(" Cannot follow link: {e}");
+                            }
+                        }
                     } else {
                         follow = false;
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                     follow = false;
-                    top = if m.kind == MouseEventKind::ScrollUp {
+                    tab.top = if m.kind == MouseEventKind::ScrollUp {
                         top.saturating_sub(3)
                     } else {
                         (top + 3).min(page.first_visible_above(page.rows.len() - 1, height))
@@ -412,13 +437,13 @@ fn edit(
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .replace('\n', newline);
-                selection = Selection::at(document.replace(
-                    selection,
+                *selection = Selection::at(document.replace(
+                    *selection,
                     selection.range(),
                     &normalized,
                     None,
                 ));
-                preferred_row = None;
+                tab.preferred_row = None;
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -426,17 +451,29 @@ fn edit(
             {
                 match k.code {
                     KeyCode::Char('q' | 'c') => {
-                        if !dirty || quitting {
+                        if quitting == Some('q') || !tabs.iter().any(|t| t.document.dirty()) {
                             return Ok(());
                         }
-                        confirm = true;
+                        confirm = Some('q');
+                    }
+                    KeyCode::Char('n') | KeyCode::Tab => active = (active + 1) % count,
+                    KeyCode::Char('p') | KeyCode::BackTab => active = (active + count - 1) % count,
+                    KeyCode::Char('w') => {
+                        if dirty && quitting != Some('w') {
+                            confirm = Some('w');
+                        } else if count == 1 {
+                            return Ok(());
+                        } else {
+                            tabs.remove(active);
+                            active = active.min(tabs.len() - 1);
+                        }
                     }
                     KeyCode::Char('a' | 'A') => {
-                        selection = Selection {
+                        *selection = Selection {
                             cursor: document.text.byte_len(),
                             ..Selection::default()
                         };
-                        preferred_row = None;
+                        tab.preferred_row = None;
                     }
                     KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
                         let direction = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
@@ -445,8 +482,8 @@ fn edit(
                             History::Redo
                         };
                         if let Some(restored) = document.restore(direction) {
-                            selection = restored;
-                            preferred_row = None;
+                            *selection = restored;
+                            tab.preferred_row = None;
                         }
                     }
                     KeyCode::Char('o') if pending.is_none() => {}
@@ -474,13 +511,13 @@ fn edit(
                 k.code,
                 &page,
                 &document.source,
-                selection,
+                *selection,
                 newline,
                 k.modifiers,
             ) {
                 Action::Ignore => {}
                 Action::Move(offset) => {
-                    preferred_row = match k.code {
+                    tab.preferred_row = match k.code {
                         KeyCode::End => Some(page.caret.0),
                         KeyCode::Up => page.caret.0.checked_sub(1),
                         KeyCode::Down => Some(page.caret.0 + 1),
@@ -489,12 +526,13 @@ fn edit(
                     if k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc {
                         selection.cursor = offset;
                     } else {
-                        selection = Selection::at(offset);
+                        *selection = Selection::at(offset);
                     }
                 }
                 Action::Replace(range, value) => {
-                    preferred_row = None;
-                    selection = Selection::at(document.replace(selection, range, &value, typed_at));
+                    tab.preferred_row = None;
+                    *selection =
+                        Selection::at(document.replace(*selection, range, &value, typed_at));
                 }
             },
             _ => {}

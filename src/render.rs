@@ -104,6 +104,7 @@ pub(crate) fn scaled(
             )?;
             for (flag, attribute) in [
                 (Modifier::ITALIC, Attribute::Italic),
+                (Modifier::UNDERLINED, Attribute::Underlined),
                 (Modifier::REVERSED, Attribute::Reverse),
                 (Modifier::CROSSED_OUT, Attribute::CrossedOut),
             ] {

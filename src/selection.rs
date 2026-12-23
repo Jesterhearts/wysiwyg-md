@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
 
+use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
@@ -21,10 +22,39 @@ pub struct Clicks {
 }
 
 struct Click {
+    modifiers: KeyModifiers,
     cell: (u16, u16),
     time: Instant,
     offset: usize,
-    double: bool,
+    kind: ClickKind,
+}
+
+#[derive(PartialEq)]
+enum ClickKind {
+    Single,
+    Double,
+    Followed,
+}
+
+impl Clicks {
+    pub fn followed(&mut self) {
+        if let Some(click) = &mut self.last {
+            click.kind = ClickKind::Followed;
+        }
+    }
+
+    pub fn released(
+        &self,
+        m: MouseEvent,
+        offset: usize,
+    ) -> Option<KeyModifiers> {
+        let click = self.last.as_ref()?;
+        (m.kind == MouseEventKind::Up(MouseButton::Left)
+            && click.kind == ClickKind::Single
+            && click.cell == (m.column, m.row)
+            && click.offset == offset)
+            .then_some(click.modifiers)
+    }
 }
 
 impl Selection {
@@ -56,14 +86,20 @@ impl Selection {
                 c.cell == cell && now.duration_since(c.time) <= Duration::from_millis(400)
             }) {
                 // Revealing Markdown after the first click can shift the text.
-                let range = if click.double {
-                    paragraph(text, click.offset)
-                } else {
-                    let range = word(text, click.offset);
-                    click.double = true;
-                    click.time = now;
-                    clicks.last = Some(click);
-                    range
+                click.time = now;
+                let range = match click.kind {
+                    // The first click may have replaced the entire document.
+                    ClickKind::Followed => {
+                        clicks.last = Some(click);
+                        return None;
+                    }
+                    ClickKind::Double => paragraph(text, click.offset),
+                    ClickKind::Single => {
+                        let range = word(text, click.offset);
+                        click.kind = ClickKind::Double;
+                        clicks.last = Some(click);
+                        range
+                    }
                 };
                 *self = Self {
                     anchor: range.start,
@@ -71,10 +107,11 @@ impl Selection {
                 };
             } else {
                 clicks.last = Some(Click {
+                    modifiers: m.modifiers,
                     cell,
                     time: now,
                     offset,
-                    double: false,
+                    kind: ClickKind::Single,
                 });
                 self.drag_reveal = Some(self.cursor);
                 self.anchor = offset;
@@ -82,7 +119,9 @@ impl Selection {
             }
             return Some(index);
         }
-        if clicks.last.as_ref().is_some_and(|c| c.cell != cell) {
+        if matches!(m.kind, MouseEventKind::Drag(_))
+            || clicks.last.as_ref().is_some_and(|c| c.cell != cell)
+        {
             clicks.last = None;
         }
         self.drag_reveal?;

@@ -3,6 +3,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::Selection;
+use crate::markdown::Link;
+use crate::markdown::Target;
 use crate::markdown::formats;
 
 pub struct Glyph<'a> {
@@ -67,6 +69,7 @@ impl Row<'_> {
 }
 
 pub struct Page<'a> {
+    links: Vec<Link>,
     pub rows: Vec<Row<'a>>,
     pub caret: (usize, u16),
 }
@@ -80,7 +83,7 @@ pub fn layout(
 ) -> Page<'_> {
     let cursor = selection.cursor;
     let selected = selection.range();
-    let formats = formats(text, selection.drag_reveal.unwrap_or(cursor));
+    let (formats, links) = formats(text, selection.drag_reveal.unwrap_or(cursor));
     let mut rows = Vec::new();
     let mut row = Row::new(formats[0].heading, kitty, width, height);
     let mut caret = (0, 0);
@@ -143,7 +146,7 @@ pub fn layout(
     }
     row.end = text.len();
     rows.push(row);
-    Page { rows, caret }
+    Page { rows, caret, links }
 }
 
 fn printable(raw: &str) -> &str {
@@ -158,6 +161,22 @@ fn printable(raw: &str) -> &str {
 }
 
 impl Page<'_> {
+    pub fn link(
+        &self,
+        column: u16,
+        (row, offset): (usize, usize),
+    ) -> Option<&Target> {
+        // A click in the right margin can hit the next wrapped row's first
+        // offset.
+        if column >= self.rows[row].width {
+            return None;
+        }
+        self.links
+            .iter()
+            .find(|link| link.range.contains(&offset))
+            .map(|link| &link.target)
+    }
+
     pub fn hit(
         &self,
         column: u16,

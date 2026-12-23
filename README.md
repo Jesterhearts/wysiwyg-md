@@ -20,6 +20,20 @@ The editor probes for Kitty text sizing (OSC 66) at startup. It uses bold text a
 the terminal does not support sizing or the window is too small. Use `--kitty` to force sizing or
 `--plain` to skip the probe and use normal size.
 
+## Links and tabs
+
+- Click an underlined Markdown link to follow it. To edit the link, move into it with the arrow keys
+  or drag to select text. Shift-click also works if your terminal passes it to the editor.
+- Click a footnote reference such as `[^note]` to jump to its definition. Click the `[^note]:`
+  marker to return to the first reference.
+- Click a file link to open an existing UTF-8 file in the current tab. Relative paths start in the
+  current file's directory. Use `#heading-name` to jump to a heading here or in another file.
+- Ctrl-click a file link to open a new tab. The editor also opens a new tab if the current file has
+  unsaved edits. If the target is already open, the editor switches to its tab.
+- Press Ctrl-N or Ctrl-P to switch to the next or previous tab. Press Ctrl-W to close the current
+  tab. If it has unsaved edits, press Ctrl-W again to discard them. Closing the last tab quits.
+- HTTP, HTTPS and mailto links open in the system's default application.
+
 ## Controls
 
 - Click to place the cursor. Drag with the left mouse button to select text. Scroll with the mouse
@@ -43,7 +57,7 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 - If the editor cannot read the file as UTF-8, it stops the save. Move the file aside or fix its
   encoding, then press Ctrl-S again. If a symbolic link points to a missing file, repair the link
   before saving.
-- Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to discard them.
+- Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to discard them in all tabs.
 
 The editor stores edits in a rope and refreshes a plain text snapshot after each edit for the
 Markdown parser. It parses and lays out the whole file on each input. It is intended for small

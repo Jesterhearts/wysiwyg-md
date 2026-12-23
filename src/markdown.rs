@@ -1,11 +1,81 @@
 use std::ops::Range;
 
 use pulldown_cmark::Event;
+use pulldown_cmark::LinkType;
 use pulldown_cmark::Options;
 use pulldown_cmark::Parser;
 use pulldown_cmark::Tag;
 use pulldown_cmark::TagEnd;
 use ratatui::style::Modifier;
+
+pub struct Link {
+    pub range: Range<usize>,
+    pub target: Target,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Url(String),
+    Definition(String),
+    Reference(String),
+}
+
+fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    Parser::new_ext(
+        text,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
+    )
+    .into_offset_iter()
+}
+
+pub fn footnote(
+    text: &str,
+    target: &Target,
+) -> Option<usize> {
+    events(text).find_map(|(event, range)| {
+        let (name, label) = match (event, target) {
+            (Event::Start(Tag::FootnoteDefinition(name)), Target::Definition(label))
+            | (Event::FootnoteReference(name), Target::Reference(label)) => (name, label),
+            _ => return None,
+        };
+        (name.to_lowercase() == label.to_lowercase()).then_some(range.start)
+    })
+}
+
+pub fn anchor(
+    text: &str,
+    fragment: &str,
+) -> Option<usize> {
+    if fragment.is_empty() {
+        return Some(0);
+    }
+    let mut title = String::new();
+    let mut start = None;
+    let fragment = fragment.to_lowercase();
+    for (event, range) in events(text) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                start = Some(range.start);
+                title.clear();
+            }
+            Event::Text(s) | Event::Code(s) if start.is_some() => title.push_str(&s),
+            Event::End(TagEnd::Heading(_)) => {
+                let lowercase = title.to_lowercase();
+                let slug: String = lowercase
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                    .map(|c| if c == ' ' { '-' } else { c })
+                    .collect();
+                if slug == fragment || lowercase == fragment {
+                    return start;
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Format {
@@ -19,14 +89,47 @@ pub struct Format {
 pub fn formats(
     text: &str,
     cursor: usize,
-) -> Vec<Format> {
+) -> (Vec<Format>, Vec<Link>) {
+    let mut links = Vec::new();
     let mut result = vec![Format::default(); text.len() + 1];
     let mut revealed = 0;
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
-    for (event, range) in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+    for (event, range) in events(text) {
         let source = &text[range.clone()];
         let (width, style) = match event {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                let url = if link_type == LinkType::Email {
+                    format!("mailto:{dest_url}")
+                } else {
+                    dest_url.into_string()
+                };
+                links.push(Link {
+                    range,
+                    target: Target::Url(url),
+                });
+                continue;
+            }
+            Event::FootnoteReference(name) => {
+                links.push(Link {
+                    range,
+                    target: Target::Definition(name.into_string()),
+                });
+                continue;
+            }
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                if let Some(end) = source.find("]:") {
+                    links.push(Link {
+                        range: range.start..range.start + end + 2,
+                        target: Target::Reference(name.into_string()),
+                    });
+                }
+                continue;
+            }
             Event::Start(Tag::List(start)) => {
                 lists.push(start);
                 continue;
@@ -72,7 +175,12 @@ pub fn formats(
             format.modifiers |= style;
         }
     }
-    result
+    for link in &links {
+        for format in &mut result[link.range.clone()] {
+            format.modifiers |= Modifier::UNDERLINED;
+        }
+    }
+    (result, links)
 }
 
 fn number_item(
