@@ -10,9 +10,12 @@ use pulldown_cmark::TagEnd;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 
+mod preview;
 mod syntax;
+pub use preview::Preview;
 pub use syntax::SyntaxCache;
 
+#[derive(Clone)]
 pub struct Link {
     pub range: Range<usize>,
     pub target: Target,
@@ -25,12 +28,12 @@ pub enum Target {
     Reference(String),
 }
 
+fn options() -> Options {
+    Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES
+}
+
 fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    Parser::new_ext(
-        text,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES,
-    )
-    .into_offset_iter()
+    Parser::new_ext(text, options()).into_offset_iter()
 }
 
 pub fn footnote(
@@ -82,7 +85,7 @@ pub fn anchor(
     None
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Format {
     pub hidden: bool,
     pub list_number: Option<u64>,
@@ -91,26 +94,115 @@ pub struct Format {
     pub foreground: Color,
 }
 
+pub struct Formats {
+    start: usize,
+    bytes: Vec<Format>,
+}
+
+impl std::ops::Index<usize> for Formats {
+    type Output = Format;
+
+    fn index(
+        &self,
+        offset: usize,
+    ) -> &Format {
+        &self.bytes[offset - self.start]
+    }
+}
+
 pub struct Markdown {
-    pub formats: Vec<Format>,
+    pub formats: Formats,
     pub links: Vec<Link>,
     pub tables: Vec<Range<usize>>,
 }
 
-// Byte offsets are shared by the parser, the edit buffer and hit testing.
-pub fn formats(
+#[derive(Clone, Copy)]
+enum Style {
+    Link(usize),
+    Heading(usize),
+    Number(u64),
+    Inline(usize, Modifier),
+    Color(Color),
+}
+
+struct Span {
+    range: Range<usize>,
+    style: Style,
+    // Nested expressions can end before their parents.
+    furthest_end: usize,
+}
+
+#[derive(Default)]
+pub struct Index {
+    spans: Vec<Span>,
+    links: Vec<Link>,
+    pub tables: Vec<Range<usize>>,
+    checkpoints: Vec<Range<usize>>,
+    unresolved_link: bool,
+}
+
+impl Index {
+    fn link(
+        &mut self,
+        link: Link,
+    ) {
+        self.push(link.range.clone(), Style::Link(self.links.len()));
+        self.links.push(link);
+    }
+
+    fn push(
+        &mut self,
+        range: Range<usize>,
+        style: Style,
+    ) {
+        let furthest_end = range
+            .end
+            .max(self.spans.last().map_or(0, |s| s.furthest_end));
+        self.spans.push(Span {
+            range,
+            style,
+            furthest_end,
+        });
+    }
+}
+
+pub fn parse(
     text: &str,
-    cursor: usize,
     cache: &mut SyntaxCache,
-) -> Markdown {
+) -> Index {
     let mut current = SyntaxCache::default();
     let mut tables = Vec::new();
-    let mut links = Vec::new();
-    let mut result = vec![Format::default(); text.len() + 1];
-    let mut revealed = 0;
+    let mut result = Index::default();
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
-    let mut input = events(text);
+    let mut depth = 0;
+    let mut checkpoints = Vec::new();
+    // Let the parser distinguish inline links from reference syntax, including
+    // shortcut links such as [label] that may resolve outside a local parse.
+    let mut unresolved_link = false;
+    let missing = |_: pulldown_cmark::BrokenLink<'_>| {
+        unresolved_link = true;
+        None
+    };
+    let parser = Parser::new_with_broken_link_callback(text, options(), Some(missing));
+    // Observe the end of a fence even when the syntax highlighter consumes it.
+    let mut input = parser
+        .into_offset_iter()
+        .inspect(|(event, range)| match event {
+            Event::Start(tag) => {
+                if depth == 0
+                    && matches!(tag, Tag::Paragraph | Tag::Heading { .. })
+                    && (range.start == 0
+                        || text[..range.start].ends_with("\n\n")
+                        || text[..range.start].ends_with("\n\r\n"))
+                {
+                    checkpoints.push(range.clone());
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        });
     while let Some((event, range)) = input.next() {
         let source = &text[range.clone()];
         let (width, style) = match event {
@@ -148,14 +240,14 @@ pub fn formats(
                 } else {
                     dest_url.into_string()
                 };
-                links.push(Link {
+                result.link(Link {
                     range,
                     target: Target::Url(url),
                 });
                 continue;
             }
             Event::FootnoteReference(name) => {
-                links.push(Link {
+                result.link(Link {
                     range,
                     target: Target::Definition(name.into_string()),
                 });
@@ -163,7 +255,7 @@ pub fn formats(
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
                 if let Some(end) = source.find("]:") {
-                    links.push(Link {
+                    result.link(Link {
                         range: range.start..range.start + end + 2,
                         target: Target::Reference(name.into_string()),
                     });
@@ -180,13 +272,13 @@ pub fn formats(
             }
             Event::Start(Tag::Item) => {
                 if let Some(Some(next)) = lists.last_mut() {
-                    number_item(&mut result, source, range.start, *next, cursor);
+                    result.push(range, Style::Number(*next));
                     *next += 1;
                 }
                 continue;
             }
             Event::Start(Tag::Heading { level, .. }) => {
-                heading(text, range.start, level as usize, cursor, &mut result);
+                result.push(range, Style::Heading(level as usize));
                 continue;
             }
             Event::Start(Tag::Emphasis) => (1, Modifier::ITALIC),
@@ -201,30 +293,100 @@ pub fn formats(
             ),
             _ => continue,
         };
-        // Reveal the whole nested expression, including both pairs in _**x**_.
-        if range.start < revealed || (range.start < cursor && cursor < range.end) {
-            revealed = revealed.max(range.end);
-            continue;
-        }
-        if width == 0 || source.len() <= 2 * width {
-            continue;
-        }
-        hide(&mut result, range.start..range.start + width);
-        hide(&mut result, range.end - width..range.end);
-        for format in &mut result[range.start..range.end] {
-            format.modifiers |= style;
-        }
-    }
-    for link in &links {
-        for format in &mut result[link.range.clone()] {
-            format.modifiers |= Modifier::UNDERLINED;
-        }
+        result.push(range, Style::Inline(width, style));
     }
     *cache = current;
-    Markdown {
-        formats: result,
-        links,
-        tables,
+    result.tables = tables;
+    result.checkpoints = checkpoints;
+    result.unresolved_link = unresolved_link;
+    result
+}
+
+impl Index {
+    pub fn formats(
+        &self,
+        text: &str,
+        window: Range<usize>,
+        cursor: usize,
+    ) -> Markdown {
+        let base = window.start;
+        let mut result = vec![Format::default(); window.len() + 1];
+        let mut revealed = 0;
+        let mut links = Vec::new();
+        let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
+        let first = self.spans.partition_point(|s| s.furthest_end <= base);
+        let local = |i: usize| i.clamp(base, window.end) - base;
+        for span in self.spans[first..]
+            .iter()
+            .take_while(|s| s.range.start < window.end)
+        {
+            let range = &span.range;
+            if range.end <= base {
+                continue;
+            }
+            let (width, style) = match span.style {
+                Style::Link(i) => {
+                    links.push(self.links[i].clone());
+                    for format in &mut result[local(range.start)..local(range.end)] {
+                        format.modifiers |= Modifier::UNDERLINED;
+                    }
+                    continue;
+                }
+                Style::Heading(level) => {
+                    if range.start >= base {
+                        heading(text, range.start - base, level, local_cursor, &mut result);
+                    }
+                    continue;
+                }
+                Style::Number(number) => {
+                    if range.start >= base {
+                        number_item(
+                            &mut result,
+                            &text[local(range.start)..local(range.end)],
+                            range.start - base,
+                            number,
+                            local_cursor,
+                        );
+                    }
+                    continue;
+                }
+                Style::Color(color) => {
+                    for format in &mut result[local(range.start)..local(range.end)] {
+                        format.foreground = color;
+                    }
+                    continue;
+                }
+                Style::Inline(width, style) => (width, style),
+            };
+            // Reveal the whole nested expression, including both pairs in
+            // _**x**_.
+            if range.start < revealed || (range.start < cursor && cursor < range.end) {
+                revealed = revealed.max(range.end);
+                continue;
+            }
+            if width == 0 || range.len() <= 2 * width {
+                continue;
+            }
+            hide(&mut result, local(range.start)..local(range.start + width));
+            hide(&mut result, local(range.end - width)..local(range.end));
+            for format in &mut result[local(range.start)..local(range.end)] {
+                format.modifiers |= style;
+            }
+        }
+        let first = self.tables.partition_point(|r| r.start < base);
+        let tables = self.tables[first..]
+            .iter()
+            .take_while(|r| r.start < window.end)
+            .cloned()
+            .collect();
+        Markdown {
+            formats: Formats {
+                start: base,
+                bytes: result,
+            },
+            links,
+            tables,
+        }
     }
 }
 

@@ -33,7 +33,7 @@ pub fn draw(
             if row.scale > 1 {
                 scaled(out, row, y)?;
             }
-            if page.caret.0 == index {
+            if page.contains_cursor && page.caret.0 == index {
                 cursor = Some((page.caret.1, y));
             }
         }

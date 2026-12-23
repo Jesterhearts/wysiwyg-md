@@ -7,6 +7,7 @@ use percent_encoding::percent_decode_str;
 
 use crate::Document;
 use crate::Selection;
+use crate::layout::Anchor;
 use crate::markdown;
 use crate::markdown::Target;
 
@@ -14,8 +15,8 @@ pub struct Tab {
     pub path: PathBuf,
     pub document: Document,
     pub selection: Selection,
-    pub preferred_caret: Option<(usize, u16)>,
-    pub top: usize,
+    pub preferred_caret: Option<(Anchor, u16)>,
+    pub top: Anchor,
     pub newline: &'static str,
 }
 
@@ -24,7 +25,7 @@ impl Tab {
         path: PathBuf,
         document: Document,
     ) -> Self {
-        let newline = if document.source.contains("\r\n") {
+        let newline = if document.source().contains("\r\n") {
             "\r\n"
         } else {
             "\n"
@@ -35,7 +36,7 @@ impl Tab {
             newline,
             selection: Selection::default(),
             preferred_caret: None,
-            top: 0,
+            top: Anchor::default(),
         }
     }
 
@@ -52,7 +53,7 @@ impl Tab {
         fragment: Option<&str>,
     ) -> io::Result<()> {
         if let Some(fragment) = fragment {
-            let offset = markdown::anchor(&self.document.source, fragment)
+            let offset = markdown::anchor(self.document.source(), fragment)
                 .ok_or_else(|| io::Error::other(format!("Heading not found: #{fragment}")))?;
             self.jump(offset);
         }
@@ -97,7 +98,7 @@ pub fn follow(
 ) -> io::Result<()> {
     let current = &mut tabs[*active];
     let Target::Url(url) = target else {
-        let offset = markdown::footnote(&current.document.source, &target)
+        let offset = markdown::footnote(current.document.source(), &target)
             .ok_or_else(|| io::Error::other("No matching footnote"))?;
         current.jump(offset);
         return Ok(());

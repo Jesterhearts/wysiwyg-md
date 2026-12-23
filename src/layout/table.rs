@@ -7,7 +7,7 @@ use super::Glyph;
 use super::Row;
 use super::printable;
 use crate::Selection;
-use crate::markdown::Format;
+use crate::markdown::Formats;
 
 pub(super) struct Table<'a> {
     pub rows: Vec<Row<'a>>,
@@ -32,7 +32,7 @@ struct Cell<'a> {
 fn parse_line<'a>(
     source: &'a str,
     start: usize,
-    formats: &[Format],
+    formats: &Formats,
     selected: &Range<usize>,
 ) -> Line<'a> {
     let end = start + source.len();
@@ -86,15 +86,14 @@ fn parse_line<'a>(
 
 pub(super) fn reflow<'a>(
     text: &'a str,
-    range: Range<usize>,
-    formats: &[Format],
+    mut start: usize,
+    formats: &Formats,
     selection: Selection,
     limit: u16,
 ) -> Option<Table<'a>> {
     let selected = selection.range();
-    let mut start = range.start;
     let mut lines = Vec::new();
-    for raw in text[range].split_inclusive('\n') {
+    for raw in text.split_inclusive('\n') {
         let source = raw.trim_end_matches(['\r', '\n']);
         lines.push(parse_line(source, start, formats, &selected));
         start += raw.len();

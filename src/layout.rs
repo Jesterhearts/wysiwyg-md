@@ -1,12 +1,15 @@
+use std::ops::Range;
+
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::Selection;
+use crate::markdown::Index;
 use crate::markdown::Link;
+use crate::markdown::Preview;
 use crate::markdown::Target;
-use crate::markdown::formats;
 
 mod table;
 
@@ -79,11 +82,82 @@ impl Row<'_> {
 }
 
 pub struct Page<'a> {
+    pub source: &'a str,
+    pub start: usize,
     links: Vec<Link>,
     pub rows: Vec<Row<'a>>,
     pub caret: (usize, u16),
+    groups: Vec<(usize, usize)>,
+    pub contains_cursor: bool,
 }
 
+// A line or reflowed table can occupy several rows. Local row numbers
+// change as the window moves, so remember the source and row within it.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Anchor {
+    pub offset: usize,
+    row: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct View {
+    pub width: u16,
+    pub height: u16,
+    pub kitty: bool,
+}
+
+pub struct Window {
+    pub text: String,
+    pub start: usize,
+}
+
+impl View {
+    pub fn window(
+        self,
+        text: &crop::Rope,
+        index: &Preview,
+        focus: usize,
+    ) -> Window {
+        // Leave space on both sides for a wheel step and vertical movement.
+        // Include whole tables because column widths depend on every row.
+        let margin = usize::from(self.height) + 4;
+        let center = index.table_at(focus);
+        let first = text.line_of_byte(center.start).saturating_sub(margin);
+        let last = text.line_of_byte(center.end) + margin;
+        let start = text.byte_of_line(first);
+        // Exclude the last terminator so layout does not start another row
+        // that could belong to a table outside the window.
+        let end = if last < text.line_len() {
+            text.byte_of_line(last) + text.line(last).byte_len()
+        } else {
+            text.byte_len()
+        };
+        let start = index.table_at(start).start;
+        let end = index.table_at(end).end;
+        Window {
+            text: text.byte_slice(start..end).to_string(),
+            start,
+        }
+    }
+
+    pub fn page<'a>(
+        self,
+        window: &'a Window,
+        index: &Preview,
+        selection: Selection,
+    ) -> Page<'a> {
+        let range = window.start..window.start + window.text.len();
+        rows(
+            &window.text,
+            selection,
+            self,
+            &index.window(range.clone()),
+            range,
+        )
+    }
+}
+
+#[cfg(test)]
 pub fn layout<'a>(
     text: &'a str,
     selection: Selection,
@@ -92,21 +166,61 @@ pub fn layout<'a>(
     kitty: bool,
     cache: &mut crate::markdown::SyntaxCache,
 ) -> Page<'a> {
+    let index = crate::markdown::parse(text, cache);
+    rows(
+        text,
+        selection,
+        View {
+            width,
+            height,
+            kitty,
+        },
+        &index,
+        0..text.len(),
+    )
+}
+
+fn rows<'a>(
+    text: &'a str,
+    selection: Selection,
+    view: View,
+    index: &Index,
+    window: Range<usize>,
+) -> Page<'a> {
+    let View {
+        width,
+        height,
+        kitty,
+    } = view;
     let cursor = selection.cursor;
     let selected = selection.range();
-    let markdown = formats(text, selection.drag_reveal.unwrap_or(cursor), cache);
+    let markdown = index.formats(
+        text,
+        window.clone(),
+        selection.drag_reveal.unwrap_or(cursor),
+    );
     let formats = markdown.formats;
     let links = markdown.links;
     let mut tables = markdown.tables.into_iter().peekable();
     let mut rows = Vec::new();
-    let mut row = Row::new(formats[0].heading, kitty, width, height);
+    let mut groups = vec![(window.start, 0)];
+    let mut row = Row::new(formats[window.start].heading, kitty, width, height);
     let mut caret = (0, 0);
     // Keep the last column free for the insertion point at end of line.
     let limit = width.saturating_sub(1).max(1);
-    let mut input = text.grapheme_indices(true).peekable();
+    let mut input = text
+        .grapheme_indices(true)
+        .map(|(i, s)| (window.start + i, s))
+        .peekable();
     while let Some((i, raw)) = input.next() {
         if let Some(range) = tables.next_if(|range| range.start == i)
-            && let Some(mut table) = table::reflow(text, range.clone(), &formats, selection, limit)
+            && let Some(mut table) = table::reflow(
+                &text[range.start - window.start..range.end - window.start],
+                range.start,
+                &formats,
+                selection,
+                limit,
+            )
         {
             if let Some((line, x)) = table.caret {
                 caret = (rows.len() + line, x);
@@ -125,6 +239,7 @@ pub fn layout<'a>(
             }
             row.end = i;
             rows.push(row);
+            groups.push((i + raw.len(), rows.len()));
             row = Row::new(formats[i + raw.len()].heading, kitty, width, height);
             continue;
         }
@@ -169,12 +284,20 @@ pub fn layout<'a>(
             row.width += cells;
         }
     }
-    if cursor == text.len() && row.table_end_x.is_none() {
+    if cursor == window.end && row.table_end_x.is_none() {
         caret = (rows.len(), row.width);
     }
-    row.end = text.len();
+    row.end = window.end;
     rows.push(row);
-    Page { rows, caret, links }
+    Page {
+        source: text,
+        start: window.start,
+        rows,
+        caret,
+        links,
+        groups,
+        contains_cursor: (window.start..=window.end).contains(&cursor),
+    }
 }
 
 fn printable(raw: &str) -> &str {
@@ -189,6 +312,67 @@ fn printable(raw: &str) -> &str {
 }
 
 impl Page<'_> {
+    pub fn page_jump(
+        &self,
+        down: bool,
+        height: u16,
+    ) -> (usize, u16) {
+        let (row, x) = self.caret;
+        // Keep one row of context unless only one row fits.
+        let target = if down {
+            self.visible(row, height)
+                .last()
+                .map_or(row, |(i, _, _)| i)
+                .max(row + 1)
+                .min(self.rows.len() - 1)
+        } else {
+            self.first_visible_above(row, height)
+                .min(row.saturating_sub(1))
+        };
+        (target, x)
+    }
+
+    pub fn anchor(
+        &self,
+        index: usize,
+    ) -> Anchor {
+        let group = self.groups.partition_point(|&(_, row)| row <= index) - 1;
+        let (offset, first) = self.groups[group];
+        Anchor {
+            offset,
+            row: index - first,
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        anchor: Anchor,
+    ) -> usize {
+        let group = self
+            .groups
+            .partition_point(|&(offset, _)| offset < anchor.offset);
+        match self.groups.get(group) {
+            Some(&(offset, first)) if offset == anchor.offset => {
+                (first + anchor.row).min(self.rows.len() - 1)
+            }
+            Some(&(_, first)) => first,
+            None => self.rows.len() - 1,
+        }
+    }
+
+    pub fn prefer_anchor(
+        &mut self,
+        preferred: Option<(Anchor, u16)>,
+        cursor: usize,
+    ) {
+        if let Some((anchor, column)) = preferred {
+            let row = self.resolve(anchor);
+            if self.anchor(row) == anchor {
+                self.prefer_position((row, column), cursor);
+            }
+        }
+    }
+
     pub fn link(
         &self,
         column: u16,

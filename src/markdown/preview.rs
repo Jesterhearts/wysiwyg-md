@@ -1,0 +1,408 @@
+use std::ops::Range;
+
+use crop::Rope;
+
+use super::Index;
+use super::Link;
+use super::Style;
+use super::SyntaxCache;
+use super::parse;
+
+// Rebuild checkpoints once after a large paste or a long typing session.
+// A large *existing* block may have no closer checkpoints to switch to.
+const MAX_SECTION_GROWTH: usize = 16 * 1024;
+
+// Keep the last complete parse in its original coordinates. Only translate
+// offsets for the part of the unchanged suffix that is on screen.
+pub struct Preview {
+    original: Index,
+    has_definitions: bool,
+    edit: Option<Edit>,
+}
+
+struct Edit {
+    original: Range<usize>,
+    end: usize,
+    guard_len: usize,
+    parsed: Index,
+    syntax: SyntaxCache,
+    editable_start: usize,
+}
+
+impl Preview {
+    pub fn new(
+        text: &str,
+        cache: &mut SyntaxCache,
+    ) -> Self {
+        Self {
+            original: parse(text, cache),
+            has_definitions: text.contains("]:"),
+            edit: None,
+        }
+    }
+
+    // Keep an unchanged top-level block at either boundary, unless the
+    // boundary is the start or end of the file. The last block is lookahead:
+    // if a fence, list or HTML block absorbs it we need a complete parse.
+    fn region(
+        &self,
+        text: &Rope,
+        change: &Range<usize>,
+    ) -> Option<Edit> {
+        let points = &self.original.checkpoints;
+        let before = points.partition_point(|p| p.end < change.start);
+        let start = before.checked_sub(1).map_or(0, |i| points[i].start);
+        let after = points.partition_point(|p| p.start <= change.end);
+        let guard = points
+            .get(after)
+            .cloned()
+            .unwrap_or(text.byte_len()..text.byte_len());
+        let source = text.byte_slice(start..guard.end).to_string();
+        // Reference definitions can affect links anywhere in the document.
+        if source.contains("]:") {
+            return None;
+        }
+        Some(Edit {
+            original: start..guard.start,
+            end: guard.start,
+            guard_len: guard.len(),
+            parsed: Index::default(),
+            syntax: SyntaxCache::default(),
+            editable_start: if start == 0 {
+                0
+            } else {
+                points[before - 1].end
+            },
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        before: &Rope,
+        text: &Rope,
+        range: Range<usize>,
+        inserted: usize,
+    ) -> bool {
+        let edit = self.edit.take().or_else(|| self.region(before, &range));
+        let Some(mut edit) = edit else { return false };
+        let start = edit.original.start;
+        if range.start < edit.editable_start
+            || range.end > edit.end
+            || (edit.guard_len > 0 && range.end == edit.end)
+        {
+            return false;
+        }
+        edit.end = edit.end - range.len() + inserted;
+        if edit.end.saturating_sub(edit.original.end) > MAX_SECTION_GROWTH {
+            return false;
+        }
+        let source = text
+            .byte_slice(start..edit.end + edit.guard_len)
+            .to_string();
+        if source.contains("]:") || (self.has_definitions && source.contains("[^")) {
+            return false;
+        }
+        edit.parsed = parse(&source, &mut edit.syntax);
+        if self.has_definitions && edit.parsed.unresolved_link {
+            return false;
+        }
+        if edit.guard_len > 0
+            && !edit
+                .parsed
+                .checkpoints
+                .iter()
+                .any(|p| p.start == edit.end - start)
+        {
+            return false;
+        }
+        self.edit = Some(edit);
+        true
+    }
+
+    pub fn table_at(
+        &self,
+        offset: usize,
+    ) -> Range<usize> {
+        let (index, local) = match &self.edit {
+            Some(edit) if offset >= edit.end && edit.guard_len > 0 => {
+                (&self.original, edit.original.end + (offset - edit.end))
+            }
+            Some(edit) if offset >= edit.original.start => {
+                (&edit.parsed, offset - edit.original.start)
+            }
+            _ => (&self.original, offset),
+        };
+        let next = index.tables.partition_point(|r| r.end < local);
+        match index.tables.get(next) {
+            Some(r) if r.start <= local => offset - (local - r.start)..offset + (r.end - local),
+            _ => offset..offset,
+        }
+    }
+
+    pub fn window(
+        &self,
+        range: Range<usize>,
+    ) -> Index {
+        let mut result = Index::default();
+        if let Some(edit) = &self.edit {
+            let start = edit.original.start;
+            self.original
+                .copy_into(range.start..range.end.min(start), 0, &mut result);
+            edit.parsed.copy_into(
+                range.start.saturating_sub(start)..range.end.min(edit.end).saturating_sub(start),
+                start as isize,
+                &mut result,
+            );
+            if range.end > edit.end {
+                let shift = edit.end as isize - edit.original.end as isize;
+                let suffix = shifted(range.start.max(edit.end)..range.end, -shift);
+                self.original.copy_into(suffix, shift, &mut result);
+            }
+        } else {
+            self.original.copy_into(range, 0, &mut result);
+        }
+        result
+    }
+}
+
+impl Index {
+    fn copy_into(
+        &self,
+        range: Range<usize>,
+        shift: isize,
+        result: &mut Index,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let first = self
+            .spans
+            .partition_point(|s| s.furthest_end <= range.start);
+        for span in self.spans[first..]
+            .iter()
+            .take_while(|s| s.range.start < range.end)
+        {
+            if span.range.end <= range.start {
+                continue;
+            }
+            let range = shifted(span.range.clone(), shift);
+            if let Style::Link(i) = span.style {
+                result.link(Link {
+                    range,
+                    target: self.links[i].target.clone(),
+                });
+            } else {
+                result.push(range, span.style);
+            }
+        }
+        let first = self.tables.partition_point(|r| r.start < range.start);
+        result.tables.extend(
+            self.tables[first..]
+                .iter()
+                .take_while(|r| r.start < range.end)
+                .map(|r| shifted(r.clone(), shift)),
+        );
+    }
+}
+
+fn shifted(
+    range: Range<usize>,
+    delta: isize,
+) -> Range<usize> {
+    // The prefix and suffix end at top-level block boundaries. A span in
+    // the suffix can never extend back into the replaced section.
+    let translate = |i: usize| {
+        i.checked_add_signed(delta)
+            .expect("offset in unchanged block")
+    };
+    translate(range.start)..translate(range.end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compare(
+        preview: &Preview,
+        rope: &Rope,
+        cursor: usize,
+    ) {
+        let text = rope.to_string();
+        let range = 0..text.len();
+        let full = parse(&text, &mut SyntaxCache::default());
+        let partial = preview.window(range.clone());
+        for table in &full.tables {
+            assert_eq!(preview.table_at(table.start + 1), *table);
+        }
+        for offset in [0, cursor, text.len()] {
+            let expected = full.formats(&text, range.clone(), offset);
+            let actual = partial.formats(&text, range.clone(), offset);
+            assert_eq!(actual.tables, expected.tables);
+            assert_eq!(actual.formats.bytes, expected.formats.bytes);
+            assert_eq!(actual.links.len(), expected.links.len());
+            for (a, b) in actual.links.iter().zip(expected.links) {
+                assert_eq!(a.range, b.range);
+                assert_eq!(a.target, b.target);
+            }
+        }
+    }
+
+    #[test]
+    fn only_reference_links_need_distant_definitions() {
+        let text = "[id]: target.md\n\nother\n\nbefore\n\nedit\n\nafter";
+        let start = text.find("edit").unwrap();
+        for (value, local) in [
+            ("[id](url)", true),
+            ("[id]", false),
+            ("[word][id]", false),
+            ("[id][]", false),
+        ] {
+            let mut preview = Preview::new(text, &mut SyntaxCache::default());
+            let before = Rope::from(text);
+            let mut rope = before.clone();
+            rope.replace(start..start + 4, value);
+            assert_eq!(
+                preview.update(&before, &rope, start..start + 4, value.len()),
+                local,
+                "{value}"
+            );
+            if local {
+                compare(&preview, &rope, start);
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_paste_rebuilds_checkpoints_before_typing_continues() {
+        let text = "head\n\nbody\n\ntail";
+        let paste = "another paragraph\n\n".repeat(2000);
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let before = Rope::from(text);
+        let mut rope = before.clone();
+        rope.insert(6, &paste);
+        assert!(!preview.update(&before, &rope, 6..6, paste.len()));
+        let mut preview = Preview::new(&rope.to_string(), &mut SyntaxCache::default());
+        let cursor = 6 + paste.len();
+        let before = rope.clone();
+        rope.insert(cursor, "x");
+        assert!(preview.update(&before, &rope, cursor..cursor, 1));
+        assert!(preview.edit.unwrap().original.len() < 100);
+    }
+
+    #[test]
+    fn partial_windows_after_deletion_match_fresh_formatting() {
+        let text =
+            "**first**\n\n# Heading\n\nbefore\n\nedit **here**\n\nafter\n\n[link](url)\n\nlast";
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let start = text.find("edit").unwrap();
+        let mut rope = Rope::from(text);
+        for i in (start..start + 4).rev() {
+            let before = rope.clone();
+            rope.delete(i..i + 1);
+            assert!(preview.update(&before, &rope, i..i + 1, 0));
+            let source = rope.to_string();
+            let full = parse(&source, &mut SyntaxCache::default());
+            let guard = source.find("after").unwrap();
+            let link = source.find("[link]").unwrap();
+            for range in [
+                0..guard,
+                start..guard,
+                start..source.len(),
+                link..source.len(),
+            ] {
+                let actual =
+                    preview
+                        .window(range.clone())
+                        .formats(&source[range.clone()], range.clone(), i);
+                let expected = full.formats(&source[range.clone()], range, i);
+                assert_eq!(actual.formats.bytes, expected.formats.bytes);
+                assert_eq!(actual.links.len(), expected.links.len());
+            }
+        }
+        let guard = rope.to_string().find("after").unwrap();
+        let before = rope.clone();
+        rope.delete(guard - 1..guard);
+        assert!(!preview.update(&before, &rope, guard - 1..guard, 0));
+    }
+
+    #[test]
+    fn local_edits_rebase_links_tables_lists_and_colors() {
+        let text = "first\n\n# Heading\n\nbefore\n\nedit **here**\n\nafter\n\n[link](url)\n\n1. \
+                    item\n1. item\n\n```rust\nfn f() {}\n```\n\n|a|b|\n|-|-|\n|c|d|";
+        let mut rope = Rope::from(text);
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let start = text.find("edit").unwrap();
+        let mut len = 4;
+        for value in [
+            "`test`",
+            "a",
+            "x\r\n\r\n# title",
+            "",
+            "[abc](page.md)",
+            "界",
+        ] {
+            let before = rope.clone();
+            let range = start..start + len;
+            rope.replace(range.clone(), value);
+            assert!(preview.update(&before, &rope, range, value.len()));
+            len = value.len();
+            compare(&preview, &rope, start + len);
+        }
+    }
+
+    #[test]
+    fn structural_edits_require_a_complete_parse() {
+        let text = "a\n\nb\n\nedit\n\nuntouched\n\n**distant**";
+        let before = Rope::from(text);
+        let start = text.find("edit").unwrap();
+        for value in ["```", "<!--", "[id]: url"] {
+            let mut preview = Preview::new(text, &mut SyntaxCache::default());
+            let mut rope = before.clone();
+            let range = start..start + 4;
+            rope.replace(range.clone(), value);
+            assert!(
+                !preview.update(&before, &rope, range, value.len()),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_typing_reparses_only_neighboring_blocks() {
+        let text = "a **paragraph**\n\n".repeat(20000);
+        let mut preview = Preview::new(&text, &mut SyntaxCache::default());
+        let mut rope = Rope::from(text.as_str());
+        let cursor = text.len() / 2;
+        for i in 0..30 {
+            let before = rope.clone();
+            let offset = cursor + i;
+            rope.insert(offset, "x");
+            assert!(preview.update(&before, &rope, offset..offset, 1));
+            let edit = preview.edit.as_ref().unwrap();
+            assert!(edit.end + edit.guard_len - edit.original.start < 100);
+        }
+    }
+
+    #[test]
+    fn edits_at_block_boundaries_match_a_fresh_parse() {
+        for newline in ["\n", "\r\n"] {
+            let original = "a\n\n# Heading\n\n*one*\n\n2. item\n3. \
+                            **item**\n\nnext\n\n[here](url)\n\nlast"
+                .replace('\n', newline);
+            let before = Rope::from(original.as_str());
+            for i in 0..=original.len() {
+                if original[..i].ends_with('\r') {
+                    continue;
+                }
+                for insert in ["x", "\n", "**", "```\n", "\n> ", "\n\n1. ", "界"] {
+                    let mut preview = Preview::new(&original, &mut SyntaxCache::default());
+                    let mut rope = before.clone();
+                    rope.insert(i, insert);
+                    if preview.update(&before, &rope, i..i, insert.len()) {
+                        compare(&preview, &rope, i + insert.len());
+                    }
+                }
+            }
+        }
+    }
+}

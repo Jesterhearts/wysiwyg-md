@@ -18,6 +18,176 @@ use crate::tabs::Tab;
 use crate::tabs::follow;
 
 #[test]
+fn typing_and_backspacing_in_the_middle_use_only_local_text() {
+    let side = "A **paragraph** with some text.\r\n\r\n".repeat(5000);
+    let original = format!("{side}abc\r\n\r\n{side}");
+    let mut document = Document::new(original.clone());
+    let mut syntax = Default::default();
+    let view = crate::layout::View {
+        width: 72,
+        height: 12,
+        kitty: false,
+    };
+    let mut selection = Selection::at(side.len() + 1);
+    for code in [
+        KeyCode::Char('x'),
+        KeyCode::Char('界'),
+        KeyCode::Backspace,
+        KeyCode::Backspace,
+    ] {
+        let index = document.preview(&mut syntax);
+        let window = view.window(&document.text, index, selection.cursor);
+        let page = view.page(&window, index, selection);
+        assert_eq!(page.rows[page.caret.0].hit(page.caret.1), selection.cursor);
+        let Action::Replace(range, value) = key_action(
+            code,
+            &page,
+            || document.source(),
+            selection,
+            "\r\n",
+            KeyModifiers::NONE,
+        ) else {
+            panic!("expected an edit");
+        };
+        selection = Selection::at(document.replace(selection, range, &value, None));
+        document.preview(&mut syntax);
+        assert!(document.source.get().is_none(), "rebuilt the whole note");
+    }
+    assert_eq!(document.text, original.as_str());
+    assert!(!document.dirty());
+}
+
+#[test]
+fn large_note_jumps_keep_global_offsets_and_markdown_context() {
+    let text = format!(
+        "{}[jump][id]\r\n\r\n[id]: target.md\r\n",
+        "1. item\r\n".repeat(10000)
+    );
+    let index = crate::markdown::Preview::new(&text, &mut Default::default());
+    let view = crate::layout::View {
+        width: 30,
+        height: 8,
+        kitty: true,
+    };
+    let cursor = text.find("[jump]").unwrap();
+    let selection = Selection {
+        cursor,
+        ..Selection::default()
+    };
+    let rope = crop::Rope::from(text.as_str());
+    let window = view.window(&rope, &index, cursor);
+    let page = view.page(&window, &index, selection);
+    assert!(page.rows.len() < 30);
+    let (row, x) = page.caret;
+    assert_eq!(page.rows[row].hit(x), cursor);
+    let last = &page.rows[row - 1];
+    assert!(last.glyphs.iter().all(|g| g.selected));
+    assert_eq!(
+        last.glyphs.iter().map(|g| g.text).collect::<String>(),
+        "10000. item"
+    );
+    assert_eq!(
+        page.link(0, (row, cursor)),
+        Some(&Target::Url("target.md".into()))
+    );
+    let window = view.window(&rope, &index, 0);
+    let scrolled = view.page(&window, &index, selection);
+    assert!(!scrolled.contains_cursor);
+    assert_eq!(scrolled.hit(0, 2, 0, 8), Some((2, 18)));
+    let window = view.window(&rope, &index, text.len());
+    let end = view.page(&window, &index, Selection::at(text.len()));
+    assert_eq!(end.rows[end.caret.0].hit(0), text.len());
+}
+
+#[test]
+fn scrolling_windows_match_full_layout_in_both_directions() {
+    let text = format!(
+        "{}{}{}{}{}",
+        "# Title\r\n\r\n**start\r\n",
+        "some *words* here\r\n".repeat(35),
+        "end**\r\n\r\n|a|b|\r\n|-|-|\r\n",
+        "|abcdefghijk|two|\r\n".repeat(30),
+        "\r\n```rust\r\nfn main() {}\r\n```\r\n".repeat(10)
+    );
+    let view = crate::layout::View {
+        width: 11,
+        height: 5,
+        kitty: true,
+    };
+    let index = crate::markdown::Preview::new(&text, &mut Default::default());
+    let full = layout(&text, 0, view.width, view.height, true);
+    let rope = crop::Rope::from(text.as_str());
+    for i in (0..full.rows.len()).step_by(3) {
+        let anchor = full.anchor(i);
+        let window = view.window(&rope, &index, anchor.offset);
+        let page = view.page(&window, &index, Selection::default());
+        let top = page.resolve(anchor);
+        assert_eq!(page.anchor(top), anchor);
+        assert_eq!(
+            page.anchor(top.saturating_sub(3)),
+            full.anchor(i.saturating_sub(3))
+        );
+        let visible = |p: &crate::layout::Page, start| {
+            p.visible(start, view.height)
+                .map(|(_, y, row)| {
+                    (
+                        y,
+                        row.scale,
+                        row.hit(0),
+                        row.hit(u16::MAX),
+                        row.glyphs
+                            .iter()
+                            .map(|g| (g.offset, g.x, g.text.to_owned(), g.modifiers, g.foreground))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&page, top), visible(&full, i), "row {i}");
+    }
+}
+
+#[test]
+fn page_jumps_account_for_scaled_headings_and_tiny_windows() {
+    let page = layout("a\n# title\nb\nc", 0, 40, 5, true);
+    assert_eq!(page.page_jump(true, 5), (2, 0));
+    assert_eq!(page.page_jump(true, 1), (1, 0));
+    let page = layout("a\n# title\nb\nc", 12, 40, 5, true);
+    assert_eq!(page.page_jump(false, 5), (1, 0));
+    assert_eq!(page.page_jump(true, 5), (3, 0));
+}
+
+#[test]
+fn editing_a_distant_fence_and_restoring_history_updates_the_preview() {
+    let mut document = Document::new(format!("```\n{}**word**", "text\n".repeat(200)));
+    let mut syntax = Default::default();
+    let mut preview = |doc: &mut Document| {
+        let index = doc.preview(&mut syntax);
+        let view = crate::layout::View {
+            width: 30,
+            height: 8,
+            kitty: false,
+        };
+        let window = view.window(&doc.text, index, doc.text.byte_len());
+        let page = view.page(&window, index, Selection::default());
+        page.rows
+            .last()
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|g| g.text)
+            .collect::<String>()
+    };
+    assert_eq!(preview(&mut document), "**word**");
+    document.replace(Selection::default(), 0..3, "abc", None);
+    assert_eq!(preview(&mut document), "word");
+    document.restore(History::Undo).unwrap();
+    assert_eq!(preview(&mut document), "**word**");
+    document.restore(History::Redo).unwrap();
+    assert_eq!(preview(&mut document), "word");
+}
+
+#[test]
 fn repeated_click_after_navigation_ignores_the_new_document() {
     use crossterm::event::MouseButton::Left;
     use crossterm::event::MouseEvent;
@@ -190,7 +360,7 @@ fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
         false,
     )
     .unwrap();
-    assert_eq!(tabs[active].document.source, "edit first");
+    assert_eq!(tabs[active].document.source(), "edit first");
     std::fs::write(dir.path().join("third.md"), "third").unwrap();
     follow(
         &mut tabs,
@@ -201,7 +371,7 @@ fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
     .unwrap();
     assert_eq!(active, 2);
     tabs[1].document.restore(History::Undo).unwrap();
-    assert_eq!(tabs[1].document.source, "first");
+    assert_eq!(tabs[1].document.source(), "first");
 }
 
 #[test]
@@ -222,7 +392,7 @@ fn failed_navigation_keeps_the_original_file() {
         assert!(follow(&mut tabs, &mut active, Target::Url(url.into()), false).is_err());
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[active].path, path);
-        assert_eq!(tabs[active].document.source, "# Title");
+        assert_eq!(tabs[active].document.source(), "# Title");
     }
 }
 
@@ -244,7 +414,7 @@ fn control_arrows_jump_between_unicode_word_starts() {
         let action = key_action(
             key,
             &page,
-            text,
+            || text,
             Selection::at(start),
             "\n",
             KeyModifiers::CONTROL,
@@ -294,13 +464,13 @@ fn rope_edit_across_chunks_snaps_to_the_joined_grapheme() {
     let mut document = Document::new(format!("a{}\n\u{301}b", "界".repeat(5000)));
     assert!(document.text.chunks().count() > 1);
     let cursor = document.replace(Selection::at(15002), 1..15002, "", None);
-    assert_eq!(document.source, "a\u{301}b");
-    assert_eq!(document.text, document.source.as_str());
+    assert_eq!(document.source(), "a\u{301}b");
+    assert_eq!(document.text, document.source());
     assert_eq!(cursor, "a\u{301}".len());
     assert_eq!(document.restore(History::Undo).unwrap().cursor, 15002);
     assert!(!document.dirty());
     assert_eq!(document.restore(History::Redo).unwrap().cursor, cursor);
-    assert_eq!(document.source, "a\u{301}b");
+    assert_eq!(document.source(), "a\u{301}b");
 }
 
 #[test]
@@ -317,16 +487,16 @@ fn typing_pause_is_measured_from_the_last_character() {
         let cursor = doc.replace(selection, selection.range(), value, Some(now));
         selection = Selection::at(cursor);
     }
-    assert_eq!(doc.source, "a 界!");
+    assert_eq!(doc.source(), "a 界!");
     assert_eq!(doc.restore(History::Undo).unwrap().cursor, "a 界".len());
-    assert_eq!(doc.source, "a 界");
+    assert_eq!(doc.source(), "a 界");
     let restored = doc.restore(History::Undo).unwrap();
     assert_eq!((restored.anchor, restored.cursor), (3, 0));
-    assert_eq!(doc.source, "old");
+    assert_eq!(doc.source(), "old");
     assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界".len());
-    assert_eq!(doc.source, "a 界");
+    assert_eq!(doc.source(), "a 界");
     assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界!".len());
-    assert_eq!(doc.source, "a 界!");
+    assert_eq!(doc.source(), "a 界!");
 }
 
 #[test]
@@ -340,15 +510,15 @@ fn saving_pasting_and_restoring_end_typing_groups() {
     doc.replace(Selection::at(2), 2..2, "paste", None);
     doc.replace(Selection::at(7), 7..7, "c", now);
     assert!(doc.restore(History::Undo).is_some());
-    assert_eq!(doc.source, "abpaste");
+    assert_eq!(doc.source(), "abpaste");
     assert!(doc.restore(History::Undo).is_some());
-    assert_eq!(doc.source, "ab");
+    assert_eq!(doc.source(), "ab");
     assert!(doc.restore(History::Undo).is_some());
     assert!(!doc.dirty());
     assert!(doc.restore(History::Redo).is_some());
     doc.replace(Selection::at(2), 2..2, "d", now);
     assert!(doc.restore(History::Undo).is_some());
-    assert_eq!(doc.source, "ab");
+    assert_eq!(doc.source(), "ab");
 }
 
 #[test]
@@ -363,7 +533,7 @@ fn history_tracks_saved_text_across_undo_redo_and_new_edits() {
     assert!(doc.save(&dir.path().join("missing/file"), None).is_err());
     assert!(doc.dirty());
     assert_eq!(doc.restore(History::Undo).unwrap().cursor, 1);
-    assert_eq!(doc.source, "a");
+    assert_eq!(doc.source(), "a");
     assert!(!doc.dirty());
     assert_eq!(doc.restore(History::Undo).unwrap().cursor, 0);
     assert!(doc.dirty());
@@ -371,13 +541,13 @@ fn history_tracks_saved_text_across_undo_redo_and_new_edits() {
     assert_eq!(doc.restore(History::Redo).unwrap().cursor, 1);
     assert!(!doc.dirty());
     assert!(doc.restore(History::Redo).is_some());
-    assert_eq!(doc.source, "a\r\n**paste**");
+    assert_eq!(doc.source(), "a\r\n**paste**");
     assert!(doc.restore(History::Undo).is_some());
     assert!(doc.restore(History::Undo).is_some());
     doc.replace(Selection::at(0), 0..0, "b", None);
     assert!(doc.dirty());
     assert!(doc.restore(History::Redo).is_none());
-    assert_eq!(doc.source, "b");
+    assert_eq!(doc.source(), "b");
     assert_eq!(std::fs::read_to_string(path).unwrap(), "a");
 }
 
@@ -388,7 +558,7 @@ fn history_discards_the_oldest_edit_at_capacity() {
         doc.replace(Selection::at(i), i..i, "x", None);
     }
     while doc.restore(History::Undo).is_some() {}
-    assert_eq!(doc.source, "x");
+    assert_eq!(doc.source(), "x");
     assert!(doc.dirty());
 }
 
@@ -407,10 +577,10 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
     use crossterm::event::MouseEventKind::*;
 
     let mut document = Document::new("# abcdef\r\n界z".into());
-    let mut selection = Selection::at(document.source.len());
+    let mut selection = Selection::at(document.source().len());
     let mut clicks = Clicks::default();
     for (kind, column, row) in [(Down(Left), 2, 6), (Drag(Left), 3, 1), (Up(Left), 3, 1)] {
-        let page = selected_layout(&document.source, selection, 10, 8, true);
+        let page = selected_layout(document.source(), selection, 10, 8, true);
         let event = MouseEvent {
             kind,
             column,
@@ -422,20 +592,20 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
                 .mouse(
                     event,
                     page.hit(column, row, 0, 8),
-                    &document.source,
+                    document.source(),
                     &mut clicks,
                     Instant::now()
                 )
                 .is_some()
         );
     }
-    assert_eq!(&document.source[selection.range()], "bcdef\r\n界");
-    let page = selected_layout(&document.source, selection, 10, 8, true);
+    assert_eq!(&document.source()[selection.range()], "bcdef\r\n界");
+    let page = selected_layout(document.source(), selection, 10, 8, true);
     for key in [KeyCode::Backspace, KeyCode::Delete, KeyCode::Char('x')] {
         let Action::Replace(range, value) = key_action(
             key,
             &page,
-            &document.source,
+            || document.source(),
             selection,
             "\r\n",
             KeyModifiers::NONE,
@@ -449,9 +619,9 @@ fn backward_drag_across_scaled_rows_replaces_the_source_range() {
             let restored = document.restore(History::Undo).unwrap();
             assert_eq!(restored.anchor, selection.anchor);
             assert_eq!(restored.cursor, selection.cursor);
-            assert_eq!(document.source, "# abcdef\r\n界z");
+            assert_eq!(document.source(), "# abcdef\r\n界z");
             assert_eq!(document.restore(History::Redo).unwrap().cursor, 4);
-            assert_eq!(document.source, "# axz");
+            assert_eq!(document.source(), "# axz");
             break;
         }
         assert!(value.is_empty());
@@ -500,7 +670,7 @@ fn syntax_colors_follow_edits_to_prefixes_language_and_code() {
         ("```py\n#  42\n```", Color::DarkGray),
         ("```xx\n#  42\n```", Color::Reset),
     ] {
-        let markdown = crate::markdown::formats(text, 0, &mut cache);
+        let markdown = crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0);
         let start = text.find("42").unwrap();
         assert_eq!(markdown.formats[start].foreground, expected, "{text}");
         for (i, _) in text.match_indices(['>', '\t']) {
@@ -603,7 +773,7 @@ fn end_and_click_target_the_same_wrap_boundary() {
         let Action::Move(cursor) = key_action(
             KeyCode::End,
             &page,
-            text,
+            || text,
             Selection::default(),
             "\n",
             KeyModifiers::NONE,
@@ -644,11 +814,11 @@ fn editing_a_heading_updates_source_and_scale() {
         (KeyCode::Char(' '), "## x", 2),
         (KeyCode::Delete, "## ", 2),
     ] {
-        let page = layout(&document.source, cursor, 80, 24, true);
+        let page = layout(document.source(), cursor, 80, 24, true);
         cursor = match key_action(
             key,
             &page,
-            &document.source,
+            || document.source(),
             Selection::at(cursor),
             "\n",
             KeyModifiers::NONE,
@@ -661,7 +831,7 @@ fn editing_a_heading_updates_source_and_scale() {
         };
         assert_eq!(document.text, expected);
         assert_eq!(
-            layout(&document.source, cursor, 80, 24, true).rows[0].scale,
+            layout(document.source(), cursor, 80, 24, true).rows[0].scale,
             scale
         );
     }
@@ -847,7 +1017,7 @@ fn end_on_a_closed_table_line_inserts_before_the_next_word() {
     let Action::Move(offset) = key_action(
         KeyCode::End,
         &page,
-        text,
+        || text,
         Selection::at(beta),
         "\n",
         KeyModifiers::NONE,

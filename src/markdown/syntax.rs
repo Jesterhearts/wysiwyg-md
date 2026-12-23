@@ -11,7 +11,8 @@ use syntect::parsing::ScopeStack;
 use syntect::parsing::SyntaxReference;
 use syntect::parsing::SyntaxSet;
 
-use super::Format;
+use super::Index;
+use super::Style;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
@@ -50,7 +51,7 @@ fn foreground(stack: &ScopeStack) -> Color {
 pub(super) fn highlight<'a>(
     info: &str,
     body: impl Iterator<Item = (Event<'a>, Range<usize>)>,
-    formats: &mut [Format],
+    formats: &mut Index,
     previous: &mut SyntaxCache,
     current: &mut SyntaxCache,
 ) {
@@ -83,8 +84,18 @@ pub(super) fn highlight<'a>(
                 .unwrap_or_else(|| parse(syntax, &key.1))
         });
     for (offset, &color) in offsets.into_iter().zip(colors.iter()) {
-        if let Some(offset) = offset {
-            formats[offset].foreground = color;
+        if let Some(offset) = offset
+            && color != Color::Reset
+        {
+            if let Some(last) = formats.spans.last_mut()
+                && matches!(last.style, Style::Color(previous) if previous == color)
+                && last.range.end == offset
+            {
+                last.range.end += 1;
+                last.furthest_end = last.furthest_end.max(last.range.end);
+            } else {
+                formats.push(offset..offset + 1, Style::Color(color));
+            }
         }
     }
 }

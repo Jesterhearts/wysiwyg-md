@@ -61,6 +61,8 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 - Press Ctrl-A to select the whole file, including hidden Markdown markers. Press Esc to clear the
   selection.
 - Use the arrow keys to move and Home or End to jump within a displayed row.
+- Press Page Up or Page Down to move by a screen. Ctrl-Home and Ctrl-End jump to the start and end
+  of the note. Hold Shift to select as you move.
 - Press Ctrl-Left or Ctrl-Right to jump to the previous or next word start.
 - Hold Shift while moving to extend the selection. Type or paste to replace it. Backspace and Delete
   remove selected text.
@@ -77,6 +79,17 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
   before saving.
 - Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to discard them in all tabs.
 
-The editor stores edits in a rope and refreshes a plain text snapshot after each edit for the
-Markdown parser. It parses and lays out the whole file on each input. It reuses syntax colors for
-blocks with the same language and code as in the previous layout. It is intended for small notes.
+## Large notes
+
+The editor keeps a Markdown index for each open note. Moving, scrolling, selecting and resizing
+reuse the index. The editor lays out lines near the cursor or the scrolled view. It includes whole
+tables so that columns stay aligned. Very long lines and large tables can still slow down scrolling.
+
+The editor stores text in a rope. While you type in one place, it reparses the edited section and
+checks that the next paragraph or heading still starts where expected. It uses top-level paragraphs
+and headings after blank lines as boundaries. A single long paragraph, list, table or code block can
+still take longer to edit.
+
+The editor can reparse the entire note when you edit another section, change a fence or use
+reference links. Undo and redo also rebuild the index. When the edited section grows by more than 16
+KiB, the editor rebuilds the index so later edits can use the new paragraph boundaries.

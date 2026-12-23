@@ -58,6 +58,18 @@ impl Clicks {
 }
 
 impl Selection {
+    pub fn move_to(
+        &mut self,
+        offset: usize,
+        extend: bool,
+    ) {
+        if extend {
+            self.cursor = offset;
+        } else {
+            *self = Self::at(offset);
+        }
+    }
+
     pub fn at(cursor: usize) -> Self {
         Self {
             anchor: cursor,
@@ -139,20 +151,40 @@ pub fn word_jump(
     cursor: usize,
     forward: bool,
 ) -> usize {
-    let mut starts = text.unicode_word_indices().map(|(i, _)| i);
+    // A newline ends a Unicode word. Keep the complete current line so
+    // starting inside a word does not create a new boundary.
     if forward {
-        starts.find(|&i| i > cursor).unwrap_or(text.len())
+        let base = line_start(text, cursor);
+        text[base..]
+            .unicode_word_indices()
+            .map(|(i, _)| base + i)
+            .find(|&i| i > cursor)
+            .unwrap_or(text.len())
     } else {
-        starts.rfind(|&i| i < cursor).unwrap_or(0)
+        let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+        text[..end]
+            .unicode_word_indices()
+            .map(|(i, _)| i)
+            .rfind(|&i| i < cursor)
+            .unwrap_or(0)
     }
+}
+
+fn line_start(
+    text: &str,
+    offset: usize,
+) -> usize {
+    text[..offset].rfind('\n').map_or(0, |i| i + 1)
 }
 
 fn word(
     text: &str,
     offset: usize,
 ) -> Range<usize> {
-    text.split_word_bound_indices()
-        .map(|(start, part)| start..start + part.len())
+    let base = line_start(text, offset);
+    text[base..]
+        .split_word_bound_indices()
+        .map(|(start, part)| base + start..base + start + part.len())
         .find(|range| range.contains(&offset))
         .unwrap_or(offset..offset)
 }
@@ -161,20 +193,20 @@ fn paragraph(
     text: &str,
     offset: usize,
 ) -> Range<usize> {
-    let mut start = 0;
-    let mut end = 0;
-    let mut pos = 0;
-    for line in text.split_inclusive('\n') {
+    let mut start = line_start(text, offset);
+    let mut end = start;
+    let mut pos = start;
+    for line in text[start..].split_inclusive('\n') {
         let next = pos + line.len();
         let body = line.trim_end_matches(['\r', '\n']);
         if body.trim().is_empty() {
             if offset < pos {
-                return start..end;
+                break;
             }
             if offset < next {
                 return pos..next;
             }
-            start = next;
+            return offset..offset;
         }
         end = pos + body.len();
         pos = next;
@@ -182,5 +214,32 @@ fn paragraph(
     if offset == pos && text.ends_with('\n') {
         return pos..pos;
     }
+    while start > 0 {
+        let previous = line_start(text, start - 1);
+        if text[previous..start].trim().is_empty() {
+            break;
+        }
+        start = previous;
+    }
     start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paragraph;
+
+    #[test]
+    fn paragraph_at_eof_respects_blank_lines() {
+        for newline in ["\n", "\r\n"] {
+            let text = format!("first{newline}second");
+            assert_eq!(paragraph(&text, text.len()), 0..text.len());
+            let blank = format!("{text}{newline}   ");
+            let end = blank.len();
+            assert_eq!(paragraph(&blank, end - 1), end - 3..end);
+            assert_eq!(paragraph(&blank, end), end..end);
+            let terminated = format!("{blank}{newline}");
+            let end = terminated.len();
+            assert_eq!(paragraph(&terminated, end), end..end);
+        }
+    }
 }

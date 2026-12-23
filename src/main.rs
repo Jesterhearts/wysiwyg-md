@@ -6,6 +6,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -174,8 +175,8 @@ struct Document {
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     last_typed: Option<Instant>,
-    // The Markdown parser needs contiguous text. Reuse it until the next edit.
-    source: String,
+    source: OnceCell<String>,
+    markdown: OnceCell<markdown::Preview>,
 }
 
 impl Document {
@@ -194,8 +195,21 @@ impl Document {
             undo: VecDeque::new(),
             redo: Vec::new(),
             last_typed: None,
-            source,
+            source: OnceCell::from(source),
+            markdown: OnceCell::new(),
         }
+    }
+
+    fn source(&self) -> &str {
+        self.source.get_or_init(|| self.text.to_string())
+    }
+
+    fn preview(
+        &self,
+        syntax: &mut markdown::SyntaxCache,
+    ) -> &markdown::Preview {
+        self.markdown
+            .get_or_init(|| markdown::Preview::new(self.source(), syntax))
     }
 
     fn save(
@@ -239,7 +253,8 @@ impl Document {
                 selection
             }
         };
-        self.refresh_source();
+        self.source.take();
+        self.markdown.take();
         Some(selection)
     }
 
@@ -252,7 +267,7 @@ impl Document {
     ) -> usize {
         let previous = self.last_typed.take();
         let end = range.start + insert.len();
-        if &self.source[range.clone()] == insert {
+        if self.text.byte_slice(range.clone()) == insert {
             return end;
         }
         let continuing = range.is_empty()
@@ -260,11 +275,14 @@ impl Document {
                 .zip(typed_at)
                 .is_some_and(|(last, now)| now.duration_since(last) < TYPING_PAUSE);
         self.last_typed = typed_at;
-        // Rope snapshots share unchanged text. Keep the contiguous copy only
-        // for the current edit.
         let before = self.text.clone();
-        self.text.replace(range, insert);
-        self.refresh_source();
+        self.text.replace(range.clone(), insert);
+        self.source.take();
+        if let Some(preview) = self.markdown.get_mut()
+            && !preview.update(&before, &self.text, range, insert.len())
+        {
+            self.markdown.take();
+        }
         let cursor = self.snap_cursor(end);
         self.redo.clear();
         if continuing
@@ -287,27 +305,24 @@ impl Document {
         cursor
     }
 
-    fn refresh_source(&mut self) {
-        self.source.clear();
-        self.source.extend(self.text.chunks());
-    }
-
     fn snap_cursor(
         &self,
         end: usize,
     ) -> usize {
         // An edit can join neighboring graphemes, for example around a ZWJ.
-        let mut cursor = GraphemeCursor::new(end, self.source.len(), true);
-        if cursor
-            .is_boundary(&self.source, 0)
-            .expect("complete source")
-        {
+        let line = self.text.line_of_byte(end);
+        let start = self.text.byte_of_line(line);
+        let stop = self.text.byte_of_line((line + 1).min(self.text.line_len()));
+        let source = self.text.byte_slice(start..stop).to_string();
+        let mut cursor = GraphemeCursor::new(end - start, source.len(), true);
+        if cursor.is_boundary(&source, 0).expect("complete source") {
             end
         } else {
-            cursor
-                .next_boundary(&self.source, 0)
-                .expect("complete source")
-                .unwrap_or(self.source.len())
+            start
+                + cursor
+                    .next_boundary(&source, 0)
+                    .expect("complete source")
+                    .unwrap_or(source.len())
         }
     }
 }
@@ -336,22 +351,26 @@ fn edit(
         let selection = &mut tab.selection;
         let size = terminal.size()?;
         let height = size.height.saturating_sub(1);
-        let mut page = layout::layout(
-            &document.source,
-            *selection,
-            size.width,
+        let dirty = document.dirty();
+        let index = document.preview(&mut syntax);
+        let view = layout::View {
+            width: size.width,
             height,
             kitty,
-            &mut syntax,
-        );
-        if let Some(position) = tab.preferred_caret {
-            page.prefer_position(position, selection.cursor);
-        }
+        };
+        let focus = if follow {
+            selection.cursor
+        } else {
+            tab.top.offset
+        };
+        let window = view.window(&document.text, index, focus);
+        let mut page = view.page(&window, index, *selection);
+        page.prefer_anchor(tab.preferred_caret, selection.cursor);
+        let mut top = page.resolve(tab.top);
         if follow {
-            tab.top = page.follow(tab.top, height);
+            top = page.follow(top, height);
         }
-        let top = tab.top;
-        let dirty = document.dirty();
+        tab.top = page.anchor(top);
         let status = if let Some(key) = confirm {
             if key == 'w' {
                 " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
@@ -374,6 +393,14 @@ fn edit(
         };
         render::draw(terminal, &page, top, height, &status)?;
         let input = read_input()?;
+        // Scrolling leaves the editing cursor in place, possibly far outside
+        // the displayed window. Keyboard movement needs its neighboring rows.
+        let caret_window;
+        if !follow && matches!(input, Event::Key(_)) {
+            caret_window = view.window(&document.text, index, selection.cursor);
+            page = view.page(&caret_window, index, *selection);
+            page.prefer_anchor(tab.preferred_caret, selection.cursor);
+        }
         let typed_at = match input {
             Event::Key(k)
                 if matches!(k.code, KeyCode::Char(_))
@@ -408,9 +435,9 @@ fn edit(
                 kind if is_selection_event(kind) => {
                     let hit = page.hit(m.column, m.row, top, height);
                     if let Some(index) =
-                        selection.mouse(m, hit, &document.source, &mut clicks, Instant::now())
+                        selection.mouse(m, hit, document.source(), &mut clicks, Instant::now())
                     {
-                        tab.preferred_caret = Some((index, m.column));
+                        tab.preferred_caret = Some((page.anchor(index), m.column));
                         if let Some(hit) = hit
                             && let Some(modifiers) = clicks.released(m, hit.1)
                             && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
@@ -432,11 +459,11 @@ fn edit(
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                     follow = false;
-                    tab.top = if m.kind == MouseEventKind::ScrollUp {
+                    tab.top = page.anchor(if m.kind == MouseEventKind::ScrollUp {
                         top.saturating_sub(3)
                     } else {
                         (top + 3).min(page.first_visible_above(page.rows.len() - 1, height))
-                    };
+                    });
                 }
                 _ => {}
             },
@@ -452,6 +479,29 @@ fn edit(
                     None,
                 ));
                 tab.preferred_caret = None;
+            }
+            Event::Key(k)
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(k.code, KeyCode::Home | KeyCode::End) =>
+            {
+                let offset = if k.code == KeyCode::Home {
+                    0
+                } else {
+                    document.text.byte_len()
+                };
+                selection.move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
+                tab.preferred_caret = None;
+            }
+            Event::Key(k)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) =>
+            {
+                let (row, x) = page.page_jump(k.code == KeyCode::PageDown, height);
+                selection.move_to(
+                    page.rows[row].hit(x),
+                    k.modifiers.contains(KeyModifiers::SHIFT),
+                );
+                tab.preferred_caret = Some((page.anchor(row), x));
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -518,7 +568,7 @@ fn edit(
             Event::Key(k) => match key_action(
                 k.code,
                 &page,
-                &document.source,
+                || document.source(),
                 *selection,
                 newline,
                 k.modifiers,
@@ -532,12 +582,12 @@ fn edit(
                         KeyCode::Up => row.checked_sub(1).map(|i| (i, x)),
                         KeyCode::Down => Some((row + 1, x)),
                         _ => None,
-                    };
-                    if k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc {
-                        selection.cursor = offset;
-                    } else {
-                        *selection = Selection::at(offset);
                     }
+                    .map(|(i, x)| (page.anchor(i), x));
+                    selection.move_to(
+                        offset,
+                        k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
+                    );
                 }
                 Action::Replace(range, value) => {
                     tab.preferred_caret = None;
@@ -588,10 +638,10 @@ enum Action {
     Replace(Range<usize>, String),
 }
 
-fn key_action(
+fn key_action<'a>(
     code: KeyCode,
     page: &layout::Page,
-    text: &str,
+    source: impl FnOnce() -> &'a str,
     selection: Selection,
     newline: &str,
     modifiers: KeyModifiers,
@@ -601,16 +651,24 @@ fn key_action(
     let range = selection.range();
     let (index, x) = page.caret;
     let row = &page.rows[index];
+    let text = page.source;
+    debug_assert!(page.contains_cursor);
+    let local = cursor - page.start;
+    debug_assert!(local > 0 || page.start == 0);
     let previous = || {
-        text[..cursor]
+        text[..local]
             .grapheme_indices(true)
             .next_back()
-            .map_or(0, |(i, _)| i)
+            .map_or(page.start, |(i, _)| page.start + i)
     };
-    let next = || cursor + text[cursor..].graphemes(true).next().map_or(0, str::len);
+    let next = || cursor + text[local..].graphemes(true).next().map_or(0, str::len);
     match code {
         KeyCode::Left | KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
-            Action::Move(selection::word_jump(text, cursor, code == KeyCode::Right))
+            Action::Move(selection::word_jump(
+                source(),
+                cursor,
+                code == KeyCode::Right,
+            ))
         }
         KeyCode::Esc => Action::Move(cursor),
         KeyCode::Left if !extend && !range.is_empty() => Action::Move(range.start),
@@ -625,7 +683,7 @@ fn key_action(
             Action::Replace(range, String::new())
         }
         KeyCode::Backspace if cursor > 0 => Action::Replace(previous()..cursor, String::new()),
-        KeyCode::Delete if cursor < text.len() => Action::Replace(cursor..next(), String::new()),
+        KeyCode::Delete if local < text.len() => Action::Replace(cursor..next(), String::new()),
         KeyCode::Char(c) if !c.is_control() => Action::Replace(range, c.to_string()),
         KeyCode::Enter => Action::Replace(range, newline.into()),
         KeyCode::Tab => Action::Replace(range, "\t".into()),
