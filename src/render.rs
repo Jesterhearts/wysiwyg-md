@@ -15,6 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::find::FindView;
+use crate::layout::BreakHighlight;
 use crate::layout::Page;
 use crate::layout::Row;
 use crate::layout::printable;
@@ -443,13 +444,17 @@ pub(crate) fn body(
     }
     for (_, y, row) in page.visible(top, height) {
         let y = y + bar.height();
-        if let Some(x) = row.selected_break
+        if let Some((x, kind)) = row.break_highlight
             && x < area.width
             && y < area.height
         {
+            let bg = match kind {
+                BreakHighlight::Selected => Color::Blue,
+                BreakHighlight::Matched => Color::Yellow,
+            };
             frame
                 .buffer_mut()
-                .set_string(x, y, " ", Style::new().bg(Color::Blue));
+                .set_string(x, y, " ", Style::new().bg(bg));
         }
         if row.scale > 1 || y >= area.height {
             continue;

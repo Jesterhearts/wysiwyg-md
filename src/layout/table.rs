@@ -3,6 +3,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::BreakHighlight;
 use super::Glyph;
 use super::Row;
 use super::has_match;
@@ -13,7 +14,20 @@ use crate::markdown::Formats;
 pub(super) struct Table<'a> {
     pub rows: Vec<Row<'a>>,
     pub caret: Option<(usize, u16)>,
-    active_visible: bool,
+    pub active_rows: Option<(usize, usize)>,
+}
+
+fn record_active_row(
+    span: &mut Option<(usize, usize)>,
+    row: usize,
+) {
+    match span {
+        Some((first, last)) => {
+            *first = (*first).min(row);
+            *last = (*last).max(row);
+        }
+        None => *span = Some((row, row)),
+    }
 }
 
 struct Line<'a> {
@@ -88,7 +102,7 @@ fn parse_line<'a>(
                 content_end: end,
                 glyphs: Vec::new(),
             };
-        } else if !formats[offset].hidden {
+        } else if !formats[offset].is_hidden() {
             let text = printable(raw);
             width += text.width();
             let span = offset..offset + raw.len();
@@ -158,8 +172,9 @@ pub(super) fn reflow<'a>(
     let mut table = Table {
         rows: Vec::new(),
         caret: None,
-        active_visible: false,
+        active_rows: None,
     };
+    let mut border_active_rows = None;
     for (index, line) in lines.into_iter().enumerate() {
         let first = table.rows.len();
         if (line.start..line.cells[0].range.start).contains(&selection.cursor) {
@@ -242,7 +257,7 @@ pub(super) fn reflow<'a>(
                 if offset < line.end
                     && active_match.is_some_and(|m| m.start <= offset && offset < m.end)
                 {
-                    table.active_visible = true;
+                    record_active_row(&mut border_active_rows, first + i);
                 }
                 row.glyphs.push(Glyph {
                     text: match (index, column) {
@@ -264,10 +279,14 @@ pub(super) fn reflow<'a>(
         if (line.cells.last()?.range.end + 1..=line.end).contains(&selection.cursor) {
             table.caret = Some((last, x));
         }
-        table.rows[last].selected_break = selected
+        table.rows[last].break_highlight = selected
             .contains(&line.end)
-            .then_some(table.rows[last].width);
+            .then_some((table.rows[last].width, BreakHighlight::Selected));
     }
+    // Prefer rows with matched cell text over repeated pipe borders so a match
+    // ending in `|` scrolls to the cell text rather than an earlier border
+    // copy.
+    table.active_rows = table.active_rows.or(border_active_rows);
     // Fall back to the source layout if reflow discarded every glyph of the
     // active find match (for example, trimmed cell padding or wrapped spaces).
     // Check against active_match directly so mouse-down collapsing selection
@@ -275,7 +294,7 @@ pub(super) fn reflow<'a>(
     if let Some(active) = active_match
         && active.start < table_end
         && table_start < active.end
-        && !table.active_visible
+        && table.active_rows.is_none()
     {
         return None;
     }
@@ -360,7 +379,7 @@ fn place_cell<'a>(
             row.end = cell.range.end;
             for (marker, active) in delimiter_glyphs(cell, x, width) {
                 if active {
-                    table.active_visible = true;
+                    record_active_row(&mut table.active_rows, y);
                 }
                 if pending && cursor <= marker.offset {
                     table.caret = Some((y, marker.x));
@@ -390,7 +409,7 @@ fn place_cell<'a>(
         for cell_glyph in &glyphs[..n] {
             let glyph = &cell_glyph.glyph;
             if cell_glyph.active {
-                table.active_visible = true;
+                record_active_row(&mut table.active_rows, y);
             }
             if pending && cursor <= glyph.offset {
                 table.caret = Some((y, column));

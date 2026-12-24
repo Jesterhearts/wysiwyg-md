@@ -86,12 +86,26 @@ pub fn anchor(
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    HiddenOpening,
+    HiddenClosing,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Format {
-    pub hidden: bool,
+    pub visibility: Visibility,
     pub list_number: Option<u64>,
     pub heading: Option<usize>,
     pub modifiers: Modifier,
     pub foreground: Color,
+}
+
+impl Format {
+    pub fn is_hidden(self) -> bool {
+        self.visibility != Visibility::Visible
+    }
 }
 
 pub struct Formats {
@@ -380,8 +394,16 @@ impl Index {
             if width == 0 || range.len() <= 2 * width {
                 continue;
             }
-            hide(&mut result, local(range.start)..local(range.start + width));
-            hide(&mut result, local(range.end - width)..local(range.end));
+            hide(
+                &mut result,
+                local(range.start)..local(range.start + width),
+                Visibility::HiddenOpening,
+            );
+            hide(
+                &mut result,
+                local(range.end - width)..local(range.end),
+                Visibility::HiddenClosing,
+            );
             for format in &mut result[local(range.start)..local(range.end)] {
                 format.modifiers |= style;
             }
@@ -435,15 +457,16 @@ fn number_item(
         return;
     }
     formats[start].list_number = Some(number);
-    hide(formats, start + 1..end);
+    hide(formats, start + 1..end, Visibility::HiddenClosing);
 }
 
 fn hide(
     formats: &mut [Format],
     range: Range<usize>,
+    visibility: Visibility,
 ) {
     for format in &mut formats[range] {
-        format.hidden = true;
+        format.visibility = visibility;
     }
 }
 
@@ -473,11 +496,15 @@ fn heading(
     }
     if !(first..=end).contains(&cursor) {
         let body = line[level..].trim_start_matches([' ', '\t']);
-        hide(formats, start..end - body.len());
+        hide(formats, start..end - body.len(), Visibility::HiddenOpening);
         let trimmed = line.trim_end();
         let body = trimmed.trim_end_matches('#');
         if body.len() > level && body.ends_with([' ', '\t']) && body != trimmed {
-            hide(formats, start + body.trim_end().len()..end);
+            hide(
+                formats,
+                start + body.trim_end().len()..end,
+                Visibility::HiddenClosing,
+            );
         }
     }
 }

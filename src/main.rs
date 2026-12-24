@@ -471,6 +471,7 @@ fn active_highlights<'a>(
     highlights
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_find(
     outcome: find::FindOutcome,
     tabs: &mut [Tab],
@@ -478,10 +479,11 @@ fn apply_find(
     first_visible: &mut Option<usize>,
     find: &mut find::Find,
     follow: &mut bool,
+    scrolled: &mut bool,
 ) {
     match outcome {
         find::FindOutcome::Stay => *follow = false,
-        find::FindOutcome::Closed => {}
+        find::FindOutcome::Closed => *follow = !*scrolled,
         find::FindOutcome::Jump(range) => {
             let tab = &mut tabs[*active];
             let snapped = tab.document.snap_range(range.clone());
@@ -496,6 +498,7 @@ fn apply_find(
             });
             tab.preferred_caret = None;
             *follow = true;
+            *scrolled = false;
         }
         find::FindOutcome::RestoreOrigin { selection, reveal } => {
             let tab = &mut tabs[*active];
@@ -511,6 +514,7 @@ fn apply_find(
             });
             tab.preferred_caret = None;
             *follow = true;
+            *scrolled = false;
         }
         find::FindOutcome::NextTab | find::FindOutcome::PrevTab => {
             let count = tabs.len();
@@ -526,7 +530,15 @@ fn apply_find(
                 tab.selection,
                 tab.active_match().cloned(),
             );
-            apply_find(switched, tabs, active, first_visible, find, follow);
+            apply_find(
+                switched,
+                tabs,
+                active,
+                first_visible,
+                find,
+                follow,
+                scrolled,
+            );
         }
     }
 }
@@ -542,6 +554,7 @@ struct Editor {
     first_visible: Option<usize>,
     clicks: Clicks,
     follow: bool,
+    scrolled: bool,
     confirm: Option<char>,
     conflict: Option<Conflict>,
     message: String,
@@ -562,6 +575,7 @@ impl Editor {
             first_visible: None,
             clicks: Clicks::default(),
             follow: true,
+            scrolled: false,
             confirm: None,
             conflict: None,
             message: String::new(),
@@ -690,7 +704,7 @@ impl Editor {
                 tab.selection,
                 active_highlights(&self.find, tab),
             );
-            next.prefer_anchor(tab.preferred_caret, tab.selection.cursor);
+            next.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             caret_page = next;
             &caret_page
         } else {
@@ -721,6 +735,7 @@ impl Editor {
             Event::Resize(..) | Event::FocusLost | Event::FocusGained
         ) {
             self.follow = true;
+            self.scrolled = false;
             return false;
         }
         let quitting = self.confirm.take();
@@ -791,6 +806,7 @@ impl Editor {
                             &mut self.first_visible,
                             &mut self.find,
                             &mut self.follow,
+                            &mut self.scrolled,
                         );
                         return false;
                     }
@@ -804,6 +820,7 @@ impl Editor {
                         &mut self.first_visible,
                         &mut self.find,
                         &mut self.follow,
+                        &mut self.scrolled,
                     );
                     return false;
                 }
@@ -829,7 +846,9 @@ impl Editor {
                 _ => {}
             }
         }
+        let was_scrolled = self.scrolled;
         self.follow = true;
+        self.scrolled = false;
         match input {
             Event::Mouse(m) => match m.kind {
                 kind if is_selection_event(kind) => {
@@ -853,6 +872,7 @@ impl Editor {
                                     &mut self.first_visible,
                                     &mut self.find,
                                     &mut self.follow,
+                                    &mut self.scrolled,
                                 );
                             }
                         }
@@ -872,7 +892,8 @@ impl Editor {
                         if tab.selection.drag_reveal.is_none() {
                             tab.last_match = None;
                         }
-                        tab.preferred_caret = Some((page.anchor(index), m.column));
+                        tab.preferred_caret =
+                            Some(page.caret_hint(index, m.column, tab.selection.cursor));
                         if let Some(hit) = hit
                             && let Some(modifiers) = self.clicks.released(m, hit.1)
                             && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
@@ -895,6 +916,7 @@ impl Editor {
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                     self.follow = false;
+                    self.scrolled = true;
                     self.tabs[active].top = page.anchor(if m.kind == MouseEventKind::ScrollUp {
                         top.saturating_sub(3)
                     } else {
@@ -966,12 +988,11 @@ impl Editor {
             {
                 let tab = &mut self.tabs[active];
                 let (row, x) = page.page_jump(k.code == KeyCode::PageDown, height);
-                tab.selection.move_to(
-                    page.rows[row].hit(x),
-                    k.modifiers.contains(KeyModifiers::SHIFT),
-                );
+                let offset = page.rows[row].hit(x);
+                tab.selection
+                    .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
                 tab.last_match = None;
-                tab.preferred_caret = Some((page.anchor(row), x));
+                tab.preferred_caret = Some(page.caret_hint(row, x, tab.selection.cursor));
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -1004,6 +1025,7 @@ impl Editor {
                         }
                     }
                     KeyCode::Char('f' | 'F') => {
+                        self.scrolled = was_scrolled;
                         let tab = &self.tabs[active];
                         let outcome = self.find.open(
                             &tab.document.text,
@@ -1017,6 +1039,7 @@ impl Editor {
                             &mut self.first_visible,
                             &mut self.find,
                             &mut self.follow,
+                            &mut self.scrolled,
                         );
                     }
                     KeyCode::Char('a' | 'A') => {
@@ -1074,10 +1097,10 @@ impl Editor {
                             KeyCode::Home => Some((row, 0)),
                             KeyCode::End => Some((row, u16::MAX)),
                             KeyCode::Up => row.checked_sub(1).map(|i| (i, x)),
-                            KeyCode::Down => Some((row + 1, x)),
+                            KeyCode::Down => (row + 1 < page.rows.len()).then_some((row + 1, x)),
                             _ => None,
                         }
-                        .map(|(i, x)| (page.anchor(i), x));
+                        .map(|(i, col)| page.caret_hint(i, col, offset));
                         tab.selection.move_to(
                             offset,
                             k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
@@ -1134,10 +1157,14 @@ impl Editor {
                 tab.selection,
                 active_highlights(&self.find, tab),
             );
-            page.prefer_anchor(tab.preferred_caret, tab.selection.cursor);
+            page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
             if self.follow {
-                resolved = page.follow(resolved, body_height);
+                resolved = if self.find.is_open() {
+                    page.follow_match(resolved, body_height)
+                } else {
+                    page.follow(resolved, body_height)
+                };
             }
             tab.top = page.anchor(resolved);
             top = resolved;
@@ -1187,10 +1214,14 @@ fn edit(
                 tab.selection,
                 active_highlights(&editor.find, tab),
             );
-            page.prefer_anchor(tab.preferred_caret, tab.selection.cursor);
+            page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
             if editor.follow {
-                resolved = page.follow(resolved, height);
+                resolved = if editor.find.is_open() {
+                    page.follow_match(resolved, height)
+                } else {
+                    page.follow(resolved, height)
+                };
             }
             tab.top = page.anchor(resolved);
             top = resolved;
@@ -1310,7 +1341,7 @@ fn key_action<'a>(
         KeyCode::Right => Action::Move(next()),
         KeyCode::Up if index > 0 => Action::Move(page.rows[index - 1].hit(x)),
         KeyCode::Down if index + 1 < page.rows.len() => Action::Move(page.rows[index + 1].hit(x)),
-        KeyCode::Home => Action::Move(row.hit(0)),
+        KeyCode::Home => Action::Move(row.home()),
         KeyCode::End => Action::Move(row.hit(u16::MAX)),
         KeyCode::Backspace | KeyCode::Delete if !range.is_empty() => {
             Action::Replace(range, String::new())

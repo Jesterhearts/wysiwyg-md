@@ -935,25 +935,160 @@ fn selected_layout(
 
 #[test]
 fn end_and_click_target_the_same_wrap_boundary() {
-    for (text, end) in [("hello world", 9), ("# abcdef ghij", 3)] {
-        let page = layout(text, 0, 10, 20, true);
-        assert_eq!(page.rows[0].hit(9), end);
-        let Action::Move(cursor) = key_action(
-            KeyCode::End,
-            &page,
-            || text,
-            Selection::default(),
-            "\n",
-            KeyModifiers::NONE,
-        ) else {
-            panic!("End should move the cursor");
-        };
-        assert_eq!(cursor, end);
-        let mut page = layout(text, cursor, 10, 20, true);
-        assert_eq!(page.caret, (1, 0));
-        page.prefer_position((0, u16::MAX), cursor);
-        assert_eq!(page.caret, (0, 9));
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let text = "helloworld!";
+    let page = layout(text, 0, 10, 20, true);
+    assert_eq!(page.rows[0].hit(9), 9);
+    let Action::Move(cursor) = key_action(
+        KeyCode::End,
+        &page,
+        || text,
+        Selection::default(),
+        "\n",
+        KeyModifiers::NONE,
+    ) else {
+        panic!("End should move the cursor");
+    };
+    assert_eq!(cursor, 9);
+    let hint = page.caret_hint(0, u16::MAX, cursor);
+    let mut page = layout(text, cursor, 10, 20, true);
+    assert_eq!(page.caret, (1, 0));
+    page.prefer_hint(Some(hint), cursor);
+    assert_eq!(page.caret, (0, 9));
+
+    // Clicking the wrapped end of a previewed scaled heading preserves that
+    // side of the wrap even after releasing reveals "# " and shifts rows down.
+    let heading = "# abcdef\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("h.md".into(), Document::new(heading.into()))],
+        true,
+    );
+    editor.tabs[0].selection = Selection::at(heading.len());
+    let now = Instant::now();
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 9,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            10,
+            20,
+            now,
+        );
     }
+    assert_eq!(editor.tabs[0].selection, Selection::at(5));
+    let tab = &editor.tabs[0];
+    let index = tab.document.preview(&mut editor.syntax);
+    let view = crate::layout::View {
+        width: 10,
+        height: 19,
+        kitty: true,
+    };
+    let window = view.window(&tab.document.text, index, tab.selection.cursor);
+    let mut page = view.page(&window, index, tab.selection, Default::default());
+    page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+    assert_eq!(page.caret, (1, 9));
+
+    // Pressing Home from that preserved wrap end targets the start of "abc",
+    // not "def".
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+        10,
+        20,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection, Selection::at(2));
+
+    // Clicking the start of the second preview row ("def") instead keeps the
+    // caret at the start of "def" after "# " reveals, rather than snapping to
+    // the end of "abc".
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("h.md".into(), Document::new(heading.into()))],
+        true,
+    );
+    editor.tabs[0].selection = Selection::at(heading.len());
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            10,
+            20,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].selection, Selection::at(5));
+    let tab = &editor.tabs[0];
+    let index = tab.document.preview(&mut editor.syntax);
+    let view = crate::layout::View {
+        width: 10,
+        height: 19,
+        kitty: true,
+    };
+    let window = view.window(&tab.document.text, index, tab.selection.cursor);
+    let mut page = view.page(&window, index, tab.selection, Default::default());
+    page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+    assert_eq!(page.caret, (2, 0));
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+        10,
+        20,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection, Selection::at(5));
+
+    // Double-clicking a word that ends at a hard-wrap boundary preserves
+    // wrap-end affinity so the caret stays on the selected word's row.
+    let mut dbl = crate::Editor::new(
+        vec![Tab::new("d.md".into(), Document::new("hello!".into()))],
+        false,
+    );
+    for (step, kind) in [
+        (0, MouseEventKind::Down(MouseButton::Left)),
+        (1, MouseEventKind::Up(MouseButton::Left)),
+        (2, MouseEventKind::Down(MouseButton::Left)),
+        (3, MouseEventKind::Up(MouseButton::Left)),
+    ] {
+        dbl.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 1,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            6,
+            2,
+            now + Duration::from_millis(step * 50),
+        );
+    }
+    assert_eq!(dbl.tabs[0].selection.range(), 0..5);
+    let tab = &dbl.tabs[0];
+    let index = tab.document.preview(&mut dbl.syntax);
+    let view = crate::layout::View {
+        width: 6,
+        height: 1,
+        kitty: false,
+    };
+    let window = view.window(&tab.document.text, index, tab.selection.cursor);
+    let mut page = view.page(&window, index, tab.selection, Default::default());
+    page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+    assert_eq!(page.caret, (0, 5));
 }
 
 #[test]
@@ -1206,7 +1341,7 @@ fn table_layout_preserves_enclosing_markers() {
         "[^1]: |a|b|\n    |-|-|\n    |1|2|",
         "|aaaa|b|\n|-|-|\n|c|dddddd|",
     ] {
-        let page = layout(text, 0, 11, 24, false);
+        let page = layout(text, 0, 12, 24, false);
         let rendered: String = page
             .rows
             .iter()
@@ -1215,6 +1350,16 @@ fn table_layout_preserves_enclosing_markers() {
             .collect();
         assert_eq!(rendered, text.replace('\n', ""));
     }
+    // Even when a footnote-prefixed table wraps at a word boundary, it does
+    // not turn into box-drawing table borders.
+    let wrapped = layout("[^1]: |a|b|\n    |-|-|\n    |1|2|", 0, 11, 24, false);
+    assert!(
+        wrapped
+            .rows
+            .iter()
+            .flat_map(|row| &row.glyphs)
+            .all(|g| g.text != "│")
+    );
 }
 
 #[test]
@@ -1694,6 +1839,7 @@ fn apply_find_snaps_combining_graphemes_switches_tabs_and_keeps_source_lazy() {
     let mut active = 0;
     let mut first_visible = Some(0);
     let mut follow = false;
+    let mut scrolled = false;
     let mut find = crate::find::Find::default();
 
     find.open(&tabs[active].document.text, tabs[active].selection, None);
@@ -1705,6 +1851,7 @@ fn apply_find_snaps_combining_graphemes_switches_tabs_and_keeps_source_lazy() {
         &mut first_visible,
         &mut find,
         &mut follow,
+        &mut scrolled,
     );
     assert!(follow);
     assert!(
@@ -1733,6 +1880,7 @@ fn apply_find_snaps_combining_graphemes_switches_tabs_and_keeps_source_lazy() {
         &mut first_visible,
         &mut find,
         &mut follow,
+        &mut scrolled,
     );
     assert_eq!(active, 1);
     assert_eq!(first_visible, None);
@@ -2910,4 +3058,749 @@ fn editor_save_as_ctrl_o_overwrites_and_attaches_path() {
     assert!(!editor.tabs[0].document.dirty());
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "new content");
     assert!(editor.status().contains("Saved"));
+}
+
+fn row_texts(page: &crate::layout::Page<'_>) -> Vec<String> {
+    page.rows
+        .iter()
+        .map(|row| row.glyphs.iter().map(|g| g.text).collect())
+        .collect()
+}
+
+#[test]
+fn word_wrap_flows_whole_words_and_handles_exact_width_and_spaces() {
+    assert_eq!(
+        row_texts(&layout("hello world", 0, 10, 10, false)),
+        ["hello", "world"]
+    );
+    assert_eq!(
+        row_texts(&layout("the quick brown fox jumps", 0, 12, 10, false)),
+        ["the quick", "brown fox", "jumps"]
+    );
+    // Exact limit before a space does not leave a stray leading space.
+    assert_eq!(
+        row_texts(&layout("hello world foo", 0, 12, 10, false)),
+        ["hello world", "foo"]
+    );
+    // Two exact-width words do not produce a blank space-only row between them.
+    assert_eq!(
+        row_texts(&layout("123456789 abcdefghi", 0, 10, 10, false)),
+        ["123456789", "abcdefghi"]
+    );
+    // A trailing space at the exact line limit moves the insertion point to
+    // column 0 of the next visual row.
+    let trailing = layout("123456789 ", 10, 10, 10, false);
+    assert_eq!(row_texts(&trailing), ["123456789", ""]);
+    assert_eq!(trailing.caret, (1, 0));
+    assert_eq!(layout("123456789 ", 9, 10, 10, false).caret, (0, 9));
+    // Extra spaces before a wrapped word remain visible and editable.
+    assert_eq!(
+        row_texts(&layout("hello  world", 0, 10, 10, false)),
+        ["hello ", "world"]
+    );
+    assert_eq!(
+        row_texts(&layout("hello     world", 0, 10, 10, false)),
+        ["hello    ", "world"]
+    );
+    assert_eq!(
+        row_texts(&layout("hello      world", 0, 10, 10, false)),
+        ["hello    ", " world"]
+    );
+}
+
+#[test]
+fn word_wrap_breaks_overlong_words_tabs_and_preserves_leading_indentation() {
+    assert_eq!(
+        row_texts(&layout("hi supercalifragilistic", 0, 10, 10, false)),
+        ["hi", "supercali", "fragilist", "ic"]
+    );
+    // Leading spaces do not create a blank row above an overlong first word,
+    // and overflowing indentation is hard-wrapped rather than consumed.
+    assert_eq!(
+        row_texts(&layout("    abcdefghij", 0, 11, 10, false)),
+        ["    abcdef", "ghij"]
+    );
+    assert_eq!(row_texts(&layout("    x", 0, 5, 10, false)), ["    ", "x"]);
+    assert_eq!(
+        row_texts(&layout("     x", 0, 5, 10, false)),
+        ["    ", " x"]
+    );
+    assert_eq!(
+        row_texts(&layout("  hello world", 0, 11, 10, false)),
+        ["  hello", "world"]
+    );
+    assert_eq!(
+        row_texts(&layout("\thello world", 0, 12, 10, false)),
+        ["    hello", "world"]
+    );
+    assert_eq!(
+        row_texts(&layout("hello\tworld", 0, 12, 10, false)),
+        ["hello    ", "world"]
+    );
+    assert_eq!(
+        row_texts(&layout("hello\tworld", 0, 9, 10, false)),
+        ["hello", "    worl", "d"]
+    );
+    // Non-breaking space keeps words together.
+    assert_eq!(
+        row_texts(&layout("a hello\u{00A0}world", 0, 13, 10, false)),
+        ["a", "hello\u{00A0}world"]
+    );
+    // Wide CJK characters flow as a word and fall back to grapheme breaks.
+    assert_eq!(
+        row_texts(&layout("a 界界界", 0, 6, 10, false)),
+        ["a", "界界", "界"]
+    );
+    // Tiny widths never panic, keep every glyph within the line budget, and
+    // retain wrap spaces as visible glyphs at width 1 where no break column
+    // fits on screen.
+    for width in 0..=4 {
+        let page = layout("a b\t界 hello", 0, width, 10, false);
+        let limit = width.saturating_sub(1).max(1);
+        for row in &page.rows {
+            for g in &row.glyphs {
+                assert!(g.x < limit, "glyph out of bounds at width {width}");
+            }
+        }
+    }
+    let width_one = layout("a b", 1, 1, 10, false);
+    assert_eq!(row_texts(&width_one), ["a", " ", "b"]);
+    assert_eq!(width_one.caret, (1, 0));
+    assert_eq!(width_one.rows[1].hit(0), 1);
+    assert_eq!(width_one.rows[0].break_highlight, None);
+}
+
+#[test]
+fn word_wrap_keeps_inline_markdown_list_numbers_and_scaled_headings_intact() {
+    // Hidden delimiters inside a word do not split it.
+    assert_eq!(
+        row_texts(&layout("aa foo**bar** baz", 0, 10, 10, false)),
+        ["aa foobar", "baz"]
+    );
+    // Hidden opening delimiters stay attached to the wrapped word, and
+    // Shift+Home at the wrapped row start does not jump forward over "**".
+    let before_bold = layout("hello **world**", 6, 10, 10, false);
+    assert_eq!(row_texts(&before_bold), ["hello", "world"]);
+    assert_eq!(before_bold.rows[0].hit(u16::MAX), 5);
+    assert_eq!(before_bold.caret, (1, 0));
+    assert_eq!(layout("hello **world**", 5, 10, 10, false).caret, (0, 5));
+    let Action::Move(home_offset) = key_action(
+        KeyCode::Home,
+        &before_bold,
+        || "hello **world**",
+        Selection::at(6),
+        "\n",
+        KeyModifiers::SHIFT,
+    ) else {
+        panic!("Shift+Home should move cursor");
+    };
+    assert_eq!(home_offset, 6);
+
+    // Closing delimiters before a wrapped space keep End after the bold span.
+    let after_bold = layout("**hello** world", 15, 10, 10, false);
+    assert_eq!(row_texts(&after_bold), ["hello", "world"]);
+    assert_eq!(after_bold.rows[0].hit(u16::MAX), 9);
+
+    // A closing delimiter right after an overflowing consumed wrap space stays
+    // outside the continuation row's Home target.
+    let code_space = layout("`abc `def", 6, 4, 10, false);
+    assert_eq!(row_texts(&code_space), ["abc", "def"]);
+    let Action::Move(code_home) = key_action(
+        KeyCode::Home,
+        &code_space,
+        || "`abc `def",
+        Selection::at(6),
+        "\n",
+        KeyModifiers::SHIFT,
+    ) else {
+        panic!("Shift+Home should move cursor");
+    };
+    assert_eq!(code_home, 6);
+
+    // Tab wrap before hidden opening delimiters places End before the markers.
+    let tab_bold = layout("hello\t**world**", 0, 12, 10, false);
+    assert_eq!(row_texts(&tab_bold), ["hello    ", "world"]);
+    assert_eq!(tab_bold.rows[0].hit(u16::MAX), 6);
+    let mut tab_end = layout("hello\t**world**", 6, 12, 10, false);
+    assert_eq!(tab_end.caret, (1, 0));
+    tab_end.prefer_position((0, u16::MAX), 6);
+    assert_eq!(tab_end.caret, (0, 9));
+
+    // Tab wrap before hidden closing delimiters places End outside the span.
+    let tab_code = layout("`abc\t`def", 0, 8, 10, false);
+    assert_eq!(row_texts(&tab_code), ["abc    ", "def"]);
+    assert_eq!(tab_code.rows[0].hit(u16::MAX), 6);
+    let after_tab_code = layout("`abc\t`def", 6, 8, 10, false);
+    assert_eq!(row_texts(&after_tab_code), ["abc    ", "def"]);
+
+    // Adjacent closing and opening delimiters after a tab split between them.
+    let tab_both = layout("`abc\t`**def**", 0, 8, 10, false);
+    assert_eq!(row_texts(&tab_both), ["abc    ", "def"]);
+    assert_eq!(tab_both.rows[0].hit(u16::MAX), 6);
+    assert_eq!(
+        row_texts(&layout("`abc\t`**def**", 6, 8, 10, false)),
+        ["abc    ", "def"]
+    );
+
+    // Nested closing delimiters after a tab stay on the first row.
+    let tab_nested = layout("**`abc\t`**.def", 0, 8, 10, false);
+    assert_eq!(row_texts(&tab_nested), ["abc    ", ".def"]);
+    assert_eq!(tab_nested.rows[0].hit(u16::MAX), 10);
+
+    // Renumbered ordered lists wrap cleanly at word boundaries.
+    assert_eq!(
+        row_texts(&layout("9. a\n1. alpha beta", 0, 10, 10, false)),
+        ["9. a", "10. alpha", "beta"]
+    );
+
+    // Hard-wrap before hidden opening markers preserves the wrap-end boundary
+    // across delimiter hide/reveal (e.g. clicking col 3 inside `abc**def**`).
+    let hard_bold = "abc**def**";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("b.md".into(), Document::new(hard_bold.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(6);
+    let now = Instant::now();
+    for kind in [
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+    ] {
+        editor.send(
+            crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column: 3,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            4,
+            10,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].selection, Selection::at(3));
+    editor.send(
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Home,
+            KeyModifiers::NONE,
+        )),
+        4,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection, Selection::at(0));
+
+    // Scaled headings wrap whole words both hidden and revealed.
+    let hidden_heading = layout("# Hello world\n", 14, 20, 10, true);
+    assert_eq!(row_texts(&hidden_heading), ["Hello", "world", ""]);
+    assert_eq!(hidden_heading.rows[0].scale, 3);
+    assert_eq!(hidden_heading.rows[1].scale, 3);
+    let revealed_heading = layout("# Hello world", 0, 20, 10, true);
+    assert_eq!(row_texts(&revealed_heading), ["#", "Hello", "world"]);
+}
+
+#[test]
+fn word_wrap_navigation_selection_and_find_highlight_consumed_spaces() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    let text = "hello world";
+    let page = layout(text, 0, 10, 10, false);
+    let Action::Move(end) = key_action(
+        KeyCode::End,
+        &page,
+        || text,
+        Selection::at(0),
+        "\n",
+        KeyModifiers::NONE,
+    ) else {
+        panic!("End should move cursor");
+    };
+    assert_eq!(end, 5);
+    assert_eq!(page.hit(8, 0, 0, 10), Some((0, 5)));
+    let at_end = layout(text, 5, 10, 10, false);
+    assert_eq!(at_end.caret, (0, 5));
+    let Action::Move(next) = key_action(
+        KeyCode::Right,
+        &at_end,
+        || text,
+        Selection::at(5),
+        "\n",
+        KeyModifiers::NONE,
+    ) else {
+        panic!("Right should cross the consumed wrap space");
+    };
+    assert_eq!(next, 6);
+    let on_second = layout(text, 6, 10, 10, false);
+    assert_eq!(on_second.caret, (1, 0));
+    let Action::Move(prev) = key_action(
+        KeyCode::Left,
+        &on_second,
+        || text,
+        Selection::at(6),
+        "\n",
+        KeyModifiers::NONE,
+    ) else {
+        panic!("Left should return before the consumed wrap space");
+    };
+    assert_eq!(prev, 5);
+    assert_eq!(on_second.rows[1].hit(0), 6);
+
+    // Selecting across the wrapped space highlights the break cell in blue.
+    let selected = selected_layout(
+        text,
+        Selection {
+            anchor: 0,
+            cursor: text.len(),
+            drag_reveal: None,
+        },
+        10,
+        4,
+        false,
+    );
+    let mut terminal = Terminal::new(TestBackend::new(10, 5)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &selected,
+                0,
+                4,
+                &crate::render::Footer::Status(""),
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Blue);
+
+    // Ctrl-F for " " highlights a consumed wrap space in blue when active and
+    // yellow when inactive.
+    let multi = "hello world foo";
+    let rope = crop::Rope::from(multi);
+    let mut find = crate::find::Find::default();
+    find.open(&rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(first) = find.paste(" ", &rope) else {
+        panic!("expected first space match");
+    };
+    assert_eq!(first, 5..6);
+    let page = crate::layout::layout(
+        multi,
+        Selection {
+            anchor: first.start,
+            cursor: first.end,
+            drag_reveal: None,
+        },
+        find.highlights(),
+        10,
+        4,
+        false,
+        &mut Default::default(),
+    );
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                4,
+                &crate::render::Footer::Status(""),
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Blue);
+    assert_eq!(terminal.backend().buffer()[(5, 1)].bg, Color::Yellow);
+
+    let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find.handle_key(
+        crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &rope,
+    ) else {
+        panic!("expected second space match");
+    };
+    assert_eq!(second, 11..12);
+    let page = crate::layout::layout(
+        multi,
+        Selection {
+            anchor: second.start,
+            cursor: second.end,
+            drag_reveal: None,
+        },
+        find.highlights(),
+        10,
+        4,
+        false,
+        &mut Default::default(),
+    );
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                4,
+                &crate::render::Footer::Status(""),
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Yellow);
+    assert_eq!(terminal.backend().buffer()[(5, 1)].bg, Color::Blue);
+}
+
+#[test]
+fn word_wrap_windowed_scrolling_matches_full_layout_on_wrapped_paragraphs() {
+    let text = format!(
+        "# Heading words\n\n{}123456789 abcdefghi\n\n{}",
+        "The quick brown **fox** jumps over the lazy dog.\n".repeat(12),
+        "hello\tworld supercalifragilistic end\n".repeat(8)
+    );
+    let view = crate::layout::View {
+        width: 10,
+        height: 5,
+        kitty: true,
+    };
+    let index = crate::markdown::Preview::new(&text, &mut Default::default());
+    let full = layout(&text, 0, view.width, view.height, true);
+    let rope = crop::Rope::from(text.as_str());
+    for i in (0..full.rows.len()).step_by(2) {
+        let anchor = full.anchor(i);
+        let window = view.window(&rope, &index, anchor.offset);
+        let page = view.page(&window, &index, Selection::default(), Default::default());
+        let top = page.resolve(anchor);
+        assert_eq!(page.anchor(top), anchor);
+        let visible = |p: &crate::layout::Page, start| {
+            p.visible(start, view.height)
+                .map(|(_, y, row)| {
+                    (
+                        y,
+                        row.scale,
+                        row.hit(0),
+                        row.hit(u16::MAX),
+                        row.break_highlight,
+                        row.glyphs
+                            .iter()
+                            .map(|g| (g.offset, g.x, g.text.to_owned()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&page, top), visible(&full, i), "row {i}");
+    }
+}
+
+#[test]
+fn word_wrap_backward_find_scrolls_consumed_space_match_into_view() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    let text = format!("hello world\n{}tail\n", "line\n".repeat(20));
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("note.md".into(), Document::new(text.clone()))],
+        false,
+    );
+    let now = Instant::now();
+    // Move to EOF so the viewport scrolls far below row 0.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+        10,
+        6,
+        now,
+    );
+    // Open Find and search for " " which wraps backward to byte 5..6 on row 0.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        10,
+        6,
+        now,
+    );
+    editor.send(Event::Paste(" ".into()), 10, 6, now);
+    assert_eq!(editor.tabs[0].selection.range(), 5..6);
+
+    let tab = &mut editor.tabs[0];
+    let view = crate::layout::View {
+        width: 10,
+        height: 5,
+        kitty: false,
+    };
+    let index = tab.document.preview(&mut editor.syntax);
+    let window = view.window(&tab.document.text, index, tab.selection.cursor);
+    let page = view.page(
+        &window,
+        index,
+        tab.selection,
+        crate::active_highlights(&editor.find, tab),
+    );
+    let top = page.follow(page.resolve(tab.top), view.height);
+    assert_eq!(top, 0);
+
+    let mut terminal = Terminal::new(TestBackend::new(10, 6)).unwrap();
+    let find_bar = crate::render::FindBar::new(&editor.find.view(), 10);
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                top,
+                view.height,
+                &crate::render::Footer::Find(&find_bar),
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Blue);
+
+    // Short views that fit only one row still prioritize the active consumed
+    // space match while Find owns the terminal cursor.
+    assert_eq!(page.follow_match(1, 1), 0);
+    let scaled_text = "# Hello world\nnext\n";
+    let scaled_rope = crop::Rope::from(scaled_text);
+    let mut scaled_find = crate::find::Find::default();
+    scaled_find.open(&scaled_rope, Selection::at(scaled_text.len()), None);
+    let crate::find::FindOutcome::Jump(space) = scaled_find.paste(" ", &scaled_rope) else {
+        panic!("expected space in scaled heading");
+    };
+    let scaled_page = crate::layout::layout(
+        scaled_text,
+        Selection {
+            anchor: space.start,
+            cursor: space.end,
+            drag_reveal: None,
+        },
+        scaled_find.highlights(),
+        20,
+        4,
+        true,
+        &mut Default::default(),
+    );
+    assert_eq!(scaled_page.follow_match(2, 4), 0);
+
+    // Multi-row match that fits in the viewport scrolls all matched rows into
+    // view even when the caret sits on a following row.
+    let multi_text = "go\nhello world foo";
+    let multi_rope = crop::Rope::from(multi_text);
+    let mut multi_find = crate::find::Find::default();
+    multi_find.open(&multi_rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(span) = multi_find.paste(" world ", &multi_rope) else {
+        panic!("expected ' world ' match");
+    };
+    let multi_page = crate::layout::layout(
+        multi_text,
+        Selection {
+            anchor: span.start,
+            cursor: span.end,
+            drag_reveal: None,
+        },
+        multi_find.highlights(),
+        10,
+        2,
+        false,
+        &mut Default::default(),
+    );
+    assert_eq!(multi_page.follow_match(0, 2), 1);
+
+    // Repeated table borders do not pull follow_match away from matched cell
+    // text on a later wrapped row.
+    let table_text = "|a|\n|---|\n|abcdefghijklneedle|";
+    let table_rope = crop::Rope::from(table_text);
+    let mut table_find = crate::find::Find::default();
+    table_find.open(&table_rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(needle) = table_find.paste("needle|", &table_rope) else {
+        panic!("expected needle| match");
+    };
+    let table_page = crate::layout::layout(
+        table_text,
+        Selection {
+            anchor: needle.start,
+            cursor: needle.end,
+            drag_reveal: None,
+        },
+        table_find.highlights(),
+        9,
+        2,
+        false,
+        &mut Default::default(),
+    );
+    let top = table_page.follow_match(0, 2);
+    assert!(
+        table_page
+            .visible(top, 2)
+            .any(|(_, _, row)| row.glyphs.iter().any(|g| g.text == "n" && g.selected)),
+        "expected matched cell text to be visible from top={top}"
+    );
+
+    // Multi-column table match below the caret scrolls to show the matched
+    // cell text rather than only a repeated pipe border on the caret's row.
+    let multi_col = "|a|b|\n|---|---|\n|abcdefghijklneedle|x|";
+    let multi_col_rope = crop::Rope::from(multi_col);
+    let mut multi_col_find = crate::find::Find::default();
+    multi_col_find.open(&multi_col_rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(needle_col) =
+        multi_col_find.paste("needle|", &multi_col_rope)
+    else {
+        panic!("expected needle| match in multi-column table");
+    };
+    let multi_col_page = crate::layout::layout(
+        multi_col,
+        Selection {
+            anchor: needle_col.start,
+            cursor: needle_col.end,
+            drag_reveal: None,
+        },
+        multi_col_find.highlights(),
+        12,
+        2,
+        false,
+        &mut Default::default(),
+    );
+    let top = multi_col_page.follow_match(0, 2);
+    assert!(
+        multi_col_page
+            .visible(top, 2)
+            .any(|(_, _, row)| row.glyphs.iter().any(|g| g.text == "n" && g.selected)),
+        "expected matched cell text to be visible from top={top}"
+    );
+
+    // Navigating inside the Find query in a 1-row body and then pressing Esc
+    // restores caret visibility, while manual scrolling stays respected even
+    // after opening an empty Find bar and pressing Esc.
+    let mut short_editor = crate::Editor::new(
+        vec![Tab::new("s.md".into(), Document::new("hello world".into()))],
+        false,
+    );
+    short_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        10,
+        2,
+        now,
+    );
+    short_editor.send(Event::Paste(" ".into()), 10, 2, now);
+    short_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        10,
+        2,
+        now,
+    );
+    assert!(!short_editor.follow);
+    short_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        10,
+        2,
+        now,
+    );
+    assert!(short_editor.follow);
+
+    let scrolled_text = "line\n".repeat(12);
+    let mut scrolled_editor = crate::Editor::new(
+        vec![Tab::new("sc.md".into(), Document::new(scrolled_text))],
+        false,
+    );
+    scrolled_editor.send(
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }),
+        20,
+        6,
+        now,
+    );
+    assert!(!scrolled_editor.follow);
+    let scrolled_top = scrolled_editor.tabs[0].top;
+    scrolled_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        20,
+        6,
+        now,
+    );
+    scrolled_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        20,
+        6,
+        now,
+    );
+    assert!(!scrolled_editor.follow);
+    assert_eq!(scrolled_editor.tabs[0].top, scrolled_top);
+}
+
+#[test]
+fn clicking_after_scrolling_away_from_find_match_does_not_snap_view_back() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let text = format!("alpha\n{}", "row\n".repeat(12));
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("note.md".into(), Document::new(text.clone()))],
+        false,
+    );
+    let now = Instant::now();
+    // Match "alpha" on line 0, close Find (keeping last_match), scroll down 3
+    // rows, then click the top visible row in a 5-row body (height 6 total).
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        20,
+        6,
+        now,
+    );
+    editor.send(Event::Paste("alpha".into()), 20, 6, now);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        20,
+        6,
+        now,
+    );
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }),
+        20,
+        6,
+        now,
+    );
+    let expected = text.find("row\n").unwrap() + 8;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            20,
+            6,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].selection, Selection::at(expected));
+}
+
+#[test]
+fn word_wrap_handles_long_single_line_paragraphs() {
+    let paragraph = "alpha beta gamma ".repeat(4000);
+    let page = layout(&paragraph, paragraph.len(), 40, 20, false);
+    assert!(page.rows.len() > 1000);
+    for row in &page.rows {
+        assert!(row.glyphs.iter().all(|g| g.x < 39));
+        let line: String = row.glyphs.iter().map(|g| g.text).collect();
+        for word in line.split_whitespace() {
+            assert!(
+                matches!(word, "alpha" | "beta" | "gamma"),
+                "word was split unexpectedly: {word:?} in {line:?}"
+            );
+        }
+    }
 }

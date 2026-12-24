@@ -11,6 +11,7 @@ use crate::Document;
 use crate::Selection;
 use crate::find::MatchReveal;
 use crate::layout::Anchor;
+use crate::layout::CaretHint;
 use crate::markdown;
 use crate::markdown::Target;
 
@@ -19,7 +20,7 @@ pub struct Tab {
     pub document: Document,
     pub selection: Selection,
     pub last_match: Option<MatchReveal>,
-    pub preferred_caret: Option<(Anchor, u16)>,
+    pub preferred_caret: Option<CaretHint>,
     pub top: Anchor,
     pub newline: &'static str,
 }
