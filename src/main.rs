@@ -1,3 +1,4 @@
+mod find;
 mod layout;
 mod markdown;
 mod render;
@@ -63,8 +64,8 @@ fn main() -> io::Result<()> {
             Some("-h" | "--help") => {
                 println!(
                     "{USAGE}\nOpen each file in a tab. Default file: untitled.md\nCtrl-N and \
-                     Ctrl-P switch tabs. Ctrl-W closes a tab.\nCtrl-Z undoes. Ctrl-Y redoes. \
-                     Ctrl-S saves. Ctrl-Q quits."
+                     Ctrl-P switch tabs. Ctrl-W closes a tab.\nCtrl-F finds text. Ctrl-Z undoes. \
+                     Ctrl-Y redoes. Ctrl-S saves. Ctrl-Q quits."
                 );
                 return Ok(());
             }
@@ -334,188 +335,377 @@ impl Document {
         &self,
         end: usize,
     ) -> usize {
+        self.snap_boundary(end, true)
+    }
+
+    fn snap_boundary(
+        &self,
+        offset: usize,
+        forward: bool,
+    ) -> usize {
         // An edit can join neighboring graphemes, for example around a ZWJ.
-        let line = self.text.line_of_byte(end);
+        let line = self.text.line_of_byte(offset);
         let start = self.text.byte_of_line(line);
         let stop = self.text.byte_of_line((line + 1).min(self.text.line_len()));
         let source = self.text.byte_slice(start..stop).to_string();
-        let mut cursor = GraphemeCursor::new(end - start, source.len(), true);
+        let mut cursor = GraphemeCursor::new(offset - start, source.len(), true);
         if cursor.is_boundary(&source, 0).expect("complete source") {
-            end
-        } else {
+            offset
+        } else if forward {
             start
                 + cursor
                     .next_boundary(&source, 0)
                     .expect("complete source")
                     .unwrap_or(source.len())
+        } else {
+            start
+                + cursor
+                    .prev_boundary(&source, 0)
+                    .expect("complete source")
+                    .unwrap_or(0)
+        }
+    }
+
+    fn snap_range(
+        &self,
+        range: Range<usize>,
+    ) -> Range<usize> {
+        self.snap_boundary(range.start, false)..self.snap_boundary(range.end, true)
+    }
+}
+
+fn active_highlights<'a>(
+    find: &'a find::Find,
+    tab: &'a Tab,
+) -> find::Highlights<'a> {
+    let mut highlights = find.highlights();
+    if highlights.active.is_none()
+        && let Some(matched) = tab.last_match.as_ref()
+        && (tab.selection.drag_reveal.is_some() || matched.selection == tab.selection.range())
+    {
+        highlights.active = Some(&matched.exact);
+    }
+    highlights
+}
+
+fn apply_find(
+    outcome: find::FindOutcome,
+    tabs: &mut [Tab],
+    active: &mut usize,
+    first_visible: &mut Option<usize>,
+    find: &mut find::Find,
+    follow: &mut bool,
+) {
+    match outcome {
+        find::FindOutcome::Stay => *follow = false,
+        find::FindOutcome::Closed => {}
+        find::FindOutcome::Jump(range) => {
+            let tab = &mut tabs[*active];
+            let snapped = tab.document.snap_range(range.clone());
+            tab.selection = Selection {
+                anchor: snapped.start,
+                cursor: snapped.end,
+                drag_reveal: None,
+            };
+            tab.last_match = Some(find::MatchReveal {
+                exact: range,
+                selection: snapped,
+            });
+            tab.preferred_caret = None;
+            *follow = true;
+        }
+        find::FindOutcome::RestoreOrigin { selection, reveal } => {
+            let tab = &mut tabs[*active];
+            tab.selection = Selection {
+                anchor: tab.document.snap_boundary(selection.anchor, false),
+                cursor: tab.document.snap_boundary(selection.cursor, true),
+                drag_reveal: None,
+            };
+            let restored = tab.selection.range();
+            tab.last_match = reveal.map(|exact| find::MatchReveal {
+                exact,
+                selection: restored,
+            });
+            tab.preferred_caret = None;
+            *follow = true;
+        }
+        find::FindOutcome::NextTab | find::FindOutcome::PrevTab => {
+            let count = tabs.len();
+            *first_visible = None;
+            *active = if outcome == find::FindOutcome::NextTab {
+                (*active + 1) % count
+            } else {
+                (*active + count - 1) % count
+            };
+            let tab = &tabs[*active];
+            let switched = find.switch_tab(
+                &tab.document.text,
+                tab.selection,
+                tab.active_match().cloned(),
+            );
+            apply_find(switched, tabs, active, first_visible, find, follow);
         }
     }
 }
 
-fn edit(
-    terminal: &mut DefaultTerminal,
-    mut tabs: Vec<Tab>,
+struct Editor {
+    tabs: Vec<Tab>,
+    active: usize,
+    first_visible: Option<usize>,
+    clicks: Clicks,
+    follow: bool,
+    confirm: Option<char>,
+    conflict: Option<String>,
+    message: String,
+    find: find::Find,
+    syntax: markdown::SyntaxCache,
     kitty: bool,
-) -> io::Result<()> {
-    let _capture = Capture;
-    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let mut active = 0;
-    let mut first_visible = None;
-    let mut clicks = Clicks::default();
-    let mut follow = true;
-    let mut confirm = None;
-    let mut conflict = None;
-    let mut message = String::new();
-    let mut syntax = markdown::SyntaxCache::default();
-    loop {
-        let count = tabs.len();
-        let size = terminal.size()?;
-        let bar = render::TabBar::new(&tabs, active, first_visible, size.width, size.height);
-        let tab = &mut tabs[active];
-        let path = &tab.path;
-        let document = &mut tab.document;
-        let newline = tab.newline;
-        let selection = &mut tab.selection;
-        let height = size.height.saturating_sub(1 + bar.height());
-        let dirty = document.dirty();
-        let index = document.preview(&mut syntax);
-        let view = layout::View {
-            width: size.width,
-            height,
+}
+
+impl Editor {
+    fn new(
+        tabs: Vec<Tab>,
+        kitty: bool,
+    ) -> Self {
+        Self {
+            tabs,
+            active: 0,
+            first_visible: None,
+            clicks: Clicks::default(),
+            follow: true,
+            confirm: None,
+            conflict: None,
+            message: String::new(),
+            find: find::Find::default(),
+            syntax: markdown::SyntaxCache::default(),
             kitty,
-        };
-        let focus = if follow {
-            selection.cursor
-        } else {
-            tab.top.offset
-        };
-        let window = view.window(&document.text, index, focus);
-        let mut page = view.page(&window, index, *selection);
-        page.prefer_anchor(tab.preferred_caret, selection.cursor);
-        let mut top = page.resolve(tab.top);
-        if follow {
-            top = page.follow(top, height);
         }
-        tab.top = page.anchor(top);
-        let status = if let Some(key) = confirm {
+    }
+
+    fn status(&self) -> String {
+        if let Some(key) = self.confirm {
             if key == 'w' {
                 " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
             } else {
                 " Unsaved edits. Press Ctrl-Q again to discard edits in ALL tabs.".into()
             }
-        } else if message.is_empty() {
+        } else if self.message.is_empty() {
+            let count = self.tabs.len();
             let indicator = if count > 1 {
-                format!("[{}/{count}] ^N Next ^P Prev ^W Close | ", active + 1)
+                format!("[{}/{count}] ^N Next ^P Prev ^W Close | ", self.active + 1)
             } else {
                 String::new()
             };
+            let tab = &self.tabs[self.active];
             format!(
-                " {indicator}{}{}  |  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
-                path.display(),
-                if dirty { " *" } else { "" }
+                " {indicator}{}{}  |  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
+                tab.path.display(),
+                if tab.document.dirty() { " *" } else { "" }
             )
         } else {
-            message.clone()
-        };
-        render::draw(terminal, &page, top, height, &status, &bar)?;
-        let input = read_input()?;
+            self.message.clone()
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        input: Event,
+        bar: &render::TabBar,
+        view: layout::View,
+        page: layout::Page<'_>,
+        top: usize,
+        now: Instant,
+    ) -> bool {
+        let count = self.tabs.len();
+        let height = view.height;
+        let active = self.active;
+        let dirty = self.tabs[active].document.dirty();
         if let Event::Mouse(m) = input
             && m.row < bar.height()
         {
             if m.kind == MouseEventKind::Down(MouseButton::Left)
                 && let Some(first) = bar.scroll_target(m.column)
             {
-                first_visible = Some(first);
-                clicks = Clicks::default();
-                continue;
+                self.first_visible = Some(first);
+                self.clicks = Clicks::default();
+                return false;
             }
-            if m.kind == MouseEventKind::Up(MouseButton::Left) && selection.drag_reveal.is_none() {
-                continue;
+            if m.kind == MouseEventKind::Up(MouseButton::Left)
+                && self.tabs[active].selection.drag_reveal.is_none()
+            {
+                return false;
             }
         }
         if matches!(input, Event::Resize(..)) {
-            first_visible = None;
+            self.first_visible = None;
         }
         // Scrolling leaves the editing cursor in place, possibly far outside
         // the displayed window. Keyboard movement needs its neighboring rows.
         let caret_window;
-        if !follow && matches!(input, Event::Key(_)) {
-            caret_window = view.window(&document.text, index, selection.cursor);
-            page = view.page(&caret_window, index, *selection);
-            page.prefer_anchor(tab.preferred_caret, selection.cursor);
-        }
+        let caret_page;
+        let page = if !self.follow && !self.find.is_open() && matches!(input, Event::Key(_)) {
+            let tab = &self.tabs[active];
+            let index = tab.document.preview(&mut self.syntax);
+            caret_window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut next = view.page(
+                &caret_window,
+                index,
+                tab.selection,
+                active_highlights(&self.find, tab),
+            );
+            next.prefer_anchor(tab.preferred_caret, tab.selection.cursor);
+            caret_page = next;
+            &caret_page
+        } else {
+            &page
+        };
         let typed_at = match input {
             Event::Key(k)
-                if matches!(k.code, KeyCode::Char(_))
+                if !self.find.is_open()
+                    && matches!(k.code, KeyCode::Char(_))
                     && !k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                Some(Instant::now())
+                Some(now)
             }
             _ => {
-                document.last_typed = None;
+                self.tabs[active].document.last_typed = None;
                 None
             }
         };
         if !matches!(input, Event::Mouse(m) if is_selection_event(m.kind)) {
-            clicks = Clicks::default();
+            self.clicks = Clicks::default();
             if !matches!(input, Event::Mouse(_)) {
-                selection.drag_reveal = None;
+                self.tabs[active].selection.drag_reveal = None;
             }
         }
         if matches!(
             input,
             Event::Resize(..) | Event::FocusLost | Event::FocusGained
         ) {
-            follow = true;
-            continue;
+            self.follow = true;
+            return false;
         }
-        let quitting = confirm.take();
-        let pending = conflict.take();
-        message.clear();
-        follow = true;
+        let quitting = self.confirm.take();
+        let pending = self.conflict.take();
+        self.message.clear();
+        if self.find.is_open() {
+            match input {
+                Event::Key(k) => {
+                    if let find::FindKey::Handled(outcome) =
+                        self.find.handle_key(k, &self.tabs[active].document.text)
+                    {
+                        apply_find(
+                            outcome,
+                            &mut self.tabs,
+                            &mut self.active,
+                            &mut self.first_visible,
+                            &mut self.find,
+                            &mut self.follow,
+                        );
+                        return false;
+                    }
+                }
+                Event::Paste(value) => {
+                    let outcome = self.find.paste(&value, &self.tabs[active].document.text);
+                    apply_find(
+                        outcome,
+                        &mut self.tabs,
+                        &mut self.active,
+                        &mut self.first_visible,
+                        &mut self.find,
+                        &mut self.follow,
+                    );
+                    return false;
+                }
+                Event::Mouse(m)
+                    if is_selection_event(m.kind)
+                        && (m.row >= bar.height() + height
+                            || (m.row >= bar.height()
+                                && matches!(
+                                    m.kind,
+                                    MouseEventKind::Drag(MouseButton::Left)
+                                        | MouseEventKind::Up(MouseButton::Left)
+                                ))) =>
+                {
+                    self.follow = false;
+                    return false;
+                }
+                Event::Mouse(m)
+                    if m.row >= bar.height()
+                        && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+                {
+                    self.find.close();
+                }
+                _ => {}
+            }
+        }
+        self.follow = true;
         match input {
             Event::Mouse(m) => match m.kind {
                 kind if is_selection_event(kind) => {
                     if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
-                        clicks = Clicks::default();
-                        selection.drag_reveal = None;
+                        self.clicks = Clicks::default();
+                        self.tabs[active].selection.drag_reveal = None;
                         if let Some(index) = bar.hit(m.column) {
-                            first_visible = Some(bar.first);
-                            active = index;
+                            self.first_visible = Some(bar.first);
+                            self.active = index;
+                            if self.find.is_open() {
+                                let tab = &self.tabs[self.active];
+                                let outcome = self.find.switch_tab(
+                                    &tab.document.text,
+                                    tab.selection,
+                                    tab.active_match().cloned(),
+                                );
+                                apply_find(
+                                    outcome,
+                                    &mut self.tabs,
+                                    &mut self.active,
+                                    &mut self.first_visible,
+                                    &mut self.find,
+                                    &mut self.follow,
+                                );
+                            }
                         }
-                        continue;
+                        return false;
                     }
                     let hit = m
                         .row
                         .checked_sub(bar.height())
                         .and_then(|row| page.hit(m.column, row, top, height));
+                    let tab = &mut self.tabs[active];
                     if let Some(index) =
-                        selection.mouse(m, hit, document.source(), &mut clicks, Instant::now())
+                        tab.selection
+                            .mouse(m, hit, tab.document.source(), &mut self.clicks, now)
                     {
+                        // Keep any forced find reveal stationary until release,
+                        // matching Selection::drag_reveal.
+                        if tab.selection.drag_reveal.is_none() {
+                            tab.last_match = None;
+                        }
                         tab.preferred_caret = Some((page.anchor(index), m.column));
                         if let Some(hit) = hit
-                            && let Some(modifiers) = clicks.released(m, hit.1)
+                            && let Some(modifiers) = self.clicks.released(m, hit.1)
                             && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
                             && let Some(target) = page.link(m.column, hit).cloned()
                         {
-                            clicks.followed();
-                            first_visible = None;
+                            self.clicks.followed();
+                            self.first_visible = None;
                             if let Err(e) = tabs::follow(
-                                &mut tabs,
-                                &mut active,
+                                &mut self.tabs,
+                                &mut self.active,
                                 target,
                                 modifiers == KeyModifiers::CONTROL,
                             ) {
-                                message = format!(" Cannot follow link: {e}");
+                                self.message = format!(" Cannot follow link: {e}");
                             }
                         }
                     } else {
-                        follow = false;
+                        self.follow = false;
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    follow = false;
-                    tab.top = page.anchor(if m.kind == MouseEventKind::ScrollUp {
+                    self.follow = false;
+                    self.tabs[active].top = page.anchor(if m.kind == MouseEventKind::ScrollUp {
                         top.saturating_sub(3)
                     } else {
                         (top + 3).min(page.first_visible_above(page.rows.len() - 1, height))
@@ -524,39 +714,73 @@ fn edit(
                 _ => {}
             },
             Event::Paste(value) => {
+                let tab = &mut self.tabs[active];
                 let normalized = value
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
-                    .replace('\n', newline);
-                *selection = Selection::at(document.replace(
-                    *selection,
-                    selection.range(),
+                    .replace('\n', tab.newline);
+                tab.selection = Selection::at(tab.document.replace(
+                    tab.selection,
+                    tab.selection.range(),
                     &normalized,
                     None,
                 ));
+                tab.last_match = None;
                 tab.preferred_caret = None;
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::Home | KeyCode::End) =>
             {
+                let tab = &mut self.tabs[active];
                 let offset = if k.code == KeyCode::Home {
                     0
                 } else {
-                    document.text.byte_len()
+                    tab.document.text.byte_len()
                 };
-                selection.move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
+                tab.selection
+                    .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
+                tab.last_match = None;
                 tab.preferred_caret = None;
+            }
+            Event::Key(k)
+                if !k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::F(3) =>
+            {
+                let forward = !k.modifiers.contains(KeyModifiers::SHIFT);
+                let tab = &mut self.tabs[active];
+                if let Some((range, index, total)) = self.find.step_closed(
+                    &tab.document.text,
+                    tab.selection,
+                    tab.active_match(),
+                    forward,
+                ) {
+                    let snapped = tab.document.snap_range(range.clone());
+                    tab.selection = Selection {
+                        anchor: snapped.start,
+                        cursor: snapped.end,
+                        drag_reveal: None,
+                    };
+                    tab.last_match = Some(find::MatchReveal {
+                        exact: range,
+                        selection: snapped,
+                    });
+                    tab.preferred_caret = None;
+                    self.message = format!(" Match {index}/{total}");
+                } else if self.find.has_query() {
+                    self.message = " No matches".into();
+                }
             }
             Event::Key(k)
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) =>
             {
+                let tab = &mut self.tabs[active];
                 let (row, x) = page.page_jump(k.code == KeyCode::PageDown, height);
-                selection.move_to(
+                tab.selection.move_to(
                     page.rows[row].hit(x),
                     k.modifiers.contains(KeyModifiers::SHIFT),
                 );
+                tab.last_match = None;
                 tab.preferred_caret = Some((page.anchor(row), x));
             }
             Event::Key(k)
@@ -565,100 +789,252 @@ fn edit(
             {
                 match k.code {
                     KeyCode::Char('q' | 'c') => {
-                        if quitting == Some('q') || !tabs.iter().any(|t| t.document.dirty()) {
-                            return Ok(());
+                        if quitting == Some('q') || !self.tabs.iter().any(|t| t.document.dirty()) {
+                            return true;
                         }
-                        confirm = Some('q');
+                        self.confirm = Some('q');
                     }
                     KeyCode::Char('n') | KeyCode::Tab => {
-                        first_visible = None;
-                        active = (active + 1) % count;
+                        self.first_visible = None;
+                        self.active = (active + 1) % count;
                     }
                     KeyCode::Char('p') | KeyCode::BackTab => {
-                        first_visible = None;
-                        active = (active + count - 1) % count;
+                        self.first_visible = None;
+                        self.active = (active + count - 1) % count;
                     }
                     KeyCode::Char('w') => {
                         if dirty && quitting != Some('w') {
-                            confirm = Some('w');
+                            self.confirm = Some('w');
                         } else if count == 1 {
-                            return Ok(());
+                            return true;
                         } else {
-                            tabs.remove(active);
-                            first_visible = None;
-                            active = active.min(tabs.len() - 1);
+                            self.tabs.remove(active);
+                            self.first_visible = None;
+                            self.active = active.min(self.tabs.len() - 1);
                         }
                     }
+                    KeyCode::Char('f' | 'F') => {
+                        let tab = &self.tabs[active];
+                        let outcome = self.find.open(
+                            &tab.document.text,
+                            tab.selection,
+                            tab.active_match().cloned(),
+                        );
+                        apply_find(
+                            outcome,
+                            &mut self.tabs,
+                            &mut self.active,
+                            &mut self.first_visible,
+                            &mut self.find,
+                            &mut self.follow,
+                        );
+                    }
                     KeyCode::Char('a' | 'A') => {
-                        *selection = Selection {
-                            cursor: document.text.byte_len(),
+                        let tab = &mut self.tabs[active];
+                        tab.selection = Selection {
+                            cursor: tab.document.text.byte_len(),
                             ..Selection::default()
                         };
+                        tab.last_match = None;
                         tab.preferred_caret = None;
                     }
                     KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
+                        let tab = &mut self.tabs[active];
                         let direction = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
                             History::Undo
                         } else {
                             History::Redo
                         };
-                        if let Some(restored) = document.restore(direction) {
-                            *selection = restored;
+                        if let Some(restored) = tab.document.restore(direction) {
+                            tab.selection = restored;
+                            tab.last_match = None;
                             tab.preferred_caret = None;
                         }
                     }
                     KeyCode::Char('o') if pending.is_none() => {}
                     KeyCode::Char('s' | 'o') => {
+                        let tab = &mut self.tabs[active];
                         let confirmed = pending.as_deref().filter(|_| k.code == KeyCode::Char('o'));
-                        match document.save(path, confirmed) {
+                        match tab.document.save(&tab.path, confirmed) {
                             Ok(SaveOutcome::Saved) => {
-                                message = format!(" Saved {}", path.display())
+                                self.message = format!(" Saved {}", tab.path.display())
                             }
                             Ok(SaveOutcome::Conflict(disk)) => {
                                 let again = if confirmed.is_some() { " again" } else { "" };
-                                message = format!(
+                                self.message = format!(
                                     " File changed{again} on disk. Ctrl-O to overwrite, Esc to \
                                      cancel."
                                 );
-                                conflict = Some(disk);
+                                self.conflict = Some(disk);
                             }
-                            Err(e) => message = format!(" Save failed: {e}"),
+                            Err(e) => self.message = format!(" Save failed: {e}"),
                         }
                     }
                     _ => {}
                 }
             }
-            Event::Key(k) => match key_action(
-                k.code,
-                &page,
-                || document.source(),
-                *selection,
-                newline,
-                k.modifiers,
-            ) {
-                Action::Ignore => {}
-                Action::Move(offset) => {
-                    let (row, x) = page.caret;
-                    tab.preferred_caret = match k.code {
-                        KeyCode::Home => Some((row, 0)),
-                        KeyCode::End => Some((row, u16::MAX)),
-                        KeyCode::Up => row.checked_sub(1).map(|i| (i, x)),
-                        KeyCode::Down => Some((row + 1, x)),
-                        _ => None,
+            Event::Key(k) => {
+                let tab = &mut self.tabs[active];
+                match key_action(
+                    k.code,
+                    page,
+                    || tab.document.source(),
+                    tab.selection,
+                    tab.newline,
+                    k.modifiers,
+                ) {
+                    Action::Ignore => {}
+                    Action::Move(offset) => {
+                        let (row, x) = page.caret;
+                        tab.preferred_caret = match k.code {
+                            KeyCode::Home => Some((row, 0)),
+                            KeyCode::End => Some((row, u16::MAX)),
+                            KeyCode::Up => row.checked_sub(1).map(|i| (i, x)),
+                            KeyCode::Down => Some((row + 1, x)),
+                            _ => None,
+                        }
+                        .map(|(i, x)| (page.anchor(i), x));
+                        tab.selection.move_to(
+                            offset,
+                            k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
+                        );
+                        tab.last_match = None;
                     }
-                    .map(|(i, x)| (page.anchor(i), x));
-                    selection.move_to(
-                        offset,
-                        k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
-                    );
+                    Action::Replace(range, value) => {
+                        tab.preferred_caret = None;
+                        tab.last_match = None;
+                        tab.selection = Selection::at(tab.document.replace(
+                            tab.selection,
+                            range,
+                            &value,
+                            typed_at,
+                        ));
+                    }
                 }
-                Action::Replace(range, value) => {
-                    tab.preferred_caret = None;
-                    *selection =
-                        Selection::at(document.replace(*selection, range, &value, typed_at));
-                }
-            },
+            }
             _ => {}
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn send(
+        &mut self,
+        input: Event,
+        width: u16,
+        height: u16,
+        now: Instant,
+    ) -> bool {
+        let bar = render::TabBar::new(&self.tabs, self.active, self.first_visible, width, height);
+        let body_height = height.saturating_sub(1 + bar.height());
+        let view = layout::View {
+            width,
+            height: body_height,
+            kitty: self.kitty,
+        };
+        let window;
+        let mut page;
+        let top;
+        {
+            let tab = &mut self.tabs[self.active];
+            let index = tab.document.preview(&mut self.syntax);
+            let focus = if self.follow {
+                tab.selection.cursor
+            } else {
+                tab.top.offset
+            };
+            window = view.window(&tab.document.text, index, focus);
+            page = view.page(
+                &window,
+                index,
+                tab.selection,
+                active_highlights(&self.find, tab),
+            );
+            page.prefer_anchor(tab.preferred_caret, tab.selection.cursor);
+            let mut resolved = page.resolve(tab.top);
+            if self.follow {
+                resolved = page.follow(resolved, body_height);
+            }
+            tab.top = page.anchor(resolved);
+            top = resolved;
+        }
+        self.dispatch(input, &bar, view, page, top, now)
+    }
+}
+
+fn edit(
+    terminal: &mut DefaultTerminal,
+    tabs: Vec<Tab>,
+    kitty: bool,
+) -> io::Result<()> {
+    let _capture = Capture;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    let mut editor = Editor::new(tabs, kitty);
+    loop {
+        let size = terminal.size()?;
+        let bar = render::TabBar::new(
+            &editor.tabs,
+            editor.active,
+            editor.first_visible,
+            size.width,
+            size.height,
+        );
+        let height = size.height.saturating_sub(1 + bar.height());
+        let view = layout::View {
+            width: size.width,
+            height,
+            kitty: editor.kitty,
+        };
+        let window;
+        let mut page;
+        let top;
+        {
+            let tab = &mut editor.tabs[editor.active];
+            let index = tab.document.preview(&mut editor.syntax);
+            let focus = if editor.follow {
+                tab.selection.cursor
+            } else {
+                tab.top.offset
+            };
+            window = view.window(&tab.document.text, index, focus);
+            page = view.page(
+                &window,
+                index,
+                tab.selection,
+                active_highlights(&editor.find, tab),
+            );
+            page.prefer_anchor(tab.preferred_caret, tab.selection.cursor);
+            let mut resolved = page.resolve(tab.top);
+            if editor.follow {
+                resolved = page.follow(resolved, height);
+            }
+            tab.top = page.anchor(resolved);
+            top = resolved;
+        }
+        if editor.find.is_open() {
+            let find_bar = render::FindBar::new(&editor.find.view(), size.width);
+            render::draw(
+                terminal,
+                &page,
+                top,
+                height,
+                render::Footer::Find(&find_bar),
+                &bar,
+            )?;
+        } else {
+            let status = editor.status();
+            render::draw(
+                terminal,
+                &page,
+                top,
+                height,
+                render::Footer::Status(&status),
+                &bar,
+            )?;
+        }
+        let input = read_input()?;
+        if editor.dispatch(input, &bar, view, page, top, Instant::now()) {
+            return Ok(());
         }
     }
 }

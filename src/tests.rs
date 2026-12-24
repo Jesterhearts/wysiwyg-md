@@ -37,7 +37,7 @@ fn typing_and_backspacing_in_the_middle_use_only_local_text() {
     ] {
         let index = document.preview(&mut syntax);
         let window = view.window(&document.text, index, selection.cursor);
-        let page = view.page(&window, index, selection);
+        let page = view.page(&window, index, selection, Default::default());
         assert_eq!(page.rows[page.caret.0].hit(page.caret.1), selection.cursor);
         let Action::Replace(range, value) = key_action(
             code,
@@ -76,7 +76,7 @@ fn large_note_jumps_keep_global_offsets_and_markdown_context() {
     };
     let rope = crop::Rope::from(text.as_str());
     let window = view.window(&rope, &index, cursor);
-    let page = view.page(&window, &index, selection);
+    let page = view.page(&window, &index, selection, Default::default());
     assert!(page.rows.len() < 30);
     let (row, x) = page.caret;
     assert_eq!(page.rows[row].hit(x), cursor);
@@ -91,11 +91,16 @@ fn large_note_jumps_keep_global_offsets_and_markdown_context() {
         Some(&Target::Url("target.md".into()))
     );
     let window = view.window(&rope, &index, 0);
-    let scrolled = view.page(&window, &index, selection);
+    let scrolled = view.page(&window, &index, selection, Default::default());
     assert!(!scrolled.contains_cursor);
     assert_eq!(scrolled.hit(0, 2, 0, 8), Some((2, 18)));
     let window = view.window(&rope, &index, text.len());
-    let end = view.page(&window, &index, Selection::at(text.len()));
+    let end = view.page(
+        &window,
+        &index,
+        Selection::at(text.len()),
+        Default::default(),
+    );
     assert_eq!(end.rows[end.caret.0].hit(0), text.len());
 }
 
@@ -120,7 +125,7 @@ fn scrolling_windows_match_full_layout_in_both_directions() {
     for i in (0..full.rows.len()).step_by(3) {
         let anchor = full.anchor(i);
         let window = view.window(&rope, &index, anchor.offset);
-        let page = view.page(&window, &index, Selection::default());
+        let page = view.page(&window, &index, Selection::default(), Default::default());
         let top = page.resolve(anchor);
         assert_eq!(page.anchor(top), anchor);
         assert_eq!(
@@ -169,7 +174,7 @@ fn editing_a_distant_fence_and_restoring_history_updates_the_preview() {
             kitty: false,
         };
         let window = view.window(&doc.text, index, doc.text.byte_len());
-        let page = view.page(&window, index, Selection::default());
+        let page = view.page(&window, index, Selection::default(), Default::default());
         page.rows
             .last()
             .unwrap()
@@ -681,7 +686,16 @@ fn tab_bar_shows_active_and_unsaved_files_above_the_document() {
     let page = selected_layout("body", Selection::default(), 24, 3, false);
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 5)).unwrap();
     terminal
-        .draw(|frame| crate::render::body(frame, &page, 0, 3, "status", &bar))
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                3,
+                &crate::render::Footer::Status("status"),
+                &bar,
+            )
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(0, 0)].symbol(), "*");
@@ -715,7 +729,9 @@ fn tab_arrows_scroll_one_label_without_selecting_a_file() {
     ] {
         let bar = TabBar::new(&tabs, 0, Some(first), 15, 5);
         terminal
-            .draw(|frame| crate::render::body(frame, &page, 0, 3, "", &bar))
+            .draw(|frame| {
+                crate::render::body(frame, &page, 0, 3, &crate::render::Footer::Status(""), &bar)
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol() == "<", left.is_some());
@@ -764,7 +780,16 @@ fn fenced_code_uses_terminal_colors_and_selection_takes_priority() {
     let page = selected_layout(text, selection, 32, 5, true);
     let mut terminal = Terminal::new(TestBackend::new(32, 6)).unwrap();
     terminal
-        .draw(|frame| crate::render::body(frame, &page, 0, 5, "", &Default::default()))
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                5,
+                &crate::render::Footer::Status(""),
+                &Default::default(),
+            )
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(3, 0)].fg, Color::Reset);
@@ -791,7 +816,8 @@ fn syntax_colors_follow_edits_to_prefixes_language_and_code() {
         ("```py\n#  42\n```", Color::DarkGray),
         ("```xx\n#  42\n```", Color::Reset),
     ] {
-        let markdown = crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0);
+        let markdown =
+            crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0, None);
         let start = text.find("42").unwrap();
         assert_eq!(markdown.formats[start].foreground, expected, "{text}");
         for (i, _) in text.match_indices(['>', '\t']) {
@@ -847,7 +873,16 @@ fn selection_highlights_inline_code_line_breaks_and_scaled_headings() {
     let page = selected_layout(source, selection, 20, 5, true);
     let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
     terminal
-        .draw(|frame| crate::render::body(frame, &page, 0, 5, "", &Default::default()))
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                5,
+                &crate::render::Footer::Status(""),
+                &Default::default(),
+            )
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(0, 3)].bg, Color::Blue);
@@ -879,6 +914,7 @@ fn selected_layout(
     crate::layout::layout(
         text,
         selection,
+        Default::default(),
         width,
         height,
         kitty,
@@ -1459,4 +1495,970 @@ fn osc_encodes_scaled_graphemes_and_filters_controls() {
     assert!(output.contains("\x1b]66;s=3;e\u{301}\x1b\\"));
     assert!(!output.contains('\x07'));
     assert_eq!(preview(text, text.len()), "界e\u{301}??\n");
+}
+
+#[test]
+fn find_highlights_matches_in_text_inline_code_tables_and_scaled_headings() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    let text = "# Hi foo\n`foo` and foo\n|a|foo|\n|-|-|\n|foo|b|";
+    let mut find = crate::find::Find::default();
+    let rope = crop::Rope::from(text);
+    let crate::find::FindOutcome::Jump(first) = find.open(&rope, Selection::at(0), None) else {
+        // Query starts empty; paste "foo" to populate matches.
+        let crate::find::FindOutcome::Jump(first) = find.paste("foo", &rope) else {
+            panic!("expected match");
+        };
+        let selection = Selection {
+            anchor: first.start,
+            cursor: first.end,
+            drag_reveal: None,
+        };
+        let page = crate::layout::layout(
+            text,
+            selection,
+            find.highlights(),
+            30,
+            10,
+            true,
+            &mut Default::default(),
+        );
+        // Active match on the scaled heading uses blue selection highlight.
+        let mut out = Vec::new();
+        scaled(&mut out, &page.rows[0], 0).unwrap();
+        let osc = String::from_utf8(out).unwrap();
+        assert!(osc.contains("\x1b[97;44m"));
+
+        // Step to the second match (`foo`), so the heading becomes a non-active
+        // yellow match and inline code is selected in blue.
+        let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find
+            .handle_key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &rope,
+            )
+        else {
+            panic!("expected second match");
+        };
+        let selection = Selection {
+            anchor: second.start,
+            cursor: second.end,
+            drag_reveal: None,
+        };
+        let page = crate::layout::layout(
+            text,
+            selection,
+            find.highlights(),
+            30,
+            10,
+            true,
+            &mut Default::default(),
+        );
+        let mut out = Vec::new();
+        scaled(&mut out, &page.rows[0], 0).unwrap();
+        let osc = String::from_utf8(out).unwrap();
+        assert!(osc.contains("\x1b[30;43m"));
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let find_bar = crate::render::FindBar::new(&find.view(), 30);
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    0,
+                    11,
+                    &crate::render::Footer::Find(&find_bar),
+                    &Default::default(),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // Row 3 is "`foo` and foo" (after 3-row scaled heading).
+        // `foo` is revealed because active match is inside it: '`' at x=0, 'f'
+        // at x=1.
+        assert_eq!(buffer[(0, 3)].symbol(), "`");
+        assert_eq!(buffer[(1, 3)].symbol(), "f");
+        assert_eq!(buffer[(1, 3)].bg, Color::Blue);
+        assert_eq!(buffer[(1, 3)].fg, Color::White);
+        assert!(!buffer[(1, 3)].modifier.contains(Modifier::REVERSED));
+        // Second "foo" on that line is a non-active match (black on yellow).
+        assert_eq!(buffer[(10, 3)].symbol(), "f");
+        assert_eq!(buffer[(10, 3)].bg, Color::Yellow);
+        assert_eq!(buffer[(10, 3)].fg, Color::Black);
+        // Table cell "foo" on row 4 (header) and row 6 (body) also highlight
+        // yellow.
+        assert_eq!(buffer[(5, 4)].symbol(), "f");
+        assert_eq!(buffer[(5, 4)].bg, Color::Yellow);
+        assert_eq!(buffer[(1, 6)].symbol(), "f");
+        assert_eq!(buffer[(1, 6)].bg, Color::Yellow);
+        return;
+    };
+    let _ = first;
+    unreachable!("empty initial find should not jump");
+}
+
+#[test]
+fn find_reveals_closing_inline_delimiters_and_renumbered_list_digits() {
+    let text = "**bold** and **other**\n1. a\n1. b";
+    let rope = crop::Rope::from(text);
+    let mut find = crate::find::Find::default();
+    find.open(&rope, Selection::at(0), None);
+    // First match is opening "**" (0..2); second match is closing "**" (6..8).
+    let crate::find::FindOutcome::Jump(first) = find.paste("**", &rope) else {
+        panic!("expected opening **");
+    };
+    assert_eq!(first, 0..2);
+    let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find.handle_key(
+        crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &rope,
+    ) else {
+        panic!("expected closing **");
+    };
+    assert_eq!(second, 6..8);
+    let selection = Selection {
+        anchor: second.start,
+        cursor: second.end,
+        drag_reveal: None,
+    };
+    let page = crate::layout::layout(
+        text,
+        selection,
+        find.highlights(),
+        40,
+        6,
+        false,
+        &mut Default::default(),
+    );
+    let line: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+    // First "**bold**" reveals so closing "**" is visible, while "**other**"
+    // stays previewed.
+    assert_eq!(line, "**bold** and other");
+    let selected: String = page.rows[0]
+        .glyphs
+        .iter()
+        .filter(|g| g.selected)
+        .map(|g| g.text)
+        .collect();
+    assert_eq!(selected, "**");
+
+    // Searching "1." reveals the original "1" on the second item (which
+    // normally displays as "2.").
+    let mut find_list = crate::find::Find::default();
+    find_list.open(&rope, Selection::at(text.find("1. a").unwrap() + 1), None);
+    let crate::find::FindOutcome::Jump(second_item) = find_list.paste("1.", &rope) else {
+        panic!("expected second 1.");
+    };
+    assert_eq!(&text[second_item.clone()], "1.");
+    let selection = Selection {
+        anchor: second_item.start,
+        cursor: second_item.end,
+        drag_reveal: None,
+    };
+    let page = crate::layout::layout(
+        text,
+        selection,
+        find_list.highlights(),
+        40,
+        6,
+        false,
+        &mut Default::default(),
+    );
+    let item_line: String = page.rows[2].glyphs.iter().map(|g| g.text).collect();
+    assert_eq!(item_line, "1. b");
+}
+
+#[test]
+fn apply_find_snaps_combining_graphemes_switches_tabs_and_keeps_source_lazy() {
+    let side = "paragraph text\n\n".repeat(3000);
+    let first_text = format!("{side}cafe\u{301} end");
+    let second_text = "other CAFE file".to_string();
+    let mut tabs = vec![
+        Tab::new("one.md".into(), Document::new(first_text.clone())),
+        Tab::new("two.md".into(), Document::new(second_text.clone())),
+    ];
+    // Clear cached source to verify searching does not materialize it.
+    tabs[0].document.source.take();
+    let mut active = 0;
+    let mut first_visible = Some(0);
+    let mut follow = false;
+    let mut find = crate::find::Find::default();
+
+    find.open(&tabs[active].document.text, tabs[active].selection, None);
+    let outcome = find.paste("cafe", &tabs[active].document.text);
+    crate::apply_find(
+        outcome,
+        &mut tabs,
+        &mut active,
+        &mut first_visible,
+        &mut find,
+        &mut follow,
+    );
+    assert!(follow);
+    assert!(
+        tabs[0].document.source.get().is_none(),
+        "searching should scan the rope without materializing source"
+    );
+    // "cafe" ends before U+0301, so snap_range extends cursor past the
+    // combining mark.
+    let expected_start = first_text.find("cafe").unwrap();
+    assert_eq!(
+        tabs[0].selection.range(),
+        expected_start..expected_start + "cafe\u{301}".len()
+    );
+
+    // Ctrl-N while Find is open switches tabs and searches the new tab.
+    let crate::find::FindKey::Handled(next_tab) = find.handle_key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        &tabs[active].document.text,
+    ) else {
+        panic!("expected tab switch");
+    };
+    crate::apply_find(
+        next_tab,
+        &mut tabs,
+        &mut active,
+        &mut first_visible,
+        &mut find,
+        &mut follow,
+    );
+    assert_eq!(active, 1);
+    assert_eq!(first_visible, None);
+    assert_eq!(&second_text[tabs[1].selection.range()], "CAFE");
+}
+
+#[test]
+fn find_bar_renders_selection_counts_hints_and_scrolls_wide_queries() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    let rope = crop::Rope::from("hello world hello");
+    let mut find = crate::find::Find::default();
+    find.open(&rope, Selection::at(0), None);
+    find.paste("hello", &rope);
+    // Select entire query with Ctrl-A.
+    find.handle_key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        &rope,
+    );
+
+    let bar = crate::render::FindBar::new(&find.view(), 70);
+    assert_eq!(bar.cursor_x, Some(12));
+    let page = layout("hello world hello", 0, 70, 3, false);
+    let mut terminal = Terminal::new(TestBackend::new(70, 4)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                3,
+                &crate::render::Footer::Find(&bar),
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let bottom: String = (0..70).map(|x| buffer[(x, 3)].symbol()).collect();
+    assert!(bottom.starts_with(" Find: hello  1/2  |  Enter Next"));
+    assert_eq!(buffer[(7, 3)].bg, Color::Blue);
+    assert_eq!(buffer[(11, 3)].bg, Color::Blue);
+    assert!(buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
+
+    // Wide CJK query scrolls cleanly across narrow and tiny widths without
+    // panicking, keeping typed characters visible even on narrow terminals.
+    let mut wide_find = crate::find::Find::default();
+    wide_find.open(&rope, Selection::at(0), None);
+    wide_find.paste("a界界界bc", &rope);
+    for width in 0..40 {
+        let bar = crate::render::FindBar::new(&wide_find.view(), width);
+        if width == 0 {
+            assert_eq!(bar.cursor_x, None);
+        } else {
+            let x = bar.cursor_x.expect("cursor should be placed");
+            assert!(x < width, "cursor {x} out of bounds for width {width}");
+        }
+    }
+
+    // Verify actual rendered text on narrow bars with wide chars, tabs,
+    // reversed selection, and a cursor inside a scrolled query.
+    let render_bar = |find: &crate::find::Find, width: u16| -> (String, Vec<Color>, Option<u16>) {
+        let bar = crate::render::FindBar::new(&find.view(), width);
+        let page = layout("x", 0, width, 1, false);
+        let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    0,
+                    1,
+                    &crate::render::Footer::Find(&bar),
+                    &Default::default(),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+        let bgs: Vec<Color> = (0..width).map(|x| buffer[(x, 1)].bg).collect();
+        (text, bgs, bar.cursor_x)
+    };
+
+    // Width 9 with a single wide CJK character keeps the character visible.
+    let mut narrow_cjk = crate::find::Find::default();
+    narrow_cjk.open(&rope, Selection::at(0), None);
+    narrow_cjk.paste("界", &rope);
+    let (text, _, cursor_x) = render_bar(&narrow_cjk, 9);
+    assert!(text.contains('界'), "expected CJK glyph in {text:?}");
+    assert_eq!(cursor_x, Some(3));
+
+    // Width 5 with a single tab keeps the 4-cell tab visible under "/".
+    let mut narrow_tab = crate::find::Find::default();
+    narrow_tab.open(&rope, Selection::at(0), None);
+    narrow_tab.paste("\t", &rope);
+    let (text, _, cursor_x) = render_bar(&narrow_tab, 5);
+    assert_eq!(text, "/    ");
+    assert_eq!(cursor_x, Some(4));
+
+    // Reversed selection (Shift+Left from end) highlights selected cells in
+    // blue.
+    let mut rev = crate::find::Find::default();
+    rev.open(&rope, Selection::at(0), None);
+    rev.paste("abcd", &rope);
+    rev.handle_key(
+        crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+        &rope,
+    );
+    rev.handle_key(
+        crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+        &rope,
+    );
+    let (text, bgs, cursor_x) = render_bar(&rev, 25);
+    assert!(text.starts_with(" Find: abcd"));
+    assert_eq!(bgs[7], Color::Reset);
+    assert_eq!(bgs[8], Color::Reset);
+    assert_eq!(bgs[9], Color::Blue);
+    assert_eq!(bgs[10], Color::Blue);
+    assert_eq!(cursor_x, Some(9));
+
+    // Cursor inside a horizontally scrolled query stays visible on its char.
+    let mut scrolled = crate::find::Find::default();
+    scrolled.open(&rope, Selection::at(0), None);
+    scrolled.paste("abcdefghijkl", &rope);
+    for _ in 0..4 {
+        scrolled.handle_key(
+            crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            &rope,
+        );
+    }
+    let (text, _, cursor_x) = render_bar(&scrolled, 12);
+    let x = cursor_x.unwrap() as usize;
+    assert_eq!(&text[x..x + 1], "i");
+}
+
+#[test]
+fn closing_find_and_closed_f3_keep_delimiters_and_list_digits_revealed() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let text = "_**bold**_ and **other**\n1. a\n1. b";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("note.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let now = Instant::now();
+    let render_lines = |editor: &mut crate::Editor| -> Vec<String> {
+        let tab = &editor.tabs[editor.active];
+        let index = tab.document.preview(&mut editor.syntax);
+        let view = crate::layout::View {
+            width: 40,
+            height: 6,
+            kitty: false,
+        };
+        let window = view.window(&tab.document.text, index, tab.selection.cursor);
+        let page = view.page(
+            &window,
+            index,
+            tab.selection,
+            crate::active_highlights(&editor.find, tab),
+        );
+        page.rows
+            .iter()
+            .map(|r| r.glyphs.iter().map(|g| g.text).collect())
+            .collect()
+    };
+
+    // Open Find, search "_", step to closing "_" of "_**bold**_", then press
+    // Esc.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    editor.send(Event::Paste("_".into()), 40, 8, now);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        40,
+        8,
+        now,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        8,
+        now,
+    );
+    assert!(!editor.find.is_open());
+    // Nested delimiters stay revealed while the closing "_" selection remains
+    // active.
+    assert_eq!(render_lines(&mut editor)[0], "_**bold**_ and other");
+
+    // Pressing Esc again clears selection and restores preview.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        8,
+        now,
+    );
+    assert_eq!(render_lines(&mut editor)[0], "bold and other");
+
+    // Closed F3 on "1." reveals the original digits on the second ordered list
+    // item.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    editor.send(Event::Paste("1.".into()), 40, 8, now);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        8,
+        now,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
+        40,
+        8,
+        now,
+    );
+    assert_eq!(render_lines(&mut editor)[2], "1. b");
+
+    // Closed F3 visits every match even when multiple matches share one
+    // grapheme cluster.
+    let mut combining = crate::Editor::new(
+        vec![Tab::new(
+            "c.md".into(),
+            Document::new("a\u{301}\u{301} b\u{301}".into()),
+        )],
+        false,
+    );
+    combining.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    combining.send(Event::Paste("\u{301}".into()), 40, 6, now);
+    combining.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(combining.tabs[0].selection.range(), 0..5);
+    combining.send(
+        Event::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(combining.tabs[0].selection.range(), 0..5);
+    assert_eq!(combining.message, " Match 2/3");
+    combining.send(
+        Event::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(combining.tabs[0].selection.range(), 6..9);
+    assert_eq!(combining.message, " Match 3/3");
+
+    // Restoring a stepped closing-delimiter origin after a non-matching query
+    // preserves the reveal when Find closes.
+    let mut restored = crate::Editor::new(
+        vec![Tab::new("r.md".into(), Document::new("**bold**".into()))],
+        false,
+    );
+    restored.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    restored.send(Event::Paste("**".into()), 40, 6, now);
+    restored.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    restored.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    restored.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(restored.tabs[0].selection.range(), 6..8);
+    assert_eq!(render_lines(&mut restored)[0], "**bold**");
+}
+
+#[test]
+fn clicking_and_dragging_revealed_markdown_after_find_keeps_targets_stationary() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("note.md".into(), Document::new("**bold**".into()))],
+        false,
+    );
+    let now = Instant::now();
+
+    // Find closing "**" (6..8) so "**bold**" is revealed, then click 'b' at
+    // column 2 (both Down and Up at column 2). Layout must stay stationary
+    // between Down and Up so clicking places an empty cursor at offset 2.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    editor.send(Event::Paste("**".into()), 40, 6, now);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.range(), 6..8);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            now,
+        );
+    }
+    assert!(!editor.find.is_open());
+    assert_eq!(editor.tabs[0].selection, Selection::at(2));
+
+    // Same check after closing Find with Esc (from cursor 2, reopening Find
+    // lands directly on closing "**" at 6..8), plus a full drag-and-release
+    // from 'b' (column 2) to 'l' (column 4) selecting "bo".
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.range(), 6..8);
+    for (kind, col) in [
+        (MouseEventKind::Down(MouseButton::Left), 2),
+        (MouseEventKind::Drag(MouseButton::Left), 4),
+        (MouseEventKind::Up(MouseButton::Left), 4),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].selection.range(), 2..4);
+    assert_eq!(&editor.tabs[0].document.source()[2..4], "bo");
+
+    // Clicking a reflowed table after finding a cell word must keep the table
+    // reflowed between mouse-down and mouse-up so no unintended selection is
+    // created.
+    let table_text = "| alpha | beta |\n| --- | --- |\n| 1 | 2 |";
+    let mut table_editor = crate::Editor::new(
+        vec![Tab::new("t.md".into(), Document::new(table_text.into()))],
+        false,
+    );
+    table_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    table_editor.send(Event::Paste("alpha".into()), 40, 8, now);
+    // In reflowed "│alpha│beta│", column 3 is 'p' (source offset 4).
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        table_editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            8,
+            now,
+        );
+    }
+    assert!(!table_editor.find.is_open());
+    assert_eq!(table_editor.tabs[0].selection, Selection::at(4));
+
+    // Switching tabs and returning while Find is open retains the exact match
+    // inside a multi-match grapheme cluster (2/3, not 1/3).
+    let mut multi = crate::Editor::new(
+        vec![
+            Tab::new(
+                "one.md".into(),
+                Document::new("a\u{301}\u{301} b\u{301}".into()),
+            ),
+            Tab::new("two.md".into(), Document::new("x\u{301}".into())),
+        ],
+        false,
+    );
+    multi.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    multi.send(Event::Paste("\u{301}".into()), 40, 6, now);
+    multi.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(multi.find.view().current, Some(1));
+    multi.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(multi.active, 1);
+    multi.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        40,
+        6,
+        now,
+    );
+    assert_eq!(multi.active, 0);
+    assert_eq!(multi.find.view().current, Some(1));
+}
+
+#[test]
+fn table_matches_on_discarded_whitespace_or_delimiters_stay_visible() {
+    let text = "| a | b |\n| ----- | ----- |\n| alpha beta | c |";
+    let rope = crop::Rope::from(text);
+
+    // Search for a space that reflow trims from "| a | b |".
+    let mut find = crate::find::Find::default();
+    find.open(&rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(space_match) = find.paste(" ", &rope) else {
+        panic!("expected space match");
+    };
+    let selection = Selection {
+        anchor: space_match.start,
+        cursor: space_match.end,
+        drag_reveal: None,
+    };
+    let page = crate::layout::layout(
+        text,
+        selection,
+        find.highlights(),
+        20,
+        10,
+        false,
+        &mut Default::default(),
+    );
+    assert!(
+        page.rows
+            .iter()
+            .flat_map(|r| &r.glyphs)
+            .any(|g| g.selected && g.text == " "),
+        "trimmed table space should remain visible as a selected source glyph"
+    );
+
+    // Search for a normal cell word keeps the table reflowed with box borders.
+    let mut find_word = crate::find::Find::default();
+    find_word.open(&rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(word_match) = find_word.paste("alpha", &rope) else {
+        panic!("expected word match");
+    };
+    let selection = Selection {
+        anchor: word_match.start,
+        cursor: word_match.end,
+        drag_reveal: None,
+    };
+    let page = crate::layout::layout(
+        text,
+        selection,
+        find_word.highlights(),
+        20,
+        10,
+        false,
+        &mut Default::default(),
+    );
+    assert!(
+        page.rows
+            .iter()
+            .flat_map(|r| &r.glyphs)
+            .any(|g| g.text == "│"),
+        "visible cell match should keep reflowed table borders"
+    );
+
+    // Searching "-" across a compressed delimiter row ensures every match (even
+    // dashes dropped by rule shrinking) renders a visible selected glyph.
+    let compressed = "|a|b|\n|-----|-----|\n|1|2|";
+    let comp_rope = crop::Rope::from(compressed);
+    let mut find_dash = crate::find::Find::default();
+    find_dash.open(&comp_rope, Selection::at(0), None);
+    let crate::find::FindOutcome::Jump(mut active) = find_dash.paste("-", &comp_rope) else {
+        panic!("expected dash match");
+    };
+    let total = find_dash.view().total;
+    assert_eq!(total, 10);
+    for step in 0..total {
+        let selection = Selection {
+            anchor: active.start,
+            cursor: active.end,
+            drag_reveal: None,
+        };
+        let page = crate::layout::layout(
+            compressed,
+            selection,
+            find_dash.highlights(),
+            10,
+            10,
+            false,
+            &mut Default::default(),
+        );
+        assert!(
+            page.rows.iter().flat_map(|r| &r.glyphs).any(|g| g.selected),
+            "delimiter match {step} ({active:?}) should be visible"
+        );
+        let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(next)) = find_dash
+            .handle_key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &comp_rope,
+            )
+        else {
+            panic!("expected next dash match");
+        };
+        active = next;
+    }
+}
+
+#[test]
+fn editor_dispatch_handles_find_mouse_tabs_and_passthrough_prompts() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.md");
+    let second = dir.path().join("second.md");
+    let body_one = format!("alpha\n{}alpha\n", "line\n".repeat(20));
+    let body_two = "second alpha".to_string();
+    std::fs::write(&first, &body_one).unwrap();
+    std::fs::write(&second, &body_two).unwrap();
+
+    let mut editor = crate::Editor::new(
+        vec![
+            Tab::new(first.clone(), Document::new(body_one)),
+            Tab::new(second.clone(), Document::new(body_two)),
+        ],
+        false,
+    );
+    let now = Instant::now();
+
+    // Open Find and search "alpha".
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    editor.send(Event::Paste("alpha".into()), 40, 8, now);
+    assert!(editor.find.is_open());
+    assert_eq!(editor.tabs[0].selection.range(), 0..5);
+
+    // Clicking on the Find bar (row 7) keeps Find open.
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        }),
+        40,
+        8,
+        now,
+    );
+    assert!(editor.find.is_open());
+
+    // Drag/Up in the document without a prior document Down keeps Find open.
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        }),
+        40,
+        8,
+        now,
+    );
+    assert!(editor.find.is_open());
+
+    // Mouse wheel scrolling (even over the bottom Find bar) scrolls without
+    // closing Find.
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        }),
+        40,
+        8,
+        now,
+    );
+    assert!(editor.find.is_open());
+    assert!(!editor.follow);
+    assert!(editor.tabs[0].top.offset > 0);
+
+    // Clicking the second tab in the tab bar switches tabs and searches the new
+    // tab.
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }),
+        40,
+        8,
+        now,
+    );
+    assert!(editor.find.is_open());
+    assert_eq!(editor.active, 1);
+    assert_eq!(editor.tabs[1].selection.range(), 7..12);
+
+    // Clicking inside the document closes Find and places the cursor.
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }),
+        40,
+        8,
+        now,
+    );
+    assert!(!editor.find.is_open());
+    assert_eq!(editor.tabs[1].selection.cursor, 2);
+
+    // Make tab 1 dirty and modify it on disk to test Ctrl-S conflict, Ctrl-W,
+    // and Ctrl-Q passing through cleanly while Find is open.
+    editor.tabs[1]
+        .document
+        .replace(Selection::at(0), 0..0, "edit ", None);
+    std::fs::write(&second, "external change").unwrap();
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    assert!(editor.find.is_open());
+    let quit = editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    assert!(!quit);
+    assert!(!editor.find.is_open());
+    assert!(editor.conflict.is_some());
+    assert!(editor.status().contains("Ctrl-O to overwrite"));
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    let quit = editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    assert!(!quit);
+    assert!(!editor.find.is_open());
+    assert_eq!(editor.confirm, Some('w'));
+    assert!(editor.status().contains("Press Ctrl-W again"));
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    let quit = editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+        40,
+        8,
+        now,
+    );
+    assert!(!quit);
+    assert!(!editor.find.is_open());
+    assert_eq!(editor.confirm, Some('q'));
+    assert!(editor.status().contains("Press Ctrl-Q again"));
 }

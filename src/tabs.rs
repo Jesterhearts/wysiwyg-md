@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -7,6 +8,7 @@ use percent_encoding::percent_decode_str;
 
 use crate::Document;
 use crate::Selection;
+use crate::find::MatchReveal;
 use crate::layout::Anchor;
 use crate::markdown;
 use crate::markdown::Target;
@@ -15,6 +17,7 @@ pub struct Tab {
     pub path: PathBuf,
     pub document: Document,
     pub selection: Selection,
+    pub last_match: Option<MatchReveal>,
     pub preferred_caret: Option<(Anchor, u16)>,
     pub top: Anchor,
     pub newline: &'static str,
@@ -35,9 +38,17 @@ impl Tab {
             document,
             newline,
             selection: Selection::default(),
+            last_match: None,
             preferred_caret: None,
             top: Anchor::default(),
         }
+    }
+
+    pub fn active_match(&self) -> Option<&Range<usize>> {
+        self.last_match
+            .as_ref()
+            .filter(|m| m.selection == self.selection.range())
+            .map(|m| &m.exact)
     }
 
     fn jump(
@@ -45,6 +56,7 @@ impl Tab {
         offset: usize,
     ) {
         self.selection = Selection::at(self.document.snap_cursor(offset));
+        self.last_match = None;
         self.preferred_caret = None;
     }
 

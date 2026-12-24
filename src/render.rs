@@ -13,8 +13,10 @@ use ratatui::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::find::FindView;
 use crate::layout::Page;
 use crate::layout::Row;
+use crate::layout::printable;
 use crate::tabs::Tab;
 
 #[derive(Default)]
@@ -159,12 +161,185 @@ fn tab_label(
     Span::raw(label)
 }
 
+pub(crate) struct FindBar {
+    line: Line<'static>,
+    pub cursor_x: Option<u16>,
+}
+
+impl FindBar {
+    pub fn new(
+        view: &FindView<'_>,
+        width: u16,
+    ) -> Self {
+        let total_width = usize::from(width);
+        if total_width == 0 {
+            return Self {
+                line: Line::default(),
+                cursor_x: None,
+            };
+        }
+        let base = Style::new().add_modifier(Modifier::REVERSED);
+        let selected_style = Style::new().white().on_blue();
+        let full_prefix = if view.case_sensitive {
+            " Find [Aa]: "
+        } else {
+            " Find: "
+        };
+        let prefix = if total_width >= full_prefix.width() + 5 {
+            full_prefix
+        } else if view.case_sensitive && total_width >= 8 {
+            "[Aa]/"
+        } else if total_width >= 3 {
+            "/"
+        } else {
+            ""
+        };
+
+        let mut glyphs = Vec::new();
+        let mut total_query_width = 0;
+        let mut cursor_col = 0;
+        let mut cursor_cell_width = 1;
+        for (offset, raw) in view.query.grapheme_indices(true) {
+            let text = printable(raw);
+            let w = text.width();
+            if offset < view.cursor {
+                cursor_col += w;
+            } else if offset == view.cursor {
+                cursor_cell_width = w;
+            }
+            glyphs.push((text, total_query_width, w, view.selected.contains(&offset)));
+            total_query_width += w;
+        }
+
+        let avail = total_width - prefix.width();
+        let count = if view.query.is_empty() {
+            String::new()
+        } else if view.total == 0 {
+            let long = "  No matches";
+            if avail >= long.width() + 4 || total_query_width + 1 + long.width() <= avail {
+                long.into()
+            } else if avail >= 5 + 4 {
+                "  0/0".into()
+            } else {
+                String::new()
+            }
+        } else {
+            let label = format!("  {}/{}", view.current.map_or(0, |i| i + 1), view.total);
+            if avail >= label.width() + 4 || total_query_width + 1 + label.width() <= avail {
+                label
+            } else {
+                String::new()
+            }
+        };
+
+        let input_budget = avail - count.width();
+        let mut spans = Vec::new();
+        if !prefix.is_empty() {
+            spans.push(Span::styled(prefix.to_owned(), base));
+        }
+        let (input_used, cursor_offset) = if total_query_width < input_budget {
+            push_query_spans(&mut spans, &glyphs, base, selected_style);
+            (total_query_width, cursor_col)
+        } else {
+            let cell = cursor_cell_width.min(input_budget);
+            let scroll_col = (cursor_col + cell).saturating_sub(input_budget);
+            let mut start_index = glyphs
+                .iter()
+                .position(|&(_, col, _, _)| col >= scroll_col)
+                .unwrap_or(glyphs.len());
+            // Keep a preceding wide glyph visible instead of rendering a blank
+            // box when the cursor sits just past it in a tight input area.
+            if start_index == glyphs.len()
+                && let Some(prev) = start_index.checked_sub(1)
+                && glyphs[prev].2 <= input_budget
+            {
+                start_index = prev;
+            }
+            let visible_start_col = glyphs
+                .get(start_index)
+                .map_or(total_query_width, |&(_, col, _, _)| col);
+            let mut emitted = 0;
+            let mut end_index = start_index;
+            for &(_, _, w, _) in &glyphs[start_index..] {
+                if emitted + w > input_budget {
+                    break;
+                }
+                emitted += w;
+                end_index += 1;
+            }
+            push_query_spans(
+                &mut spans,
+                &glyphs[start_index..end_index],
+                base,
+                selected_style,
+            );
+            if emitted < input_budget {
+                spans.push(Span::styled(" ".repeat(input_budget - emitted), base));
+            }
+            (
+                input_budget,
+                cursor_col
+                    .saturating_sub(visible_start_col)
+                    .min(input_budget - 1),
+            )
+        };
+
+        if !count.is_empty() {
+            spans.push(Span::styled(count.clone(), base));
+        }
+        let used = prefix.width() + input_used + count.width();
+        let remaining = total_width.saturating_sub(used);
+        if remaining > 0 {
+            const HINTS: &str = "  |  Enter Next  Up/Down Match  ^T Case  Esc Close";
+            spans.push(Span::styled(
+                HINTS[..remaining.min(HINTS.len())].to_owned(),
+                base,
+            ));
+        }
+
+        let cursor_x = (prefix.width() + cursor_offset).min(total_width - 1) as u16;
+        Self {
+            line: Line::from(spans),
+            cursor_x: Some(cursor_x),
+        }
+    }
+}
+
+fn push_query_spans(
+    spans: &mut Vec<Span<'static>>,
+    glyphs: &[(&str, usize, usize, bool)],
+    base: Style,
+    selected_style: Style,
+) {
+    let mut text = String::new();
+    let mut current_selected = None;
+    for &(glyph, _, _, selected) in glyphs {
+        if current_selected != Some(selected) {
+            if let Some(was_selected) = current_selected {
+                let style = if was_selected { selected_style } else { base };
+                spans.push(Span::styled(std::mem::take(&mut text), style));
+            }
+            current_selected = Some(selected);
+        }
+        text.push_str(glyph);
+    }
+    if let Some(was_selected) = current_selected {
+        let style = if was_selected { selected_style } else { base };
+        spans.push(Span::styled(text, style));
+    }
+}
+
+pub(crate) enum Footer<'a> {
+    Status(&'a str),
+    Find(&'a FindBar),
+}
+
 pub fn draw(
     terminal: &mut DefaultTerminal,
     page: &Page,
     top: usize,
     height: u16,
-    status: &str,
+    footer: Footer<'_>,
     bar: &TabBar,
 ) -> io::Result<()> {
     io::stdout().sync_update(|out| -> io::Result<()> {
@@ -173,7 +348,11 @@ pub fn draw(
         // every keystroke, even on terminals that do not answer.
         terminal.backend_mut().clear()?;
         terminal.swap_buffers();
-        terminal.draw(|frame| body(frame, page, top, height, status, bar))?;
+        let mut bottom = None;
+        terminal.draw(|frame| {
+            bottom = frame.area().height.checked_sub(1);
+            body(frame, page, top, height, &footer, bar);
+        })?;
         let mut cursor = None;
         for (index, y, row) in page.visible(top, height) {
             let y = y + bar.height();
@@ -183,6 +362,9 @@ pub fn draw(
             if page.contains_cursor && page.caret.0 == index {
                 cursor = Some((page.caret.1, y));
             }
+        }
+        if let Footer::Find(find) = footer {
+            cursor = find.cursor_x.zip(bottom);
         }
         if let Some((x, y)) = cursor {
             queue!(out, MoveTo(x, y), Show)?;
@@ -196,7 +378,7 @@ pub(crate) fn body(
     page: &Page,
     top: usize,
     height: u16,
-    status: &str,
+    footer: &Footer<'_>,
     bar: &TabBar,
 ) {
     let area = frame.area();
@@ -227,16 +409,26 @@ pub(crate) fn body(
                     .add_modifier(glyph.modifiers);
                 if glyph.selected {
                     style = style.remove_modifier(Modifier::REVERSED).white().on_blue();
+                } else if glyph.matched {
+                    style = style
+                        .remove_modifier(Modifier::REVERSED)
+                        .black()
+                        .on_yellow();
                 }
                 frame.buffer_mut().set_string(glyph.x, y, glyph.text, style);
             }
         }
     }
-    let safe: String = status.chars().filter(|c| !c.is_control()).collect();
-    frame.render_widget(
-        Line::from(safe).reversed(),
-        area.rows().next_back().unwrap_or_default(),
-    );
+    let bottom = area.rows().next_back().unwrap_or_default();
+    match footer {
+        Footer::Status(status) => {
+            let safe: String = status.chars().filter(|c| !c.is_control()).collect();
+            frame.render_widget(Line::from(safe).reversed(), bottom);
+        }
+        Footer::Find(find) => {
+            frame.render_widget(&find.line, bottom);
+        }
+    }
 }
 
 pub(crate) fn scaled(
@@ -253,7 +445,7 @@ pub(crate) fn scaled(
     };
     let mut previous = None;
     for glyph in &row.glyphs {
-        let style = (glyph.modifiers, glyph.selected);
+        let style = (glyph.modifiers, glyph.selected, glyph.matched);
         if previous != Some(style) {
             queue!(
                 out,
@@ -266,13 +458,16 @@ pub(crate) fn scaled(
                 (Modifier::REVERSED, Attribute::Reverse),
                 (Modifier::CROSSED_OUT, Attribute::CrossedOut),
             ] {
-                if glyph.modifiers.contains(flag) && !(glyph.selected && flag == Modifier::REVERSED)
+                if glyph.modifiers.contains(flag)
+                    && !((glyph.selected || glyph.matched) && flag == Modifier::REVERSED)
                 {
                     queue!(out, SetAttribute(attribute))?;
                 }
             }
             if glyph.selected {
                 write!(out, "\x1b[97;44m")?;
+            } else if glyph.matched {
+                write!(out, "\x1b[30;43m")?;
             }
             previous = Some(style);
         }

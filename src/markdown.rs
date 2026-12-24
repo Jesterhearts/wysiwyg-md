@@ -308,6 +308,7 @@ impl Index {
         text: &str,
         window: Range<usize>,
         cursor: usize,
+        active_match: Option<&Range<usize>>,
     ) -> Markdown {
         let base = window.start;
         let mut result = vec![Format::default(); window.len() + 1];
@@ -316,6 +317,9 @@ impl Index {
         let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
         let first = self.spans.partition_point(|s| s.furthest_end <= base);
         let local = |i: usize| i.clamp(base, window.end) - base;
+        let local_active = active_match
+            .filter(|m| m.start < window.end && m.end > base)
+            .map(|m| local(m.start)..local(m.end));
         for span in self.spans[first..]
             .iter()
             .take_while(|s| s.range.start < window.end)
@@ -346,6 +350,7 @@ impl Index {
                             range.start - base,
                             number,
                             local_cursor,
+                            local_active.as_ref(),
                         );
                     }
                     continue;
@@ -360,7 +365,15 @@ impl Index {
             };
             // Reveal the whole nested expression, including both pairs in
             // _**x**_.
-            if range.start < revealed || (range.start < cursor && cursor < range.end) {
+            if range.start < revealed
+                || (range.start < cursor && cursor < range.end)
+                || (width > 0
+                    && range.len() > 2 * width
+                    && active_match.is_some_and(|m| {
+                        overlaps(m, range.start..range.start + width)
+                            || overlaps(m, range.end - width..range.end)
+                    }))
+            {
                 revealed = revealed.max(range.end);
                 continue;
             }
@@ -390,12 +403,20 @@ impl Index {
     }
 }
 
+fn overlaps(
+    a: &Range<usize>,
+    b: Range<usize>,
+) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 fn number_item(
     formats: &mut [Format],
     source: &str,
     offset: usize,
     number: u64,
     cursor: usize,
+    active_match: Option<&Range<usize>>,
 ) {
     // The parser includes optional indentation in the item range.
     let marker = source.trim_start_matches([' ', '\t']);
@@ -403,7 +424,10 @@ fn number_item(
     let digits = marker.bytes().take_while(u8::is_ascii_digit).count();
     let end = start + digits;
     // Keep the original digits editable, even when the preview is shorter.
-    if digits == 0 || (start..=end).contains(&cursor) {
+    if digits == 0
+        || (start..=end).contains(&cursor)
+        || active_match.is_some_and(|m| m.start < end && start < m.end)
+    {
         return;
     }
     // Preserve individual click targets when the source is already correct.

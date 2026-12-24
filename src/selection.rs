@@ -8,7 +8,7 @@ use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Selection {
     pub anchor: usize,
     pub cursor: usize,

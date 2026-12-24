@@ -6,6 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::Selection;
+use crate::find::Highlights;
 use crate::markdown::Index;
 use crate::markdown::Link;
 use crate::markdown::Preview;
@@ -20,6 +21,7 @@ pub struct Glyph<'a> {
     pub modifiers: Modifier,
     pub foreground: Color,
     pub selected: bool,
+    pub matched: bool,
 }
 
 pub struct Row<'a> {
@@ -145,11 +147,13 @@ impl View {
         window: &'a Window,
         index: &Preview,
         selection: Selection,
+        highlights: Highlights<'_>,
     ) -> Page<'a> {
         let range = window.start..window.start + window.text.len();
         rows(
             &window.text,
             selection,
+            highlights,
             self,
             &index.window(range.clone()),
             range,
@@ -161,6 +165,7 @@ impl View {
 pub fn layout<'a>(
     text: &'a str,
     selection: Selection,
+    highlights: Highlights<'_>,
     width: u16,
     height: u16,
     kitty: bool,
@@ -170,6 +175,7 @@ pub fn layout<'a>(
     rows(
         text,
         selection,
+        highlights,
         View {
             width,
             height,
@@ -180,9 +186,18 @@ pub fn layout<'a>(
     )
 }
 
+pub(super) fn has_match(
+    matches: &[Range<usize>],
+    range: Range<usize>,
+) -> bool {
+    let index = matches.partition_point(|m| m.end <= range.start);
+    matches.get(index).is_some_and(|m| m.start < range.end)
+}
+
 fn rows<'a>(
     text: &'a str,
     selection: Selection,
+    highlights: Highlights<'_>,
     view: View,
     index: &Index,
     window: Range<usize>,
@@ -194,10 +209,17 @@ fn rows<'a>(
     } = view;
     let cursor = selection.cursor;
     let selected = selection.range();
+    let first = highlights
+        .matches
+        .partition_point(|r| r.end <= window.start);
+    let rest = &highlights.matches[first..];
+    let count = rest.partition_point(|r| r.start < window.end);
+    let window_matches = &rest[..count];
     let markdown = index.formats(
         text,
         window.clone(),
         selection.drag_reveal.unwrap_or(cursor),
+        highlights.active,
     );
     let formats = markdown.formats;
     let links = markdown.links;
@@ -219,6 +241,8 @@ fn rows<'a>(
                 range.start,
                 &formats,
                 selection,
+                window_matches,
+                highlights.active,
                 limit,
             )
         {
@@ -257,6 +281,7 @@ fn rows<'a>(
         // Each generated digit wraps like ordinary text but hits the same
         // source marker.
         let original = number.is_none().then_some(raw);
+        let matched = has_match(window_matches, i..i + raw.len());
         for (position, symbol) in original.into_iter().chain(digits).enumerate() {
             let mut symbol = printable(symbol);
             let mut cells = symbol.width() as u16 * row.scale;
@@ -280,6 +305,7 @@ fn rows<'a>(
                 modifiers: format.modifiers,
                 foreground: format.foreground,
                 selected: selected.contains(&i),
+                matched,
             });
             row.width += cells;
         }
@@ -300,7 +326,7 @@ fn rows<'a>(
     }
 }
 
-fn printable(raw: &str) -> &str {
+pub(crate) fn printable(raw: &str) -> &str {
     // Never allow input bytes to terminate an OSC sequence or issue commands.
     match raw {
         "\t" => "    ",

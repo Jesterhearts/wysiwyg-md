@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::Glyph;
 use super::Row;
+use super::has_match;
 use super::printable;
 use crate::Selection;
 use crate::markdown::Formats;
@@ -12,6 +13,7 @@ use crate::markdown::Formats;
 pub(super) struct Table<'a> {
     pub rows: Vec<Row<'a>>,
     pub caret: Option<(usize, u16)>,
+    active_visible: bool,
 }
 
 struct Line<'a> {
@@ -21,10 +23,15 @@ struct Line<'a> {
     cells: Vec<Cell<'a>>,
 }
 
+struct CellGlyph<'a> {
+    glyph: Glyph<'a>,
+    active: bool,
+}
+
 struct Cell<'a> {
     range: Range<usize>,
     content_end: usize,
-    glyphs: Vec<Glyph<'a>>,
+    glyphs: Vec<CellGlyph<'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,9 +44,9 @@ enum CellLayout {
 
 fn alignment(delimiter: &Cell<'_>) -> CellLayout {
     let markers = &delimiter.glyphs;
-    if markers.last().is_none_or(|g| g.text != ":") {
+    if markers.last().is_none_or(|g| g.glyph.text != ":") {
         CellLayout::Left
-    } else if markers.first().is_some_and(|g| g.text == ":") {
+    } else if markers.first().is_some_and(|g| g.glyph.text == ":") {
         CellLayout::Center
     } else {
         CellLayout::Right
@@ -53,6 +60,8 @@ fn parse_line<'a>(
     start: usize,
     formats: &Formats,
     selected: &Range<usize>,
+    matches: &[Range<usize>],
+    active_match: Option<&Range<usize>>,
 ) -> Line<'a> {
     let end = start + source.len();
     let mut width = 0;
@@ -82,13 +91,18 @@ fn parse_line<'a>(
         } else if !formats[offset].hidden {
             let text = printable(raw);
             width += text.width();
-            cell.glyphs.push(Glyph {
-                text,
-                x: 0,
-                offset,
-                modifiers: formats[offset].modifiers,
-                foreground: formats[offset].foreground,
-                selected: selected.contains(&offset),
+            let span = offset..offset + raw.len();
+            cell.glyphs.push(CellGlyph {
+                glyph: Glyph {
+                    text,
+                    x: 0,
+                    offset,
+                    modifiers: formats[offset].modifiers,
+                    foreground: formats[offset].foreground,
+                    selected: selected.contains(&offset),
+                    matched: has_match(matches, span.clone()),
+                },
+                active: active_match.is_some_and(|m| m.start < span.end && span.start < m.end),
             });
         }
     }
@@ -108,13 +122,24 @@ pub(super) fn reflow<'a>(
     mut start: usize,
     formats: &Formats,
     selection: Selection,
+    matches: &[Range<usize>],
+    active_match: Option<&Range<usize>>,
     limit: u16,
 ) -> Option<Table<'a>> {
+    let table_start = start;
+    let table_end = start + text.len();
     let selected = selection.range();
     let mut lines = Vec::new();
     for raw in text.split_inclusive('\n') {
         let source = raw.trim_end_matches(['\r', '\n']);
-        lines.push(parse_line(source, start, formats, &selected));
+        lines.push(parse_line(
+            source,
+            start,
+            formats,
+            &selected,
+            matches,
+            active_match,
+        ));
         start += raw.len();
     }
 
@@ -133,6 +158,7 @@ pub(super) fn reflow<'a>(
     let mut table = Table {
         rows: Vec::new(),
         caret: None,
+        active_visible: false,
     };
     for (index, line) in lines.into_iter().enumerate() {
         let first = table.rows.len();
@@ -205,6 +231,7 @@ pub(super) fn reflow<'a>(
                         modifiers: Default::default(),
                         foreground: Default::default(),
                         selected: false,
+                        matched: false,
                     });
                 }
                 while cells.next_if(|g| g.x < start + width).is_some() {}
@@ -212,6 +239,11 @@ pub(super) fn reflow<'a>(
             }
             row.glyphs.extend(blanks);
             for &(column, offset) in &dividers {
+                if offset < line.end
+                    && active_match.is_some_and(|m| m.start <= offset && offset < m.end)
+                {
+                    table.active_visible = true;
+                }
                 row.glyphs.push(Glyph {
                     text: match (index, column) {
                         (1, 0) => "├",
@@ -224,6 +256,7 @@ pub(super) fn reflow<'a>(
                     modifiers: Default::default(),
                     foreground: Default::default(),
                     selected: selected.contains(&offset) && offset < line.end,
+                    matched: offset < line.end && has_match(matches, offset..offset + 1),
                 });
             }
             row.glyphs.sort_by_key(|g| g.x);
@@ -234,6 +267,17 @@ pub(super) fn reflow<'a>(
         table.rows[last].selected_break = selected
             .contains(&line.end)
             .then_some(table.rows[last].width);
+    }
+    // Fall back to the source layout if reflow discarded every glyph of the
+    // active find match (for example, trimmed cell padding or wrapped spaces).
+    // Check against active_match directly so mouse-down collapsing selection
+    // does not change the layout mid-click.
+    if let Some(active) = active_match
+        && active.start < table_end
+        && table_start < active.end
+        && !table.active_visible
+    {
+        return None;
     }
     Some(table)
 }
@@ -249,12 +293,15 @@ fn column_widths(
     for (index, line) in lines.iter_mut().enumerate() {
         for (column, cell) in line.cells.iter_mut().enumerate() {
             let glyphs = &mut cell.glyphs;
-            while glyphs.last().is_some_and(|g| g.text.trim().is_empty()) {
-                cell.content_end = glyphs.pop()?.offset;
+            while glyphs
+                .last()
+                .is_some_and(|g| g.glyph.text.trim().is_empty())
+            {
+                cell.content_end = glyphs.pop()?.glyph.offset;
             }
             let leading = glyphs
                 .iter()
-                .take_while(|g| g.text.trim().is_empty())
+                .take_while(|g| g.glyph.text.trim().is_empty())
                 .count();
             glyphs.drain(..leading);
             if index == 1 {
@@ -263,7 +310,7 @@ fn column_widths(
             }
             let mut total = 0;
             for g in glyphs {
-                let size = g.text.width();
+                let size = g.glyph.text.width();
                 widths[column] = widths[column].max(size);
                 total += size;
             }
@@ -311,7 +358,10 @@ fn place_cell<'a>(
         if layout == CellLayout::Delimiter {
             row.width = x + width;
             row.end = cell.range.end;
-            for marker in delimiter_glyphs(cell, x, width) {
+            for (marker, active) in delimiter_glyphs(cell, x, width) {
+                if active {
+                    table.active_visible = true;
+                }
                 if pending && cursor <= marker.offset {
                     table.caret = Some((y, marker.x));
                     pending = false;
@@ -326,7 +376,10 @@ fn place_cell<'a>(
         let n = wrap_at(glyphs, width);
         let mut column = x;
         if matches!(layout, CellLayout::Center | CellLayout::Right) && n > 0 {
-            let used: u16 = glyphs[..n].iter().map(|g| g.text.width() as u16).sum();
+            let used: u16 = glyphs[..n]
+                .iter()
+                .map(|g| g.glyph.text.width() as u16)
+                .sum();
             let spare = width - used;
             column += if layout == CellLayout::Center {
                 spare / 2
@@ -334,7 +387,11 @@ fn place_cell<'a>(
                 spare
             };
         }
-        for glyph in &glyphs[..n] {
+        for cell_glyph in &glyphs[..n] {
+            let glyph = &cell_glyph.glyph;
+            if cell_glyph.active {
+                table.active_visible = true;
+            }
             if pending && cursor <= glyph.offset {
                 table.caret = Some((y, column));
                 pending = false;
@@ -346,13 +403,16 @@ fn place_cell<'a>(
             column += glyph.text.width() as u16;
         }
         glyphs = &glyphs[n..];
-        let line_end = glyphs.first().map_or(cell.content_end, |g| g.offset);
+        let line_end = glyphs.first().map_or(cell.content_end, |g| g.glyph.offset);
         // The rightmost cell supplies the visual line end unless a pipe
         // closes the row. Padding must not move this insertion point.
         row.width = column;
-        row.end = glyphs.first().map_or(cell.range.end, |g| g.offset);
-        while glyphs.first().is_some_and(|g| g.text.trim().is_empty()) {
-            if pending && cursor <= glyphs[0].offset {
+        row.end = glyphs.first().map_or(cell.range.end, |g| g.glyph.offset);
+        while glyphs
+            .first()
+            .is_some_and(|g| g.glyph.text.trim().is_empty())
+        {
+            if pending && cursor <= glyphs[0].glyph.offset {
                 table.caret = Some((y, column));
                 pending = false;
             }
@@ -366,6 +426,7 @@ fn place_cell<'a>(
                 modifiers: Default::default(),
                 foreground: Default::default(),
                 selected: false,
+                matched: false,
             });
         }
         if glyphs.is_empty() {
@@ -382,32 +443,37 @@ fn delimiter_glyphs(
     cell: &Cell<'_>,
     x: u16,
     width: u16,
-) -> impl Iterator<Item = Glyph<'static>> {
+) -> impl Iterator<Item = (Glyph<'static>, bool)> {
     // Spread the original offsets across the rule, keeping alignment
     // markers at its ends even when the rule grows or shrinks.
     (0..width).map(move |i| {
         let index =
             usize::from(i) * cell.glyphs.len().saturating_sub(1) / usize::from((width - 1).max(1));
         let marker = cell.glyphs.get(index);
-        let colon = (i == 0 || i + 1 == width) && marker.is_some_and(|g| g.text == ":");
-        Glyph {
-            text: if colon { ":" } else { "─" },
-            x: x + i,
-            offset: marker.map_or(cell.range.end, |g| g.offset),
-            modifiers: Default::default(),
-            foreground: Default::default(),
-            selected: marker.is_some_and(|g| g.selected),
-        }
+        let colon = (i == 0 || i + 1 == width) && marker.is_some_and(|g| g.glyph.text == ":");
+        (
+            Glyph {
+                text: if colon { ":" } else { "─" },
+                x: x + i,
+                offset: marker.map_or(cell.range.end, |g| g.glyph.offset),
+                modifiers: Default::default(),
+                foreground: Default::default(),
+                selected: marker.is_some_and(|g| g.glyph.selected),
+                matched: marker.is_some_and(|g| g.glyph.matched),
+            },
+            marker.is_some_and(|g| g.active),
+        )
     })
 }
 
 fn wrap_at(
-    glyphs: &[Glyph<'_>],
+    glyphs: &[CellGlyph<'_>],
     width: u16,
 ) -> usize {
     let mut used = 0;
     let mut word = None;
-    for (i, glyph) in glyphs.iter().enumerate() {
+    for (i, cell_glyph) in glyphs.iter().enumerate() {
+        let glyph = &cell_glyph.glyph;
         used += glyph.text.width();
         if used > usize::from(width) {
             if glyph.text.trim().is_empty() {

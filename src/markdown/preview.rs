@@ -235,8 +235,8 @@ mod tests {
             assert_eq!(preview.table_at(table.start + 1), *table);
         }
         for offset in [0, cursor, text.len()] {
-            let expected = full.formats(&text, range.clone(), offset);
-            let actual = partial.formats(&text, range.clone(), offset);
+            let expected = full.formats(&text, range.clone(), offset, None);
+            let actual = partial.formats(&text, range.clone(), offset, None);
             assert_eq!(actual.tables, expected.tables);
             assert_eq!(actual.formats.bytes, expected.formats.bytes);
             assert_eq!(actual.links.len(), expected.links.len());
@@ -310,11 +310,13 @@ mod tests {
                 start..source.len(),
                 link..source.len(),
             ] {
-                let actual =
-                    preview
-                        .window(range.clone())
-                        .formats(&source[range.clone()], range.clone(), i);
-                let expected = full.formats(&source[range.clone()], range, i);
+                let actual = preview.window(range.clone()).formats(
+                    &source[range.clone()],
+                    range.clone(),
+                    i,
+                    None,
+                );
+                let expected = full.formats(&source[range.clone()], range, i, None);
                 assert_eq!(actual.formats.bytes, expected.formats.bytes);
                 assert_eq!(actual.links.len(), expected.links.len());
             }

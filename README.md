@@ -75,6 +75,12 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
 - Press Ctrl-Left or Ctrl-Right to jump to the previous or next word start.
 - Hold Shift while moving to extend the selection. Type or paste to replace it. Backspace and Delete
   remove selected text.
+- Press Ctrl-F to find text in the current Markdown file. If you selected up to 1,024 bytes on a
+  single line, the find bar starts with that text. Type or paste to search as you type. Press Enter,
+  Down, or F3 to jump to the next match, and Up, Shift-Enter, or Shift-F3 to jump to the previous
+  match. Press Ctrl-T to toggle case-sensitive matching, Ctrl-U to clear the query, or Esc to close
+  the find bar and keep the current match selected. After closing the find bar, press F3 or Shift-F3
+  to repeat the last search.
 - Press Ctrl-Z to undo and Ctrl-Y to redo. Ctrl-Shift-Z also redoes if your terminal sends it
   separately. Consecutive characters count as one edit until you pause for 750 milliseconds, move
   the cursor, or use another command. Each paste, deletion, Enter, or Tab is a separate edit. The
