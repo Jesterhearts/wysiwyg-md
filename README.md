@@ -3,8 +3,14 @@
 Open one or more UTF-8 Markdown files with `cargo run --release -- notes.md draft.md`. Each distinct
 file opens in a tab, with the first file active. Press Ctrl-N or Ctrl-P to switch tabs.
 
-New files are created on save. If you leave out all paths, the editor opens `untitled.md` in the
-current directory.
+New files are created on save. If you leave out all paths on a terminal, the editor opens
+`untitled.md` in the current directory.
+
+You can also pipe UTF-8 text into standard input, such as `cat notes.md | md-edit`. Use `-` to open
+standard input alongside other files, such as `cat notes.md | md-edit - draft.md`. Use `--` before a
+filename that starts with `-`. Standard input opens in a `[stdin]` tab that starts clean so you can
+close or quit right away for quick viewing. If you edit it, the editor asks before discarding your
+changes.
 
 Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or ~~strikethrough~~ to reveal
 the Markdown delimiters. Move outside to preview the style again. Links and fenced code keep their
@@ -86,9 +92,11 @@ the terminal does not support sizing or the window is too small. Use `--kitty` t
   the cursor, or use another command. Each paste, deletion, Enter, or Tab is a separate edit. The
   editor keeps up to 1,000 edits for the current session. Saving keeps the history. Making a new
   edit after undo clears the redo history.
-- Press Ctrl-S to save. If the file changed on disk, press Ctrl-O to overwrite it or Esc to cancel.
-  Moving the cursor, scrolling, or editing also cancels the prompt. If the file changes again before
-  you confirm, the editor warns you again.
+- Press Ctrl-S to save. On a `[stdin]` tab, the bottom bar asks for a file path (pre-filled with
+  `untitled.md`). Press Enter to save to that path and switch the tab to that file, or Esc to
+  cancel. If the target file already exists or changed on disk, press Ctrl-O to overwrite it or Esc
+  to cancel. Moving the cursor, scrolling, or editing also cancels the prompt. If the file changes
+  again before you confirm, the editor warns you again.
 - If the editor cannot read the file as UTF-8, it stops the save. Move the file aside or fix its
   encoding, then press Ctrl-S again. If a symbolic link points to a missing file, repair the link
   before saving.

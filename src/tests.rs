@@ -337,22 +337,26 @@ fn startup_opens_distinct_files_in_order_and_defers_creation() {
     std::fs::write(&first, "first\r\n").unwrap();
     std::fs::write(&last, "last").unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
-    let tabs = crate::initial_tabs(vec![
-        first.clone(),
-        new.clone(),
-        first.clone(),
-        last.clone(),
-        dir.path().join("sub/../new file.md"),
-    ])
+    let tabs = crate::initial_tabs(
+        vec![
+            crate::Input::File(first.clone()),
+            crate::Input::File(new.clone()),
+            crate::Input::File(first.clone()),
+            crate::Input::File(last.clone()),
+            crate::Input::File(dir.path().join("sub/../new file.md")),
+        ],
+        true,
+        || panic!("stdin should not be read when files are given"),
+    )
     .unwrap();
     assert_eq!(tabs.len(), 3);
-    assert_eq!(tabs[0].path, first);
+    assert_eq!(tabs[0].path.as_deref(), Some(first.as_path()));
     assert_eq!(tabs[0].document.source(), "first\r\n");
     assert_eq!(tabs[0].newline, "\r\n");
-    assert_eq!(tabs[1].path, new);
+    assert_eq!(tabs[1].path.as_deref(), Some(new.as_path()));
     assert!(tabs[1].document.saved.is_none());
     assert!(!new.exists());
-    assert_eq!(tabs[2].path, last);
+    assert_eq!(tabs[2].path.as_deref(), Some(last.as_path()));
     assert_eq!(tabs[2].document.source(), "last");
 }
 
@@ -361,7 +365,14 @@ fn startup_identifies_the_unreadable_file() {
     let dir = tempfile::tempdir().unwrap();
     let invalid = dir.path().join("invalid.md");
     std::fs::write(&invalid, [0xff]).unwrap();
-    let result = crate::initial_tabs(vec![dir.path().join("new.md"), invalid]);
+    let result = crate::initial_tabs(
+        vec![
+            crate::Input::File(dir.path().join("new.md")),
+            crate::Input::File(invalid),
+        ],
+        true,
+        || panic!("stdin should not be read"),
+    );
     let error = result.err().expect("invalid UTF-8 should stop startup");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("invalid.md"));
@@ -379,7 +390,7 @@ fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
     let link = Target::Url("second%20file.md#next-step".into());
     follow(&mut tabs, &mut active, link.clone(), false).unwrap();
     assert_eq!(tabs.len(), 1);
-    assert_eq!(tabs[active].path, second);
+    assert_eq!(tabs[active].path.as_deref(), Some(second.as_path()));
     assert_eq!(tabs[active].newline, "\r\n");
     assert_eq!(tabs[active].selection.cursor, 7);
     follow(
@@ -390,7 +401,7 @@ fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
     )
     .unwrap();
     assert_eq!(active, 1);
-    assert_eq!(tabs[active].path, first);
+    assert_eq!(tabs[active].path.as_deref(), Some(first.as_path()));
     tabs[active]
         .document
         .replace(Selection::at(0), 0..0, "edit ", None);
@@ -435,7 +446,7 @@ fn failed_navigation_keeps_the_original_file() {
     ] {
         assert!(follow(&mut tabs, &mut active, Target::Url(url.into()), false).is_err());
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[active].path, path);
+        assert_eq!(tabs[active].path.as_deref(), Some(path.as_path()));
         assert_eq!(tabs[active].document.source(), "# Title");
     }
 }
@@ -2461,4 +2472,442 @@ fn editor_dispatch_handles_find_mouse_tabs_and_passthrough_prompts() {
     assert!(!editor.find.is_open());
     assert_eq!(editor.confirm, Some('q'));
     assert!(editor.status().contains("Press Ctrl-Q again"));
+}
+
+#[test]
+fn parse_args_handles_stdin_dash_double_dash_and_options() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use crate::CliAction;
+    use crate::Input;
+
+    let parse = |args: &[&str]| crate::parse_args(args.iter().map(OsString::from));
+
+    assert_eq!(parse(&["-h"]).unwrap(), CliAction::Help);
+    assert_eq!(parse(&["--help"]).unwrap(), CliAction::Help);
+    assert_eq!(
+        parse(&[]).unwrap(),
+        CliAction::Open {
+            kitty: None,
+            inputs: vec![],
+        }
+    );
+    assert_eq!(
+        parse(&["--kitty", "-", "notes.md"]).unwrap(),
+        CliAction::Open {
+            kitty: Some(true),
+            inputs: vec![Input::Stdin, Input::File(PathBuf::from("notes.md"))],
+        }
+    );
+    assert_eq!(
+        parse(&["--plain", "--", "-", "--kitty"]).unwrap(),
+        CliAction::Open {
+            kitty: Some(false),
+            inputs: vec![
+                Input::File(PathBuf::from("-")),
+                Input::File(PathBuf::from("--kitty")),
+            ],
+        }
+    );
+    assert!(parse(&["--unknown"]).is_err());
+}
+
+#[test]
+fn startup_reads_piped_stdin_explicit_dash_and_deduplicates_stdin() {
+    use std::path::Path;
+
+    use crate::Input;
+
+    // Terminal stdin with no arguments opens untitled.md.
+    let tabs =
+        crate::initial_tabs(vec![], true, || panic!("should not read terminal stdin")).unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].path.as_deref(), Some(Path::new("untitled.md")));
+    assert!(!tabs[0].document.dirty());
+
+    // Piped stdin with no arguments opens a single clean [stdin] tab.
+    let tabs = crate::initial_tabs(vec![], false, || Ok("# Piped\r\n**hi**".into())).unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].path, None);
+    assert_eq!(tabs[0].label(), "[stdin]");
+    assert_eq!(tabs[0].display_path(), "[stdin]");
+    assert_eq!(tabs[0].document.source(), "# Piped\r\n**hi**");
+    assert_eq!(tabs[0].newline, "\r\n");
+    assert!(!tabs[0].document.dirty());
+    assert!(tabs[0].document.saved.is_none());
+
+    // Empty piped stdin is clean and empty.
+    let empty = crate::initial_tabs(vec![], false, || Ok(String::new())).unwrap();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].path, None);
+    assert!(!empty[0].document.dirty());
+
+    // Explicit `-` opens alongside files and deduplicates repeated `-`.
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join("note.md");
+    std::fs::write(&note, "file body").unwrap();
+    let mut calls = 0;
+    let tabs = crate::initial_tabs(
+        vec![Input::File(note.clone()), Input::Stdin, Input::Stdin],
+        true,
+        || {
+            calls += 1;
+            Ok("stdin body".into())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].path.as_deref(), Some(note.as_path()));
+    assert_eq!(tabs[1].path, None);
+    assert_eq!(tabs[1].document.source(), "stdin body");
+
+    // Passing file arguments with piped stdin does NOT read stdin unless `-` is
+    // given.
+    let tabs = crate::initial_tabs(vec![Input::File(note.clone())], false, || {
+        panic!("stdin should not be read when paths are given without -")
+    })
+    .unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].path.as_deref(), Some(note.as_path()));
+
+    // Non-UTF-8 or I/O error on stdin reports "stdin" context.
+    let err = crate::initial_tabs(vec![], false, || {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid utf-8",
+        ))
+    })
+    .err()
+    .expect("stdin error should fail startup");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("stdin:"));
+}
+
+#[test]
+fn stdin_document_stays_clean_until_edited_and_protects_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.md");
+    std::fs::write(&path, "piped").unwrap();
+
+    let mut doc = Document::from_stdin("piped".into());
+    assert!(!doc.dirty());
+
+    // Editing marks dirty; undoing back to piped text restores clean state.
+    doc.replace(Selection::at(5), 5..5, " edit", None);
+    assert!(doc.dirty());
+    // Existing file with original stdin text is still protected because it was
+    // not loaded from disk.
+    assert_eq!(
+        doc.save(&path, None).unwrap(),
+        SaveOutcome::Conflict("piped".into())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "piped");
+
+    doc.restore(History::Undo).unwrap();
+    assert!(!doc.dirty());
+
+    // Saving unedited stdin content to a brand-new file writes all piped text.
+    let fresh = dir.path().join("fresh.md");
+    assert_eq!(doc.save(&fresh, None).unwrap(), SaveOutcome::Saved);
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "piped");
+    assert!(!doc.dirty());
+    assert!(doc.saved.is_some());
+}
+
+#[test]
+fn stdin_tab_navigation_and_tab_bar_label() {
+    use crate::render::TabBar;
+
+    let dir = tempfile::tempdir().unwrap();
+    let linked = dir.path().join("linked.md");
+    std::fs::write(&linked, "linked body").unwrap();
+
+    // Unedited [stdin] follows internal anchors and replaces on file link.
+    let mut tabs = vec![Tab::from_stdin(Document::from_stdin(
+        "# Top\n\n## Section\n".into(),
+    ))];
+    let mut active = 0;
+    follow(
+        &mut tabs,
+        &mut active,
+        Target::Url("#section".into()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(tabs[0].selection.cursor, 7);
+
+    // Absolute file link replaces unedited [stdin] tab.
+    follow(
+        &mut tabs,
+        &mut active,
+        Target::Url(format!("file://{}", linked.display())),
+        false,
+    )
+    .unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].path.as_deref(), Some(linked.as_path()));
+
+    // Edited [stdin] opens a new tab instead of discarding edits.
+    let mut tabs = vec![
+        Tab::from_stdin(Document::from_stdin("from stdin".into())),
+        Tab::new(dir.path().join("other.md"), Document::new("other".into())),
+    ];
+    tabs[0]
+        .document
+        .replace(Selection::at(0), 0..0, "edit ", None);
+    let bar = TabBar::new(&tabs, 0, None, 30, 5);
+    let page = selected_layout("edit from stdin", Selection::default(), 30, 3, false);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 5)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                3,
+                &crate::render::Footer::Status("status"),
+                &bar,
+            )
+        })
+        .unwrap();
+    let row0: String = (0..30)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_owned())
+        .collect();
+    assert!(row0.starts_with("*[stdin] "));
+    assert!(row0.contains("other.md"));
+
+    let mut active = 0;
+    follow(
+        &mut tabs,
+        &mut active,
+        Target::Url(format!("file://{}", linked.display())),
+        false,
+    )
+    .unwrap();
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(active, 2);
+    assert_eq!(tabs[0].path, None);
+}
+
+#[test]
+fn save_bar_renders_prefix_selection_hints_and_narrow_widths() {
+    use crate::render::SaveBar;
+    use crate::save_as::SavePrompt;
+
+    let mut prompt = SavePrompt::default();
+    prompt.open();
+    let bar = SaveBar::new(&prompt.view(), 60);
+    assert!(bar.cursor_x.is_some());
+    let page = selected_layout("body", Selection::default(), 60, 4, false);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 5)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::render::body(
+                frame,
+                &page,
+                0,
+                4,
+                &crate::render::Footer::Save(&bar),
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let line: String = (0..60)
+        .map(|x| buffer[(x, 4)].symbol().to_owned())
+        .collect();
+    assert!(line.starts_with(" Save as: untitled.md"));
+    assert!(line.contains("Enter Save"));
+    // "untitled.md" is selected in blue.
+    assert_eq!(buffer[(10, 4)].bg, ratatui::style::Color::Blue);
+
+    // Wide Unicode and very narrow widths never panic and keep cursor in
+    // bounds.
+    prompt.paste("目录/文档名称很长很长.md");
+    for width in 0..30 {
+        let bar = SaveBar::new(&prompt.view(), width);
+        if width == 0 {
+            assert_eq!(bar.cursor_x, None);
+        } else {
+            assert!(bar.cursor_x.unwrap() < width);
+        }
+    }
+}
+
+#[test]
+fn editor_stdin_ephemeral_quit_and_save_as_lifecycle() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let now = Instant::now();
+    let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    // 1. Ephemeral view: unedited stdin quits immediately on Ctrl-Q and Ctrl-W.
+    let mut editor = crate::Editor::new(
+        vec![Tab::from_stdin(Document::from_stdin("# Hello\n".into()))],
+        false,
+    );
+    assert!(editor.status().contains("[stdin]"));
+    assert!(!editor.status().contains('*'));
+    assert!(editor.send(ctrl('q'), 60, 10, now));
+    assert!(editor.send(ctrl('w'), 60, 10, now));
+
+    // 2. Edited stdin requires confirmation to quit or close; undo restores
+    //    clean state.
+    editor.send(key(KeyCode::Char('!')), 60, 10, now);
+    assert!(editor.tabs[0].document.dirty());
+    assert!(editor.status().contains("[stdin] *"));
+    assert!(!editor.send(ctrl('q'), 60, 10, now));
+    assert_eq!(editor.confirm, Some('q'));
+    assert!(editor.send(ctrl('q'), 60, 10, now));
+    editor.send(ctrl('z'), 60, 10, now);
+    assert!(!editor.tabs[0].document.dirty());
+    assert!(editor.send(ctrl('q'), 60, 10, now));
+
+    // 3. Save As from unedited stdin creates a new file and attaches the tab to
+    //    it.
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("saved.md");
+    let existing = dir.path().join("existing.md");
+    let open_other = dir.path().join("other.md");
+    std::fs::write(&existing, "on disk").unwrap();
+    std::fs::write(&open_other, "other").unwrap();
+
+    let mut editor = crate::Editor::new(
+        vec![
+            Tab::from_stdin(Document::from_stdin("from stdin\n".into())),
+            Tab::new(open_other.clone(), Document::new("other".into())),
+        ],
+        false,
+    );
+
+    // Ctrl-S while Find is open closes Find and opens Save As.
+    editor.send(ctrl('f'), 60, 10, now);
+    assert!(editor.find.is_open());
+    editor.send(ctrl('s'), 60, 10, now);
+    assert!(!editor.find.is_open());
+    assert!(editor.save_as.is_open());
+    assert_eq!(editor.save_as.view().path, "untitled.md");
+
+    // Clicking on the Save As bar keeps it open; clicking in the document
+    // closes it.
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        }),
+        60,
+        10,
+        now,
+    );
+    assert!(editor.save_as.is_open());
+    editor.send(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }),
+        60,
+        10,
+        now,
+    );
+    assert!(!editor.save_as.is_open());
+
+    // Saving to a path already open in another tab is rejected.
+    editor.send(ctrl('s'), 60, 10, now);
+    editor.send(
+        Event::Paste(open_other.to_string_lossy().into()),
+        60,
+        10,
+        now,
+    );
+    editor.send(key(KeyCode::Enter), 60, 10, now);
+    assert!(!editor.save_as.is_open());
+    assert_eq!(editor.tabs[0].path, None);
+    assert!(editor.status().contains("Already open in another tab"));
+    assert_eq!(std::fs::read_to_string(&open_other).unwrap(), "other");
+
+    // Saving to an existing file warns instead of overwriting; Esc cancels and
+    // keeps [stdin].
+    editor.send(ctrl('s'), 60, 10, now);
+    editor.send(Event::Paste(existing.to_string_lossy().into()), 60, 10, now);
+    editor.send(key(KeyCode::Enter), 60, 10, now);
+    assert!(editor.conflict.is_some());
+    assert_eq!(editor.tabs[0].path, None);
+    assert!(editor.status().contains("File already exists on disk"));
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "on disk");
+
+    editor.send(key(KeyCode::Esc), 60, 10, now);
+    assert!(editor.conflict.is_none());
+    assert_eq!(editor.tabs[0].path, None);
+
+    // Reopening Ctrl-S remembers the previous path; confirming with Ctrl-O
+    // overwrites if unchanged, or warns again if changed externally.
+    editor.send(ctrl('s'), 60, 10, now);
+    assert_eq!(editor.save_as.view().path, existing.to_string_lossy());
+    editor.send(key(KeyCode::Enter), 60, 10, now);
+    assert!(editor.conflict.is_some());
+    std::fs::write(&existing, "changed again").unwrap();
+    editor.send(ctrl('o'), 60, 10, now);
+    assert!(editor.conflict.is_some());
+    assert_eq!(editor.tabs[0].path, None);
+    assert!(editor.status().contains("File changed again on disk"));
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "changed again");
+
+    // Cancel and save to a fresh target path.
+    editor.send(key(KeyCode::Esc), 60, 10, now);
+    editor.send(ctrl('s'), 60, 10, now);
+    editor.send(Event::Paste(target.to_string_lossy().into()), 60, 10, now);
+    editor.send(key(KeyCode::Enter), 60, 10, now);
+    assert!(!editor.save_as.is_open());
+    assert_eq!(editor.tabs[0].path.as_deref(), Some(target.as_path()));
+    assert!(!editor.tabs[0].document.dirty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "from stdin\n");
+    assert!(editor.status().contains("Saved"));
+
+    // Subsequent edits save directly to `target` without reopening Save As.
+    editor.send(key(KeyCode::Char('>')), 60, 10, now);
+    editor.send(ctrl('s'), 60, 10, now);
+    assert!(!editor.save_as.is_open());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "fr>om stdin\n");
+}
+
+#[test]
+fn editor_save_as_ctrl_o_overwrites_and_attaches_path() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("overwrite.md");
+    std::fs::write(&existing, "old content").unwrap();
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::from_stdin(Document::from_stdin("new content".into()))],
+        false,
+    );
+    let now = Instant::now();
+    let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    editor.send(ctrl('s'), 60, 10, now);
+    editor.send(Event::Paste(existing.to_string_lossy().into()), 60, 10, now);
+    editor.send(key(KeyCode::Enter), 60, 10, now);
+    assert!(editor.conflict.is_some());
+    assert_eq!(editor.tabs[0].path, None);
+
+    editor.send(ctrl('o'), 60, 10, now);
+    assert!(editor.conflict.is_none());
+    assert_eq!(editor.tabs[0].path.as_deref(), Some(existing.as_path()));
+    assert!(!editor.tabs[0].document.dirty());
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "new content");
+    assert!(editor.status().contains("Saved"));
 }

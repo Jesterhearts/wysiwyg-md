@@ -1,5 +1,6 @@
 use std::io;
 use std::io::Write;
+use std::ops::Range;
 
 use crossterm::SynchronizedUpdate;
 use crossterm::cursor::MoveTo;
@@ -17,6 +18,7 @@ use crate::find::FindView;
 use crate::layout::Page;
 use crate::layout::Row;
 use crate::layout::printable;
+use crate::save_as::SavePromptView;
 use crate::tabs::Tab;
 
 #[derive(Default)]
@@ -128,11 +130,7 @@ fn tab_label(
     tab: &Tab,
     limit: usize,
 ) -> Span<'static> {
-    let name = tab
-        .path
-        .file_name()
-        .unwrap_or(tab.path.as_os_str())
-        .to_string_lossy();
+    let name = tab.label();
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
     let mut label = String::new();
     if tab.document.dirty() {
@@ -172,14 +170,6 @@ impl FindBar {
         width: u16,
     ) -> Self {
         let total_width = usize::from(width);
-        if total_width == 0 {
-            return Self {
-                line: Line::default(),
-                cursor_x: None,
-            };
-        }
-        let base = Style::new().add_modifier(Modifier::REVERSED);
-        let selected_style = Style::new().white().on_blue();
         let full_prefix = if view.case_sensitive {
             " Find [Aa]: "
         } else {
@@ -194,115 +184,174 @@ impl FindBar {
         } else {
             ""
         };
-
-        let mut glyphs = Vec::new();
-        let mut total_query_width = 0;
-        let mut cursor_col = 0;
-        let mut cursor_cell_width = 1;
-        for (offset, raw) in view.query.grapheme_indices(true) {
-            let text = printable(raw);
-            let w = text.width();
-            if offset < view.cursor {
-                cursor_col += w;
-            } else if offset == view.cursor {
-                cursor_cell_width = w;
-            }
-            glyphs.push((text, total_query_width, w, view.selected.contains(&offset)));
-            total_query_width += w;
-        }
-
-        let avail = total_width - prefix.width();
-        let count = if view.query.is_empty() {
-            String::new()
-        } else if view.total == 0 {
-            let long = "  No matches";
-            if avail >= long.width() + 4 || total_query_width + 1 + long.width() <= avail {
-                long.into()
-            } else if avail >= 5 + 4 {
-                "  0/0".into()
-            } else {
-                String::new()
-            }
-        } else {
-            let label = format!("  {}/{}", view.current.map_or(0, |i| i + 1), view.total);
-            if avail >= label.width() + 4 || total_query_width + 1 + label.width() <= avail {
-                label
-            } else {
-                String::new()
-            }
-        };
-
-        let input_budget = avail - count.width();
-        let mut spans = Vec::new();
-        if !prefix.is_empty() {
-            spans.push(Span::styled(prefix.to_owned(), base));
-        }
-        let (input_used, cursor_offset) = if total_query_width < input_budget {
-            push_query_spans(&mut spans, &glyphs, base, selected_style);
-            (total_query_width, cursor_col)
-        } else {
-            let cell = cursor_cell_width.min(input_budget);
-            let scroll_col = (cursor_col + cell).saturating_sub(input_budget);
-            let mut start_index = glyphs
-                .iter()
-                .position(|&(_, col, _, _)| col >= scroll_col)
-                .unwrap_or(glyphs.len());
-            // Keep a preceding wide glyph visible instead of rendering a blank
-            // box when the cursor sits just past it in a tight input area.
-            if start_index == glyphs.len()
-                && let Some(prev) = start_index.checked_sub(1)
-                && glyphs[prev].2 <= input_budget
-            {
-                start_index = prev;
-            }
-            let visible_start_col = glyphs
-                .get(start_index)
-                .map_or(total_query_width, |&(_, col, _, _)| col);
-            let mut emitted = 0;
-            let mut end_index = start_index;
-            for &(_, _, w, _) in &glyphs[start_index..] {
-                if emitted + w > input_budget {
-                    break;
+        let (line, cursor_x) = build_input_bar(
+            prefix,
+            view.query,
+            view.cursor,
+            view.selected.clone(),
+            |avail, total_query_width| {
+                if view.query.is_empty() {
+                    String::new()
+                } else if view.total == 0 {
+                    let long = "  No matches";
+                    if avail >= long.width() + 4 || total_query_width + 1 + long.width() <= avail {
+                        long.into()
+                    } else if avail >= 5 + 4 {
+                        "  0/0".into()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    let label = format!("  {}/{}", view.current.map_or(0, |i| i + 1), view.total);
+                    if avail >= label.width() + 4 || total_query_width + 1 + label.width() <= avail
+                    {
+                        label
+                    } else {
+                        String::new()
+                    }
                 }
-                emitted += w;
-                end_index += 1;
-            }
-            push_query_spans(
-                &mut spans,
-                &glyphs[start_index..end_index],
-                base,
-                selected_style,
-            );
-            if emitted < input_budget {
-                spans.push(Span::styled(" ".repeat(input_budget - emitted), base));
-            }
-            (
-                input_budget,
-                cursor_col
-                    .saturating_sub(visible_start_col)
-                    .min(input_budget - 1),
-            )
-        };
-
-        if !count.is_empty() {
-            spans.push(Span::styled(count.clone(), base));
-        }
-        let used = prefix.width() + input_used + count.width();
-        let remaining = total_width.saturating_sub(used);
-        if remaining > 0 {
-            const HINTS: &str = "  |  Enter Next  Up/Down Match  ^T Case  Esc Close";
-            spans.push(Span::styled(
-                HINTS[..remaining.min(HINTS.len())].to_owned(),
-                base,
-            ));
-        }
-
-        let cursor_x = (prefix.width() + cursor_offset).min(total_width - 1) as u16;
-        Self {
-            line: Line::from(spans),
-            cursor_x: Some(cursor_x),
-        }
+            },
+            "  |  Enter Next  Up/Down Match  ^T Case  Esc Close",
+            width,
+        );
+        Self { line, cursor_x }
     }
+}
+
+pub(crate) struct SaveBar {
+    line: Line<'static>,
+    pub cursor_x: Option<u16>,
+}
+
+impl SaveBar {
+    pub fn new(
+        view: &SavePromptView<'_>,
+        width: u16,
+    ) -> Self {
+        let total_width = usize::from(width);
+        let full_prefix = " Save as: ";
+        let prefix = if total_width >= full_prefix.width() + 5 {
+            full_prefix
+        } else if total_width >= 8 {
+            "Save: "
+        } else if total_width >= 3 {
+            "> "
+        } else {
+            ""
+        };
+        let (line, cursor_x) = build_input_bar(
+            prefix,
+            view.path,
+            view.cursor,
+            view.selected.clone(),
+            |_, _| String::new(),
+            "  |  Enter Save  Esc Cancel",
+            width,
+        );
+        Self { line, cursor_x }
+    }
+}
+
+fn build_input_bar(
+    prefix: &str,
+    input: &str,
+    cursor: usize,
+    selected: Range<usize>,
+    suffix_fn: impl FnOnce(usize, usize) -> String,
+    hints: &str,
+    width: u16,
+) -> (Line<'static>, Option<u16>) {
+    let total_width = usize::from(width);
+    if total_width == 0 {
+        return (Line::default(), None);
+    }
+    let base = Style::new().add_modifier(Modifier::REVERSED);
+    let selected_style = Style::new().white().on_blue();
+
+    let mut glyphs = Vec::new();
+    let mut total_input_width = 0;
+    let mut cursor_col = 0;
+    let mut cursor_cell_width = 1;
+    for (offset, raw) in input.grapheme_indices(true) {
+        let text = printable(raw);
+        let w = text.width();
+        if offset < cursor {
+            cursor_col += w;
+        } else if offset == cursor {
+            cursor_cell_width = w;
+        }
+        glyphs.push((text, total_input_width, w, selected.contains(&offset)));
+        total_input_width += w;
+    }
+
+    let avail = total_width.saturating_sub(prefix.width());
+    let suffix = suffix_fn(avail, total_input_width);
+    let input_budget = avail.saturating_sub(suffix.width());
+    let mut spans = Vec::new();
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix.to_owned(), base));
+    }
+    let (input_used, cursor_offset) = if total_input_width < input_budget {
+        push_query_spans(&mut spans, &glyphs, base, selected_style);
+        (total_input_width, cursor_col)
+    } else {
+        let cell = cursor_cell_width.min(input_budget);
+        let scroll_col = (cursor_col + cell).saturating_sub(input_budget);
+        let mut start_index = glyphs
+            .iter()
+            .position(|&(_, col, _, _)| col >= scroll_col)
+            .unwrap_or(glyphs.len());
+        // Keep a preceding wide glyph visible instead of rendering a blank
+        // box when the cursor sits just past it in a tight input area.
+        if start_index == glyphs.len()
+            && let Some(prev) = start_index.checked_sub(1)
+            && glyphs[prev].2 <= input_budget
+        {
+            start_index = prev;
+        }
+        let visible_start_col = glyphs
+            .get(start_index)
+            .map_or(total_input_width, |&(_, col, _, _)| col);
+        let mut emitted = 0;
+        let mut end_index = start_index;
+        for &(_, _, w, _) in &glyphs[start_index..] {
+            if emitted + w > input_budget {
+                break;
+            }
+            emitted += w;
+            end_index += 1;
+        }
+        push_query_spans(
+            &mut spans,
+            &glyphs[start_index..end_index],
+            base,
+            selected_style,
+        );
+        if emitted < input_budget {
+            spans.push(Span::styled(" ".repeat(input_budget - emitted), base));
+        }
+        (
+            input_budget,
+            cursor_col
+                .saturating_sub(visible_start_col)
+                .min(input_budget.saturating_sub(1)),
+        )
+    };
+
+    if !suffix.is_empty() {
+        spans.push(Span::styled(suffix.clone(), base));
+    }
+    let used = prefix.width() + input_used + suffix.width();
+    let remaining = total_width.saturating_sub(used);
+    if remaining > 0 {
+        spans.push(Span::styled(
+            hints[..remaining.min(hints.len())].to_owned(),
+            base,
+        ));
+    }
+
+    let cursor_x = (prefix.width() + cursor_offset).min(total_width - 1) as u16;
+    (Line::from(spans), Some(cursor_x))
 }
 
 fn push_query_spans(
@@ -332,6 +381,7 @@ fn push_query_spans(
 pub(crate) enum Footer<'a> {
     Status(&'a str),
     Find(&'a FindBar),
+    Save(&'a SaveBar),
 }
 
 pub fn draw(
@@ -363,8 +413,10 @@ pub fn draw(
                 cursor = Some((page.caret.1, y));
             }
         }
-        if let Footer::Find(find) = footer {
-            cursor = find.cursor_x.zip(bottom);
+        match footer {
+            Footer::Find(find) => cursor = find.cursor_x.zip(bottom),
+            Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
+            Footer::Status(_) => {}
         }
         if let Some((x, y)) = cursor {
             queue!(out, MoveTo(x, y), Show)?;
@@ -427,6 +479,9 @@ pub(crate) fn body(
         }
         Footer::Find(find) => {
             frame.render_widget(&find.line, bottom);
+        }
+        Footer::Save(save) => {
+            frame.render_widget(&save.line, bottom);
         }
     }
 }

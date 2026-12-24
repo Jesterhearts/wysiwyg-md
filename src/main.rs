@@ -2,6 +2,7 @@ mod find;
 mod layout;
 mod markdown;
 mod render;
+mod save_as;
 mod selection;
 mod tabs;
 #[cfg(test)]
@@ -11,8 +12,11 @@ use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::io::IsTerminal;
+use std::io::Read;
 use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
@@ -53,50 +57,125 @@ impl Drop for Capture {
     }
 }
 
-fn main() -> io::Result<()> {
-    const USAGE: &str = concat!(env!("CARGO_PKG_NAME"), " [--kitty|--plain] [FILE ...]");
+const USAGE: &str = concat!(env!("CARGO_PKG_NAME"), " [--kitty|--plain] [FILE|- ...]");
+
+#[derive(Debug, PartialEq)]
+enum Input {
+    File(PathBuf),
+    Stdin,
+}
+
+#[derive(Debug, PartialEq)]
+enum CliAction {
+    Help,
+    Open {
+        kitty: Option<bool>,
+        inputs: Vec<Input>,
+    },
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAction> {
     let mut kitty = None;
-    let mut paths = Vec::new();
-    for arg in env::args_os().skip(1) {
+    let mut inputs = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            inputs.push(Input::File(PathBuf::from(arg)));
+            continue;
+        }
         match arg.to_str() {
+            Some("--") => literal = true,
+            Some("-") => inputs.push(Input::Stdin),
             Some("--kitty") => kitty = Some(true),
             Some("--plain") => kitty = Some(false),
-            Some("-h" | "--help") => {
-                println!(
-                    "{USAGE}\nOpen each file in a tab. Default file: untitled.md\nCtrl-N and \
-                     Ctrl-P switch tabs. Ctrl-W closes a tab.\nCtrl-F finds text. Ctrl-Z undoes. \
-                     Ctrl-Y redoes. Ctrl-S saves. Ctrl-Q quits."
-                );
-                return Ok(());
-            }
+            Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(io::Error::other(format!("Usage: {USAGE}")));
             }
-            _ => paths.push(PathBuf::from(arg)),
+            _ => inputs.push(Input::File(PathBuf::from(arg))),
         }
     }
-    let tabs = initial_tabs(paths)?;
-    ratatui::run(|terminal| edit(terminal, tabs, kitty.unwrap_or_else(supports_sizing)))
+    Ok(CliAction::Open { kitty, inputs })
 }
 
-fn initial_tabs(mut paths: Vec<PathBuf>) -> io::Result<Vec<Tab>> {
-    if paths.is_empty() {
-        paths.push(PathBuf::from("untitled.md"));
-    }
-    let mut seen = HashSet::new();
-    let mut tabs = Vec::new();
-    for path in paths {
-        // Keep the first spelling for display and relative links.
-        let key = startup_path_key(&path);
-        if !seen.insert(key) {
-            continue;
+fn read_stdin() -> io::Result<String> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn run_editor(
+    tabs: Vec<Tab>,
+    kitty: Option<bool>,
+) -> io::Result<()> {
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(err) => {
+            let _ = ratatui::try_restore();
+            return Err(err);
         }
-        let document = match fs::read_to_string(&path) {
-            Ok(text) => Document::new(text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
-            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
-        };
-        tabs.push(Tab::new(path, document));
+    };
+    let result = edit(&mut terminal, tabs, kitty.unwrap_or_else(supports_sizing));
+    ratatui::restore();
+    result
+}
+
+fn main() -> io::Result<()> {
+    let CliAction::Open { kitty, inputs } = parse_args(env::args_os().skip(1))? else {
+        println!(
+            "{USAGE}\nOpen each file in a tab, or read piped stdin. Use - to read stdin \
+             explicitly.\nDefault file: untitled.md\nCtrl-N and Ctrl-P switch tabs. Ctrl-W closes \
+             a tab.\nCtrl-F finds text. Ctrl-Z undoes. Ctrl-Y redoes. Ctrl-S saves. Ctrl-Q quits."
+        );
+        return Ok(());
+    };
+    let tabs = initial_tabs(inputs, io::stdin().is_terminal(), read_stdin)?;
+    run_editor(tabs, kitty)
+}
+
+fn initial_tabs(
+    mut inputs: Vec<Input>,
+    stdin_is_terminal: bool,
+    read_stdin: impl FnOnce() -> io::Result<String>,
+) -> io::Result<Vec<Tab>> {
+    if inputs.is_empty() {
+        if stdin_is_terminal {
+            inputs.push(Input::File(PathBuf::from("untitled.md")));
+        } else {
+            inputs.push(Input::Stdin);
+        }
+    }
+    let mut seen_paths = HashSet::new();
+    let mut seen_stdin = false;
+    let mut read_stdin = Some(read_stdin);
+    let mut tabs = Vec::new();
+    for input in inputs {
+        match input {
+            Input::Stdin => {
+                if seen_stdin {
+                    continue;
+                }
+                seen_stdin = true;
+                let text = read_stdin.take().expect("stdin is read at most once")()
+                    .map_err(|e| io::Error::new(e.kind(), format!("stdin: {e}")))?;
+                tabs.push(Tab::from_stdin(Document::from_stdin(text)));
+            }
+            Input::File(path) => {
+                // Keep the first spelling for display and relative links.
+                let key = startup_path_key(&path);
+                if !seen_paths.insert(key) {
+                    continue;
+                }
+                let document = match fs::read_to_string(&path) {
+                    Ok(text) => Document::new(text),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
+                    Err(e) => {
+                        return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+                    }
+                };
+                tabs.push(Tab::new(path, document));
+            }
+        }
     }
     Ok(tabs)
 }
@@ -198,6 +277,7 @@ enum History {
 struct Document {
     text: Rope,
     saved: Option<Rope>,
+    clean: Rope,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     last_typed: Option<Instant>,
@@ -207,9 +287,13 @@ struct Document {
 
 impl Document {
     fn untitled() -> Self {
+        Self::from_stdin(String::new())
+    }
+
+    fn from_stdin(source: String) -> Self {
         Self {
             saved: None,
-            ..Self::new(String::new())
+            ..Self::new(source)
         }
     }
 
@@ -217,6 +301,7 @@ impl Document {
         let text = Rope::from(source.as_str());
         Self {
             saved: Some(text.clone()),
+            clean: text.clone(),
             text,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -247,15 +332,13 @@ impl Document {
         let outcome = save(path, &self.text, self.saved.as_ref(), confirmed)?;
         if outcome == SaveOutcome::Saved {
             self.saved = Some(self.text.clone());
+            self.clean = self.text.clone();
         }
         Ok(outcome)
     }
 
     fn dirty(&self) -> bool {
-        match &self.saved {
-            Some(saved) => self.text != *saved,
-            None => self.text.byte_len() != 0,
-        }
+        self.text != self.clean
     }
 
     fn restore(
@@ -448,6 +531,11 @@ fn apply_find(
     }
 }
 
+struct Conflict {
+    path: PathBuf,
+    disk: String,
+}
+
 struct Editor {
     tabs: Vec<Tab>,
     active: usize,
@@ -455,9 +543,10 @@ struct Editor {
     clicks: Clicks,
     follow: bool,
     confirm: Option<char>,
-    conflict: Option<String>,
+    conflict: Option<Conflict>,
     message: String,
     find: find::Find,
+    save_as: save_as::SavePrompt,
     syntax: markdown::SyntaxCache,
     kitty: bool,
 }
@@ -477,6 +566,7 @@ impl Editor {
             conflict: None,
             message: String::new(),
             find: find::Find::default(),
+            save_as: save_as::SavePrompt::default(),
             syntax: markdown::SyntaxCache::default(),
             kitty,
         }
@@ -499,11 +589,54 @@ impl Editor {
             let tab = &self.tabs[self.active];
             format!(
                 " {indicator}{}{}  |  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
-                tab.path.display(),
+                tab.display_path(),
                 if tab.document.dirty() { " *" } else { "" }
             )
         } else {
             self.message.clone()
+        }
+    }
+
+    fn save_active_to(
+        &mut self,
+        path: PathBuf,
+        confirmed: Option<&str>,
+    ) {
+        let active = self.active;
+        let is_unnamed = self.tabs[active].path.is_none();
+        if is_unnamed {
+            let target_key = startup_path_key(&path);
+            let duplicate = self.tabs.iter().enumerate().any(|(i, tab)| {
+                i != active
+                    && tab
+                        .path
+                        .as_deref()
+                        .is_some_and(|existing| startup_path_key(existing) == target_key)
+            });
+            if duplicate {
+                self.message = format!(" Already open in another tab: {}", path.display());
+                return;
+            }
+        }
+        match self.tabs[active].document.save(&path, confirmed) {
+            Ok(SaveOutcome::Saved) => {
+                if is_unnamed {
+                    self.tabs[active].path = Some(path.clone());
+                    self.save_as.reset();
+                }
+                self.message = format!(" Saved {}", path.display());
+            }
+            Ok(SaveOutcome::Conflict(disk)) => {
+                self.message = if confirmed.is_some() {
+                    " File changed again on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                } else if is_unnamed {
+                    " File already exists on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                } else {
+                    " File changed on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                };
+                self.conflict = Some(Conflict { path, disk });
+            }
+            Err(e) => self.message = format!(" Save failed: {e}"),
         }
     }
 
@@ -543,7 +676,11 @@ impl Editor {
         // the displayed window. Keyboard movement needs its neighboring rows.
         let caret_window;
         let caret_page;
-        let page = if !self.follow && !self.find.is_open() && matches!(input, Event::Key(_)) {
+        let page = if !self.follow
+            && !self.find.is_open()
+            && !self.save_as.is_open()
+            && matches!(input, Event::Key(_))
+        {
             let tab = &self.tabs[active];
             let index = tab.document.preview(&mut self.syntax);
             caret_window = view.window(&tab.document.text, index, tab.selection.cursor);
@@ -562,6 +699,7 @@ impl Editor {
         let typed_at = match input {
             Event::Key(k)
                 if !self.find.is_open()
+                    && !self.save_as.is_open()
                     && matches!(k.code, KeyCode::Char(_))
                     && !k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
@@ -588,6 +726,58 @@ impl Editor {
         let quitting = self.confirm.take();
         let pending = self.conflict.take();
         self.message.clear();
+        if self.save_as.is_open() {
+            match input {
+                Event::Key(k) => {
+                    if let save_as::SavePromptKey::Handled(outcome) = self.save_as.handle_key(k) {
+                        match outcome {
+                            save_as::SavePromptOutcome::Stay => self.follow = false,
+                            save_as::SavePromptOutcome::Closed => {}
+                            save_as::SavePromptOutcome::Submit(path) => {
+                                self.save_active_to(path, None);
+                            }
+                        }
+                        return false;
+                    }
+                }
+                Event::Paste(value) => {
+                    self.save_as.paste(&value);
+                    self.follow = false;
+                    return false;
+                }
+                Event::Mouse(m)
+                    if m.row < bar.height()
+                        && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+                {
+                    if bar.hit(m.column).is_some() {
+                        self.save_as.close();
+                    } else {
+                        self.follow = false;
+                        return false;
+                    }
+                }
+                Event::Mouse(m)
+                    if is_selection_event(m.kind)
+                        && (m.row >= bar.height() + height
+                            || (m.row >= bar.height()
+                                && matches!(
+                                    m.kind,
+                                    MouseEventKind::Drag(MouseButton::Left)
+                                        | MouseEventKind::Up(MouseButton::Left)
+                                ))) =>
+                {
+                    self.follow = false;
+                    return false;
+                }
+                Event::Mouse(m)
+                    if m.row >= bar.height()
+                        && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+                {
+                    self.save_as.close();
+                }
+                _ => {}
+            }
+        }
         if self.find.is_open() {
             match input {
                 Event::Key(k) => {
@@ -852,22 +1042,16 @@ impl Editor {
                         }
                     }
                     KeyCode::Char('o') if pending.is_none() => {}
-                    KeyCode::Char('s' | 'o') => {
-                        let tab = &mut self.tabs[active];
-                        let confirmed = pending.as_deref().filter(|_| k.code == KeyCode::Char('o'));
-                        match tab.document.save(&tab.path, confirmed) {
-                            Ok(SaveOutcome::Saved) => {
-                                self.message = format!(" Saved {}", tab.path.display())
-                            }
-                            Ok(SaveOutcome::Conflict(disk)) => {
-                                let again = if confirmed.is_some() { " again" } else { "" };
-                                self.message = format!(
-                                    " File changed{again} on disk. Ctrl-O to overwrite, Esc to \
-                                     cancel."
-                                );
-                                self.conflict = Some(disk);
-                            }
-                            Err(e) => self.message = format!(" Save failed: {e}"),
+                    KeyCode::Char('o') => {
+                        let conflict = pending.expect("checked above");
+                        self.save_active_to(conflict.path, Some(&conflict.disk));
+                    }
+                    KeyCode::Char('s') => {
+                        if let Some(path) = self.tabs[active].path.clone() {
+                            self.save_active_to(path, None);
+                        } else {
+                            self.save_as.open();
+                            self.follow = false;
                         }
                     }
                     _ => {}
@@ -1011,7 +1195,17 @@ fn edit(
             tab.top = page.anchor(resolved);
             top = resolved;
         }
-        if editor.find.is_open() {
+        if editor.save_as.is_open() {
+            let save_bar = render::SaveBar::new(&editor.save_as.view(), size.width);
+            render::draw(
+                terminal,
+                &page,
+                top,
+                height,
+                render::Footer::Save(&save_bar),
+                &bar,
+            )?;
+        } else if editor.find.is_open() {
             let find_bar = render::FindBar::new(&editor.find.view(), size.width);
             render::draw(
                 terminal,

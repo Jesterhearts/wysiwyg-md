@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -14,7 +15,7 @@ use crate::markdown;
 use crate::markdown::Target;
 
 pub struct Tab {
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub document: Document,
     pub selection: Selection,
     pub last_match: Option<MatchReveal>,
@@ -26,6 +27,17 @@ pub struct Tab {
 impl Tab {
     pub fn new(
         path: PathBuf,
+        document: Document,
+    ) -> Self {
+        Self::with_path(Some(path), document)
+    }
+
+    pub fn from_stdin(document: Document) -> Self {
+        Self::with_path(None, document)
+    }
+
+    fn with_path(
+        path: Option<PathBuf>,
         document: Document,
     ) -> Self {
         let newline = if document.source().contains("\r\n") {
@@ -41,6 +53,23 @@ impl Tab {
             last_match: None,
             preferred_caret: None,
             top: Anchor::default(),
+        }
+    }
+
+    pub fn label(&self) -> Cow<'_, str> {
+        match &self.path {
+            Some(path) => path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy(),
+            None => Cow::Borrowed("[stdin]"),
+        }
+    }
+
+    pub fn display_path(&self) -> Cow<'_, str> {
+        match &self.path {
+            Some(path) => Cow::Owned(path.display().to_string()),
+            None => Cow::Borrowed("[stdin]"),
         }
     }
 
@@ -131,13 +160,19 @@ pub fn follow(
         return current.anchor(fragment.as_deref());
     }
     let file = decode(local_path(file)?)?;
-    let path = current.path.parent().unwrap_or(Path::new(".")).join(file);
+    let path = match current.path.as_deref().and_then(Path::parent) {
+        Some(parent) => parent.join(file),
+        None => PathBuf::from(file),
+    };
     let canonical = path.canonicalize()?;
     // Keep a single edit history for each file, even through symlinks.
-    if let Some(index) = tabs
-        .iter()
-        .position(|tab| tab.path.canonicalize().as_ref().ok() == Some(&canonical))
-    {
+    if let Some(index) = tabs.iter().position(|tab| {
+        tab.path
+            .as_deref()
+            .and_then(|p| p.canonicalize().ok())
+            .as_ref()
+            == Some(&canonical)
+    }) {
         tabs[index].anchor(fragment.as_deref())?;
         *active = index;
         return Ok(());
