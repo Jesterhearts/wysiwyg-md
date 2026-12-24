@@ -1043,6 +1043,46 @@ fn preview(
 }
 
 #[test]
+fn table_alignment_positions_headers_and_body_by_display_width() {
+    let text = "|L|C|R|\n| :--- | :---: | ---: |\n|a|b|界|";
+    let wide = text.find('界').unwrap();
+    let page = layout(text, wide, 80, 24, false);
+    for (y, expected) in [
+        (0, [("L", 1), ("C", 8), ("R", 15)]),
+        (2, [("a", 1), ("b", 8), ("界", 14)]),
+    ] {
+        for (letter, x) in expected {
+            assert!(
+                page.rows[y]
+                    .glyphs
+                    .iter()
+                    .any(|g| g.text == letter && g.x == x)
+            );
+        }
+    }
+    assert_eq!(page.caret, (2, 14));
+    assert_eq!(page.rows[2].hit(12), wide);
+    assert_eq!(page.rows[2].hit(15), wide);
+    assert_eq!(page.rows[2].hit(6), text.find('b').unwrap());
+    assert_eq!(page.rows[2].hit(10), text.find('b').unwrap() + 1);
+}
+
+#[test]
+fn table_alignment_applies_to_each_wrapped_line() {
+    let text = "|a|b|\n|:---:|---:|\n|alpha x|bravo yz|";
+    let yz = text.find("yz").unwrap();
+    let page = layout(text, yz, 14, 24, false);
+    assert_eq!(page.caret, (3, 10));
+    assert_eq!(page.rows[3].hit(7), yz);
+    assert!(
+        page.rows[3]
+            .glyphs
+            .iter()
+            .any(|g| g.text == "x" && g.x == 3)
+    );
+}
+
+#[test]
 fn wide_tables_wrap_cells_and_keep_shared_columns() {
     let text = "| ID | Notes |\n| --- | --- |\n| 1 | alpha beta gamma |\n| 2 | end |\n\nafter";
     let beta = text.find("beta").unwrap();

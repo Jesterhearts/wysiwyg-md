@@ -23,6 +23,9 @@ unknown, the code stays plain. If your shell sets `NO_COLOR`, unset it to see sy
 
 ## Tables
 
+Use `:---` to align a column to the left, `:---:` to center it, or `---:` to align it to the right.
+Alignment applies to the header and each wrapped line. Columns default to left alignment.
+
 The editor shows each pipe you type between cells as a vertical border. It leaves unfinished rows
 open until you type the closing pipe. If a row is too wide, the editor sizes the columns for the
 whole table and wraps long cells inside their columns. The borders and line breaks are for display

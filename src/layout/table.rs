@@ -27,6 +27,25 @@ struct Cell<'a> {
     glyphs: Vec<Glyph<'a>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CellLayout {
+    Left,
+    Center,
+    Right,
+    Delimiter,
+}
+
+fn alignment(delimiter: &Cell<'_>) -> CellLayout {
+    let markers = &delimiter.glyphs;
+    if markers.last().is_none_or(|g| g.text != ":") {
+        CellLayout::Left
+    } else if markers.first().is_some_and(|g| g.text == ":") {
+        CellLayout::Center
+    } else {
+        CellLayout::Right
+    }
+}
+
 // The parser identifies the table, but its cell events omit the delimiter
 // row, extra cells and source padding. Keep those offsets for editing.
 fn parse_line<'a>(
@@ -110,6 +129,7 @@ pub(super) fn reflow<'a>(
     let borders = count.checked_sub(1)? + usize::from(left) + usize::from(right);
     let budget = usize::from(limit).checked_sub(borders)?;
     let widths = column_widths(&mut lines, count, budget, overflow)?;
+    let alignments: Vec<_> = lines.get(1)?.cells.iter().map(alignment).collect();
     let mut table = Table {
         rows: Vec::new(),
         caret: None,
@@ -129,17 +149,14 @@ pub(super) fn reflow<'a>(
         // Widths are shared, but only source pipes create cell boundaries.
         // In particular, typing "|a|" starts the next cell just after the pipe.
         let mut final_cell_start = x;
-        for (cell, &width) in line.cells.iter().zip(&widths) {
+        for (column, (cell, &width)) in line.cells.iter().zip(&widths).enumerate() {
             final_cell_start = x;
-            place_cell(
-                &mut table,
-                first,
-                cell,
-                x,
-                width,
-                selection.cursor,
-                index == 1,
-            );
+            let layout = if index == 1 {
+                CellLayout::Delimiter
+            } else {
+                alignments.get(column).copied().unwrap_or(CellLayout::Left)
+            };
+            place_cell(&mut table, first, cell, x, width, selection.cursor, layout);
             x += width;
             if cell.range.end < line.end {
                 // A typed pipe has its own position after any source padding.
@@ -176,10 +193,15 @@ pub(super) fn reflow<'a>(
             let mut blanks = Vec::new();
             for (cell, &width) in line.cells.iter().zip(&widths) {
                 if cells.peek().is_none_or(|g| g.x > start) {
+                    // Leading padding targets the first glyph on this line.
+                    let offset = cells
+                        .peek()
+                        .filter(|g| g.x < start + width)
+                        .map_or(cell.content_end, |g| g.offset);
                     blanks.push(Glyph {
                         text: " ",
                         x: start,
-                        offset: cell.content_end,
+                        offset,
                         modifiers: Default::default(),
                         foreground: Default::default(),
                         selected: false,
@@ -276,7 +298,7 @@ fn place_cell<'a>(
     x: u16,
     width: u16,
     cursor: usize,
-    delimiter: bool,
+    layout: CellLayout,
 ) {
     let mut glyphs = cell.glyphs.as_slice();
     let mut y = first;
@@ -286,8 +308,7 @@ fn place_cell<'a>(
             table.rows.push(Row::new(None, false, 0, 0));
         }
         let row = &mut table.rows[y];
-        let mut column = x;
-        if delimiter {
+        if layout == CellLayout::Delimiter {
             row.width = x + width;
             row.end = cell.range.end;
             for marker in delimiter_glyphs(cell, x, width) {
@@ -303,6 +324,16 @@ fn place_cell<'a>(
             break;
         }
         let n = wrap_at(glyphs, width);
+        let mut column = x;
+        if matches!(layout, CellLayout::Center | CellLayout::Right) && n > 0 {
+            let used: u16 = glyphs[..n].iter().map(|g| g.text.width() as u16).sum();
+            let spare = width - used;
+            column += if layout == CellLayout::Center {
+                spare / 2
+            } else {
+                spare
+            };
+        }
         for glyph in &glyphs[..n] {
             if pending && cursor <= glyph.offset {
                 table.caret = Some((y, column));
