@@ -3920,4 +3920,45 @@ fn word_wrap_handles_long_single_line_paragraphs() {
     }
 }
 
+#[test]
+fn shift_click_escape_sequences_and_link_editing() {
+    use crossterm::Command;
+    use crossterm::event::Event;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let mut enable = String::new();
+    crate::EnableShiftClick.write_ansi(&mut enable).unwrap();
+    assert_eq!(enable, "\x1b[>1s");
+
+    let mut disable = String::new();
+    crate::DisableShiftClick.write_ansi(&mut disable).unwrap();
+    assert_eq!(disable, "\x1b[>0s");
+
+    let text = "[target](#heading)\n\n# Heading\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("note.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let now = Instant::now();
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            40,
+            10,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].selection, Selection::at(2));
+}
+
 mod images;

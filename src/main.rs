@@ -46,6 +46,41 @@ use tabs::Tab;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
+const ENABLE_SHIFT_CLICK: &str = "\x1b[>1s";
+const DISABLE_SHIFT_CLICK: &str = "\x1b[>0s";
+
+struct EnableShiftClick;
+
+impl crossterm::Command for EnableShiftClick {
+    fn write_ansi(
+        &self,
+        f: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
+        f.write_str(ENABLE_SHIFT_CLICK)
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct DisableShiftClick;
+
+impl crossterm::Command for DisableShiftClick {
+    fn write_ansi(
+        &self,
+        f: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
+        f.write_str(DISABLE_SHIFT_CLICK)
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Capture {
     kitty_graphics: bool,
 }
@@ -57,6 +92,7 @@ impl Drop for Capture {
         }
         let _ = execute!(
             io::stdout(),
+            DisableShiftClick,
             DisableMouseCapture,
             DisableBracketedPaste,
             crossterm::cursor::Show
@@ -2394,7 +2430,12 @@ fn edit(
     let _capture = Capture {
         kitty_graphics: caps.graphics,
     };
-    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        EnableMouseCapture,
+        EnableShiftClick,
+        EnableBracketedPaste
+    )?;
     let mut editor = Editor::with_capabilities(tabs, caps);
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
