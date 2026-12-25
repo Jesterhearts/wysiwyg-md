@@ -672,21 +672,22 @@ impl Index {
                 }
                 Style::Inline(width, style) => (width, style),
             };
+            if width == 0 || range.len() <= 2 * width {
+                continue;
+            }
+            for format in &mut result[local(range.start)..local(range.end)] {
+                format.modifiers |= style;
+            }
             // Reveal the whole nested expression, including both pairs in
             // _**x**_.
             if range.start < revealed
                 || (range.start < cursor && cursor < range.end)
-                || (width > 0
-                    && range.len() > 2 * width
-                    && active_match.is_some_and(|m| {
-                        overlaps(m, range.start..range.start + width)
-                            || overlaps(m, range.end - width..range.end)
-                    }))
+                || active_match.is_some_and(|m| {
+                    overlaps(m, range.start..range.start + width)
+                        || overlaps(m, range.end - width..range.end)
+                })
             {
                 revealed = revealed.max(range.end);
-                continue;
-            }
-            if width == 0 || range.len() <= 2 * width {
                 continue;
             }
             hide(
@@ -699,9 +700,6 @@ impl Index {
                 local(range.end - width)..local(range.end),
                 Visibility::HiddenClosing,
             );
-            for format in &mut result[local(range.start)..local(range.end)] {
-                format.modifiers |= style;
-            }
         }
         let first_no_img = self.no_images.partition_point(|r| r.end <= base);
         for range in self.no_images[first_no_img..]

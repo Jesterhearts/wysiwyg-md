@@ -4,8 +4,8 @@ Yet another TUI Markdown editor. What makes this one any different?
 
 - A focus on what-you-see-is-what-you-get. Headings, images, and styling are fully rendered.
 - Styled elements remain styled as you edit them.
-- Headings are rendered using the kitty text sizing protocol so they appear properly styled
-  rather than as simple colored elements.
+- Headings are rendered using the kitty text sizing protocol so they appear properly styled rather
+  than as simple colored elements.
 - Images render inline using the kitty image protocols, allowing for rich document presentation.
 
 <details>
@@ -25,8 +25,8 @@ close or quit right away for quick viewing. If you edit it, the editor asks befo
 changes.
 
 Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or ~~strikethrough~~ to reveal
-the Markdown delimiters. Move outside to preview the style again. Links and fenced code keep their
-source markers.
+the Markdown delimiters while keeping the style, including on the delimiters. Move outside to hide
+the delimiters again. Links and fenced code keep their source markers.
 
 Ordered lists count up from the first number, even if you type `1.` for every item. Each nested list
 counts separately. Move the cursor onto a number to edit the original digits. Saving keeps the

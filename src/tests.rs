@@ -1593,9 +1593,120 @@ fn nested_delimiters_reveal_as_one_expression() {
     assert_eq!(preview(text, 0), "both one two");
     for i in 1..10 {
         assert_eq!(preview(text, i), "_**both**_ one two");
+        let revealed = layout(text, i, 80, 24, true);
+        let glyphs = &revealed.rows[0].glyphs;
+        assert_eq!(glyphs[0].modifiers, Modifier::ITALIC);
+        assert_eq!(glyphs[9].modifiers, Modifier::ITALIC);
+        for g in &glyphs[1..9] {
+            assert_eq!(g.modifiers, Modifier::ITALIC | Modifier::BOLD);
+        }
     }
     assert_eq!(preview(text, 10), "both one two");
     assert_eq!(preview(text, 12), "both *one* two");
+}
+
+#[test]
+fn inline_styles_stay_styled_including_delimiters_while_editing() {
+    // Inline code, bold, italic, strikethrough, and double-backtick code all
+    // keep their style on both delimiters and content while the cursor is
+    // inside.
+    for (source, expected) in [
+        ("`some code`", Modifier::REVERSED),
+        ("``a ` b``", Modifier::REVERSED),
+        ("**bold**", Modifier::BOLD),
+        ("*italic*", Modifier::ITALIC),
+        ("~~strike~~", Modifier::CROSSED_OUT),
+    ] {
+        for cursor in 1..source.len() {
+            let page = layout(source, cursor, 80, 24, false);
+            assert_eq!(preview(source, cursor), source);
+            assert!(
+                page.rows[0].glyphs.iter().all(|g| g.modifiers == expected),
+                "expected {expected:?} across {source:?} at cursor {cursor}"
+            );
+        }
+    }
+
+    // Live editing inside `some code` keeps REVERSED styling on the text and
+    // both backticks until a surrounding backtick is removed, and restores it
+    // once surrounded again.
+    let mut doc = Document::new("`some code`".into());
+    let mut cursor = doc.source().find("code").unwrap();
+    let check_all_modifiers = |source: &str, cursor: usize, expected: Modifier| {
+        let page = layout(source, cursor, 80, 24, false);
+        assert!(
+            page.rows[0].glyphs.iter().all(|g| g.modifiers == expected),
+            "expected {expected:?} for {source:?} at cursor {cursor}"
+        );
+    };
+    check_all_modifiers(doc.source(), cursor, Modifier::REVERSED);
+    cursor = doc.replace(Selection::at(cursor), cursor..cursor, "my ", None);
+    assert_eq!(doc.source(), "`some my code`");
+    check_all_modifiers(doc.source(), cursor, Modifier::REVERSED);
+
+    // Delete the closing backtick: styling disappears.
+    let end = doc.source().len();
+    cursor = doc.replace(Selection::at(end), end - 1..end, "", None);
+    assert_eq!(doc.source(), "`some my code");
+    check_all_modifiers(doc.source(), cursor, Modifier::empty());
+
+    // Restore the closing backtick and move back inside: styling returns,
+    // including both backticks.
+    cursor = doc.replace(Selection::at(cursor), cursor..cursor, "`", None);
+    assert_eq!(doc.source(), "`some my code`");
+    check_all_modifiers(doc.source(), cursor - 1, Modifier::REVERSED);
+
+    // Delete the opening backtick: styling disappears.
+    cursor = doc.replace(Selection::at(1), 0..1, "", None);
+    assert_eq!(doc.source(), "some my code`");
+    check_all_modifiers(doc.source(), cursor, Modifier::empty());
+
+    // Nested bold + inline code keeps BOLD on outer markers and BOLD|REVERSED
+    // on the inner backticks and code while editing inside.
+    let nested = "**`code`**";
+    let page = layout(nested, 4, 80, 24, false);
+    assert_eq!(preview(nested, 4), nested);
+    for (idx, g) in page.rows[0].glyphs.iter().enumerate() {
+        let expected = if (2..8).contains(&idx) {
+            Modifier::BOLD | Modifier::REVERSED
+        } else {
+            Modifier::BOLD
+        };
+        assert_eq!(g.modifiers, expected, "glyph {idx} ({:?})", g.text);
+    }
+
+    // Inline code inside a table cell and inside a scaled heading keeps its
+    // style including surrounding backticks while revealed.
+    let table = "| a |\n| - |\n| `xy` |";
+    let table_cursor = table.find("xy").unwrap();
+    let table_page = layout(table, table_cursor, 40, 10, false);
+    let code_glyphs: Vec<_> = table_page.rows[2]
+        .glyphs
+        .iter()
+        .filter(|g| matches!(g.text, "`" | "x" | "y"))
+        .collect();
+    assert_eq!(code_glyphs.len(), 4);
+    assert!(
+        code_glyphs
+            .iter()
+            .all(|g| g.modifiers.contains(Modifier::REVERSED))
+    );
+
+    let heading = "# `xy`";
+    let heading_page = layout(heading, 3, 40, 10, true);
+    assert_eq!(preview(heading, 3), "# `xy`");
+    for (idx, g) in heading_page.rows[0].glyphs.iter().enumerate() {
+        let expected = if idx >= 2 {
+            Modifier::BOLD | Modifier::REVERSED
+        } else {
+            Modifier::BOLD
+        };
+        assert_eq!(g.modifiers, expected, "heading glyph {idx} ({:?})", g.text);
+    }
+    let mut osc = Vec::new();
+    scaled(&mut osc, &heading_page.rows[0], 0).unwrap();
+    let osc = String::from_utf8(osc).unwrap();
+    assert!(osc.contains("\x1b[7m"));
 }
 
 #[test]
@@ -1733,8 +1844,12 @@ fn find_highlights_matches_in_text_inline_code_tables_and_scaled_headings() {
         let buffer = terminal.backend().buffer();
         // Row 3 is "`foo` and foo" (after 3-row scaled heading).
         // `foo` is revealed because active match is inside it: '`' at x=0, 'f'
-        // at x=1.
+        // at x=1. The surrounding backticks remain styled as inline code while
+        // the selected match drops REVERSED for the blue selection highlight.
         assert_eq!(buffer[(0, 3)].symbol(), "`");
+        assert!(buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buffer[(4, 3)].symbol(), "`");
+        assert!(buffer[(4, 3)].modifier.contains(Modifier::REVERSED));
         assert_eq!(buffer[(1, 3)].symbol(), "f");
         assert_eq!(buffer[(1, 3)].bg, Color::Blue);
         assert_eq!(buffer[(1, 3)].fg, Color::White);
