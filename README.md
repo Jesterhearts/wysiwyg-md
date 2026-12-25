@@ -80,8 +80,9 @@ Relative paths start in the current file's directory.
 
 ## Editing, clipboard, and search
 
-- **Mouse**: Click to place the cursor, drag to select, double-click to select a word, triple-click
-  to select a paragraph, and use the scroll wheel to scroll.
+- **Mouse**: Click to place the cursor, drag to select (drag to the top or bottom edge of the screen
+  to scroll), double-click to select a word, triple-click to select a paragraph, and use the scroll
+  wheel to scroll.
 - **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
   Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Hold
   Shift to extend the selection. Press Ctrl-A to select the whole file, or Esc to clear the

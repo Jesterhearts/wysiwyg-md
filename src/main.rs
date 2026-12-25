@@ -42,6 +42,10 @@ use crossterm::event::MouseEventKind;
 use crossterm::execute;
 use ratatui::DefaultTerminal;
 use selection::Clicks;
+use selection::DragAction;
+use selection::DragScroll;
+use selection::ScrollBounds;
+use selection::ScrollDirection;
 use selection::Selection;
 use tabs::Tab;
 use unicode_segmentation::GraphemeCursor;
@@ -1516,6 +1520,7 @@ struct Editor {
     active: usize,
     first_visible: Option<usize>,
     clicks: Clicks,
+    drag_scroll: DragScroll,
     follow: bool,
     scrolled: bool,
     confirm: Option<char>,
@@ -1555,6 +1560,7 @@ impl Editor {
             active: 0,
             first_visible: None,
             clicks: Clicks::default(),
+            drag_scroll: DragScroll::default(),
             follow: true,
             scrolled: false,
             confirm: None,
@@ -1814,6 +1820,8 @@ impl Editor {
             {
                 self.first_visible = Some(first);
                 self.clicks = Clicks::default();
+                self.tabs[active].selection.drag_reveal = None;
+                self.drag_scroll.reset();
                 return false;
             }
             if m.kind == MouseEventKind::Up(MouseButton::Left)
@@ -1887,6 +1895,7 @@ impl Editor {
             self.clicks = Clicks::default();
             if !matches!(input, Event::Mouse(_)) {
                 self.tabs[active].selection.drag_reveal = None;
+                self.drag_scroll.reset();
             }
         }
         if matches!(
@@ -2062,6 +2071,7 @@ impl Editor {
                     if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
                         self.clicks = Clicks::default();
                         self.tabs[active].selection.drag_reveal = None;
+                        self.drag_scroll.reset();
                         if let Some(index) = bar.hit(m.column) {
                             self.first_visible = Some(bar.first);
                             self.active = index;
@@ -2085,6 +2095,48 @@ impl Editor {
                             }
                         }
                         return false;
+                    }
+                    if m.kind == MouseEventKind::Drag(MouseButton::Left) {
+                        if self.is_dragging() {
+                            let bounds = page_scroll_bounds(
+                                page,
+                                top,
+                                height,
+                                self.tabs[active].document.text.byte_len(),
+                            );
+                            match self.drag_scroll.on_drag(
+                                m.column,
+                                m.row,
+                                bar.height(),
+                                height,
+                                bounds,
+                                now,
+                            ) {
+                                DragAction::Step(step) => {
+                                    self.apply_drag_scroll(
+                                        page,
+                                        top,
+                                        height,
+                                        step.direction,
+                                        step.column,
+                                        step.outside_body,
+                                        true,
+                                    );
+                                    return false;
+                                }
+                                DragAction::HoldOutside { direction, column } => {
+                                    self.apply_drag_scroll(
+                                        page, top, height, direction, column, true, false,
+                                    );
+                                    return false;
+                                }
+                                DragAction::Body => {}
+                            }
+                        } else {
+                            self.drag_scroll.reset();
+                        }
+                    } else if m.kind == MouseEventKind::Up(MouseButton::Left) {
+                        self.drag_scroll.reset();
                     }
                     let body_row = m.row.checked_sub(bar.height());
                     let is_drag_target = matches!(
@@ -2127,6 +2179,13 @@ impl Editor {
                         &mut self.clicks,
                         now,
                     ) {
+                        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                            if tab.selection.drag_reveal.is_some() {
+                                self.drag_scroll = DragScroll::begin(m.row);
+                            } else {
+                                self.drag_scroll.reset();
+                            }
+                        }
                         // Keep any forced find reveal stationary until release,
                         // matching Selection::drag_reveal.
                         if tab.selection.drag_reveal.is_none() {
@@ -2199,11 +2258,16 @@ impl Editor {
                     } else if tab.selection != before_sel && tab.selection.drag_reveal.is_none() {
                         tab.last_match = None;
                         tab.preferred_caret = None;
+                        self.drag_scroll.reset();
                     } else {
+                        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                            self.drag_scroll.reset();
+                        }
                         self.follow = false;
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.drag_scroll.stop_scrolling();
                     self.follow = false;
                     self.scrolled = true;
                     self.tabs[active].top = page.anchor(if m.kind == MouseEventKind::ScrollUp {
@@ -2499,6 +2563,75 @@ impl Editor {
         self.tabs[self.active].selection.drag_reveal.is_some()
     }
 
+    fn drag_scroll_deadline(&self) -> Option<Instant> {
+        self.is_dragging()
+            .then(|| self.drag_scroll.deadline())
+            .flatten()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_drag_scroll(
+        &mut self,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
+        direction: ScrollDirection,
+        column: u16,
+        outside_body: bool,
+        step: bool,
+    ) {
+        if height == 0 {
+            self.drag_scroll.stop_scrolling();
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        let doc_len = tab.document.text.byte_len();
+        let target = drag_scroll_target(
+            page,
+            top,
+            height,
+            doc_len,
+            direction,
+            column,
+            outside_body,
+            step,
+        );
+        tab.top = page.anchor(target.next_top);
+        tab.selection.cursor = target.offset;
+        tab.preferred_caret = (!page.rows[target.row_index].preview_only)
+            .then(|| page.caret_hint(target.row_index, target.hint_column, target.offset));
+        self.clicks = Clicks::default();
+        self.follow = false;
+        if !target.can_scroll_more {
+            self.drag_scroll.stop_scrolling();
+        }
+    }
+
+    fn tick_drag_scroll(
+        &mut self,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
+        now: Instant,
+    ) {
+        if !self.is_dragging() || height == 0 {
+            self.drag_scroll.reset();
+            return;
+        }
+        let Some(step) = self.drag_scroll.on_tick(now) else {
+            return;
+        };
+        self.apply_drag_scroll(
+            page,
+            top,
+            height,
+            step.direction,
+            step.column,
+            step.outside_body,
+            true,
+        );
+    }
+
     #[cfg(test)]
     fn send(
         &mut self,
@@ -2729,15 +2862,28 @@ where
     }
     draw_fn(editor, &page, top, size.width, height, &bar)?;
     let defer_images = editor.is_dragging();
-    let Some(input) = poll_next_input_or_image(&mut editor.images, defer_images, poll_fn, read_fn)?
-    else {
-        return Ok(false);
-    };
-    if matches!(input, Event::Resize(..)) {
-        editor.cell = images::CellSize::detect();
+    let drag_scroll_at = editor.drag_scroll_deadline();
+    match poll_next_event(
+        &mut editor.images,
+        defer_images,
+        drag_scroll_at,
+        poll_fn,
+        read_fn,
+        &mut now_fn,
+    )? {
+        LoopEvent::ImageUpdate => Ok(false),
+        LoopEvent::DragScrollTick => {
+            editor.tick_drag_scroll(&page, top, height, now_fn());
+            Ok(false)
+        }
+        LoopEvent::Input(input) => {
+            if matches!(input, Event::Resize(..)) {
+                editor.cell = images::CellSize::detect();
+            }
+            let quit = editor.dispatch(input, &bar, view, page, top, now_fn());
+            Ok(quit)
+        }
     }
-    let quit = editor.dispatch(input, &bar, view, page, top, now_fn());
-    Ok(quit)
 }
 
 fn edit(
@@ -2828,43 +2974,169 @@ fn is_selection_event(kind: MouseEventKind) -> bool {
     )
 }
 
+fn page_scroll_bounds(
+    page: &layout::Page<'_>,
+    top: usize,
+    height: u16,
+    doc_len: usize,
+) -> ScrollBounds {
+    if height == 0 {
+        return ScrollBounds {
+            can_up: false,
+            can_down: false,
+        };
+    }
+    let max_top = page
+        .first_visible_above(page.rows.len() - 1, height)
+        .max(top);
+    let page_reaches_eof = page.start + page.source.len() == doc_len;
+    ScrollBounds {
+        can_up: top > 0 || page.start > 0,
+        can_down: top < max_top || !page_reaches_eof,
+    }
+}
+
+struct DragScrollTarget {
+    next_top: usize,
+    row_index: usize,
+    offset: usize,
+    hint_column: u16,
+    can_scroll_more: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drag_scroll_target(
+    page: &layout::Page<'_>,
+    top: usize,
+    height: u16,
+    doc_len: usize,
+    direction: ScrollDirection,
+    column: u16,
+    outside_body: bool,
+    step: bool,
+) -> DragScrollTarget {
+    let max_top = page
+        .first_visible_above(page.rows.len() - 1, height)
+        .max(top);
+    let page_reaches_eof = page.start + page.source.len() == doc_len;
+    match direction {
+        ScrollDirection::Up => {
+            let next_top = if step { top.saturating_sub(1) } else { top };
+            let at_bof = next_top == 0 && page.start == 0;
+            let row_index = next_top;
+            let (offset, hint_column) = if outside_body && at_bof {
+                (0, 0)
+            } else if page.rows[row_index].preview_only {
+                (page.rows[row_index].end(), column)
+            } else {
+                (page.rows[row_index].hit(column), column)
+            };
+            DragScrollTarget {
+                next_top,
+                row_index,
+                offset,
+                hint_column,
+                can_scroll_more: !at_bof,
+            }
+        }
+        ScrollDirection::Down => {
+            let next_top = if step { (top + 1).min(max_top) } else { top };
+            let at_eof = next_top == max_top && page_reaches_eof;
+            let row_index = page
+                .visible(next_top, height)
+                .last()
+                .map_or(next_top, |(i, _, _)| i);
+            let (offset, hint_column) = if outside_body && at_eof {
+                (page.rows[row_index].end(), u16::MAX)
+            } else if page.rows[row_index].preview_only {
+                (page.rows[row_index].end(), column)
+            } else {
+                (page.rows[row_index].hit(column), column)
+            };
+            DragScrollTarget {
+                next_top,
+                row_index,
+                offset,
+                hint_column,
+                can_scroll_more: !at_eof,
+            }
+        }
+    }
+}
+
+enum LoopEvent {
+    Input(Event),
+    ImageUpdate,
+    DragScrollTick,
+}
+
+#[cfg(test)]
 fn poll_next_input_or_image<P, R>(
     images: &mut images::ImageStore,
     defer_images: bool,
-    mut poll_fn: P,
-    mut read_fn: R,
+    poll_fn: P,
+    read_fn: R,
 ) -> io::Result<Option<Event>>
 where
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
 {
+    match poll_next_event(images, defer_images, None, poll_fn, read_fn, Instant::now)? {
+        LoopEvent::Input(event) => Ok(Some(event)),
+        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick => Ok(None),
+    }
+}
+
+fn poll_next_event<P, R, N>(
+    images: &mut images::ImageStore,
+    defer_images: bool,
+    drag_scroll_at: Option<Instant>,
+    mut poll_fn: P,
+    mut read_fn: R,
+    mut now_fn: N,
+) -> io::Result<LoopEvent>
+where
+    P: FnMut(Duration) -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+    N: FnMut() -> Instant,
+{
     loop {
         // Always drain already-queued terminal input before applying completed
-        // or failed background image updates so a mouse press targets the
-        // rendered rows it was issued against and rapid typing is never
-        // delayed by image decode bursts.
-        if !poll_fn(Duration::ZERO)? && !defer_images {
-            if images.poll_finished() {
-                return Ok(None);
-            }
-            let retry_wait = if let Some(deadline) = images.next_retry_at() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+        // or failed background image updates or drag-scroll ticks so a mouse
+        // release or move targets the rendered rows it was issued against and
+        // rapid typing is never delayed by image decode bursts.
+        if !poll_fn(Duration::ZERO)? {
+            if let Some(deadline) = drag_scroll_at {
+                let remaining = deadline.saturating_duration_since(now_fn());
                 if remaining.is_zero() {
-                    return Ok(None);
+                    return Ok(LoopEvent::DragScrollTick);
                 }
-                Some(remaining)
-            } else {
-                None
-            };
-            let pending_wait = images.has_pending().then_some(Duration::from_millis(16));
-            let wait = match (pending_wait, retry_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(timeout) = wait
-                && !poll_fn(timeout)?
-            {
-                continue;
+                if !poll_fn(remaining)? {
+                    continue;
+                }
+            } else if !defer_images {
+                if images.poll_finished() {
+                    return Ok(LoopEvent::ImageUpdate);
+                }
+                let retry_wait = if let Some(deadline) = images.next_retry_at() {
+                    let remaining = deadline.saturating_duration_since(now_fn());
+                    if remaining.is_zero() {
+                        return Ok(LoopEvent::ImageUpdate);
+                    }
+                    Some(remaining)
+                } else {
+                    None
+                };
+                let pending_wait = images.has_pending().then_some(Duration::from_millis(16));
+                let wait = match (pending_wait, retry_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(timeout) = wait
+                    && !poll_fn(timeout)?
+                {
+                    continue;
+                }
             }
         }
         match read_fn()? {
@@ -2883,7 +3155,7 @@ where
             {
                 continue;
             }
-            input => return Ok(Some(input)),
+            input => return Ok(LoopEvent::Input(input)),
         }
     }
 }
