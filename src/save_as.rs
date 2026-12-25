@@ -88,7 +88,7 @@ impl SavePrompt {
                 self.close();
                 SavePromptKey::Handled(SavePromptOutcome::Closed)
             }
-            KeyCode::Char('q' | 'w' | 'n' | 'N' | 'p' | 'P' | 'f' | 'F')
+            KeyCode::Char('q' | 'w' | 'n' | 'N' | 'p' | 'P' | 'f' | 'F' | 'r' | 'R')
             | KeyCode::Tab
             | KeyCode::BackTab
                 if ctrl =>
@@ -375,6 +375,7 @@ mod tests {
             KeyCode::Char('n'),
             KeyCode::Char('p'),
             KeyCode::Char('f'),
+            KeyCode::Char('r'),
             KeyCode::Tab,
             KeyCode::BackTab,
         ] {

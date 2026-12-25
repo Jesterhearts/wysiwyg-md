@@ -4111,4 +4111,138 @@ fn ctrl_c_and_ctrl_v_copy_and_paste_without_quitting() {
     assert_eq!(stdin_editor.save_as.view().path, "untitled.md");
 }
 
+#[test]
+fn ctrl_r_reloads_document_confirms_dirty_edits_and_refreshes_images() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let note_path = dir.path().join("note.md");
+    std::fs::write(&note_path, "first version\nsecond line").unwrap();
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            note_path.clone(),
+            Document::new("first version\nsecond line".into()),
+        )],
+        true,
+    );
+    editor.images = crate::images::ImageStore::synchronous();
+    let now = Instant::now();
+
+    // Create a 2x2 PNG referenced by the note and render/transmit it.
+    let img_path = dir.path().join("dot.png");
+    let red = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+    red.save(&img_path).unwrap();
+    let first_display = editor.images.resolve(
+        "dot.png",
+        "dot",
+        crate::markdown::ImageSizeHint::default(),
+        crate::images::ImageMode::Block,
+        Some(dir.path()),
+        (40, 20),
+        crate::images::CellSize::default(),
+        true,
+    );
+    let crate::images::ImageDisplay::Ready(first_img) = first_display else {
+        panic!("expected decoded image");
+    };
+    editor.images.mark_transmitted(first_img.id);
+
+    // Move cursor to end, update file on disk to shorter CRLF content, and
+    // reload cleanly with Ctrl-R.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    std::fs::write(&note_path, "short\r\nv2").unwrap();
+    let green = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));
+    green.save(&img_path).unwrap();
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "short\r\nv2");
+    assert_eq!(editor.tabs[0].newline, "\r\n");
+    assert_eq!(editor.tabs[0].selection, Selection::at("short\r\nv2".len()));
+    assert!(editor.status().contains("Reloaded"));
+    assert_eq!(editor.images.take_pending_deletes(), vec![first_img.id]);
+
+    // The refreshed image store decodes fresh pixels with a new Kitty ID.
+    let second_display = editor.images.resolve(
+        "dot.png",
+        "dot",
+        crate::markdown::ImageSizeHint::default(),
+        crate::images::ImageMode::Block,
+        Some(dir.path()),
+        (40, 20),
+        crate::images::CellSize::default(),
+        true,
+    );
+    let crate::images::ImageDisplay::Ready(second_img) = second_display else {
+        panic!("expected refreshed image");
+    };
+    assert_ne!(second_img.id, first_img.id);
+    let (_, _, rgba, transmitted) = editor.images.image_data(second_img.id).unwrap();
+    assert!(!transmitted);
+    assert_eq!(&rgba[0..4], &[0, 255, 0, 255]);
+
+    // Dirty edits require a second Ctrl-R to confirm discarding changes.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert!(editor.tabs[0].document.dirty());
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert!(editor.status().contains("Press Ctrl-R again"));
+    assert_eq!(editor.tabs[0].document.source(), "short\r\nv2!");
+
+    // Confirm reload with a second Ctrl-R.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert!(!editor.tabs[0].document.dirty());
+    assert_eq!(editor.tabs[0].document.source(), "short\r\nv2");
+
+    // Reloading a missing file reports an error and keeps the buffer intact.
+    std::fs::remove_file(&note_path).unwrap();
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert!(editor.status().contains("Reload failed"));
+    assert_eq!(editor.tabs[0].document.source(), "short\r\nv2");
+
+    // Reloading a [stdin] tab refreshes images without losing text.
+    let mut stdin_editor = crate::Editor::new(
+        vec![Tab::from_stdin(Document::from_stdin("piped".into()))],
+        true,
+    );
+    stdin_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(stdin_editor.tabs[0].document.source(), "piped");
+    assert!(stdin_editor.status().contains("Refreshed images"));
+}
+
 mod images;

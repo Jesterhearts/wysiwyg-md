@@ -193,8 +193,8 @@ fn main() -> io::Result<()> {
         println!(
             "{USAGE}\nOpen each file in a tab, or read piped stdin. Use - to read stdin \
              explicitly.\nDefault file: untitled.md\nCtrl-N and Ctrl-P switch tabs. Ctrl-W closes \
-             a tab.\nCtrl-C copies. Ctrl-V pastes. Ctrl-F finds text. Ctrl-Z undoes. Ctrl-Y \
-             redoes. Ctrl-S saves. Ctrl-Q quits."
+             a tab.\nCtrl-C copies. Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds text. Ctrl-Z \
+             undoes. Ctrl-Y redoes. Ctrl-S saves. Ctrl-Q quits."
         );
         return Ok(());
     };
@@ -1554,6 +1554,8 @@ impl Editor {
         if let Some(key) = self.confirm {
             if key == 'w' {
                 " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
+            } else if key == 'r' {
+                " Unsaved edits. Press Ctrl-R again to reload from disk and discard edits.".into()
             } else {
                 " Unsaved edits. Press Ctrl-Q again to discard edits in ALL tabs.".into()
             }
@@ -1572,6 +1574,55 @@ impl Editor {
             )
         } else {
             self.message.clone()
+        }
+    }
+
+    fn reload_active(
+        &mut self,
+        confirmed: bool,
+        was_scrolled: bool,
+    ) {
+        let active = self.active;
+        let Some(path) = self.tabs[active].path.clone() else {
+            self.tabs[active].stable_image_preview = None;
+            self.images.refresh();
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            self.message = " Refreshed images; [stdin] has no file to reload.".into();
+            return;
+        };
+        if self.tabs[active].document.dirty() && !confirmed {
+            self.confirm = Some('r');
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let tab = &mut self.tabs[active];
+                let old_cursor = tab.selection.cursor;
+                let old_top = tab.top.offset;
+                let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                tab.document = Document::new(text);
+                tab.newline = newline;
+                let max_len = tab.document.text.byte_len();
+                let cursor = tab.document.snap_cursor(old_cursor.min(max_len));
+                tab.selection = Selection::at(cursor);
+                tab.top.offset = old_top.min(max_len);
+                tab.last_match = None;
+                tab.preferred_caret = None;
+                tab.revealed_inline_image = None;
+                tab.stable_image_preview = None;
+                self.images.refresh();
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+                self.message = format!(" Reloaded {}", path.display());
+            }
+            Err(e) => {
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+                self.message = format!(" Reload failed: {e}");
+            }
         }
     }
 
@@ -2213,6 +2264,9 @@ impl Editor {
                     KeyCode::Char('o') => {
                         let conflict = pending.expect("checked above");
                         self.save_active_to(conflict.path, Some(&conflict.disk));
+                    }
+                    KeyCode::Char('r' | 'R') => {
+                        self.reload_active(quitting == Some('r'), was_scrolled);
                     }
                     KeyCode::Char('s') => {
                         if let Some(path) = self.tabs[active].path.clone() {

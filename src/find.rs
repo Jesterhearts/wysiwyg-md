@@ -159,7 +159,7 @@ impl Find {
                 self.close();
                 FindKey::Handled(FindOutcome::Closed)
             }
-            KeyCode::Char('q' | 'w' | 's') if ctrl => {
+            KeyCode::Char('q' | 'w' | 's' | 'r' | 'R') if ctrl => {
                 self.close();
                 FindKey::PassThrough
             }

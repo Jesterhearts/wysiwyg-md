@@ -1007,6 +1007,42 @@ impl ImageStore {
         self.pending_deletes.clear();
     }
 
+    /// Drop all cached image headers, decoded canvases, and failures so the
+    /// next frame reloads fresh images from disk and frees old terminal data.
+    pub fn refresh(&mut self) {
+        for entry in self.decoded.values() {
+            if entry.transmitted {
+                self.pending_deletes.push(entry.id);
+            }
+        }
+        // Drop the worker handle so any in-flight decode from before the reload
+        // cannot deliver stale pixels into the refreshed cache.
+        self.worker = None;
+        self.headers.clear();
+        self.frame_headers.clear();
+        self.decoded.clear();
+        self.by_id.clear();
+        self.failed.clear();
+        self.retry_failed_by_path.clear();
+        self.retry_failed_filenames.clear();
+        self.retry_failed_index_dirty = false;
+        self.frame_failed.clear();
+        self.probe_retries.clear();
+        self.frame_probe_retries.clear();
+        self.frame_retry_at = None;
+        self.last_frame_plans.clear();
+        self.curr_frame_plans.clear();
+        self.last_frame_stamps.clear();
+        self.curr_frame_stamps.clear();
+        self.pending_paths.clear();
+        self.in_flight.clear();
+        self.deferred_responses.clear();
+        self.frame_keys.clear();
+        self.frame_order.clear();
+        self.frame_bytes = 0;
+        self.total_bytes = 0;
+    }
+
     /// Stage 1: Resolve path, header dimensions, and layout geometry without
     /// consuming decode cache capacity yet.
     #[allow(clippy::too_many_arguments)]
