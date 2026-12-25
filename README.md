@@ -12,140 +12,86 @@ Yet another TUI Markdown editor. What makes this one any different?
 
 <summary> Functionality </summary>
 
-Open one or more UTF-8 Markdown files with `cargo run --release -- notes.md draft.md`. Each distinct
-file opens in a tab, with the first file active. Press Ctrl-N or Ctrl-P to switch tabs.
+## Files and tabs
 
-New files are created on save. If you leave out all paths on a terminal, the editor opens
-`untitled.md` in the current directory.
+- Open one or more Markdown files with `md-edit notes.md draft.md`. Each file opens in its own tab.
+  Without any paths, the editor opens `untitled.md` in the current directory.
+- Pipe text into standard input, such as `cat notes.md | md-edit`, or use `-` to open standard input
+  alongside files. Use `--` before a filename that starts with `-`. Standard input opens in a
+  `[stdin]` tab that can be closed without a prompt until edited.
+- Click a tab in the top bar to switch files, or press Ctrl-N and Ctrl-P. An asterisk marks tabs
+  with unsaved edits. When tabs overflow the screen, click `<` or `>` to scroll the tab bar.
+- Press Ctrl-S to save. On a `[stdin]` tab, the editor prompts for a filename. If the target file
+  already exists or changed on disk, press Ctrl-O to overwrite it or Esc to cancel.
+- Press Ctrl-R to reload the current file from disk and refresh all images. If the tab has unsaved
+  edits, press Ctrl-R again to discard them.
+- Press Ctrl-W to close the current tab, or Ctrl-Q to quit. If there are unsaved edits, press the
+  shortcut again to discard them.
 
-You can also pipe UTF-8 text into standard input, such as `cat notes.md | md-edit`. Use `-` to open
-standard input alongside other files, such as `cat notes.md | md-edit - draft.md`. Use `--` before a
-filename that starts with `-`. Standard input opens in a `[stdin]` tab that starts clean so you can
-close or quit right away for quick viewing. If you edit it, the editor asks before discarding your
-changes.
+## Markdown formatting
 
-Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or ~~strikethrough~~ to reveal
-the Markdown delimiters while keeping the style, including on the delimiters. Move outside to hide
-the delimiters again. Links and fenced code keep their source markers.
-
-Ordered lists count up from the first number, even if you type `1.` for every item. Each nested list
-counts separately. Move the cursor onto a number to edit the original digits. Saving keeps the
-numbers you typed.
-
-## Fenced code
-
-Add a language name or file extension after the opening backticks or tildes, for example
-```` ```rust ```` or `~~~py`. The editor uses the first word to look up a language in Syntect's
-bundled syntax definitions. Colors follow your terminal palette. If the language is missing or
-unknown, the code stays plain. If your shell sets `NO_COLOR`, unset it to see syntax colors.
-
-## Tables
-
-Use `:---` to align a column to the left, `:---:` to center it, or `---:` to align it to the right.
-Alignment applies to the header and each wrapped line. Columns default to left alignment.
-
-The editor shows each pipe you type between cells as a vertical border. It leaves unfinished rows
-open until you type the closing pipe. If a row is too wide, the editor sizes the columns for the
-whole table and wraps long cells inside their columns. The borders and line breaks are for display
-only. Saving keeps the original Markdown.
-
-The editor keeps the source layout if a quote, list or footnote marker precedes the table on the
-same line. It also keeps that layout if aligning the columns would make a fitting table too wide, or
-if the separators and the widest character in each column cannot fit together.
-
-## Headings
-
-Type one to six hashes followed by a space. The heading grows as you type the space. The hashes
-appear while you edit the line, and the text stays large. Removing the space restores normal size.
-
-The editor probes for Kitty text sizing (OSC 66) at startup. It uses bold text at normal size when
-the terminal does not support sizing or the window is too small. Use `--kitty` to force sizing or
-`--plain` to skip the probe and use normal size.
+- **Inline styles**: Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or
+  ~~strikethrough~~ to reveal the Markdown delimiters while keeping the style. Move outside to hide
+  the delimiters again.
+- **Headings**: Type one to six `#` characters followed by a space. The heading grows as you type
+  and stays large while you edit the line. Use `--kitty` to force scaled headings and images, or
+  `--plain` to disable them.
+- **Ordered lists**: Items count up automatically from the first number, even if you type `1.` on
+  each line. Nested lists count separately. Move the cursor onto a number to edit the original
+  digits. Saving keeps the numbers you typed.
+- **Fenced code**: Add a language name or file extension after the opening backticks or tildes (for
+  example ```` ```rust ```` or `~~~py`) for syntax highlighting using your terminal palette. Set
+  `NO_COLOR` to disable syntax colors.
+- **Tables**: Align columns with `:---`, `:---:`, or `---:`. Pipes appear as vertical borders and
+  wide cells wrap inside their columns. Saving keeps the original Markdown.
+- **Collapsible sections**: HTML `<details>` blocks render with an arrow twisty next to their
+  `<summary>` text (or `Details` if no summary is given). Blocks start collapsed unless marked
+  `<details open>`. Click the summary row, or press Enter or Space on it, to hide or show the block
+  without modifying the file. Shift-click or press Right arrow to reveal and edit the raw tags.
+  Searching or jumping to a heading inside a collapsed block expands it automatically.
 
 ## Images
 
-Local PNG, JPEG, GIF, WebP and BMP images render inline using the Kitty graphics protocol when Kitty
-mode is active (`--kitty` or detected at startup). Both Markdown images (`![alt](path.png)`) and
-HTML `<img>` tags (`<img src="path.png" width="300" />`) are supported. Relative paths start in the
-current file's directory.
+Local PNG, JPEG, GIF, WebP, BMP, and SVG images render in terminals with Kitty graphics support.
+Both Markdown (`![alt](path.png)`) and HTML (`<img src="path.png" width="300" />`) syntax work.
+Relative paths start in the current file's directory.
 
-- Standalone images on their own line render at full aspect ratio with a caption below. Click an
-  image or move onto its line to reveal the source above the image while keeping the preview visible
-  for live edits. While you edit the path, the preview keeps its height even if the path is
-  temporarily incomplete.
-- Inline images inside a line of text render on a single row. Click an inline image to place the
-  cursor at its start and reveal the source in place; move away to show the image again.
-- Double-click an image to select the entire image element. Ctrl-click to open the image in the
-  system viewer (or follow the wrapping link for linked images).
-- Remote HTTP/HTTPS image URLs are not fetched automatically and appear as clickable placeholders.
-  In `--plain` mode or on terminals without Kitty support, images degrade to text placeholders.
-  Images inside fenced code, tables and headings keep their raw syntax.
+- Standalone images render at full aspect ratio with a caption below. Click an image or move onto
+  its line to edit the source while keeping the preview visible.
+- Inline images render on a single text row. Click an inline image to reveal and edit its source in
+  place, and move away to show the image again.
+- Double-click an image to select the entire image element. Ctrl-click to open the image in your
+  system viewer, or to follow a wrapping link.
+- Images stay cached while you edit. Press Ctrl-R to reload the document and refresh images if they
+  changed on disk.
+- Remote HTTP and HTTPS image URLs appear as clickable placeholders. In `--plain` mode or terminals
+  without Kitty graphics, images appear as text placeholders.
 
-## Links and tabs
+## Links and footnotes
 
-- With multiple files open, click a filename in the top row to switch tabs. The active tab is
-  highlighted. An asterisk marks unsaved edits. If the tabs do not fit, click `<` or `>` at the edge
-  of the row to scroll one tab at a time. Scrolling keeps the current file active.
-- Click an underlined Markdown link to follow it. To edit the link, move into it with the arrow keys
-  or drag to select text. Shift-click also works if your terminal passes it to the editor.
-- Click a footnote reference such as `[^note]` to jump to its definition. Click the `[^note]:`
-  marker to return to the first reference.
-- Click a file link to open an existing UTF-8 file in the current tab. Relative paths start in the
-  current file's directory. Use `#heading-name` to jump to a heading here or in another file.
-- Ctrl-click a file link to open a new tab. The editor also opens a new tab if the current file has
-  unsaved edits. If the target is already open, the editor switches to its tab.
-- Press Ctrl-N or Ctrl-P to switch to the next or previous tab. Press Ctrl-W to close the current
-  tab. If it has unsaved edits, press Ctrl-W again to discard them. Closing the last tab quits.
-- HTTP, HTTPS and mailto links open in the system's default application.
+- Click an underlined link to follow it. To edit a link instead, Shift-click it, drag to select, or
+  move into it with the arrow keys.
+- Click a local file link to open it in the current tab, or Ctrl-click to open it in a new tab.
+  Links also open in a new tab when the current file has unsaved edits. Use `#heading-name` to jump
+  to a heading in the current file or another file.
+- Click a footnote reference (`[^note]`) to jump to its definition, and click the definition marker
+  (`[^note]:`) to jump back.
+- HTTP, HTTPS, and mailto links open in your system's default application.
 
-## Controls
+## Editing, clipboard, and search
 
-- Click to place the cursor. Drag with the left mouse button to select text. Scroll with the mouse
-  wheel.
-- Double-click to select a word. Triple-click to select a paragraph, including all lines between
-  blank lines. Click the same cell within 400 milliseconds of each previous click.
-- Press Ctrl-A to select the whole file, including hidden Markdown markers. Press Esc to clear the
+- **Mouse**: Click to place the cursor, drag to select, double-click to select a word, triple-click
+  to select a paragraph, and use the scroll wheel to scroll.
+- **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
+  Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Hold
+  Shift to extend the selection. Press Ctrl-A to select the whole file, or Esc to clear the
   selection.
-- Use the arrow keys to move and Home or End to jump within a displayed row.
-- Press Page Up or Page Down to move by a screen. Ctrl-Home and Ctrl-End jump to the start and end
-  of the note. Hold Shift to select as you move.
-- Press Ctrl-Left or Ctrl-Right to jump to the previous or next word start.
-- Hold Shift while moving to extend the selection. Type or paste to replace it. Backspace and Delete
-  remove selected text.
-- Press Ctrl-F to find text in the current Markdown file. If you selected up to 1,024 bytes on a
-  single line, the find bar starts with that text. Type or paste to search as you type. Press Enter,
-  Down, or F3 to jump to the next match, and Up, Shift-Enter, or Shift-F3 to jump to the previous
-  match. Press Ctrl-T to toggle case-sensitive matching, Ctrl-U to clear the query, or Esc to close
-  the find bar and keep the current match selected. After closing the find bar, press F3 or Shift-F3
-  to repeat the last search.
-- Press Ctrl-Z to undo and Ctrl-Y to redo. Ctrl-Shift-Z also redoes if your terminal sends it
-  separately. Consecutive characters count as one edit until you pause for 750 milliseconds, move
-  the cursor, or use another command. Each paste, deletion, Enter, or Tab is a separate edit. The
-  editor keeps up to 1,000 edits for the current session. Saving keeps the history. Making a new
-  edit after undo clears the redo history.
-- Press Ctrl-S to save. On a `[stdin]` tab, the bottom bar asks for a file path (pre-filled with
-  `untitled.md`). Press Enter to save to that path and switch the tab to that file, or Esc to
-  cancel. If the target file already exists or changed on disk, press Ctrl-O to overwrite it or Esc
-  to cancel. Moving the cursor, scrolling, or editing also cancels the prompt. If the file changes
-  again before you confirm, the editor warns you again.
-- If the editor cannot read the file as UTF-8, it stops the save. Move the file aside or fix its
-  encoding, then press Ctrl-S again. If a symbolic link points to a missing file, repair the link
-  before saving.
-- Press Ctrl-Q to quit. If you have unsaved edits, press Ctrl-Q again to discard them in all tabs.
-
-## Large notes
-
-The editor keeps a Markdown index for each open note. Moving, scrolling, selecting and resizing
-reuse the index. The editor lays out lines near the cursor or the scrolled view. It includes whole
-tables so that columns stay aligned. Very long lines and large tables can still slow down scrolling.
-
-The editor stores text in a rope. While you type in one place, it reparses the edited section and
-checks that the next paragraph or heading still starts where expected. It uses top-level paragraphs
-and headings after blank lines as boundaries. A single long paragraph, list, table or code block can
-still take longer to edit.
-
-The editor can reparse the entire note when you edit another section, change a fence or use
-reference links. Undo and redo also rebuild the index. When the edited section grows by more than 16
-KiB, the editor rebuilds the index so later edits can use the new paragraph boundaries.
+- **Copy and paste**: Press Ctrl-C to copy the selected text (including hidden Markdown markers) and
+  Ctrl-V to paste. Copy and paste also work in the Find bar and Save As prompt.
+- **Find**: Press Ctrl-F to search the current file. Single-line selections prefill the search bar.
+  Press Enter, Down, or F3 for the next match, and Up, Shift-Enter, or Shift-F3 for the previous
+  match. Press Ctrl-T to toggle case sensitivity, Ctrl-U to clear the query, or Esc to close the
+  bar. Press F3 or Shift-F3 after closing to repeat the search.
+- **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 
 </details>
