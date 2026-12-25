@@ -4556,4 +4556,190 @@ fn large_collapsed_details_block_fills_viewport_after_closing_tag() {
     assert_eq!(after_row, "visible after");
 }
 
+#[test]
+fn reload_normalizes_multibyte_cursor_and_scroll_offsets() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("utf8.md");
+    let initial = "012345678901234567890123456789\nsecond\nthird\n";
+    std::fs::write(&path, initial).unwrap();
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(path.clone(), Document::new(initial.into()))],
+        false,
+    );
+    let now = Instant::now();
+    // Place both cursor and scroll offset on byte offsets that will land
+    // inside 4-byte UTF-8 emoji characters after reloading.
+    editor.tabs[0].selection = Selection::at(22);
+    editor.tabs[0].top = crate::layout::Anchor::at_offset(22);
+    editor.follow = false;
+    editor.scrolled = true;
+
+    let replaced = format!("abc\n{}", "😀".repeat(15));
+    std::fs::write(&path, &replaced).unwrap();
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        30,
+        6,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), replaced);
+    assert!(replaced.is_char_boundary(editor.tabs[0].selection.cursor));
+    assert!(replaced.is_char_boundary(editor.tabs[0].top.offset));
+
+    // A subsequent layout/dispatch step must not panic on the reloaded offsets.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        30,
+        6,
+        now,
+    );
+}
+
+#[test]
+fn right_and_left_arrows_cross_collapsed_details_blocks() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let text = "a\n<details>\n<summary>Fold</summary>\nhidden\n</details>\nafter";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fold.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let now = Instant::now();
+    let details_start = text.find("<details>").unwrap();
+    let after_start = text.find("after").unwrap();
+
+    editor.tabs[0].selection = Selection::at(details_start);
+    // First Right jumps to the trailing boundary of the collapsed block;
+    // second Right advances onto the next line ("after").
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.cursor, after_start - 1);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.cursor, after_start);
+
+    // Moving Left twice crosses back to the start of the collapsed block, and
+    // a third Left crosses back onto the previous line ("a").
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.cursor, after_start - 1);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.cursor, details_start);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].selection.cursor, details_start - 1);
+}
+
+#[test]
+fn undo_and_redo_rebase_details_open_state() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let text = "top\n<details>\n<summary>First</summary>\nBody\n</details>\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("undo.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let now = Instant::now();
+    let original_start = text.find("<details>").unwrap();
+
+    // Click to open the details block.
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now,
+        );
+    }
+    assert_eq!(
+        editor.tabs[0].details_open.get(&original_start),
+        Some(&true)
+    );
+
+    // Type coalesced text before the details block; override shifts forward.
+    editor.tabs[0].selection = Selection::at(0);
+    for ch in ['a', 'b', 'c'] {
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            40,
+            10,
+            now,
+        );
+    }
+    assert_eq!(
+        editor.tabs[0].details_open.get(&(original_start + 3)),
+        Some(&true)
+    );
+    assert!(!editor.tabs[0].details_open.contains_key(&original_start));
+
+    // Undo rebases the override back to original_start so the block stays open.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].details_open.get(&original_start),
+        Some(&true)
+    );
+    assert!(
+        !editor.tabs[0]
+            .details_open
+            .contains_key(&(original_start + 3))
+    );
+
+    // Redo rebases the override forward again.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].details_open.get(&(original_start + 3)),
+        Some(&true)
+    );
+    assert!(!editor.tabs[0].details_open.contains_key(&original_start));
+}
+
 mod images;

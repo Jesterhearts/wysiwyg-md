@@ -170,6 +170,12 @@ pub struct Anchor {
     row: usize,
 }
 
+impl Anchor {
+    pub fn at_offset(offset: usize) -> Self {
+        Self { offset, row: 0 }
+    }
+}
+
 // Preserves which side of a shared wrap boundary or repeated table border was
 // targeted, even if revealing Markdown markers inserts earlier rows in the
 // same source line.

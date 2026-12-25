@@ -1174,6 +1174,9 @@ struct Change {
     selection: Selection,
     after: Rope,
     cursor: usize,
+    edit_start: usize,
+    removed_len: usize,
+    inserted_len: usize,
 }
 
 enum History {
@@ -1261,30 +1264,43 @@ impl Document {
         self.text != self.clean
     }
 
+    #[cfg(test)]
     fn restore(
         &mut self,
         direction: History,
     ) -> Option<Selection> {
+        self.restore_with_delta(direction)
+            .map(|(selection, _, _)| selection)
+    }
+
+    fn restore_with_delta(
+        &mut self,
+        direction: History,
+    ) -> Option<(Selection, Range<usize>, usize)> {
         self.last_typed = None;
-        let selection = match direction {
+        let (selection, replaced_range, inserted_len) = match direction {
             History::Undo => {
                 let change = self.undo.pop_back()?;
                 self.text = change.before.clone();
                 let selection = change.selection;
+                let replaced = change.edit_start..change.edit_start + change.inserted_len;
+                let inserted = change.removed_len;
                 self.redo.push(change);
-                selection
+                (selection, replaced, inserted)
             }
             History::Redo => {
                 let change = self.redo.pop()?;
                 self.text = change.after.clone();
                 let selection = Selection::at(change.cursor);
+                let replaced = change.edit_start..change.edit_start + change.removed_len;
+                let inserted = change.inserted_len;
                 self.undo.push_back(change);
-                selection
+                (selection, replaced, inserted)
             }
         };
         self.source.take();
         self.markdown.take();
-        Some(selection)
+        Some((selection, replaced_range, inserted_len))
     }
 
     fn replace(
@@ -1308,7 +1324,7 @@ impl Document {
         self.text.replace(range.clone(), insert);
         self.source.take();
         if let Some(preview) = self.markdown.get_mut()
-            && !preview.update(&before, &self.text, range, insert.len())
+            && !preview.update(&before, &self.text, range.clone(), insert.len())
         {
             self.markdown.take();
         }
@@ -1317,9 +1333,11 @@ impl Document {
         if continuing
             && let Some(change) = self.undo.back_mut()
             && change.cursor == selection.cursor
+            && range.start == change.edit_start + change.inserted_len
         {
             change.after = self.text.clone();
             change.cursor = cursor;
+            change.inserted_len += insert.len();
             return cursor;
         }
         if self.undo.len() == HISTORY_LIMIT {
@@ -1330,6 +1348,9 @@ impl Document {
             selection,
             after: self.text.clone(),
             cursor,
+            edit_start: range.start,
+            removed_len: range.len(),
+            inserted_len: insert.len(),
         });
         cursor
     }
@@ -1635,10 +1656,14 @@ impl Editor {
                 let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
                 tab.document = Document::new(text);
                 tab.newline = newline;
-                let max_len = tab.document.text.byte_len();
-                let cursor = tab.document.snap_cursor(old_cursor.min(max_len));
+                let source = tab.document.source();
+                let safe_cursor = source.floor_char_boundary(old_cursor.min(source.len()));
+                let safe_top = source.floor_char_boundary(old_top.min(source.len()));
+                let top_line = tab.document.text.line_of_byte(safe_top);
+                let top_offset = tab.document.text.byte_of_line(top_line);
+                let cursor = tab.document.snap_cursor(safe_cursor);
                 tab.selection = Selection::at(cursor);
-                tab.top.offset = old_top.min(max_len);
+                tab.top = layout::Anchor::at_offset(top_offset);
                 tab.last_match = None;
                 tab.preferred_caret = None;
                 tab.revealed_inline_image = None;
@@ -2332,7 +2357,10 @@ impl Editor {
                         } else {
                             History::Redo
                         };
-                        if let Some(restored) = tab.document.restore(direction) {
+                        if let Some((restored, replaced_range, inserted_len)) =
+                            tab.document.restore_with_delta(direction)
+                        {
+                            tab.adjust_details_after_edit(&replaced_range, inserted_len);
                             tab.selection = restored;
                             tab.last_match = None;
                             tab.preferred_caret = None;
@@ -2340,7 +2368,7 @@ impl Editor {
                             tab.revealed_details = None;
                             tab.stable_image_preview = None;
                             let cursor = restored.cursor;
-                            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+                            let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
                             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
                         }
                     }
@@ -2388,12 +2416,17 @@ impl Editor {
                         KeyCode::Right => {
                             if currently_open {
                                 tab.revealed_details = Some(open_tag_start);
-                            } else {
-                                tab.selection = Selection::at(page.rows[page.caret.0].end());
+                                tab.last_match = None;
+                                tab.preferred_caret = None;
+                                return false;
                             }
-                            tab.last_match = None;
-                            tab.preferred_caret = None;
-                            return false;
+                            let block_end = page.rows[page.caret.0].end();
+                            if tab.selection.cursor < block_end {
+                                tab.selection = Selection::at(block_end);
+                                tab.last_match = None;
+                                tab.preferred_caret = None;
+                                return false;
+                            }
                         }
                         KeyCode::Left if !currently_open => {
                             let block_start = page.rows[page.caret.0].hit(0);
