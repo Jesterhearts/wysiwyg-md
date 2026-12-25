@@ -12,6 +12,7 @@ use crate::Selection;
 use crate::find::MatchReveal;
 use crate::layout::Anchor;
 use crate::layout::CaretHint;
+use crate::layout::StableBlockPreview;
 use crate::markdown;
 use crate::markdown::Target;
 
@@ -21,6 +22,8 @@ pub struct Tab {
     pub selection: Selection,
     pub last_match: Option<MatchReveal>,
     pub preferred_caret: Option<CaretHint>,
+    pub revealed_inline_image: Option<usize>,
+    pub stable_image_preview: Option<StableBlockPreview>,
     pub top: Anchor,
     pub newline: &'static str,
 }
@@ -53,6 +56,8 @@ impl Tab {
             selection: Selection::default(),
             last_match: None,
             preferred_caret: None,
+            revealed_inline_image: None,
+            stable_image_preview: None,
             top: Anchor::default(),
         }
     }
@@ -88,6 +93,8 @@ impl Tab {
         self.selection = Selection::at(self.document.snap_cursor(offset));
         self.last_match = None;
         self.preferred_caret = None;
+        self.revealed_inline_image = None;
+        self.stable_image_preview = None;
     }
 
     fn anchor(
@@ -151,11 +158,11 @@ pub fn follow(
             "http" | "https" | "mailto"
         )
     {
-        return open::that_detached(url);
+        return open::that_detached(&*url);
     }
     let (file, fragment) = match url.split_once('#') {
         Some((file, fragment)) => (file, Some(decode(fragment)?)),
-        None => (url.as_str(), None),
+        None => (url.as_ref(), None),
     };
     if file.is_empty() {
         return current.anchor(fragment.as_deref());

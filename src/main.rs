@@ -1,4 +1,5 @@
 mod find;
+mod images;
 mod layout;
 mod markdown;
 mod render;
@@ -32,6 +33,7 @@ use crossterm::event::EnableBracketedPaste;
 use crossterm::event::EnableMouseCapture;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
@@ -44,10 +46,15 @@ use tabs::Tab;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
-struct Capture;
+struct Capture {
+    kitty_graphics: bool,
+}
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        if self.kitty_graphics {
+            let _ = images::write_delete_all(&mut io::stdout());
+        }
         let _ = execute!(
             io::stdout(),
             DisableMouseCapture,
@@ -55,6 +62,19 @@ impl Drop for Capture {
             crossterm::cursor::Show
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TerminalCapabilities {
+    sizing: bool,
+    graphics: bool,
+}
+
+impl TerminalCapabilities {
+    const PLAIN: Self = Self {
+        sizing: false,
+        graphics: false,
+    };
 }
 
 const USAGE: &str = concat!(env!("CARGO_PKG_NAME"), " [--kitty|--plain] [FILE|- ...]");
@@ -115,7 +135,18 @@ fn run_editor(
             return Err(err);
         }
     };
-    let result = edit(&mut terminal, tabs, kitty.unwrap_or_else(supports_sizing));
+    let (caps, late_probe_filter) = match kitty {
+        Some(true) => (
+            TerminalCapabilities {
+                sizing: true,
+                graphics: true,
+            },
+            None,
+        ),
+        Some(false) => (TerminalCapabilities::PLAIN, None),
+        None => detect_kitty_capabilities(),
+    };
+    let result = edit(&mut terminal, tabs, caps, late_probe_filter);
     ratatui::restore();
     result
 }
@@ -198,11 +229,849 @@ fn startup_path_key(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-fn supports_sizing() -> bool {
-    // Some compatible terminals advertise another program's name. Measure
-    // the advance in the alternate screen before drawing the first frame.
+#[cfg(any(unix, test))]
+fn kitty_graphics_probe_reply(data: &[u8]) -> Option<bool> {
+    let body = std::str::from_utf8(data).ok()?;
+    let rest = body.strip_prefix('G')?;
+    let (header, payload) = rest.split_once(';')?;
+    if !header.split(',').any(|kv| kv == "i=31") {
+        return None;
+    }
+    Some(payload == "OK")
+}
+
+#[cfg(test)]
+fn is_kitty_graphics_probe_ok(data: &[u8]) -> bool {
+    kitty_graphics_probe_reply(data) == Some(true)
+}
+
+#[cfg(any(unix, test))]
+#[derive(Default)]
+struct CapabilityProbeActor {
+    sizing: bool,
+    graphics: bool,
+    saw_cpr: bool,
+    saw_probe_reply: bool,
+}
+
+#[cfg(any(unix, test))]
+impl vtparse::VTActor for CapabilityProbeActor {
+    fn print(
+        &mut self,
+        _b: char,
+    ) {
+    }
+
+    fn execute_c0_or_c1(
+        &mut self,
+        _control: u8,
+    ) {
+    }
+
+    fn dcs_hook(
+        &mut self,
+        _mode: u8,
+        _params: &[i64],
+        _intermediates: &[u8],
+        _ignored_excess_intermediates: bool,
+    ) {
+    }
+
+    fn dcs_put(
+        &mut self,
+        _byte: u8,
+    ) {
+    }
+
+    fn dcs_unhook(&mut self) {}
+
+    fn esc_dispatch(
+        &mut self,
+        _params: &[i64],
+        _intermediates: &[u8],
+        _ignored_excess_intermediates: bool,
+        _byte: u8,
+    ) {
+    }
+
+    fn osc_dispatch(
+        &mut self,
+        _params: &[&[u8]],
+    ) {
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &[vtparse::CsiParam],
+        parameters_truncated: bool,
+        byte: u8,
+    ) {
+        if byte == b'R'
+            && !parameters_truncated
+            && let [
+                vtparse::CsiParam::Integer(row),
+                vtparse::CsiParam::P(b';'),
+                vtparse::CsiParam::Integer(col),
+            ] = params
+        {
+            self.saw_cpr = true;
+            self.sizing = *row == 1 && *col == 3;
+        }
+    }
+
+    fn apc_dispatch(
+        &mut self,
+        data: Vec<u8>,
+    ) {
+        if let Some(supported) = kitty_graphics_probe_reply(&data) {
+            self.saw_probe_reply = true;
+            if supported {
+                self.graphics = true;
+            }
+        }
+    }
+}
+
+fn is_kitty_header_prefix(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('G') else {
+        return s.is_empty();
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let mut parts = rest.split(',').peekable();
+    while let Some(part) = parts.next() {
+        let is_last = parts.peek().is_none();
+        if part.is_empty() {
+            return is_last;
+        }
+        let bytes = part.as_bytes();
+        if !bytes[0].is_ascii_alphabetic() {
+            return false;
+        }
+        if bytes.len() == 1 {
+            return is_last;
+        }
+        if bytes[1] != b'=' {
+            return false;
+        }
+        if bytes.len() == 2 {
+            return is_last;
+        }
+        if !bytes[2..].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_probe_id_header(s: &str) -> bool {
+    is_kitty_header_prefix(s)
+        && !s.ends_with([',', '='])
+        && s.strip_prefix('G')
+            .is_some_and(|hdr| hdr.split(',').any(|kv| kv == "i=31"))
+}
+
+#[derive(Default)]
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+enum LateProbeState {
+    #[default]
+    Idle,
+    /// `vtparse` timed out right after a bare `\x1b`; if `[` or `_` arrives
+    /// immediately after handoff, finish consuming the partial CSI/APC reply.
+    PendingPartialEsc {
+        expires_at: Instant,
+    },
+    /// `vtparse` timed out after consuming `\x1b` of ST (`\x1b\\`); swallow
+    /// the trailing `\` if it arrives shortly after handoff.
+    PendingStBackslash {
+        expires_at: Instant,
+    },
+    /// `vtparse` timed out mid-CSI (for example `\x1b[1;3` before `R`);
+    /// swallow the remaining CSI bytes through its final byte.
+    PendingCsi {
+        expires_at: Instant,
+    },
+    AfterEsc {
+        expires_at: Instant,
+    },
+    Tentative {
+        pending: Vec<Event>,
+        header: String,
+        need_g: bool,
+        flush_at: Option<Instant>,
+    },
+    InConfirmedBody {
+        body: String,
+        body_len: usize,
+        saw_esc: bool,
+        expires_at: Instant,
+    },
+}
+
+impl LateProbeState {
+    fn flush_at(&self) -> Option<Instant> {
+        match self {
+            Self::Tentative { flush_at, .. } => *flush_at,
+            Self::Idle
+            | Self::PendingPartialEsc { .. }
+            | Self::PendingStBackslash { .. }
+            | Self::PendingCsi { .. }
+            | Self::AfterEsc { .. }
+            | Self::InConfirmedBody { .. } => None,
+        }
+    }
+}
+
+/// Active when the startup graphics probe has not yet received a reply or when
+/// `vtparse` timed out mid-sequence, so trailing protocol bytes arriving via
+/// Crossterm are discarded instead of editing the document.
+#[derive(Default)]
+struct LateProbeFilter {
+    buffered: VecDeque<Event>,
+    state: LateProbeState,
+    active: bool,
+    split_esc_deadline: Option<Instant>,
+}
+
+impl LateProbeFilter {
+    #[cfg(any(unix, test))]
+    fn new() -> Self {
+        Self {
+            buffered: VecDeque::new(),
+            state: LateProbeState::Idle,
+            active: true,
+            split_esc_deadline: Some(Instant::now() + Duration::from_secs(2)),
+        }
+    }
+
+    #[cfg(any(unix, test))]
+    fn from_partial_probe(
+        tail: &[u8],
+        awaiting_apc: bool,
+    ) -> Self {
+        let now = Instant::now();
+        let mut filter = Self {
+            buffered: VecDeque::new(),
+            state: LateProbeState::Idle,
+            active: awaiting_apc,
+            split_esc_deadline: awaiting_apc.then(|| now + Duration::from_secs(2)),
+        };
+        let last_st = tail
+            .windows(2)
+            .rposition(|w| w == b"\x1b\\")
+            .map(|p| p + 2)
+            .max(tail.iter().rposition(|&b| b == 0x9c).map(|p| p + 1));
+        let tail = match last_st {
+            Some(end) => &tail[end..],
+            None => tail,
+        };
+        let last_apc = tail.windows(2).rposition(|w| w == b"\x1b_");
+        let last_csi = tail.windows(2).rposition(|w| w == b"\x1b[");
+        if let Some(pos) = last_csi
+            && last_apc.is_none_or(|apc_pos| pos > apc_pos)
+        {
+            filter.state = LateProbeState::PendingCsi {
+                expires_at: now + Duration::from_millis(250),
+            };
+            return filter;
+        }
+        if let Some(pos) = last_apc {
+            let after = &tail[pos + 2..];
+            if let Ok(text) = std::str::from_utf8(after) {
+                let (body, ends_esc) = match text.strip_suffix('\x1b') {
+                    Some(stripped) => (stripped, true),
+                    None => (text, false),
+                };
+                if ends_esc && !awaiting_apc {
+                    // `vtparse` already dispatched the complete APC on `\x1b`
+                    // and only the trailing `\` of ST remains.
+                    filter.state = LateProbeState::PendingStBackslash {
+                        expires_at: now + Duration::from_millis(250),
+                    };
+                    return filter;
+                }
+                if let Some((hdr, payload)) = body.split_once(';') {
+                    if has_probe_id_header(hdr) {
+                        filter.state = LateProbeState::InConfirmedBody {
+                            body: payload.chars().take(16).collect(),
+                            body_len: payload.len(),
+                            saw_esc: ends_esc,
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                        return filter;
+                    }
+                } else if !ends_esc {
+                    if body.is_empty() {
+                        filter.state = LateProbeState::Tentative {
+                            pending: Vec::new(),
+                            header: String::new(),
+                            need_g: true,
+                            flush_at: None,
+                        };
+                        return filter;
+                    }
+                    if is_kitty_header_prefix(body) {
+                        filter.state = LateProbeState::Tentative {
+                            pending: Vec::new(),
+                            header: body.to_owned(),
+                            need_g: false,
+                            flush_at: None,
+                        };
+                        return filter;
+                    }
+                }
+            }
+        } else if tail.ends_with(b"\x1b") {
+            filter.state = LateProbeState::PendingPartialEsc {
+                expires_at: now + Duration::from_millis(250),
+            };
+        }
+        filter
+    }
+
+    fn ignored_event() -> Event {
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Null,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))
+    }
+
+    fn within_split_esc_window(
+        &mut self,
+        now: Instant,
+    ) -> bool {
+        if !self.active {
+            self.split_esc_deadline = None;
+            return false;
+        }
+        match self.split_esc_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.split_esc_deadline = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn poll<P>(
+        &self,
+        timeout: Duration,
+        mut raw_poll: P,
+    ) -> io::Result<bool>
+    where
+        P: FnMut(Duration) -> io::Result<bool>,
+    {
+        if !self.buffered.is_empty() {
+            return Ok(true);
+        }
+        if let Some(flush_at) = self.state.flush_at() {
+            let remaining = flush_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(true);
+            }
+            let wait = timeout.min(remaining);
+            if raw_poll(wait)? {
+                return Ok(true);
+            }
+            return Ok(Instant::now() >= flush_at);
+        }
+        raw_poll(timeout)
+    }
+
+    fn read<P, R>(
+        &mut self,
+        mut raw_poll: P,
+        mut raw_read: R,
+    ) -> io::Result<Event>
+    where
+        P: FnMut(Duration) -> io::Result<bool>,
+        R: FnMut() -> io::Result<Event>,
+    {
+        if let Some(ev) = self.buffered.pop_front() {
+            return Ok(ev);
+        }
+        if let Some(flush_at) = self.state.flush_at() {
+            let remaining = flush_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !raw_poll(remaining)? {
+                if let LateProbeState::Tentative { pending, .. } = std::mem::take(&mut self.state) {
+                    self.buffered.extend(pending);
+                }
+                return Ok(self
+                    .buffered
+                    .pop_front()
+                    .unwrap_or_else(Self::ignored_event));
+            }
+        }
+        let ev = raw_read()?;
+        Ok(self.feed(ev, Instant::now()))
+    }
+
+    fn feed(
+        &mut self,
+        event: Event,
+        now: Instant,
+    ) -> Event {
+        if !self.active && matches!(self.state, LateProbeState::Idle) {
+            return event;
+        }
+        let is_release =
+            |ev: &Event| matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Release);
+        let is_alt_underscore = |ev: &Event| {
+            matches!(
+                ev,
+                Event::Key(k)
+                    if k.kind != KeyEventKind::Release
+                        && k.code == KeyCode::Char('_')
+                        && k.modifiers.contains(KeyModifiers::ALT)
+            )
+        };
+        let is_bare_esc = |ev: &Event| {
+            matches!(
+                ev,
+                Event::Key(k)
+                    if k.kind != KeyEventKind::Release
+                        && k.code == KeyCode::Esc
+                        && k.modifiers.is_empty()
+            )
+        };
+        let plain_char = |ev: &Event| match ev {
+            Event::Key(k)
+                if k.kind != KeyEventKind::Release
+                    && !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match k.code {
+                    KeyCode::Char(c) => Some(c),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        match std::mem::take(&mut self.state) {
+            LateProbeState::Idle => {
+                if is_alt_underscore(&event) {
+                    self.state = LateProbeState::Tentative {
+                        pending: vec![event],
+                        header: String::new(),
+                        need_g: true,
+                        flush_at: None,
+                    };
+                    Self::ignored_event()
+                } else if is_bare_esc(&event) && self.within_split_esc_window(now) {
+                    self.state = LateProbeState::AfterEsc {
+                        expires_at: now + Duration::from_millis(250),
+                    };
+                    event
+                } else {
+                    event
+                }
+            }
+            LateProbeState::PendingPartialEsc { expires_at } => {
+                if is_release(&event) || matches!(event, Event::Resize(..)) {
+                    if now < expires_at {
+                        self.state = LateProbeState::PendingPartialEsc { expires_at };
+                    }
+                    return event;
+                }
+                if now < expires_at {
+                    if plain_char(&event) == Some('[') {
+                        self.state = LateProbeState::PendingCsi {
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                        return Self::ignored_event();
+                    }
+                    if self.active && plain_char(&event) == Some('_') {
+                        self.state = LateProbeState::Tentative {
+                            pending: Vec::new(),
+                            header: String::new(),
+                            need_g: true,
+                            flush_at: None,
+                        };
+                        return Self::ignored_event();
+                    }
+                }
+                self.feed(event, now)
+            }
+            LateProbeState::PendingStBackslash { expires_at } => {
+                if is_release(&event) || matches!(event, Event::Resize(..)) {
+                    if now < expires_at {
+                        self.state = LateProbeState::PendingStBackslash { expires_at };
+                    }
+                    return event;
+                }
+                if now < expires_at && plain_char(&event) == Some('\\') {
+                    return Self::ignored_event();
+                }
+                self.feed(event, now)
+            }
+            LateProbeState::PendingCsi { expires_at } => {
+                if is_release(&event) || matches!(event, Event::Resize(..)) {
+                    if now < expires_at {
+                        self.state = LateProbeState::PendingCsi { expires_at };
+                    }
+                    return event;
+                }
+                if now < expires_at
+                    && let Some(ch) = plain_char(&event)
+                    && ch.is_ascii()
+                {
+                    let b = ch as u8;
+                    if (0x20..=0x3f).contains(&b) {
+                        self.state = LateProbeState::PendingCsi {
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                        return Self::ignored_event();
+                    }
+                    if (0x40..=0x7e).contains(&b) {
+                        return Self::ignored_event();
+                    }
+                }
+                self.feed(event, now)
+            }
+            LateProbeState::AfterEsc { expires_at } => {
+                if is_release(&event) || matches!(event, Event::Resize(..)) {
+                    if now < expires_at {
+                        self.state = LateProbeState::AfterEsc { expires_at };
+                    }
+                    return event;
+                }
+                if now < expires_at && plain_char(&event) == Some('_') {
+                    self.state = LateProbeState::Tentative {
+                        pending: vec![event],
+                        header: String::new(),
+                        need_g: true,
+                        flush_at: Some(now + Duration::from_millis(250)),
+                    };
+                    return Self::ignored_event();
+                }
+                if is_alt_underscore(&event) {
+                    self.state = LateProbeState::Tentative {
+                        pending: vec![event],
+                        header: String::new(),
+                        need_g: true,
+                        flush_at: None,
+                    };
+                    return Self::ignored_event();
+                }
+                if is_bare_esc(&event) && self.within_split_esc_window(now) {
+                    self.state = LateProbeState::AfterEsc {
+                        expires_at: now + Duration::from_millis(250),
+                    };
+                }
+                event
+            }
+            LateProbeState::Tentative {
+                mut pending,
+                mut header,
+                need_g,
+                flush_at,
+            } => {
+                if is_release(&event) || matches!(event, Event::Resize(..)) {
+                    self.state = LateProbeState::Tentative {
+                        pending,
+                        header,
+                        need_g,
+                        flush_at,
+                    };
+                    return event;
+                }
+                if let Some(ch) = plain_char(&event)
+                    && pending.len() < 64
+                {
+                    if need_g && ch == 'G' {
+                        header.push('G');
+                        pending.push(event);
+                        let next_flush = flush_at.map(|_| now + Duration::from_millis(250));
+                        self.state = LateProbeState::Tentative {
+                            pending,
+                            header,
+                            need_g: false,
+                            flush_at: next_flush,
+                        };
+                        return Self::ignored_event();
+                    }
+                    if !need_g && ch == ';' && has_probe_id_header(&header) {
+                        self.state = LateProbeState::InConfirmedBody {
+                            body: String::new(),
+                            body_len: 0,
+                            saw_esc: false,
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                        return Self::ignored_event();
+                    }
+                    if !need_g {
+                        header.push(ch);
+                        if is_kitty_header_prefix(&header) {
+                            pending.push(event);
+                            let next_flush = if flush_at.is_some() && !header.contains('=') {
+                                Some(now + Duration::from_millis(250))
+                            } else {
+                                None
+                            };
+                            self.state = LateProbeState::Tentative {
+                                pending,
+                                header,
+                                need_g: false,
+                                flush_at: next_flush,
+                            };
+                            return Self::ignored_event();
+                        }
+                    }
+                }
+                let mut iter = pending.into_iter();
+                if let Some(first) = iter.next() {
+                    self.buffered.extend(iter);
+                    if self.active && is_alt_underscore(&event) {
+                        self.state = LateProbeState::Tentative {
+                            pending: vec![event],
+                            header: String::new(),
+                            need_g: true,
+                            flush_at: None,
+                        };
+                    } else {
+                        if is_bare_esc(&event) && self.within_split_esc_window(now) {
+                            self.state = LateProbeState::AfterEsc {
+                                expires_at: now + Duration::from_millis(250),
+                            };
+                        }
+                        self.buffered.push_back(event);
+                    }
+                    first
+                } else if self.active && is_alt_underscore(&event) {
+                    self.state = LateProbeState::Tentative {
+                        pending: vec![event],
+                        header: String::new(),
+                        need_g: true,
+                        flush_at: None,
+                    };
+                    Self::ignored_event()
+                } else {
+                    if is_bare_esc(&event) && self.within_split_esc_window(now) {
+                        self.state = LateProbeState::AfterEsc {
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                    }
+                    event
+                }
+            }
+            LateProbeState::InConfirmedBody {
+                mut body,
+                body_len,
+                saw_esc,
+                expires_at,
+            } => {
+                if is_release(&event) || matches!(event, Event::Resize(..)) {
+                    if now < expires_at {
+                        self.state = LateProbeState::InConfirmedBody {
+                            body,
+                            body_len,
+                            saw_esc,
+                            expires_at,
+                        };
+                    }
+                    return event;
+                }
+                if now >= expires_at {
+                    return self.feed(event, now);
+                }
+                if saw_esc {
+                    if plain_char(&event) == Some('\\') {
+                        self.active = false;
+                        self.split_esc_deadline = None;
+                        return Self::ignored_event();
+                    }
+                    return self.feed(event, now);
+                }
+                if let Event::Key(k) = event {
+                    if (k.code == KeyCode::Char('\\') && k.modifiers.contains(KeyModifiers::ALT))
+                        || k.code == KeyCode::Char('\u{9c}')
+                    {
+                        self.active = false;
+                        self.split_esc_deadline = None;
+                        return Self::ignored_event();
+                    }
+                    if k.code == KeyCode::Esc && k.modifiers.is_empty() {
+                        self.state = LateProbeState::InConfirmedBody {
+                            body,
+                            body_len,
+                            saw_esc: true,
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                        return Self::ignored_event();
+                    }
+                    // A Kitty `OK` reply has no payload characters after `OK`.
+                    // If a printable character arrives after `OK` (for example
+                    // when Crossterm silently dropped a raw 0x9c C1 ST byte),
+                    // end the reply and deliver the typed character.
+                    if body == "OK" {
+                        self.active = false;
+                        self.split_esc_deadline = None;
+                        return event;
+                    }
+                    if let KeyCode::Char(c) = k.code
+                        && (c.is_ascii_graphic() || c == ' ')
+                        && !k
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && body_len < 256
+                    {
+                        if body.len() < 16 {
+                            body.push(c);
+                        }
+                        self.state = LateProbeState::InConfirmedBody {
+                            body,
+                            body_len: body_len + 1,
+                            saw_esc: false,
+                            expires_at: now + Duration::from_millis(250),
+                        };
+                        return Self::ignored_event();
+                    }
+                }
+                event
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFilter>) {
+    use std::os::fd::AsFd;
+
+    use rustix::event::PollFd;
+    use rustix::event::PollFlags;
+    use rustix::event::Timespec;
+
+    let stdin = io::stdin();
+    let tty_file: Option<fs::File> = if stdin.is_terminal() {
+        None
+    } else {
+        // On macOS, `poll()` does not support `/dev/tty`; fall back to text
+        // sizing detection via Crossterm without sending a graphics APC query.
+        #[cfg(target_os = "macos")]
+        {
+            return (detect_text_sizing_only(), None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::File::open("/dev/tty").ok()
+        }
+    };
+    let fd = match &tty_file {
+        Some(file) => file.as_fd(),
+        None if stdin.is_terminal() => stdin.as_fd(),
+        None => return (TerminalCapabilities::PLAIN, None),
+    };
+
+    // Measure OSC 66 text-sizing advance and query Kitty graphics support in a
+    // single round-trip before Crossterm initializes its event reader. Reading
+    // one byte at a time stops immediately on the trailing CPR (`R`) byte so
+    // any keyboard input arriving right after the probe stays in the terminal
+    // buffer for Crossterm.
+    let probe = b"\x1b[H\x1b]66;s=2;X\x1b\\\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[6n";
+    let mut out = io::stdout();
+    if out.write_all(probe).is_err() || out.flush().is_err() {
+        return (TerminalCapabilities::PLAIN, None);
+    }
+
+    // Match `crossterm::cursor::position()`'s 2-second timeout so slow SSH
+    // links finish probing cleanly; local terminals exit as soon as CPR arrives
+    // (typically ~1 ms). If a sequence is mid-flight at the deadline, allow a
+    // short bounded grace period so `vtparse` finishes consuming it instead of
+    // leaving trailing protocol bytes for Crossterm.
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    let mut seq_deadline: Option<Instant> = None;
+    let mut parser = vtparse::VTParser::new();
+    let mut actor = CapabilityProbeActor::default();
+    let mut byte = [0u8; 1];
+    let mut total_bytes = 0usize;
+    let mut partial_seq = Vec::new();
+    const MAX_PROBE_BYTES: usize = 8192;
+
+    while !(actor.saw_cpr && parser.is_ground()) && total_bytes < MAX_PROBE_BYTES {
+        let active_deadline = if parser.is_ground() {
+            deadline
+        } else {
+            deadline.max(seq_deadline.unwrap_or(deadline))
+        };
+        let remaining = active_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let ts = Timespec {
+            tv_sec: remaining.as_secs() as _,
+            tv_nsec: remaining.subsec_nanos() as _,
+        };
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match rustix::event::poll(&mut fds, Some(&ts)) {
+            Ok(0) => break,
+            Ok(_) => {
+                let revents = fds[0].revents();
+                if revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                    && !revents.contains(PollFlags::IN)
+                {
+                    break;
+                }
+                match rustix::io::read(fd, &mut byte) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_bytes += n;
+                        if partial_seq.len() < 256 {
+                            partial_seq.extend_from_slice(&byte[..n]);
+                        }
+                        parser.parse(&byte[..n], &mut actor);
+                        if parser.is_ground() {
+                            partial_seq.clear();
+                        }
+                        seq_deadline = (!parser.is_ground())
+                            .then(|| Instant::now() + Duration::from_millis(500));
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+
+    let late_filter = (!actor.saw_probe_reply || !parser.is_ground()).then(|| {
+        if parser.is_ground() {
+            LateProbeFilter::new()
+        } else {
+            LateProbeFilter::from_partial_probe(&partial_seq, !actor.saw_probe_reply)
+        }
+    });
+    (
+        TerminalCapabilities {
+            sizing: actor.sizing,
+            graphics: actor.graphics,
+        },
+        late_filter,
+    )
+}
+
+#[cfg(any(not(unix), target_os = "macos"))]
+fn detect_text_sizing_only() -> TerminalCapabilities {
     let probe = b"\x1b[H\x1b]66;s=2;X\x1b\\";
-    io::stdout().write_all(probe).is_ok() && matches!(crossterm::cursor::position(), Ok((2, 0)))
+    let mut out = io::stdout();
+    if out.write_all(probe).is_err() || out.flush().is_err() {
+        return TerminalCapabilities::PLAIN;
+    }
+    let sizing = matches!(crossterm::cursor::position(), Ok((2, 0)));
+    TerminalCapabilities {
+        sizing,
+        graphics: false,
+    }
+}
+
+#[cfg(not(unix))]
+fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFilter>) {
+    (detect_text_sizing_only(), None)
 }
 
 #[derive(Debug, PartialEq)]
@@ -497,6 +1366,7 @@ fn apply_find(
                 selection: snapped,
             });
             tab.preferred_caret = None;
+            tab.revealed_inline_image = None;
             *follow = true;
             *scrolled = false;
         }
@@ -513,6 +1383,7 @@ fn apply_find(
                 selection: restored,
             });
             tab.preferred_caret = None;
+            tab.revealed_inline_image = None;
             *follow = true;
             *scrolled = false;
         }
@@ -561,13 +1432,30 @@ struct Editor {
     find: find::Find,
     save_as: save_as::SavePrompt,
     syntax: markdown::SyntaxCache,
+    images: images::ImageStore,
+    cell: images::CellSize,
     kitty: bool,
+    kitty_graphics: bool,
 }
 
 impl Editor {
+    #[cfg(test)]
     fn new(
         tabs: Vec<Tab>,
         kitty: bool,
+    ) -> Self {
+        Self::with_capabilities(
+            tabs,
+            TerminalCapabilities {
+                sizing: kitty,
+                graphics: kitty,
+            },
+        )
+    }
+
+    fn with_capabilities(
+        tabs: Vec<Tab>,
+        caps: TerminalCapabilities,
     ) -> Self {
         Self {
             tabs,
@@ -582,8 +1470,38 @@ impl Editor {
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
             syntax: markdown::SyntaxCache::default(),
-            kitty,
+            images: images::ImageStore::default(),
+            cell: images::CellSize::default(),
+            kitty: caps.sizing,
+            kitty_graphics: caps.graphics,
         }
+    }
+
+    fn apply_pending_open_error(&mut self) {
+        if self.is_dragging() {
+            return;
+        }
+        // Keep active modal footers and foreground status messages (such as a
+        // save failure) visible instead of consuming a deferred background
+        // image error before the user sees them.
+        if self.conflict.is_none()
+            && self.confirm.is_none()
+            && !self.find.is_open()
+            && !self.save_as.is_open()
+            && self.message.is_empty()
+            && let Some(err) = self.images.take_open_error()
+        {
+            self.message = format!(" Cannot open image: {err}");
+        }
+    }
+
+    #[cfg(test)]
+    fn poll_async_image_updates(&mut self) {
+        if self.is_dragging() {
+            return;
+        }
+        self.images.poll_finished();
+        self.apply_pending_open_error();
     }
 
     fn status(&self) -> String {
@@ -636,6 +1554,7 @@ impl Editor {
             Ok(SaveOutcome::Saved) => {
                 if is_unnamed {
                     self.tabs[active].path = Some(path.clone());
+                    self.tabs[active].stable_image_preview = None;
                     self.save_as.reset();
                 }
                 self.message = format!(" Saved {}", path.display());
@@ -651,6 +1570,30 @@ impl Editor {
                 self.conflict = Some(Conflict { path, disk });
             }
             Err(e) => self.message = format!(" Save failed: {e}"),
+        }
+    }
+
+    fn follow_link(
+        &mut self,
+        target: markdown::Target,
+        new_tab: bool,
+    ) {
+        self.clicks.followed();
+        let base_dir = self.tabs[self.active]
+            .path
+            .as_deref()
+            .and_then(Path::parent);
+        if let markdown::Target::Url(ref url) = target
+            && let Some(open_target) = images::local_image_open_target(url, base_dir)
+        {
+            if let Err(e) = self.images.request_open(open_target) {
+                self.message = format!(" Cannot open image: {e}");
+            }
+            return;
+        }
+        self.first_visible = None;
+        if let Err(e) = tabs::follow(&mut self.tabs, &mut self.active, target, new_tab) {
+            self.message = format!(" Cannot follow link: {e}");
         }
     }
 
@@ -697,12 +1640,26 @@ impl Editor {
         {
             let tab = &self.tabs[active];
             let index = tab.document.preview(&mut self.syntax);
-            caret_window = view.window(&tab.document.text, index, tab.selection.cursor);
-            let mut next = view.page(
+            caret_window = view.window_with_stable(
+                &tab.document.text,
+                index,
+                tab.selection.cursor,
+                tab.stable_image_preview.as_ref(),
+            );
+            let mut img_ctx = layout::ImageContext {
+                store: &mut self.images,
+                base_dir: tab.path.as_deref().and_then(Path::parent),
+                cell: self.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: self.kitty_graphics,
+            };
+            let mut next = view.page_with_images(
                 &caret_window,
                 index,
                 tab.selection,
                 active_highlights(&self.find, tab),
+                Some(&mut img_ctx),
             );
             next.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             caret_page = next;
@@ -878,38 +1835,90 @@ impl Editor {
                         }
                         return false;
                     }
-                    let hit = m
-                        .row
-                        .checked_sub(bar.height())
-                        .and_then(|row| page.hit(m.column, row, top, height));
+                    let body_row = m.row.checked_sub(bar.height());
+                    let is_drag_target = matches!(
+                        m.kind,
+                        MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    ) && self.tabs[active].selection.drag_reveal.is_some()
+                        && !self.clicks.is_click_release(m);
+                    let hit = body_row
+                        .and_then(|row| page.hit(m.column, row, top, height))
+                        .map(|(row_idx, offset)| {
+                            // Revealed preview rows sit below the editable
+                            // source, so drags across them target the trailing
+                            // boundary while clicks keep targeting the image
+                            // start.
+                            if is_drag_target && page.rows[row_idx].preview_only {
+                                (row_idx, page.rows[row_idx].end())
+                            } else {
+                                (row_idx, offset)
+                            }
+                        });
+                    let on_row = body_row.and_then(|row| page.hit_row(row, top, height));
+                    let image_hit = hit
+                        .filter(|(row_idx, _)| on_row == Some(*row_idx))
+                        .and_then(|h| page.image_at(m.column, h))
+                        .cloned();
+                    let on_rendered_image = hit
+                        .is_some_and(|(row_idx, _)| page.rows[row_idx].block_image.is_some())
+                        || image_hit.as_ref().is_some_and(|h| !h.revealed);
+                    let select_image_range = on_rendered_image
+                        .then(|| image_hit.as_ref().map(|h| h.range.clone()))
+                        .flatten();
                     let tab = &mut self.tabs[active];
-                    if let Some(index) =
-                        tab.selection
-                            .mouse(m, hit, tab.document.source(), &mut self.clicks, now)
-                    {
+                    let before_sel = tab.selection;
+                    if let Some(index) = tab.selection.mouse_with_image(
+                        m,
+                        hit,
+                        select_image_range,
+                        tab.document.source(),
+                        &mut self.clicks,
+                        now,
+                    ) {
                         // Keep any forced find reveal stationary until release,
                         // matching Selection::drag_reveal.
                         if tab.selection.drag_reveal.is_none() {
                             tab.last_match = None;
+                        } else {
+                            // Keep the viewport stationary until MouseUp so the
+                            // release resolves against the same rows even when
+                            // pressing a preview slice whose source is
+                            // offscreen.
+                            self.follow = false;
                         }
-                        tab.preferred_caret =
-                            Some(page.caret_hint(index, m.column, tab.selection.cursor));
+                        tab.preferred_caret = (!page.rows[index].preview_only)
+                            .then(|| page.caret_hint(index, m.column, tab.selection.cursor));
                         if let Some(hit) = hit
                             && let Some(modifiers) = self.clicks.released(m, hit.1)
                             && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
-                            && let Some(target) = page.link(m.column, hit).cloned()
                         {
-                            self.clicks.followed();
-                            self.first_visible = None;
-                            if let Err(e) = tabs::follow(
-                                &mut self.tabs,
-                                &mut self.active,
-                                target,
-                                modifiers == KeyModifiers::CONTROL,
-                            ) {
-                                self.message = format!(" Cannot follow link: {e}");
+                            if modifiers == KeyModifiers::CONTROL {
+                                if let Some(target) = page.link(m.column, hit).cloned() {
+                                    self.follow_link(target, true);
+                                } else if let Some(target) =
+                                    image_hit.as_ref().and_then(|h| h.open_target.as_ref())
+                                {
+                                    self.clicks.followed();
+                                    if let Err(e) = self.images.request_open(target.clone()) {
+                                        self.message = format!(" Cannot open image: {e}");
+                                    }
+                                }
+                            } else if let Some(img) = &image_hit {
+                                if img.mode == images::ImageMode::Inline && !img.revealed {
+                                    tab.revealed_inline_image = Some(img.range.start);
+                                } else if img.mode == images::ImageMode::Inline
+                                    && let Some(target) = page.link(m.column, hit).cloned()
+                                {
+                                    self.follow_link(target, false);
+                                }
+                            } else if let Some(target) = page.link(m.column, hit).cloned() {
+                                self.follow_link(target, false);
                             }
                         }
+                    } else if tab.selection != before_sel && tab.selection.drag_reveal.is_none() {
+                        tab.last_match = None;
+                        tab.preferred_caret = None;
                     } else {
                         self.follow = false;
                     }
@@ -931,14 +1940,21 @@ impl Editor {
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .replace('\n', tab.newline);
-                tab.selection = Selection::at(tab.document.replace(
-                    tab.selection,
-                    tab.selection.range(),
+                let range = tab.selection.range();
+                update_stable_preview(
+                    &mut tab.stable_image_preview,
+                    &range,
                     &normalized,
-                    None,
-                ));
+                    &tab.document.text,
+                );
+                tab.selection =
+                    Selection::at(
+                        tab.document
+                            .replace(tab.selection, range, &normalized, None),
+                    );
                 tab.last_match = None;
                 tab.preferred_caret = None;
+                tab.revealed_inline_image = None;
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -954,6 +1970,7 @@ impl Editor {
                     .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
                 tab.last_match = None;
                 tab.preferred_caret = None;
+                tab.revealed_inline_image = None;
             }
             Event::Key(k)
                 if !k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::F(3) =>
@@ -977,6 +1994,7 @@ impl Editor {
                         selection: snapped,
                     });
                     tab.preferred_caret = None;
+                    tab.revealed_inline_image = None;
                     self.message = format!(" Match {index}/{total}");
                 } else if self.find.has_query() {
                     self.message = " No matches".into();
@@ -1050,6 +2068,7 @@ impl Editor {
                         };
                         tab.last_match = None;
                         tab.preferred_caret = None;
+                        tab.revealed_inline_image = None;
                     }
                     KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
                         let tab = &mut self.tabs[active];
@@ -1062,6 +2081,8 @@ impl Editor {
                             tab.selection = restored;
                             tab.last_match = None;
                             tab.preferred_caret = None;
+                            tab.revealed_inline_image = None;
+                            tab.stable_image_preview = None;
                         }
                     }
                     KeyCode::Char('o') if pending.is_none() => {}
@@ -1096,8 +2117,8 @@ impl Editor {
                         tab.preferred_caret = match k.code {
                             KeyCode::Home => Some((row, 0)),
                             KeyCode::End => Some((row, u16::MAX)),
-                            KeyCode::Up => row.checked_sub(1).map(|i| (i, x)),
-                            KeyCode::Down => (row + 1 < page.rows.len()).then_some((row + 1, x)),
+                            KeyCode::Up => page.row_above(row).map(|i| (i, x)),
+                            KeyCode::Down => page.row_below(row).map(|i| (i, x)),
                             _ => None,
                         }
                         .map(|(i, col)| page.caret_hint(i, col, offset));
@@ -1110,6 +2131,18 @@ impl Editor {
                     Action::Replace(range, value) => {
                         tab.preferred_caret = None;
                         tab.last_match = None;
+                        if tab
+                            .revealed_inline_image
+                            .is_some_and(|start| range.start < start)
+                        {
+                            tab.revealed_inline_image = None;
+                        }
+                        update_stable_preview(
+                            &mut tab.stable_image_preview,
+                            &range,
+                            &value,
+                            &tab.document.text,
+                        );
                         tab.selection = Selection::at(tab.document.replace(
                             tab.selection,
                             range,
@@ -1124,6 +2157,10 @@ impl Editor {
         false
     }
 
+    fn is_dragging(&self) -> bool {
+        self.tabs[self.active].selection.drag_reveal.is_some()
+    }
+
     #[cfg(test)]
     fn send(
         &mut self,
@@ -1132,6 +2169,14 @@ impl Editor {
         height: u16,
         now: Instant,
     ) -> bool {
+        // Keep image geometry and decode completions frozen while a mouse
+        // gesture is in progress so row heights and hit targets stay stationary
+        // until MouseUp resolves.
+        let dragging = self.is_dragging();
+        self.images.set_gesture_frozen(dragging);
+        if !dragging {
+            self.images.poll_finished();
+        }
         let bar = render::TabBar::new(&self.tabs, self.active, self.first_visible, width, height);
         let body_height = height.saturating_sub(1 + bar.height());
         let view = layout::View {
@@ -1142,6 +2187,7 @@ impl Editor {
         let window;
         let mut page;
         let top;
+        let dragging = self.is_dragging();
         {
             let tab = &mut self.tabs[self.active];
             let index = tab.document.preview(&mut self.syntax);
@@ -1150,12 +2196,26 @@ impl Editor {
             } else {
                 tab.top.offset
             };
-            window = view.window(&tab.document.text, index, focus);
-            page = view.page(
+            window = view.window_with_stable(
+                &tab.document.text,
+                index,
+                focus,
+                tab.stable_image_preview.as_ref(),
+            );
+            let mut img_ctx = layout::ImageContext {
+                store: &mut self.images,
+                base_dir: tab.path.as_deref().and_then(Path::parent),
+                cell: self.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: self.kitty_graphics,
+            };
+            page = view.page_with_images(
                 &window,
                 index,
                 tab.selection,
                 active_highlights(&self.find, tab),
+                Some(&mut img_ctx),
             );
             page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
@@ -1165,100 +2225,235 @@ impl Editor {
                 } else {
                     page.follow(resolved, body_height)
                 };
+            } else if !dragging && page.start + page.source.len() == tab.document.text.byte_len() {
+                resolved = resolved.min(page.first_visible_above(page.rows.len() - 1, body_height));
             }
+            page.prepare_visible_images(&mut self.images, resolved, body_height);
+            sync_tab_image_state(tab, &page);
             tab.top = page.anchor(resolved);
             top = resolved;
         }
-        self.dispatch(input, &bar, view, page, top, now)
+        let quit = self.dispatch(input, &bar, view, page, top, now);
+        self.images.set_gesture_frozen(self.is_dragging());
+        quit
     }
+}
+
+fn update_stable_preview(
+    preview: &mut Option<layout::StableBlockPreview>,
+    range: &Range<usize>,
+    inserted: &str,
+    before: &Rope,
+) {
+    let Some(active) = preview.as_mut() else {
+        return;
+    };
+    if inserted.contains(['\r', '\n'])
+        || range.start < active.line_start
+        || range.end > active.line_end
+        || (range.start == active.line_start && range.end == active.line_end)
+        || before
+            .byte_slice(range.clone())
+            .chunks()
+            .any(|c| c.contains(['\r', '\n']))
+    {
+        *preview = None;
+        return;
+    }
+    active.line_end = active.line_end - range.len() + inserted.len();
+}
+
+fn sync_tab_image_state(
+    tab: &mut Tab,
+    page: &layout::Page<'_>,
+) {
+    if tab.selection.drag_reveal.is_some() || !page.contains_cursor {
+        return;
+    }
+    // Preserve an active multi-line stable preview when scrolling leaves part
+    // of its source range outside the layout window so plan_images could not
+    // evaluate it.
+    let keep_partial_stable = tab.stable_image_preview.as_ref().is_some_and(|stable| {
+        (stable.line_start..=stable.line_end).contains(&tab.selection.cursor)
+            && (stable.line_start < page.start || stable.line_end > page.start + page.source.len())
+    });
+    if !keep_partial_stable {
+        tab.stable_image_preview = page.active_block_preview.clone();
+    }
+    if let Some(start) = tab.revealed_inline_image
+        && !page.keeps_inline_reveal(start, tab.selection.cursor)
+    {
+        tab.revealed_inline_image = None;
+    }
+}
+
+fn step_editor<D, P, R, N>(
+    editor: &mut Editor,
+    size: ratatui::layout::Size,
+    mut draw_fn: D,
+    mut poll_fn: P,
+    read_fn: R,
+    mut now_fn: N,
+) -> io::Result<bool>
+where
+    D: FnMut(&mut Editor, &layout::Page<'_>, usize, u16, u16, &render::TabBar) -> io::Result<()>,
+    P: FnMut(Duration) -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+    N: FnMut() -> Instant,
+{
+    // Preserve existing image geometry while a mouse drag is active or while
+    // additional terminal input is already queued so filesystem changes cannot
+    // shift click targets before queued input drains.
+    let freeze_images = editor.is_dragging() || poll_fn(Duration::ZERO)?;
+    editor.images.set_gesture_frozen(freeze_images);
+    // Surface already-polled open errors without draining worker completions
+    // here: decode completions wait until queued terminal input has been
+    // drained inside `poll_next_input_or_image`.
+    editor.apply_pending_open_error();
+    let bar = render::TabBar::new(
+        &editor.tabs,
+        editor.active,
+        editor.first_visible,
+        size.width,
+        size.height,
+    );
+    let height = size.height.saturating_sub(1 + bar.height());
+    let view = layout::View {
+        width: size.width,
+        height,
+        kitty: editor.kitty,
+    };
+    let window;
+    let mut page;
+    let top;
+    {
+        let dragging = editor.is_dragging();
+        let tab = &mut editor.tabs[editor.active];
+        let index = tab.document.preview(&mut editor.syntax);
+        let focus = if editor.follow {
+            tab.selection.cursor
+        } else {
+            tab.top.offset
+        };
+        window = view.window_with_stable(
+            &tab.document.text,
+            index,
+            focus,
+            tab.stable_image_preview.as_ref(),
+        );
+        let mut img_ctx = layout::ImageContext {
+            store: &mut editor.images,
+            base_dir: tab.path.as_deref().and_then(Path::parent),
+            cell: editor.cell,
+            revealed_inline: tab.revealed_inline_image,
+            stable_preview: tab.stable_image_preview.as_ref(),
+            kitty_graphics: editor.kitty_graphics,
+        };
+        page = view.page_with_images(
+            &window,
+            index,
+            tab.selection,
+            active_highlights(&editor.find, tab),
+            Some(&mut img_ctx),
+        );
+        page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+        let mut resolved = page.resolve(tab.top);
+        if editor.follow {
+            resolved = if editor.find.is_open() {
+                page.follow_match(resolved, height)
+            } else {
+                page.follow(resolved, height)
+            };
+        } else if !dragging && page.start + page.source.len() == tab.document.text.byte_len() {
+            resolved = resolved.min(page.first_visible_above(page.rows.len() - 1, height));
+        }
+        page.prepare_visible_images(&mut editor.images, resolved, height);
+        sync_tab_image_state(tab, &page);
+        tab.top = page.anchor(resolved);
+        top = resolved;
+    }
+    draw_fn(editor, &page, top, size.width, height, &bar)?;
+    let defer_images = editor.is_dragging();
+    let Some(input) = poll_next_input_or_image(&mut editor.images, defer_images, poll_fn, read_fn)?
+    else {
+        return Ok(false);
+    };
+    if matches!(input, Event::Resize(..)) {
+        editor.cell = images::CellSize::detect();
+    }
+    let quit = editor.dispatch(input, &bar, view, page, top, now_fn());
+    Ok(quit)
 }
 
 fn edit(
     terminal: &mut DefaultTerminal,
     tabs: Vec<Tab>,
-    kitty: bool,
+    caps: TerminalCapabilities,
+    late_probe_filter: Option<LateProbeFilter>,
 ) -> io::Result<()> {
-    let _capture = Capture;
+    let _capture = Capture {
+        kitty_graphics: caps.graphics,
+    };
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let mut editor = Editor::new(tabs, kitty);
+    let mut editor = Editor::with_capabilities(tabs, caps);
+    editor.cell = images::CellSize::detect();
+    let late_filter = std::cell::RefCell::new(late_probe_filter);
     loop {
         let size = terminal.size()?;
-        let bar = render::TabBar::new(
-            &editor.tabs,
-            editor.active,
-            editor.first_visible,
-            size.width,
-            size.height,
-        );
-        let height = size.height.saturating_sub(1 + bar.height());
-        let view = layout::View {
-            width: size.width,
-            height,
-            kitty: editor.kitty,
-        };
-        let window;
-        let mut page;
-        let top;
-        {
-            let tab = &mut editor.tabs[editor.active];
-            let index = tab.document.preview(&mut editor.syntax);
-            let focus = if editor.follow {
-                tab.selection.cursor
-            } else {
-                tab.top.offset
-            };
-            window = view.window(&tab.document.text, index, focus);
-            page = view.page(
-                &window,
-                index,
-                tab.selection,
-                active_highlights(&editor.find, tab),
-            );
-            page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
-            let mut resolved = page.resolve(tab.top);
-            if editor.follow {
-                resolved = if editor.find.is_open() {
-                    page.follow_match(resolved, height)
+        let quit = step_editor(
+            &mut editor,
+            size,
+            |editor, page, top, width, height, bar| {
+                let kitty_graphics = editor.kitty_graphics;
+                if editor.save_as.is_open() {
+                    let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
+                    render::draw(
+                        terminal,
+                        page,
+                        top,
+                        height,
+                        render::Footer::Save(&save_bar),
+                        bar,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
+                } else if editor.find.is_open() {
+                    let find_bar = render::FindBar::new(&editor.find.view(), width);
+                    render::draw(
+                        terminal,
+                        page,
+                        top,
+                        height,
+                        render::Footer::Find(&find_bar),
+                        bar,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
                 } else {
-                    page.follow(resolved, height)
-                };
-            }
-            tab.top = page.anchor(resolved);
-            top = resolved;
-        }
-        if editor.save_as.is_open() {
-            let save_bar = render::SaveBar::new(&editor.save_as.view(), size.width);
-            render::draw(
-                terminal,
-                &page,
-                top,
-                height,
-                render::Footer::Save(&save_bar),
-                &bar,
-            )?;
-        } else if editor.find.is_open() {
-            let find_bar = render::FindBar::new(&editor.find.view(), size.width);
-            render::draw(
-                terminal,
-                &page,
-                top,
-                height,
-                render::Footer::Find(&find_bar),
-                &bar,
-            )?;
-        } else {
-            let status = editor.status();
-            render::draw(
-                terminal,
-                &page,
-                top,
-                height,
-                render::Footer::Status(&status),
-                &bar,
-            )?;
-        }
-        let input = read_input()?;
-        if editor.dispatch(input, &bar, view, page, top, Instant::now()) {
+                    let status = editor.status();
+                    render::draw(
+                        terminal,
+                        page,
+                        top,
+                        height,
+                        render::Footer::Status(&status),
+                        bar,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
+                }
+            },
+            |timeout| match late_filter.borrow().as_ref() {
+                Some(filter) => filter.poll(timeout, event::poll),
+                None => event::poll(timeout),
+            },
+            || match late_filter.borrow_mut().as_mut() {
+                Some(filter) => filter.read(event::poll, event::read),
+                None => event::read(),
+            },
+            Instant::now,
+        )?;
+        if quit {
             return Ok(());
         }
     }
@@ -1273,9 +2468,46 @@ fn is_selection_event(kind: MouseEventKind) -> bool {
     )
 }
 
-fn read_input() -> io::Result<Event> {
+fn poll_next_input_or_image<P, R>(
+    images: &mut images::ImageStore,
+    defer_images: bool,
+    mut poll_fn: P,
+    mut read_fn: R,
+) -> io::Result<Option<Event>>
+where
+    P: FnMut(Duration) -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+{
     loop {
-        match event::read()? {
+        // Always drain already-queued terminal input before applying completed
+        // or failed background image updates so a mouse press targets the
+        // rendered rows it was issued against and rapid typing is never
+        // delayed by image decode bursts.
+        if !poll_fn(Duration::ZERO)? && !defer_images {
+            if images.poll_finished() {
+                return Ok(None);
+            }
+            let retry_wait = if let Some(deadline) = images.next_retry_at() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                Some(remaining)
+            } else {
+                None
+            };
+            let pending_wait = images.has_pending().then_some(Duration::from_millis(16));
+            let wait = match (pending_wait, retry_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(timeout) = wait
+                && !poll_fn(timeout)?
+            {
+                continue;
+            }
+        }
+        match read_fn()? {
             Event::Key(k) if k.kind == KeyEventKind::Release => continue,
             Event::Key(k)
                 if !(KeyModifiers::SHIFT | KeyModifiers::CONTROL).contains(k.modifiers) =>
@@ -1291,7 +2523,7 @@ fn read_input() -> io::Result<Event> {
             {
                 continue;
             }
-            input => return Ok(input),
+            input => return Ok(Some(input)),
         }
     }
 }
@@ -1339,8 +2571,14 @@ fn key_action<'a>(
         KeyCode::Right if !extend && !range.is_empty() => Action::Move(range.end),
         KeyCode::Left => Action::Move(previous()),
         KeyCode::Right => Action::Move(next()),
-        KeyCode::Up if index > 0 => Action::Move(page.rows[index - 1].hit(x)),
-        KeyCode::Down if index + 1 < page.rows.len() => Action::Move(page.rows[index + 1].hit(x)),
+        KeyCode::Up => match page.row_above(index) {
+            Some(prev) => Action::Move(page.rows[prev].hit(x)),
+            None => Action::Ignore,
+        },
+        KeyCode::Down => match page.row_below(index) {
+            Some(next) => Action::Move(page.rows[next].hit(x)),
+            None => Action::Ignore,
+        },
         KeyCode::Home => Action::Move(row.home()),
         KeyCode::End => Action::Move(row.hit(u16::MAX)),
         KeyCode::Backspace | KeyCode::Delete if !range.is_empty() => {

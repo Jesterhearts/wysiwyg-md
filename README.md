@@ -50,6 +50,25 @@ The editor probes for Kitty text sizing (OSC 66) at startup. It uses bold text a
 the terminal does not support sizing or the window is too small. Use `--kitty` to force sizing or
 `--plain` to skip the probe and use normal size.
 
+## Images
+
+Local PNG, JPEG, GIF, WebP and BMP images render inline using the Kitty graphics protocol when Kitty
+mode is active (`--kitty` or detected at startup). Both Markdown images (`![alt](path.png)`) and
+HTML `<img>` tags (`<img src="path.png" width="300" />`) are supported. Relative paths start in the
+current file's directory.
+
+- Standalone images on their own line render at full aspect ratio with a caption below. Click an
+  image or move onto its line to reveal the source above the image while keeping the preview visible
+  for live edits. While you edit the path, the preview keeps its height even if the path is
+  temporarily incomplete.
+- Inline images inside a line of text render on a single row. Click an inline image to place the
+  cursor at its start and reveal the source in place; move away to show the image again.
+- Double-click an image to select the entire image element. Ctrl-click to open the image in the
+  system viewer (or follow the wrapping link for linked images).
+- Remote HTTP/HTTPS image URLs are not fetched automatically and appear as clickable placeholders.
+  In `--plain` mode or on terminals without Kitty support, images degrade to text placeholders.
+  Images inside fenced code, tables and headings keep their raw syntax.
+
 ## Links and tabs
 
 - With multiple files open, click a filename in the top row to switch tabs. The active tab is

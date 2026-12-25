@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use crop::Rope;
 
+use super::Image;
 use super::Index;
 use super::Link;
 use super::Style;
@@ -49,6 +50,12 @@ impl Preview {
         text: &Rope,
         change: &Range<usize>,
     ) -> Option<Edit> {
+        // Raw-text HTML elements (`<script>`) and wrapping HTML anchors (`<a>`)
+        // can span across blank lines and block boundaries, so fall back to a
+        // complete parse when present.
+        if self.original.has_cross_block_html {
+            return None;
+        }
         let points = &self.original.checkpoints;
         let before = points.partition_point(|p| p.end < change.start);
         let start = before.checked_sub(1).map_or(0, |i| points[i].start);
@@ -103,7 +110,8 @@ impl Preview {
             return false;
         }
         edit.parsed = parse(&source, &mut edit.syntax);
-        if self.has_definitions && edit.parsed.unresolved_link {
+        if edit.parsed.has_cross_block_html || (self.has_definitions && edit.parsed.unresolved_link)
+        {
             return false;
         }
         if edit.guard_len > 0
@@ -139,6 +147,94 @@ impl Preview {
         }
     }
 
+    pub fn image_at(
+        &self,
+        offset: usize,
+    ) -> Range<usize> {
+        let (index, local) = match &self.edit {
+            Some(edit) if offset >= edit.end && edit.guard_len > 0 => {
+                (&self.original, edit.original.end + (offset - edit.end))
+            }
+            Some(edit) if offset >= edit.original.start => {
+                (&edit.parsed, offset - edit.original.start)
+            }
+            _ => (&self.original, offset),
+        };
+        let next = index.images.partition_point(|img| img.range.end < local);
+        match index.images.get(next) {
+            Some(img) if img.range.start <= local => {
+                offset - (local - img.range.start)..offset + (img.range.end - local)
+            }
+            _ => offset..offset,
+        }
+    }
+
+    pub fn extra_image_lines_starting_in(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        if let Some(edit) = &self.edit {
+            let start = edit.original.start;
+            let mut total = self.original.extra_image_lines_starting_in(
+                text,
+                range.start.min(start)..range.end.min(start),
+                0,
+            );
+            let mid_start = range.start.clamp(start, edit.end) - start;
+            let mid_end = range.end.clamp(start, edit.end) - start;
+            total +=
+                edit.parsed
+                    .extra_image_lines_starting_in(text, mid_start..mid_end, start as isize);
+            if range.end > edit.end {
+                let shift = edit.end as isize - edit.original.end as isize;
+                let suffix = shifted(range.start.max(edit.end)..range.end, -shift);
+                total += self
+                    .original
+                    .extra_image_lines_starting_in(text, suffix, shift);
+            }
+            total
+        } else {
+            self.original.extra_image_lines_starting_in(text, range, 0)
+        }
+    }
+
+    pub fn extra_image_lines_ending_in(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        if let Some(edit) = &self.edit {
+            let start = edit.original.start;
+            let mut total = self.original.extra_image_lines_ending_in(
+                text,
+                range.start.min(start)..range.end.min(start),
+                0,
+            );
+            let mid_start = range.start.clamp(start, edit.end) - start;
+            let mid_end = range.end.clamp(start, edit.end) - start;
+            total +=
+                edit.parsed
+                    .extra_image_lines_ending_in(text, mid_start..mid_end, start as isize);
+            if range.end > edit.end {
+                let shift = edit.end as isize - edit.original.end as isize;
+                let suffix = shifted(range.start.max(edit.end)..range.end, -shift);
+                total += self
+                    .original
+                    .extra_image_lines_ending_in(text, suffix, shift);
+            }
+            total
+        } else {
+            self.original.extra_image_lines_ending_in(text, range, 0)
+        }
+    }
+
     pub fn window(
         &self,
         range: Range<usize>,
@@ -166,6 +262,44 @@ impl Preview {
 }
 
 impl Index {
+    fn extra_image_lines_starting_in(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        shift: isize,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let first = self
+            .images
+            .partition_point(|img| img.range.start < range.start);
+        self.images[first..]
+            .iter()
+            .take_while(|img| img.range.start < range.end)
+            .map(|img| image_extra_lines(text, &img.range, shift))
+            .sum()
+    }
+
+    fn extra_image_lines_ending_in(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        shift: isize,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let first = self
+            .images
+            .partition_point(|img| img.range.end <= range.start);
+        self.images[first..]
+            .iter()
+            .take_while(|img| img.range.end <= range.end)
+            .map(|img| image_extra_lines(text, &img.range, shift))
+            .sum()
+    }
+
     fn copy_into(
         &self,
         range: Range<usize>,
@@ -186,14 +320,31 @@ impl Index {
                 continue;
             }
             let range = shifted(span.range.clone(), shift);
-            if let Style::Link(i) = span.style {
-                result.link(Link {
-                    range,
-                    target: self.links[i].target.clone(),
-                });
-            } else {
-                result.push(range, span.style);
+            match span.style {
+                Style::Link(i) => {
+                    result.link(Link {
+                        range,
+                        target: self.links[i].target.clone(),
+                    });
+                }
+                Style::Image(i) => {
+                    let image = &self.images[i];
+                    result.image(Image {
+                        range,
+                        src: image.src.clone(),
+                        alt: image.alt.clone(),
+                        size: image.size,
+                    });
+                }
+                other => result.push(range, other),
             }
+        }
+        let first_no_img = self.no_images.partition_point(|r| r.end <= range.start);
+        for r in self.no_images[first_no_img..]
+            .iter()
+            .take_while(|r| r.start < range.end)
+        {
+            result.no_image(shifted(r.clone(), shift));
         }
         let first = self.tables.partition_point(|r| r.start < range.start);
         result.tables.extend(
@@ -203,6 +354,19 @@ impl Index {
                 .map(|r| shifted(r.clone(), shift)),
         );
     }
+}
+
+fn image_extra_lines(
+    text: &Rope,
+    range: &Range<usize>,
+    shift: isize,
+) -> usize {
+    let translated = shifted(range.clone(), shift);
+    let max = text.byte_len();
+    let start = translated.start.min(max);
+    let end = translated.end.min(max);
+    text.line_of_byte(end)
+        .saturating_sub(text.line_of_byte(start))
 }
 
 fn shifted(
@@ -238,6 +402,7 @@ mod tests {
             let expected = full.formats(&text, range.clone(), offset, None);
             let actual = partial.formats(&text, range.clone(), offset, None);
             assert_eq!(actual.tables, expected.tables);
+            assert_eq!(actual.images, expected.images);
             assert_eq!(actual.formats.bytes, expected.formats.bytes);
             assert_eq!(actual.links.len(), expected.links.len());
             for (a, b) in actual.links.iter().zip(expected.links) {

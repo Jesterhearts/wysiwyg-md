@@ -7,13 +7,28 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::Selection;
 use crate::find::Highlights;
+use crate::images::AdmitOutcome;
+use crate::images::DecodeKey;
+use crate::images::ImageMode;
+use crate::images::ImageStore;
 use crate::markdown::Index;
 use crate::markdown::Link;
 use crate::markdown::Preview;
 use crate::markdown::Target;
 use crate::markdown::Visibility;
 
+mod image;
 mod table;
+
+pub use image::BlockImageRow;
+pub use image::ImageContext;
+pub use image::ImageHit;
+pub use image::ImageLabelKind;
+pub use image::InlineImageSpan;
+pub use image::StableBlockPreview;
+use image::build_inline_item;
+use image::plan_images;
+use image::truncate_to_width;
 
 pub struct Glyph<'a> {
     pub text: &'a str,
@@ -38,12 +53,15 @@ pub struct Row<'a> {
     // Source offset where a continuation row begins (may precede the first
     // visible glyph when hidden opening delimiters start the wrapped word).
     wrap_start: Option<usize>,
-    end: usize,
-    width: u16,
+    pub(super) end: usize,
+    pub(super) width: u16,
     wrapped: bool,
     // On a wrapped table line the insertion point can precede the border.
     table_end_x: Option<u16>,
     pub break_highlight: Option<(u16, BreakHighlight)>,
+    pub block_image: Option<BlockImageRow>,
+    pub inline_images: Vec<InlineImageSpan>,
+    pub preview_only: bool,
 }
 
 fn row_scale(
@@ -87,11 +105,18 @@ impl Row<'_> {
             wrapped: false,
             table_end_x: None,
             break_highlight: None,
+            block_image: None,
+            inline_images: Vec::new(),
+            preview_only: false,
         }
     }
 
     pub fn home(&self) -> usize {
         self.wrap_start.unwrap_or_else(|| self.hit(0))
+    }
+
+    pub fn end(&self) -> usize {
+        self.end
     }
 
     pub fn hit(
@@ -116,11 +141,17 @@ pub struct Page<'a> {
     pub source: &'a str,
     pub start: usize,
     links: Vec<Link>,
+    image_hits: Vec<ImageHit>,
+    decode_keys: Vec<DecodeKey>,
+    active_preview_key: Option<usize>,
+    limit: u16,
     pub rows: Vec<Row<'a>>,
     pub caret: (usize, u16),
     active_match_rows: Option<(usize, usize)>,
+    active_preview_rows: Option<(usize, usize)>,
     groups: Vec<(usize, usize)>,
     pub contains_cursor: bool,
+    pub active_block_preview: Option<StableBlockPreview>,
 }
 
 // A line or reflowed table can occupy several rows. Local row numbers
@@ -153,41 +184,140 @@ pub struct Window {
     pub start: usize,
 }
 
+fn line_end_byte(
+    text: &crop::Rope,
+    line: usize,
+) -> usize {
+    if line < text.line_len() {
+        text.byte_of_line(line) + text.line(line).byte_len()
+    } else {
+        text.byte_len()
+    }
+}
+
 impl View {
+    #[cfg(test)]
     pub fn window(
         self,
         text: &crop::Rope,
         index: &Preview,
         focus: usize,
     ) -> Window {
+        self.window_with_stable(text, index, focus, None)
+    }
+
+    pub fn window_with_stable(
+        self,
+        text: &crop::Rope,
+        index: &Preview,
+        focus: usize,
+        stable_preview: Option<&StableBlockPreview>,
+    ) -> Window {
         // Leave space on both sides for a wheel step and vertical movement.
         // Include whole tables because column widths depend on every row.
         let margin = usize::from(self.height) + 4;
-        let center = index.table_at(focus);
-        let first = text.line_of_byte(center.start).saturating_sub(margin);
-        let last = text.line_of_byte(center.end) + margin;
+        let center_table = index.table_at(focus);
+        let center_image = index.image_at(focus);
+        let mut center_start = center_table.start.min(center_image.start);
+        let mut center_end = center_table.end.max(center_image.end);
+        // Keep the full source range of an active multi-line block image in the
+        // editing window even if deleting its closing delimiter drops it from
+        // the Markdown index.
+        if let Some(stable) = stable_preview
+            && stable.line_start <= stable.line_end
+            && (stable.line_start..=stable.line_end).contains(&focus)
+        {
+            let max_byte = text.byte_len();
+            center_start = center_start.min(stable.line_start.min(max_byte));
+            center_end = center_end.max(stable.line_end.min(max_byte));
+        }
+        let center_first = text.line_of_byte(center_start);
+        let center_last = text.line_of_byte(center_end);
+        let max_line = text.line_len();
+        let mut first = center_first.saturating_sub(margin);
+        let mut last = (center_last + margin).min(max_line);
+        // Collapsed multi-line images produce fewer displayed rows than source
+        // lines. Extend the window incrementally so each image is counted once.
+        let mut extra_above = 0usize;
+        let mut extra_below = 0usize;
+        let mut scanned_above = center_start;
+        let mut scanned_below = center_end;
+        loop {
+            let start_byte = text.byte_of_line(first);
+            let end_byte = line_end_byte(text, last);
+            if start_byte < scanned_above {
+                extra_above += index.extra_image_lines_ending_in(text, start_byte..scanned_above);
+                scanned_above = start_byte;
+            }
+            if end_byte > scanned_below {
+                extra_below += index.extra_image_lines_starting_in(text, scanned_below..end_byte);
+                scanned_below = end_byte;
+            }
+            let want_first = center_first.saturating_sub(margin + extra_above);
+            let want_last = (center_last + margin + extra_below).min(max_line);
+            if want_first == first && want_last == last {
+                break;
+            }
+            first = want_first;
+            last = want_last;
+        }
         let start = text.byte_of_line(first);
         // Exclude the last terminator so layout does not start another row
         // that could belong to a table outside the window.
-        let end = if last < text.line_len() {
-            text.byte_of_line(last) + text.line(last).byte_len()
+        let end = line_end_byte(text, last);
+        let table_start = index.table_at(start).start;
+        let image_start = index.image_at(start).start;
+        let mut start = if image_start < table_start {
+            text.byte_of_line(text.line_of_byte(image_start))
         } else {
-            text.byte_len()
+            table_start
         };
-        let start = index.table_at(start).start;
-        let end = index.table_at(end).end;
+        let table_end = index.table_at(end).end;
+        let image_end = index.image_at(end).end;
+        let mut end = if image_end > table_end {
+            let line = text.line_of_byte(image_end);
+            line_end_byte(text, line).max(image_end)
+        } else {
+            table_end
+        };
+        // Extend the window when it intersects an active incomplete multiline
+        // block image so scrolling back upward renders its preview rows before
+        // jumping into its source lines.
+        if let Some(stable) = stable_preview
+            && stable.line_start <= stable.line_end
+        {
+            let max_byte = text.byte_len();
+            let s_start = stable.line_start.min(max_byte);
+            let s_end = stable.line_end.min(max_byte);
+            if s_start <= end && start <= s_end {
+                start = start.min(text.byte_of_line(text.line_of_byte(s_start)));
+                end = end.max(line_end_byte(text, text.line_of_byte(s_end)).max(s_end));
+            }
+        }
         Window {
             text: text.byte_slice(start..end).to_string(),
             start,
         }
     }
 
+    #[cfg(test)]
     pub fn page<'a>(
         self,
         window: &'a Window,
         index: &Preview,
         selection: Selection,
         highlights: Highlights<'_>,
+    ) -> Page<'a> {
+        self.page_with_images(window, index, selection, highlights, None)
+    }
+
+    pub fn page_with_images<'a>(
+        self,
+        window: &'a Window,
+        index: &Preview,
+        selection: Selection,
+        highlights: Highlights<'_>,
+        images: Option<&mut ImageContext<'_>>,
     ) -> Page<'a> {
         let range = window.start..window.start + window.text.len();
         rows(
@@ -197,6 +327,7 @@ impl View {
             self,
             &index.window(range.clone()),
             range,
+            images,
         )
     }
 }
@@ -211,8 +342,25 @@ pub fn layout<'a>(
     kitty: bool,
     cache: &mut crate::markdown::SyntaxCache,
 ) -> Page<'a> {
+    layout_with_images(
+        text, selection, highlights, width, height, kitty, cache, None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_images<'a>(
+    text: &'a str,
+    selection: Selection,
+    highlights: Highlights<'_>,
+    width: u16,
+    height: u16,
+    kitty: bool,
+    cache: &mut crate::markdown::SyntaxCache,
+    mut images: Option<&mut ImageContext<'_>>,
+) -> Page<'a> {
     let index = crate::markdown::parse(text, cache);
-    rows(
+    let mut page = rows(
         text,
         selection,
         highlights,
@@ -223,7 +371,13 @@ pub fn layout<'a>(
         },
         &index,
         0..text.len(),
-    )
+        images.as_deref_mut(),
+    );
+    if let Some(ctx) = images {
+        let top = page.follow(0, height);
+        page.prepare_visible_images(ctx.store, top, height);
+    }
+    page
 }
 
 pub(super) fn has_match(
@@ -235,7 +389,7 @@ pub(super) fn has_match(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum BreakKind {
+pub(super) enum BreakKind {
     None,
     // A single ASCII space is consumed when a line wraps at it so the next
     // visual row starts flush at column 0.
@@ -245,12 +399,25 @@ enum BreakKind {
     Whitespace,
 }
 
-struct LineGlyph<'a> {
-    glyph: Glyph<'a>,
-    end_offset: usize,
-    cells: u16,
-    is_caret: bool,
-    break_kind: BreakKind,
+pub(super) struct PendingInlineImage {
+    pub(super) cols: u16,
+    pub(super) ready: Option<(u32, u32, u32)>,
+    pub(super) decode_key: Option<usize>,
+    pub(super) caption: String,
+    pub(super) label: Option<String>,
+    pub(super) kind: ImageLabelKind,
+    pub(super) offset: usize,
+    pub(super) selected: bool,
+    pub(super) matched: bool,
+}
+
+pub(super) struct LineGlyph<'a> {
+    pub(super) glyph: Glyph<'a>,
+    pub(super) end_offset: usize,
+    pub(super) cells: u16,
+    pub(super) is_caret: bool,
+    pub(super) break_kind: BreakKind,
+    pub(super) inline_image: Option<PendingInlineImage>,
 }
 
 #[derive(Clone, Copy)]
@@ -299,7 +466,7 @@ fn break_highlight_for(
     }
 }
 
-fn overlaps_active(
+pub(super) fn overlaps_active(
     active: Option<&Range<usize>>,
     start: usize,
     end: usize,
@@ -413,6 +580,20 @@ impl<'a> LineWrapper<'a> {
             }
             if overlaps_active(active_match, item.glyph.offset, item.end_offset) {
                 record_active_row(active_match_rows, row_index);
+            }
+            if let Some(inline) = &item.inline_image {
+                row.inline_images.push(InlineImageSpan {
+                    x: row.width,
+                    cols: inline.cols,
+                    ready: inline.ready,
+                    decode_key: inline.decode_key,
+                    caption: inline.caption.clone(),
+                    label: inline.label.clone(),
+                    kind: inline.kind,
+                    offset: inline.offset,
+                    selected: inline.selected,
+                    matched: inline.matched,
+                });
             }
             row.glyphs.push(Glyph {
                 x: row.width,
@@ -632,6 +813,7 @@ impl<'a> LineWrapper<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rows<'a>(
     text: &'a str,
     selection: Selection,
@@ -639,8 +821,10 @@ fn rows<'a>(
     view: View,
     index: &Index,
     window: Range<usize>,
+    images: Option<&mut ImageContext<'_>>,
 ) -> Page<'a> {
     let cursor = selection.cursor;
+    let reveal_cursor = selection.drag_reveal.unwrap_or(cursor);
     let selected = selection.range();
     let first = highlights
         .matches
@@ -648,19 +832,37 @@ fn rows<'a>(
     let rest = &highlights.matches[first..];
     let count = rest.partition_point(|r| r.start < window.end);
     let window_matches = &rest[..count];
-    let markdown = index.formats(
-        text,
-        window.clone(),
-        selection.drag_reveal.unwrap_or(cursor),
-        highlights.active,
-    );
+    let markdown = index.formats(text, window.clone(), reveal_cursor, highlights.active);
     let formats = markdown.formats;
     let links = markdown.links;
+    // Keep the last column free for the insertion point at end of line.
+    let limit = view.width.saturating_sub(1).max(1);
+    let planned = plan_images(
+        text,
+        &window,
+        &markdown.images,
+        &markdown.tables,
+        &formats,
+        reveal_cursor,
+        &selected,
+        window_matches,
+        highlights.active,
+        view,
+        limit,
+        images,
+    );
+    let image_hits = planned.hits;
+    let decode_keys = planned.decode_keys;
+    let active_preview_key = planned.active_preview_key;
+    let active_block_preview = planned.active_block_preview;
+    let mut block_images = planned.blocks.into_iter().peekable();
+    let mut inline_images = planned.inlines.into_iter().peekable();
     let mut tables = markdown.tables.into_iter().peekable();
     let mut rows = Vec::new();
     let mut groups = vec![(window.start, 0)];
     let mut caret = (0, 0);
     let mut active_match_rows = None;
+    let mut active_preview_rows = None;
     // During a mouse drag, highlights.active is only retained to keep
     // Markdown delimiters stationary and must not pull the viewport back to
     // the previous match.
@@ -669,10 +871,9 @@ fn rows<'a>(
         .is_none()
         .then_some(highlights.active)
         .flatten();
-    // Keep the last column free for the insertion point at end of line.
-    let limit = view.width.saturating_sub(1).max(1);
     let mut line = LineWrapper::new(formats[window.start].heading, view);
-    let mut table_tail: Option<Row<'a>> = None;
+    let mut block_tail: Option<Row<'a>> = None;
+    let mut pending_preview: Option<(Range<usize>, usize, Vec<Row<'a>>)> = None;
     let mut input = text
         .grapheme_indices(true)
         .map(|(i, s)| (window.start + i, s))
@@ -699,14 +900,59 @@ fn rows<'a>(
                 record_active_row(&mut active_match_rows, rows.len() + last_row);
             }
             // The regular newline or EOF path finishes the last row.
-            table_tail = table.rows.pop();
+            block_tail = table.rows.pop();
             rows.extend(table.rows);
             while input.next_if(|(offset, _)| *offset < range.end).is_some() {}
             continue;
         }
+        while block_images.next_if(|b| b.line_range.start < i).is_some() {}
+        if let Some(mut block) = block_images.next_if(|b| b.line_range.start == i) {
+            if block.revealed {
+                if !block.rows.is_empty() {
+                    pending_preview = Some((block.line_range, rows.len(), block.rows));
+                }
+            } else if !block.rows.is_empty() {
+                if (block.line_range.start..=block.line_range.end).contains(&cursor) {
+                    caret = (rows.len(), 0);
+                }
+                if overlaps_active(follow_active, block.line_range.start, block.line_range.end) {
+                    record_active_row(&mut active_match_rows, rows.len());
+                    record_active_row(&mut active_match_rows, rows.len() + block.rows.len() - 1);
+                }
+                // The regular newline or EOF path finishes the last row.
+                block_tail = block.rows.pop();
+                rows.extend(block.rows);
+                while input
+                    .next_if(|(offset, _)| *offset < block.line_range.end)
+                    .is_some()
+                {}
+                continue;
+            }
+        }
+        while inline_images.next_if(|img| img.range.start < i).is_some() {}
+        if let Some(inline) = inline_images.next_if(|img| img.range.start == i) {
+            // Keep end_offset on the full consumed grapheme boundary so
+            // trailing combining marks are never split by wraps or End/Home.
+            let mut consumed_end = i + raw.len();
+            while let Some((offset, seg)) = input.next_if(|(offset, _)| *offset < inline.range.end)
+            {
+                consumed_end = offset + seg.len();
+            }
+            let item = build_inline_item(&inline, consumed_end, cursor, limit);
+            line.push_glyph(
+                item,
+                view,
+                limit,
+                &mut rows,
+                &mut caret,
+                follow_active,
+                &mut active_match_rows,
+            );
+            continue;
+        }
         let format = formats[i];
         if raw.ends_with('\n') {
-            let mut row = table_tail.take().unwrap_or_else(|| {
+            let mut row = block_tail.take().unwrap_or_else(|| {
                 line.finish(
                     view,
                     rows.len(),
@@ -718,11 +964,21 @@ fn rows<'a>(
             row.break_highlight = selected
                 .contains(&i)
                 .then_some((row.width, BreakHighlight::Selected));
-            if cursor == i && row.table_end_x.is_none() {
+            if cursor == i && row.table_end_x.is_none() && row.block_image.is_none() {
                 caret = (rows.len(), row.width);
             }
             row.end = i;
             rows.push(row);
+            if pending_preview
+                .as_ref()
+                .is_some_and(|(range, _, _)| range.end == i)
+                && let Some((range, first_row, preview_rows)) = pending_preview.take()
+            {
+                rows.extend(preview_rows);
+                if selection.drag_reveal.is_none() && (range.start..=range.end).contains(&cursor) {
+                    active_preview_rows = Some((first_row, rows.len() - 1));
+                }
+            }
             groups.push((i + raw.len(), rows.len()));
             line.reset(formats[i + raw.len()].heading, view);
             continue;
@@ -768,6 +1024,7 @@ fn rows<'a>(
                     cells,
                     is_caret: cursor == i && position == 0,
                     break_kind,
+                    inline_image: None,
                 },
                 view,
                 limit,
@@ -778,7 +1035,7 @@ fn rows<'a>(
             );
         }
     }
-    let mut row = table_tail.take().unwrap_or_else(|| {
+    let mut row = block_tail.take().unwrap_or_else(|| {
         line.finish(
             view,
             rows.len(),
@@ -787,20 +1044,32 @@ fn rows<'a>(
             &mut active_match_rows,
         )
     });
-    if cursor == window.end && row.table_end_x.is_none() {
+    if cursor == window.end && row.table_end_x.is_none() && row.block_image.is_none() {
         caret = (rows.len(), row.width);
     }
     row.end = window.end;
     rows.push(row);
+    if let Some((range, first_row, preview_rows)) = pending_preview.take() {
+        rows.extend(preview_rows);
+        if selection.drag_reveal.is_none() && (range.start..=range.end).contains(&cursor) {
+            active_preview_rows = Some((first_row, rows.len() - 1));
+        }
+    }
     Page {
         source: text,
         start: window.start,
         rows,
         caret,
         active_match_rows,
+        active_preview_rows,
         links,
+        image_hits,
+        decode_keys,
+        active_preview_key,
+        limit,
         groups,
         contains_cursor: (window.start..=window.end).contains(&cursor),
+        active_block_preview,
     }
 }
 
@@ -816,6 +1085,207 @@ pub(crate) fn printable(raw: &str) -> &str {
 }
 
 impl Page<'_> {
+    /// Admit images into the decode cache in actual displayed-row priority:
+    /// images inside `top..top+height` first, then offscreen margin images if
+    /// budget remains.
+    pub fn prepare_visible_images(
+        &mut self,
+        store: &mut ImageStore,
+        top: usize,
+        height: u16,
+    ) {
+        store.begin_admit();
+        if self.decode_keys.is_empty() {
+            store.end_frame();
+            return;
+        }
+        let visible_rows: Vec<usize> = self.visible(top, height).map(|(i, _, _)| i).collect();
+        let mut order = Vec::with_capacity(self.decode_keys.len());
+        let mut seen = vec![false; self.decode_keys.len()];
+        let mut collect_row = |row: &Row<'_>, include_labels: bool| {
+            if let Some(block) = &row.block_image {
+                let key = match block {
+                    BlockImageRow::Slice {
+                        decode_key: Some(k),
+                        ..
+                    } => Some(*k),
+                    BlockImageRow::Label {
+                        decode_key: Some(k),
+                        ..
+                    } if include_labels => Some(*k),
+                    _ => None,
+                };
+                if let Some(k) = key
+                    && !seen[k]
+                {
+                    seen[k] = true;
+                    order.push(k);
+                }
+            }
+            for inline in &row.inline_images {
+                if let Some(k) = inline.decode_key
+                    && !seen[k]
+                {
+                    seen[k] = true;
+                    order.push(k);
+                }
+            }
+        };
+        // Prioritize visible image boxes (block slices and inline images)
+        // before label-only rows (captions or loading labels whose image rows
+        // have scrolled above the viewport).
+        for &row_idx in &visible_rows {
+            collect_row(&self.rows[row_idx], false);
+        }
+        for &row_idx in &visible_rows {
+            collect_row(&self.rows[row_idx], true);
+        }
+        for row in &self.rows {
+            collect_row(row, true);
+        }
+
+        let mut outcomes: Vec<Option<AdmitOutcome>> = vec![None; self.decode_keys.len()];
+        for key_idx in order {
+            outcomes[key_idx] = Some(store.admit_and_request(&self.decode_keys[key_idx]));
+        }
+        store.end_frame();
+
+        let limit = self.limit;
+        for row in &mut self.rows {
+            match &mut row.block_image {
+                Some(BlockImageRow::Slice {
+                    image_id,
+                    decode_key: Some(k),
+                    px_w,
+                    px_h,
+                    stale,
+                    ..
+                }) => {
+                    // Retained replacement slices carry the replacement's
+                    // decode key only for visible-first admission priority;
+                    // keep the previous working image's pixels intact until
+                    // the replacement finishes decoding and is replanned.
+                    if !*stale && let Some(outcome) = &outcomes[*k] {
+                        match outcome {
+                            AdmitOutcome::Ready {
+                                id,
+                                px_w: w,
+                                px_h: h,
+                            } => {
+                                *image_id = Some(*id);
+                                *px_w = *w;
+                                *px_h = *h;
+                            }
+                            AdmitOutcome::Loading
+                            | AdmitOutcome::Deferred
+                            | AdmitOutcome::Failed(_) => {
+                                *image_id = None;
+                            }
+                        }
+                    }
+                }
+                Some(BlockImageRow::Label {
+                    text,
+                    caption,
+                    min_width,
+                    decode_key: Some(k),
+                    kind,
+                    ..
+                }) => {
+                    if let Some(outcome) = &outcomes[*k] {
+                        let (t, width) = match outcome {
+                            AdmitOutcome::Ready { .. } => {
+                                *kind = ImageLabelKind::Caption;
+                                truncate_to_width(caption, limit)
+                            }
+                            AdmitOutcome::Loading => {
+                                *kind = ImageLabelKind::Loading;
+                                truncate_to_width(&format!("Loading {caption}..."), limit)
+                            }
+                            AdmitOutcome::Deferred => {
+                                *kind = ImageLabelKind::Plain;
+                                truncate_to_width(&format!("[Image: {caption}]"), limit)
+                            }
+                            AdmitOutcome::Failed(reason) => {
+                                *kind = ImageLabelKind::Error;
+                                truncate_to_width(
+                                    &format!("[Unreadable image: {caption} ({reason})]"),
+                                    limit,
+                                )
+                            }
+                        };
+                        *text = t;
+                        row.width = width.max(*min_width).min(limit).max(1);
+                        if let Some((x, _)) = &mut row.break_highlight {
+                            *x = row.width;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for inline in &mut row.inline_images {
+                let Some(k) = inline.decode_key else {
+                    continue;
+                };
+                let Some(outcome) = &outcomes[k] else {
+                    continue;
+                };
+                match outcome {
+                    AdmitOutcome::Ready { id, px_w, px_h } => {
+                        inline.ready = Some((*id, *px_w, *px_h));
+                        inline.label = None;
+                        inline.kind = ImageLabelKind::Caption;
+                    }
+                    AdmitOutcome::Loading => {
+                        inline.ready = None;
+                        let (t, _) = truncate_to_width(
+                            &format!("Loading {}...", inline.caption),
+                            inline.cols,
+                        );
+                        inline.label = Some(t);
+                        inline.kind = ImageLabelKind::Loading;
+                    }
+                    AdmitOutcome::Deferred => {
+                        inline.ready = None;
+                        let (t, _) =
+                            truncate_to_width(&format!("[img: {}]", inline.caption), inline.cols);
+                        inline.label = Some(t);
+                        inline.kind = ImageLabelKind::Plain;
+                    }
+                    AdmitOutcome::Failed(_) => {
+                        inline.ready = None;
+                        let (t, _) =
+                            truncate_to_width(&format!("[err: {}]", inline.caption), inline.cols);
+                        inline.label = Some(t);
+                        inline.kind = ImageLabelKind::Error;
+                    }
+                }
+            }
+        }
+        if let Some(k) = self.active_preview_key
+            && let Some(AdmitOutcome::Ready { id, px_w, px_h }) = &outcomes[k]
+            && let Some(preview) = &mut self.active_block_preview
+        {
+            preview.image_id = Some(*id);
+            preview.px_w = *px_w;
+            preview.px_h = *px_h;
+        }
+    }
+
+    pub fn row_above(
+        &self,
+        index: usize,
+    ) -> Option<usize> {
+        (0..index).rev().find(|&i| !self.rows[i].preview_only)
+    }
+
+    pub fn row_below(
+        &self,
+        index: usize,
+    ) -> Option<usize> {
+        (index + 1..self.rows.len()).find(|&i| !self.rows[i].preview_only)
+    }
+
     pub fn page_jump(
         &self,
         down: bool,
@@ -823,7 +1293,7 @@ impl Page<'_> {
     ) -> (usize, u16) {
         let (row, x) = self.caret;
         // Keep one row of context unless only one row fits.
-        let target = if down {
+        let mut target = if down {
             self.visible(row, height)
                 .last()
                 .map_or(row, |(i, _, _)| i)
@@ -833,7 +1303,62 @@ impl Page<'_> {
             self.first_visible_above(row, height)
                 .min(row.saturating_sub(1))
         };
+        if self.rows[target].preview_only {
+            target = if down {
+                self.row_below(target)
+                    .or_else(|| self.row_above(target))
+                    .unwrap_or(row)
+            } else {
+                self.row_above(target)
+                    .or_else(|| self.row_below(target))
+                    .unwrap_or(row)
+            };
+        }
         (target, x)
+    }
+
+    pub fn image_at(
+        &self,
+        column: u16,
+        (row_index, offset): (usize, usize),
+    ) -> Option<&ImageHit> {
+        let row = self.rows.get(row_index)?;
+        if column >= row.width {
+            return None;
+        }
+        if row.block_image.is_some() {
+            let start = row.glyphs.first()?.offset;
+            if offset != start {
+                return None;
+            }
+            return self.image_hits.iter().find(|h| h.range.start == start);
+        }
+        if let Some(inline) = row
+            .inline_images
+            .iter()
+            .find(|img| (img.x..img.x + img.cols).contains(&column))
+        {
+            if offset != inline.offset {
+                return None;
+            }
+            return self
+                .image_hits
+                .iter()
+                .find(|h| h.range.start == inline.offset);
+        }
+        self.image_hits.iter().find(|h| h.range.contains(&offset))
+    }
+
+    pub fn keeps_inline_reveal(
+        &self,
+        start: usize,
+        cursor: usize,
+    ) -> bool {
+        self.image_hits.iter().any(|h| {
+            h.mode == ImageMode::Inline
+                && h.range.start == start
+                && (h.range.start..=h.range.end).contains(&cursor)
+        })
     }
 
     pub fn anchor(
@@ -855,10 +1380,37 @@ impl Page<'_> {
         let group = self
             .groups
             .partition_point(|&(offset, _)| offset < anchor.offset);
-        match self.groups.get(group) {
-            Some(&(offset, first)) if offset == anchor.offset => {
-                (first + anchor.row).min(self.rows.len() - 1)
+        if let Some(&(offset, first)) = self.groups.get(group)
+            && offset == anchor.offset
+        {
+            // Clamp within this group's current rows so a collapsing block
+            // (for example a loading image turning into a single error row)
+            // stays on the block rather than jumping into unrelated lines.
+            let last = self
+                .groups
+                .get(group + 1)
+                .map_or(self.rows.len(), |&(_, next)| next)
+                .saturating_sub(1);
+            return (first + anchor.row).min(last);
+        }
+        // When a multiline image (block or inline) collapses, its interior
+        // source lines no longer start their own groups. Map an anchor from
+        // one of those lines onto the collapsed image's group before clamping.
+        if let Some(prev_group) = group.checked_sub(1) {
+            let &(_, prev_first) = &self.groups[prev_group];
+            let prev_last = self
+                .groups
+                .get(group)
+                .map_or(self.rows.len(), |&(_, next)| next)
+                .saturating_sub(1);
+            let has_image = self.rows[prev_first..=prev_last]
+                .iter()
+                .any(|row| row.block_image.is_some() || !row.inline_images.is_empty());
+            if has_image && anchor.offset <= self.rows[prev_last].end {
+                return (prev_first + anchor.row).min(prev_last);
             }
+        }
+        match self.groups.get(group) {
             Some(&(_, first)) => first,
             None => self.rows.len() - 1,
         }
@@ -951,6 +1503,23 @@ impl Page<'_> {
             .iter()
             .find(|link| link.range.contains(&offset))
             .map(|link| &link.target)
+    }
+
+    pub fn hit_row(
+        &self,
+        line: u16,
+        top: usize,
+        height: u16,
+    ) -> Option<usize> {
+        if line >= height {
+            return None;
+        }
+        for (index, y, row) in self.visible(top, height) {
+            if line < y + row.scale {
+                return Some(index);
+            }
+        }
+        None
     }
 
     pub fn hit(
@@ -1048,6 +1617,13 @@ impl Page<'_> {
         let min_top = self.first_visible_above(self.caret.0, height);
         let max_top = self.caret.0;
         if let Some((first, last)) = self.active_match_rows {
+            let low = self
+                .first_visible_above(last, height)
+                .clamp(min_top, max_top);
+            let high = first.clamp(low, max_top);
+            return top.clamp(low, high);
+        }
+        if let Some((first, last)) = self.active_preview_rows {
             let low = self
                 .first_visible_above(last, height)
                 .clamp(min_top, max_top);

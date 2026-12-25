@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::ops::Range;
+use std::sync::Arc;
 
 use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::Event;
@@ -10,10 +12,31 @@ use pulldown_cmark::TagEnd;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 
+mod html_image;
 mod preview;
 mod syntax;
 pub use preview::Preview;
 pub use syntax::SyntaxCache;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HtmlDimension {
+    Pixels(u32),
+    Percent(u16),
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub struct ImageSizeHint {
+    pub width: Option<HtmlDimension>,
+    pub height: Option<HtmlDimension>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub range: Range<usize>,
+    pub src: String,
+    pub alt: String,
+    pub size: ImageSizeHint,
+}
 
 #[derive(Clone)]
 pub struct Link {
@@ -23,7 +46,7 @@ pub struct Link {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
-    Url(String),
+    Url(Arc<str>),
     Definition(String),
     Reference(String),
 }
@@ -100,6 +123,7 @@ pub struct Format {
     pub heading: Option<usize>,
     pub modifiers: Modifier,
     pub foreground: Color,
+    pub no_image: bool,
 }
 
 impl Format {
@@ -127,12 +151,14 @@ impl std::ops::Index<usize> for Formats {
 pub struct Markdown {
     pub formats: Formats,
     pub links: Vec<Link>,
+    pub images: Vec<Image>,
     pub tables: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy)]
 enum Style {
     Link(usize),
+    Image(usize),
     Heading(usize),
     Number(u64),
     Inline(usize, Modifier),
@@ -150,18 +176,49 @@ struct Span {
 pub struct Index {
     spans: Vec<Span>,
     links: Vec<Link>,
+    images: Vec<Image>,
+    no_images: Vec<Range<usize>>,
     pub tables: Vec<Range<usize>>,
     checkpoints: Vec<Range<usize>>,
     unresolved_link: bool,
+    pub(crate) has_cross_block_html: bool,
 }
 
 impl Index {
+    #[cfg(test)]
+    pub fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn no_image(
+        &mut self,
+        range: Range<usize>,
+    ) {
+        if let Some(last) = self.no_images.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            self.no_images.push(range);
+        }
+    }
+
     fn link(
         &mut self,
         link: Link,
     ) {
         self.push(link.range.clone(), Style::Link(self.links.len()));
         self.links.push(link);
+    }
+
+    fn image(
+        &mut self,
+        image: Image,
+    ) -> usize {
+        let idx = self.images.len();
+        self.push(image.range.clone(), Style::Image(idx));
+        self.images.push(image);
+        idx
     }
 
     fn push(
@@ -189,7 +246,13 @@ pub fn parse(
     let mut result = Index::default();
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
-    let mut depth = 0;
+    let mut image_stack: Vec<usize> = Vec::new();
+    let mut heading_depth = 0usize;
+    let mut table_depth = 0usize;
+    let mut html_state = html_image::HtmlScanState::default();
+    let mut has_cross_block_html = false;
+    let mut scanned_end = 0usize;
+    let depth = Cell::new(0usize);
     let mut checkpoints = Vec::new();
     // Let the parser distinguish inline links from reference syntax, including
     // shortcut links such as [label] that may resolve outside a local parse.
@@ -204,7 +267,7 @@ pub fn parse(
         .into_offset_iter()
         .inspect(|(event, range)| match event {
             Event::Start(tag) => {
-                if depth == 0
+                if depth.get() == 0
                     && matches!(tag, Tag::Paragraph | Tag::Heading { .. })
                     && (range.start == 0
                         || text[..range.start].ends_with("\n\n")
@@ -212,22 +275,80 @@ pub fn parse(
                 {
                     checkpoints.push(range.clone());
                 }
-                depth += 1;
+                depth.set(depth.get() + 1);
             }
-            Event::End(_) => depth -= 1,
+            Event::End(_) => depth.set(depth.get() - 1),
             _ => {}
         });
     while let Some((event, range)) = input.next() {
+        // Reconcile source gaps consumed by pulldown-cmark without emitting
+        // events (such as link reference definitions `[hidden]:\n-->` or
+        // `</textarea>`) so closing HTML delimiters cannot disappear while
+        // cross-block HTML state is active.
+        if range.start > scanned_end && html_state.has_open_state() {
+            html_state.break_delimiter_run();
+            html_state.reconcile_closing_only(&text[scanned_end..range.start]);
+            html_state.break_delimiter_run();
+        }
+        let advances_to_end = matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock))
+            || !matches!(event, Event::Start(_));
+        scanned_end = scanned_end.max(if advances_to_end {
+            range.end
+        } else {
+            range.start
+        });
         let source = &text[range.clone()];
+        if matches!(
+            event,
+            Event::Start(_) | Event::End(_) | Event::SoftBreak | Event::HardBreak | Event::Rule
+        ) {
+            html_state.break_delimiter_run();
+        }
+        // Only disable incremental parsing when HTML state (raw-text element,
+        // comment, or wrapping anchor) actually remains open across a top-level
+        // block boundary, so self-contained comments like `<!-- toc -->` keep
+        // fast local reparsing.
+        if matches!(event, Event::End(_)) && depth.get() == 0 && html_state.has_open_state() {
+            has_cross_block_html = true;
+        }
         let (width, style) = match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                result.no_image(range);
+                html_state.advance_suppression_text(source);
                 let body = input
                     .by_ref()
                     .take_while(|(event, _)| !matches!(event, Event::End(TagEnd::CodeBlock)));
                 syntax::highlight(&info, body, &mut result, cache, &mut current);
+                html_state.break_delimiter_run();
+                if depth.get() == 0 && html_state.has_open_state() {
+                    has_cross_block_html = true;
+                }
+                continue;
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                result.no_image(range);
+                let track_close = html_state.has_open_state();
+                let mut body = String::new();
+                for (inner, _) in input.by_ref() {
+                    if matches!(inner, Event::End(TagEnd::CodeBlock)) {
+                        break;
+                    }
+                    if track_close && let Event::Text(chunk) = inner {
+                        body.push_str(&chunk);
+                    }
+                }
+                if track_close && !body.is_empty() {
+                    html_state.reconcile_closing_only(&body);
+                }
+                html_state.break_delimiter_run();
+                if depth.get() == 0 && html_state.has_open_state() {
+                    has_cross_block_html = true;
+                }
                 continue;
             }
             Event::Start(Tag::Table(_)) => {
+                table_depth += 1;
+                result.no_image(range.clone());
                 // Leave the final line break to the normal page layout.
                 let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
                 // A quote, list or footnote prefix belongs to the enclosing
@@ -244,6 +365,10 @@ pub fn parse(
                 tables.push(start..end);
                 continue;
             }
+            Event::End(TagEnd::Table) => {
+                table_depth = table_depth.saturating_sub(1);
+                continue;
+            }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
@@ -256,8 +381,14 @@ pub fn parse(
                 };
                 result.link(Link {
                     range,
-                    target: Target::Url(url),
+                    target: Target::Url(url.into()),
                 });
+                continue;
+            }
+            Event::End(TagEnd::Link) => {
+                if image_stack.is_empty() && html_state.suppresses_images() {
+                    html_state.reconcile_closing_only(source);
+                }
                 continue;
             }
             Event::FootnoteReference(name) => {
@@ -273,6 +404,144 @@ pub fn parse(
                         range: range.start..range.start + end + 2,
                         target: Target::Reference(name.into_string()),
                     });
+                }
+                continue;
+            }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                if heading_depth > 0 || table_depth > 0 || html_state.suppresses_images() {
+                    // Track excluded images on `image_stack` so any HTML tags
+                    // inside their alt descriptions cannot mutate document-wide
+                    // HTML scanner state (such as opening `<title>` or `<a>`).
+                    image_stack.push(usize::MAX);
+                    continue;
+                }
+                // Keep outer image spans authoritative; ignore nested images in
+                // alt text.
+                if image_stack.is_empty() {
+                    let mut img_range = range;
+                    // pulldown-cmark excludes the trailing `[]` from collapsed
+                    // reference image ranges (`![photo][]`).
+                    if matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
+                        && text[img_range.end..].starts_with("[]")
+                    {
+                        img_range.end += 2;
+                    }
+                    if let Some(target) = html_state.html_link.clone() {
+                        result.link(Link {
+                            range: img_range.clone(),
+                            target,
+                        });
+                    }
+                    let idx = result.image(Image {
+                        range: img_range,
+                        src: dest_url.into_string(),
+                        alt: String::new(),
+                        size: ImageSizeHint::default(),
+                    });
+                    image_stack.push(idx);
+                } else {
+                    image_stack.push(usize::MAX);
+                }
+                continue;
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some(popped) = image_stack.pop()
+                    && popped == usize::MAX
+                    && image_stack.is_empty()
+                    && html_state.suppresses_images()
+                {
+                    // Reconcile closing HTML delimiters against the full raw
+                    // source of a suppressed image (including destination and
+                    // title) so `![x](x.png "-->")` or `![x](-->)` closes the
+                    // active HTML comment/CDATA/raw-text section.
+                    html_state.reconcile_closing_only(source);
+                }
+                continue;
+            }
+            Event::Text(s) | Event::Code(s) if !image_stack.is_empty() => {
+                // Scan raw source bytes so character references such as
+                // `--&gt;` or `]]&gt;` cannot prematurely close an open HTML
+                // comment or CDATA section.
+                html_state.advance_suppression_text(source);
+                if let Some(&idx) = image_stack.first()
+                    && idx != usize::MAX
+                {
+                    result.images[idx].alt.push_str(&s);
+                }
+                continue;
+            }
+            Event::SoftBreak | Event::HardBreak if !image_stack.is_empty() => {
+                if let Some(&idx) = image_stack.first()
+                    && idx != usize::MAX
+                {
+                    result.images[idx].alt.push(' ');
+                }
+                continue;
+            }
+            _ if !image_stack.is_empty() => continue,
+            Event::Start(Tag::HtmlBlock) => {
+                let collect = heading_depth == 0 && table_depth == 0;
+                let mut normalized = String::new();
+                let mut segments: Vec<(usize, Range<usize>)> = Vec::new();
+                for (inner, inner_range) in input.by_ref() {
+                    if matches!(inner, Event::End(TagEnd::HtmlBlock)) {
+                        break;
+                    }
+                    if !collect {
+                        continue;
+                    }
+                    match inner {
+                        Event::Html(chunk) | Event::Text(chunk) if !chunk.is_empty() => {
+                            let norm_start = normalized.len();
+                            normalized.push_str(&chunk);
+                            segments.push((norm_start, inner_range));
+                        }
+                        _ => {}
+                    }
+                }
+                if collect && !normalized.is_empty() {
+                    let scanned =
+                        html_image::scan_images_with_state(&normalized, 0, &mut html_state);
+                    // Insert each linked image's link and image spans together
+                    // in ascending source order so Index::spans stays ordered.
+                    for html_image::ScannedImage {
+                        mut image,
+                        link_target,
+                    } in scanned
+                    {
+                        if let Some(mapped) = map_html_block_range(&segments, image.range) {
+                            if let Some(target) = link_target {
+                                result.link(Link {
+                                    range: mapped.clone(),
+                                    target,
+                                });
+                            }
+                            image.range = mapped;
+                            result.image(image);
+                        }
+                    }
+                    if html_state.has_open_state() {
+                        has_cross_block_html = true;
+                    }
+                }
+                continue;
+            }
+            Event::InlineHtml(html) => {
+                let scanned = html_image::scan_inline_html(&html, source, range, &mut html_state);
+                if heading_depth == 0 && table_depth == 0 {
+                    for html_image::ScannedImage { image, link_target } in scanned {
+                        if let Some(target) = link_target {
+                            result.link(Link {
+                                range: image.range.clone(),
+                                target,
+                            });
+                        }
+                        result.image(image);
+                    }
                 }
                 continue;
             }
@@ -292,7 +561,13 @@ pub fn parse(
                 continue;
             }
             Event::Start(Tag::Heading { level, .. }) => {
+                heading_depth += 1;
+                result.no_image(range.clone());
                 result.push(range, Style::Heading(level as usize));
+                continue;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                heading_depth = heading_depth.saturating_sub(1);
                 continue;
             }
             Event::Start(Tag::Emphasis) => (1, Modifier::ITALIC),
@@ -301,18 +576,33 @@ pub fn parse(
                 source.bytes().take_while(|&b| b == b'~').count().min(2),
                 Modifier::CROSSED_OUT,
             ),
-            Event::Code(_) => (
-                source.bytes().take_while(|&b| b == b'`').count(),
-                Modifier::REVERSED,
-            ),
+            Event::Code(_) => {
+                html_state.advance_suppression_text(source);
+                (
+                    source.bytes().take_while(|&b| b == b'`').count(),
+                    Modifier::REVERSED,
+                )
+            }
+            Event::Text(_) => {
+                html_state.advance_suppression_text(source);
+                continue;
+            }
             _ => continue,
         };
         result.push(range, Style::Inline(width, style));
+    }
+    if scanned_end < text.len() && html_state.has_open_state() {
+        html_state.break_delimiter_run();
+        html_state.reconcile_closing_only(&text[scanned_end..]);
+    }
+    if html_state.has_open_state() {
+        has_cross_block_html = true;
     }
     *cache = current;
     result.tables = tables;
     result.checkpoints = checkpoints;
     result.unresolved_link = unresolved_link;
+    result.has_cross_block_html = has_cross_block_html;
     result
 }
 
@@ -328,6 +618,7 @@ impl Index {
         let mut result = vec![Format::default(); window.len() + 1];
         let mut revealed = 0;
         let mut links = Vec::new();
+        let mut images = Vec::new();
         let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
         let first = self.spans.partition_point(|s| s.furthest_end <= base);
         let local = |i: usize| i.clamp(base, window.end) - base;
@@ -348,6 +639,10 @@ impl Index {
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.modifiers |= Modifier::UNDERLINED;
                     }
+                    continue;
+                }
+                Style::Image(i) => {
+                    images.push(self.images[i].clone());
                     continue;
                 }
                 Style::Heading(level) => {
@@ -408,6 +703,15 @@ impl Index {
                 format.modifiers |= style;
             }
         }
+        let first_no_img = self.no_images.partition_point(|r| r.end <= base);
+        for range in self.no_images[first_no_img..]
+            .iter()
+            .take_while(|r| r.start < window.end)
+        {
+            for format in &mut result[local(range.start)..local(range.end)] {
+                format.no_image = true;
+            }
+        }
         let first = self.tables.partition_point(|r| r.start < base);
         let tables = self.tables[first..]
             .iter()
@@ -420,6 +724,7 @@ impl Index {
                 bytes: result,
             },
             links,
+            images,
             tables,
         }
     }
@@ -507,4 +812,25 @@ fn heading(
             );
         }
     }
+}
+
+fn map_html_block_range(
+    segments: &[(usize, Range<usize>)],
+    norm_range: Range<usize>,
+) -> Option<Range<usize>> {
+    if segments.is_empty() || norm_range.is_empty() {
+        return None;
+    }
+    let map_byte = |pos: usize, inclusive_end: bool| -> Option<usize> {
+        let idx = segments
+            .partition_point(|(norm_start, _)| *norm_start <= pos)
+            .checked_sub(1)?;
+        let (norm_start, src) = &segments[idx];
+        let delta = pos - norm_start;
+        let offset = src.start.saturating_add(delta + usize::from(inclusive_end));
+        Some(offset.min(src.end))
+    };
+    let start = map_byte(norm_range.start, false)?;
+    let end = map_byte(norm_range.end - 1, true)?;
+    (start < end).then_some(start..end)
 }

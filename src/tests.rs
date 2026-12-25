@@ -396,7 +396,7 @@ fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
     follow(
         &mut tabs,
         &mut active,
-        Target::Url(format!("file://{}", first.display())),
+        Target::Url(format!("file://{}", first.display()).into()),
         true,
     )
     .unwrap();
@@ -2790,7 +2790,7 @@ fn stdin_tab_navigation_and_tab_bar_label() {
     follow(
         &mut tabs,
         &mut active,
-        Target::Url(format!("file://{}", linked.display())),
+        Target::Url(format!("file://{}", linked.display()).into()),
         false,
     )
     .unwrap();
@@ -2830,7 +2830,7 @@ fn stdin_tab_navigation_and_tab_bar_label() {
     follow(
         &mut tabs,
         &mut active,
-        Target::Url(format!("file://{}", linked.display())),
+        Target::Url(format!("file://{}", linked.display()).into()),
         false,
     )
     .unwrap();
@@ -3804,3 +3804,5 @@ fn word_wrap_handles_long_single_line_paragraphs() {
         }
     }
 }
+
+mod images;

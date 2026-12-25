@@ -6,6 +6,7 @@ use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
+use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -26,6 +27,7 @@ struct Click {
     cell: (u16, u16),
     time: Instant,
     offset: usize,
+    image_range: Option<Range<usize>>,
     kind: ClickKind,
 }
 
@@ -41,6 +43,18 @@ impl Clicks {
         if let Some(click) = &mut self.last {
             click.kind = ClickKind::Followed;
         }
+    }
+
+    pub fn is_click_release(
+        &self,
+        m: MouseEvent,
+    ) -> bool {
+        let Some(click) = self.last.as_ref() else {
+            return false;
+        };
+        m.kind == MouseEventKind::Up(MouseButton::Left)
+            && click.kind == ClickKind::Single
+            && click.cell == (m.column, m.row)
     }
 
     pub fn released(
@@ -82,6 +96,7 @@ impl Selection {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
+    #[cfg(test)]
     pub fn mouse(
         &mut self,
         m: MouseEvent,
@@ -90,14 +105,27 @@ impl Selection {
         clicks: &mut Clicks,
         now: Instant,
     ) -> Option<usize> {
+        self.mouse_with_image(m, hit, None, text, clicks, now)
+    }
+
+    pub fn mouse_with_image(
+        &mut self,
+        m: MouseEvent,
+        hit: Option<(usize, usize)>,
+        image_range: Option<Range<usize>>,
+        text: &str,
+        clicks: &mut Clicks,
+        now: Instant,
+    ) -> Option<usize> {
         let cell = (m.column, m.row);
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             let last = clicks.last.take();
-            let (index, offset) = hit?;
             if let Some(mut click) = last.filter(|c| {
                 c.cell == cell && now.duration_since(c.time) <= Duration::from_millis(400)
             }) {
-                // Revealing Markdown after the first click can shift the text.
+                // Revealing Markdown after the first click can shift the text
+                // or reflow rows so the original cell no longer has a fresh
+                // hit. Resolve same-cell multi-clicks before requiring `hit`.
                 click.time = now;
                 let range = match click.kind {
                     // The first click may have replaced the entire document.
@@ -107,7 +135,12 @@ impl Selection {
                     }
                     ClickKind::Double => paragraph(text, click.offset),
                     ClickKind::Single => {
-                        let range = word(text, click.offset);
+                        let range = click
+                            .image_range
+                            .clone()
+                            .filter(|r| r.end <= text.len())
+                            .map(|r| snap_range_to_graphemes(text, r))
+                            .unwrap_or_else(|| word(text, click.offset));
                         click.kind = ClickKind::Double;
                         clicks.last = Some(click);
                         range
@@ -117,18 +150,20 @@ impl Selection {
                     anchor: range.start,
                     ..Self::at(range.end)
                 };
-            } else {
-                clicks.last = Some(Click {
-                    modifiers: m.modifiers,
-                    cell,
-                    time: now,
-                    offset,
-                    kind: ClickKind::Single,
-                });
-                self.drag_reveal = Some(self.cursor);
-                self.anchor = offset;
-                self.cursor = offset;
+                return hit.map(|(index, _)| index);
             }
+            let (index, offset) = hit?;
+            clicks.last = Some(Click {
+                modifiers: m.modifiers,
+                cell,
+                time: now,
+                offset,
+                image_range,
+                kind: ClickKind::Single,
+            });
+            self.drag_reveal = Some(self.cursor);
+            self.anchor = offset;
+            self.cursor = offset;
             return Some(index);
         }
         if matches!(m.kind, MouseEventKind::Drag(_))
@@ -166,6 +201,39 @@ pub fn word_jump(
             .unicode_word_indices()
             .map(|(i, _)| i)
             .rfind(|&i| i < cursor)
+            .unwrap_or(0)
+    }
+}
+
+fn snap_range_to_graphemes(
+    text: &str,
+    range: Range<usize>,
+) -> Range<usize> {
+    snap_boundary(text, range.start, false)..snap_boundary(text, range.end, true)
+}
+
+fn snap_boundary(
+    text: &str,
+    offset: usize,
+    forward: bool,
+) -> usize {
+    let base = line_start(text, offset);
+    let stop = text[offset..]
+        .find('\n')
+        .map_or(text.len(), |i| offset + i + 1);
+    let slice = &text[base..stop];
+    let mut cursor = GraphemeCursor::new(offset - base, slice.len(), true);
+    if cursor.is_boundary(slice, 0).expect("complete slice") {
+        offset
+    } else if forward {
+        base + cursor
+            .next_boundary(slice, 0)
+            .expect("complete slice")
+            .unwrap_or(slice.len())
+    } else {
+        base + cursor
+            .prev_boundary(slice, 0)
+            .expect("complete slice")
             .unwrap_or(0)
     }
 }

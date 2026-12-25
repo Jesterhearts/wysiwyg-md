@@ -6,21 +6,31 @@ use crossterm::SynchronizedUpdate;
 use crossterm::cursor::MoveTo;
 use crossterm::cursor::Show;
 use crossterm::queue;
-use crossterm::style::Attribute;
-use crossterm::style::SetAttribute;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
+use ratatui::Terminal;
 use ratatui::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::find::FindView;
+use crate::images::ImageStore;
+use crate::images::write_delete_placements;
+use crate::images::write_free_image;
 use crate::layout::BreakHighlight;
 use crate::layout::Page;
-use crate::layout::Row;
 use crate::layout::printable;
 use crate::save_as::SavePromptView;
 use crate::tabs::Tab;
+
+mod kitty;
+
+use kitty::clear_screen_preserving_images;
+pub(crate) use kitty::collect_kitty_placements;
+use kitty::draw_block_image_row;
+pub(crate) use kitty::emit_kitty_placements;
+use kitty::image_label_style;
+pub(crate) use kitty::scaled;
 
 #[derive(Default)]
 pub(crate) struct TabBar {
@@ -385,6 +395,7 @@ pub(crate) enum Footer<'a> {
     Save(&'a SaveBar),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     terminal: &mut DefaultTerminal,
     page: &Page,
@@ -392,38 +403,99 @@ pub fn draw(
     height: u16,
     footer: Footer<'_>,
     bar: &TabBar,
+    kitty_graphics: bool,
+    images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
-    io::stdout().sync_update(|out| -> io::Result<()> {
+    io::stdout().sync_update(|out| {
+        draw_frame(
+            terminal,
+            out,
+            page,
+            top,
+            height,
+            footer,
+            bar,
+            kitty_graphics,
+            images,
+        )
+    })?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_frame<B: Backend>(
+    terminal: &mut Terminal<B>,
+    out: &mut impl Write,
+    page: &Page,
+    top: usize,
+    height: u16,
+    footer: Footer<'_>,
+    bar: &TabBar,
+    kitty_graphics: bool,
+    mut images: Option<&mut ImageStore>,
+) -> io::Result<()>
+where
+    B::Error: Into<io::Error>,
+{
+    if kitty_graphics {
+        let clear_rows = terminal
+            .current_buffer_mut()
+            .area
+            .height
+            .max(bar.height().saturating_add(height).saturating_add(1));
+        if let Some(store) = images.as_deref_mut() {
+            for id in store.take_pending_deletes() {
+                write_free_image(out, id)?;
+            }
+        }
+        write_delete_placements(out)?;
+        // Clear line-by-line (CSI 2K) instead of CSI 2J because Kitty's
+        // ED(2) handler frees stored image data in terminal memory.
+        clear_screen_preserving_images(out, clear_rows)?;
+        out.flush()?;
+    } else {
         // Discard the previous frame, including multi-cell OSC glyphs that
         // Ratatui cannot track. Terminal::clear would query the cursor on
         // every keystroke, even on terminals that do not answer.
-        terminal.backend_mut().clear()?;
-        terminal.swap_buffers();
-        let mut bottom = None;
-        terminal.draw(|frame| {
+        terminal.backend_mut().clear().map_err(Into::into)?;
+    }
+    let prev_area = terminal.current_buffer_mut().area;
+    terminal.swap_buffers();
+    let mut bottom = None;
+    terminal
+        .draw(|frame| {
             bottom = frame.area().height.checked_sub(1);
             body(frame, page, top, height, &footer, bar);
-        })?;
-        let mut cursor = None;
-        for (index, y, row) in page.visible(top, height) {
-            let y = y + bar.height();
-            if row.scale > 1 {
-                scaled(out, row, y)?;
-            }
-            if page.contains_cursor && page.caret.0 == index {
-                cursor = Some((page.caret.1, y));
-            }
+        })
+        .map_err(Into::into)?;
+    let resized = terminal.current_buffer_mut().area != prev_area;
+    let mut cursor = None;
+    for (index, y, row) in page.visible(top, height) {
+        let y = y + bar.height();
+        if row.scale > 1 {
+            scaled(out, row, y)?;
         }
-        match footer {
-            Footer::Find(find) => cursor = find.cursor_x.zip(bottom),
-            Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
-            Footer::Status(_) => {}
+        if page.contains_cursor && page.caret.0 == index {
+            cursor = Some((page.caret.1, y));
         }
-        if let Some((x, y)) = cursor {
-            queue!(out, MoveTo(x, y), Show)?;
+    }
+    if kitty_graphics && let Some(store) = images {
+        if resized {
+            // Ratatui's fullscreen autoresize clears via CSI 2J, which frees
+            // stored Kitty image data in terminal memory.
+            store.invalidate_transmitted();
         }
-        Ok(())
-    })?
+        let placements = collect_kitty_placements(page, top, height, bar.height());
+        emit_kitty_placements(out, &placements, store)?;
+    }
+    match footer {
+        Footer::Find(find) => cursor = find.cursor_x.zip(bottom),
+        Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
+        Footer::Status(_) => {}
+    }
+    if let Some((x, y)) = cursor {
+        queue!(out, MoveTo(x, y), Show)?;
+    }
+    out.flush()
 }
 
 pub(crate) fn body(
@@ -459,7 +531,14 @@ pub(crate) fn body(
         if row.scale > 1 || y >= area.height {
             continue;
         }
+        if let Some(block) = &row.block_image {
+            draw_block_image_row(frame, area.width, y, block);
+            continue;
+        }
         for glyph in &row.glyphs {
+            if glyph.text.is_empty() {
+                continue;
+            }
             if glyph.x < area.width {
                 let mut style = Style::new()
                     .fg(glyph.foreground)
@@ -473,6 +552,41 @@ pub(crate) fn body(
                         .on_yellow();
                 }
                 frame.buffer_mut().set_string(glyph.x, y, glyph.text, style);
+            }
+        }
+        for inline in &row.inline_images {
+            if inline.x >= area.width {
+                continue;
+            }
+            let avail = area.width.saturating_sub(inline.x);
+            let style = image_label_style(inline.kind, inline.selected, inline.matched);
+            if let Some(label) = &inline.label {
+                frame.buffer_mut().set_stringn(
+                    inline.x,
+                    y,
+                    label,
+                    usize::from(inline.cols.min(avail)),
+                    style,
+                );
+            } else if inline.selected || inline.matched {
+                let vis = inline.cols.min(avail);
+                let marker_style = Style::new()
+                    .fg(if inline.selected {
+                        Color::Blue
+                    } else {
+                        Color::Yellow
+                    })
+                    .add_modifier(Modifier::BOLD);
+                if vis >= 1 {
+                    frame
+                        .buffer_mut()
+                        .set_string(inline.x, y, "▌", marker_style);
+                }
+                if vis >= 2 {
+                    frame
+                        .buffer_mut()
+                        .set_string(inline.x + vis - 1, y, "▐", marker_style);
+                }
             }
         }
     }
@@ -489,54 +603,4 @@ pub(crate) fn body(
             frame.render_widget(&save.line, bottom);
         }
     }
-}
-
-pub(crate) fn scaled(
-    out: &mut impl Write,
-    row: &Row,
-    y: u16,
-) -> io::Result<()> {
-    let fraction = match row.heading {
-        Some(3) => ":n=7:d=8:v=2:h=2",
-        Some(4) => ":n=3:d=4:v=2:h=2",
-        Some(5) => ":n=5:d=8:v=2:h=2",
-        Some(6) => ":n=4:d=7:v=2:h=2",
-        _ => "",
-    };
-    let mut previous = None;
-    for glyph in &row.glyphs {
-        let style = (glyph.modifiers, glyph.selected, glyph.matched);
-        if previous != Some(style) {
-            queue!(
-                out,
-                SetAttribute(Attribute::Reset),
-                SetAttribute(Attribute::Bold)
-            )?;
-            for (flag, attribute) in [
-                (Modifier::ITALIC, Attribute::Italic),
-                (Modifier::UNDERLINED, Attribute::Underlined),
-                (Modifier::REVERSED, Attribute::Reverse),
-                (Modifier::CROSSED_OUT, Attribute::CrossedOut),
-            ] {
-                if glyph.modifiers.contains(flag)
-                    && !((glyph.selected || glyph.matched) && flag == Modifier::REVERSED)
-                {
-                    queue!(out, SetAttribute(attribute))?;
-                }
-            }
-            if glyph.selected {
-                write!(out, "\x1b[97;44m")?;
-            } else if glyph.matched {
-                write!(out, "\x1b[30;43m")?;
-            }
-            previous = Some(style);
-        }
-        queue!(out, MoveTo(glyph.x, y))?;
-        write!(
-            out,
-            "\x1b]66;s={}{};{}\x1b\\",
-            row.scale, fraction, glyph.text
-        )?;
-    }
-    queue!(out, SetAttribute(Attribute::Reset))
 }
