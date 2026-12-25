@@ -171,6 +171,7 @@ pub struct Anchor {
 }
 
 impl Anchor {
+    #[cfg(test)]
     pub fn at_offset(offset: usize) -> Self {
         Self { offset, row: 0 }
     }

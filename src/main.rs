@@ -1663,7 +1663,7 @@ impl Editor {
                 let top_offset = tab.document.text.byte_of_line(top_line);
                 let cursor = tab.document.snap_cursor(safe_cursor);
                 tab.selection = Selection::at(cursor);
-                tab.top = layout::Anchor::at_offset(top_offset);
+                tab.top.offset = top_offset;
                 tab.last_match = None;
                 tab.preferred_caret = None;
                 tab.revealed_inline_image = None;

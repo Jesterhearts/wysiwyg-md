@@ -4598,6 +4598,33 @@ fn reload_normalizes_multibyte_cursor_and_scroll_offsets() {
         6,
         now,
     );
+
+    // Reloading an unchanged wrapped paragraph preserves the scrolled row.
+    let wrapped = "word ".repeat(80);
+    std::fs::write(&path, &wrapped).unwrap();
+    let mut wrap_ed = crate::Editor::new(vec![Tab::new(path, Document::new(wrapped))], false);
+    for _ in 0..3 {
+        wrap_ed.send(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            20,
+            6,
+            now,
+        );
+    }
+    let before_top = wrap_ed.tabs[0].top;
+    assert_ne!(before_top, crate::layout::Anchor::at_offset(0));
+    wrap_ed.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        20,
+        6,
+        now,
+    );
+    assert_eq!(wrap_ed.tabs[0].top, before_top);
 }
 
 #[test]
