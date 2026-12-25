@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -24,6 +25,8 @@ pub struct Tab {
     pub preferred_caret: Option<CaretHint>,
     pub revealed_inline_image: Option<usize>,
     pub stable_image_preview: Option<StableBlockPreview>,
+    pub details_open: HashMap<usize, bool>,
+    pub revealed_details: Option<usize>,
     pub top: Anchor,
     pub newline: &'static str,
 }
@@ -58,6 +61,8 @@ impl Tab {
             preferred_caret: None,
             revealed_inline_image: None,
             stable_image_preview: None,
+            details_open: HashMap::new(),
+            revealed_details: None,
             top: Anchor::default(),
         }
     }
@@ -86,6 +91,49 @@ impl Tab {
             .map(|m| &m.exact)
     }
 
+    pub fn adjust_details_after_edit(
+        &mut self,
+        range: &Range<usize>,
+        inserted_len: usize,
+    ) {
+        if self.details_open.is_empty() && self.revealed_details.is_none() {
+            return;
+        }
+        let mut updated = HashMap::with_capacity(self.details_open.len());
+        for (offset, open) in self.details_open.drain() {
+            if range.end <= offset {
+                updated.insert(offset - range.len() + inserted_len, open);
+            } else if offset < range.start {
+                updated.insert(offset, open);
+            }
+        }
+        self.details_open = updated;
+        if let Some(rev) = self.revealed_details {
+            self.revealed_details = if range.end <= rev {
+                Some(rev - range.len() + inserted_len)
+            } else if rev < range.start {
+                Some(rev)
+            } else {
+                None
+            };
+        }
+    }
+
+    pub fn expand_details_for(
+        &mut self,
+        blocks: &[markdown::DetailsBlock],
+        range: &Range<usize>,
+    ) {
+        for block in blocks {
+            if block.range.start < range.end
+                && range.start < block.range.end
+                && !markdown::is_details_open(&self.details_open, block)
+            {
+                self.details_open.insert(block.open_tag.start, true);
+            }
+        }
+    }
+
     fn jump(
         &mut self,
         offset: usize,
@@ -94,6 +142,7 @@ impl Tab {
         self.last_match = None;
         self.preferred_caret = None;
         self.revealed_inline_image = None;
+        self.revealed_details = None;
         self.stable_image_preview = None;
     }
 

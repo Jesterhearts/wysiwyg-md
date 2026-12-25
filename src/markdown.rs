@@ -12,9 +12,12 @@ use pulldown_cmark::TagEnd;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 
+mod details;
 mod html_image;
 mod preview;
 mod syntax;
+pub use details::DetailsBlock;
+pub use details::is_details_open;
 pub use preview::Preview;
 pub use syntax::SyntaxCache;
 
@@ -153,6 +156,7 @@ pub struct Markdown {
     pub links: Vec<Link>,
     pub images: Vec<Image>,
     pub tables: Vec<Range<usize>>,
+    pub details: Vec<DetailsBlock>,
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +183,7 @@ pub struct Index {
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
     pub tables: Vec<Range<usize>>,
+    pub details: Vec<DetailsBlock>,
     checkpoints: Vec<Range<usize>>,
     unresolved_link: bool,
     pub(crate) has_cross_block_html: bool,
@@ -250,6 +255,7 @@ pub fn parse(
     let mut heading_depth = 0usize;
     let mut table_depth = 0usize;
     let mut html_state = html_image::HtmlScanState::default();
+    let mut details_tags: Vec<details::DetailsTag> = Vec::new();
     let mut has_cross_block_html = false;
     let mut scanned_end = 0usize;
     let depth = Cell::new(0usize);
@@ -511,7 +517,7 @@ pub fn parse(
                     for html_image::ScannedImage {
                         mut image,
                         link_target,
-                    } in scanned
+                    } in scanned.images
                     {
                         if let Some(mapped) = map_html_block_range(&segments, image.range) {
                             if let Some(target) = link_target {
@@ -524,6 +530,11 @@ pub fn parse(
                             result.image(image);
                         }
                     }
+                    for tag in scanned.details_tags {
+                        if let Some(mapped) = map_details_tag(&segments, tag) {
+                            details_tags.push(mapped);
+                        }
+                    }
                     if html_state.has_open_state() {
                         has_cross_block_html = true;
                     }
@@ -533,7 +544,7 @@ pub fn parse(
             Event::InlineHtml(html) => {
                 let scanned = html_image::scan_inline_html(&html, source, range, &mut html_state);
                 if heading_depth == 0 && table_depth == 0 {
-                    for html_image::ScannedImage { image, link_target } in scanned {
+                    for html_image::ScannedImage { image, link_target } in scanned.images {
                         if let Some(target) = link_target {
                             result.link(Link {
                                 range: image.range.clone(),
@@ -542,6 +553,7 @@ pub fn parse(
                         }
                         result.image(image);
                     }
+                    details_tags.extend(scanned.details_tags);
                 }
                 continue;
             }
@@ -600,6 +612,7 @@ pub fn parse(
     }
     *cache = current;
     result.tables = tables;
+    result.details = details::build_blocks(text, details_tags);
     result.checkpoints = checkpoints;
     result.unresolved_link = unresolved_link;
     result.has_cross_block_html = has_cross_block_html;
@@ -716,6 +729,12 @@ impl Index {
             .take_while(|r| r.start < window.end)
             .cloned()
             .collect();
+        let details = self
+            .details
+            .iter()
+            .filter(|d| d.range.end > base && d.range.start < window.end)
+            .cloned()
+            .collect();
         Markdown {
             formats: Formats {
                 start: base,
@@ -724,6 +743,7 @@ impl Index {
             links,
             images,
             tables,
+            details,
         }
     }
 }
@@ -809,6 +829,30 @@ fn heading(
                 Visibility::HiddenClosing,
             );
         }
+    }
+}
+
+fn map_details_tag(
+    segments: &[(usize, Range<usize>)],
+    tag: details::DetailsTag,
+) -> Option<details::DetailsTag> {
+    match tag {
+        details::DetailsTag::OpenDetails {
+            range,
+            default_open,
+        } => Some(details::DetailsTag::OpenDetails {
+            range: map_html_block_range(segments, range)?,
+            default_open,
+        }),
+        details::DetailsTag::CloseDetails { range } => Some(details::DetailsTag::CloseDetails {
+            range: map_html_block_range(segments, range)?,
+        }),
+        details::DetailsTag::OpenSummary { range } => Some(details::DetailsTag::OpenSummary {
+            range: map_html_block_range(segments, range)?,
+        }),
+        details::DetailsTag::CloseSummary { range } => Some(details::DetailsTag::CloseSummary {
+            range: map_html_block_range(segments, range)?,
+        }),
     }
 }
 

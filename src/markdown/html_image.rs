@@ -4,6 +4,8 @@ use super::HtmlDimension;
 use super::Image;
 use super::ImageSizeHint;
 use super::Target;
+use super::details::DetailsTag;
+use super::details::has_boolean_attr;
 
 const RAW_TEXT_TAGS: &[&[u8]] = &[
     b"script",
@@ -23,10 +25,16 @@ pub(super) struct ScannedImage {
     pub link_target: Option<Target>,
 }
 
+#[derive(Default)]
+pub(super) struct ScannedHtml {
+    pub images: Vec<ScannedImage>,
+    pub details_tags: Vec<DetailsTag>,
+}
+
 /// Cross-block HTML state preserved across `pulldown-cmark` events so raw-text
 /// elements (`<script>`, `<style>`), HTML comments (`<!-- ... -->`), CDATA
-/// sections (`<![CDATA[ ... ]]>`), and wrapping anchors (`<a href="...">`)
-/// survive blank lines between blocks.
+/// sections (`<![CDATA[ ... ]]>`), wrapping anchors (`<a href="...">`), and
+/// `<details>` blocks survive blank lines between blocks.
 #[derive(Default)]
 pub(super) struct HtmlScanState {
     pub raw_text_tag: Option<String>,
@@ -35,6 +43,7 @@ pub(super) struct HtmlScanState {
     comment_dashes: u8,
     pub in_cdata: bool,
     cdata_brackets: u8,
+    pub details_depth: usize,
 }
 
 impl HtmlScanState {
@@ -43,7 +52,11 @@ impl HtmlScanState {
     }
 
     pub(super) fn has_open_state(&self) -> bool {
-        self.raw_text_tag.is_some() || self.in_comment || self.in_cdata || self.html_link.is_some()
+        self.raw_text_tag.is_some()
+            || self.in_comment
+            || self.in_cdata
+            || self.html_link.is_some()
+            || self.details_depth > 0
     }
 
     pub(super) fn advance_suppression_text(
@@ -188,7 +201,7 @@ pub(super) fn scan_inline_html(
     raw_source: &str,
     source_range: Range<usize>,
     state: &mut HtmlScanState,
-) -> Vec<ScannedImage> {
+) -> ScannedHtml {
     let bytes = html.as_bytes();
     if state.in_comment {
         if let Some(consumed) =
@@ -197,7 +210,7 @@ pub(super) fn scan_inline_html(
         {
             return scan_inline_remainder(html, raw_source, source_range, consumed, state);
         }
-        return Vec::new();
+        return ScannedHtml::default();
     }
     if state.in_cdata {
         if let Some(consumed) =
@@ -206,7 +219,7 @@ pub(super) fn scan_inline_html(
         {
             return scan_inline_remainder(html, raw_source, source_range, consumed, state);
         }
-        return Vec::new();
+        return ScannedHtml::default();
     }
     let trimmed_start = bytes
         .iter()
@@ -221,17 +234,17 @@ pub(super) fn scan_inline_html(
                 return scan_inline_remainder(html, raw_source, source_range, next, state);
             }
         }
-        return Vec::new();
+        return ScannedHtml::default();
     }
     if rest.starts_with(b"<!--") {
         let _ = consume_html_comment_start(rest, state);
-        return Vec::new();
+        return ScannedHtml::default();
     }
     if rest.starts_with(b"<![CDATA[") {
         state.in_cdata = true;
         state.cdata_brackets = 0;
         let _ = advance_html_cdata(&rest[9..], &mut state.in_cdata, &mut state.cdata_brackets);
-        return Vec::new();
+        return ScannedHtml::default();
     }
     if rest.starts_with(b"</") {
         let after = &rest[2..];
@@ -239,23 +252,38 @@ pub(super) fn scan_inline_html(
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-' || **b == b':')
             .count();
-        if name_len > 0 {
+        if name_len > 0
+            && after
+                .get(name_len)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+        {
             let close_name = &after[..name_len];
-            if close_name.eq_ignore_ascii_case(b"a")
-                && after
-                    .get(name_len)
-                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
-            {
+            if close_name.eq_ignore_ascii_case(b"a") {
                 state.html_link = None;
+            } else if close_name.eq_ignore_ascii_case(b"details") {
+                state.details_depth = state.details_depth.saturating_sub(1);
+                return ScannedHtml {
+                    images: Vec::new(),
+                    details_tags: vec![DetailsTag::CloseDetails {
+                        range: source_range,
+                    }],
+                };
+            } else if close_name.eq_ignore_ascii_case(b"summary") {
+                return ScannedHtml {
+                    images: Vec::new(),
+                    details_tags: vec![DetailsTag::CloseSummary {
+                        range: source_range,
+                    }],
+                };
             }
         }
-        return Vec::new();
+        return ScannedHtml::default();
     }
     if !rest.starts_with(b"<") || rest.starts_with(b"<?") || rest.starts_with(b"<!") {
-        return Vec::new();
+        return ScannedHtml::default();
     }
     let OpenTagParse::Tag(tag) = parse_open_tag(bytes, trimmed_start) else {
-        return Vec::new();
+        return ScannedHtml::default();
     };
     let name = &bytes[tag.name_start..tag.name_end];
     if name.eq_ignore_ascii_case(b"a") {
@@ -264,16 +292,44 @@ pub(super) fn scan_inline_html(
         {
             state.html_link = Some(Target::Url(href.into()));
         }
-        return Vec::new();
+        return ScannedHtml::default();
+    }
+    if name.eq_ignore_ascii_case(b"details") {
+        if !tag.self_closing {
+            state.details_depth += 1;
+            let default_open = has_boolean_attr(&html[tag.attrs_start..tag.attrs_end], "open");
+            return ScannedHtml {
+                images: Vec::new(),
+                details_tags: vec![DetailsTag::OpenDetails {
+                    range: source_range,
+                    default_open,
+                }],
+            };
+        }
+        return ScannedHtml::default();
+    }
+    if name.eq_ignore_ascii_case(b"summary") {
+        if !tag.self_closing {
+            return ScannedHtml {
+                images: Vec::new(),
+                details_tags: vec![DetailsTag::OpenSummary {
+                    range: source_range,
+                }],
+            };
+        }
+        return ScannedHtml::default();
     }
     if name.eq_ignore_ascii_case(b"img") {
         let Some(image) = build_image(&html[tag.attrs_start..tag.attrs_end], source_range) else {
-            return Vec::new();
+            return ScannedHtml::default();
         };
-        return vec![ScannedImage {
-            image,
-            link_target: state.html_link.clone(),
-        }];
+        return ScannedHtml {
+            images: vec![ScannedImage {
+                image,
+                link_target: state.html_link.clone(),
+            }],
+            details_tags: Vec::new(),
+        };
     }
     if !tag.self_closing && is_raw_text_tag(name) {
         let lower = std::str::from_utf8(name)
@@ -281,7 +337,7 @@ pub(super) fn scan_inline_html(
             .to_ascii_lowercase();
         state.raw_text_tag = Some(lower);
     }
-    Vec::new()
+    ScannedHtml::default()
 }
 
 fn scan_inline_remainder(
@@ -290,17 +346,21 @@ fn scan_inline_remainder(
     source_range: Range<usize>,
     offset: usize,
     state: &mut HtmlScanState,
-) -> Vec<ScannedImage> {
-    let mut items = scan_images_with_state(&html[offset..], offset, state);
-    if items.is_empty() {
-        return items;
+) -> ScannedHtml {
+    let mut scanned = scan_images_with_state(&html[offset..], offset, state);
+    if scanned.images.is_empty() && scanned.details_tags.is_empty() {
+        return scanned;
     }
     if html.len() == raw_source.len() {
-        for item in &mut items {
+        for item in &mut scanned.images {
             item.image.range = (source_range.start + item.image.range.start)
                 ..(source_range.start + item.image.range.end);
         }
-        return items;
+        for tag in &mut scanned.details_tags {
+            let range = tag_range_mut(tag);
+            *range = (source_range.start + range.start)..(source_range.start + range.end);
+        }
+        return scanned;
     }
     // Map normalized line offsets back into `raw_source` when multiline inline
     // HTML inside a blockquote had continuation prefixes stripped.
@@ -319,7 +379,7 @@ fn scan_inline_remainder(
         }
         norm_pos += line.len();
     }
-    items.retain_mut(|item| {
+    scanned.images.retain_mut(|item| {
         let start = map_inline_offset(&segments, item.image.range.start, false);
         let end = map_inline_offset(&segments, item.image.range.end, true);
         if let (Some(s), Some(e)) = (start, end)
@@ -331,7 +391,29 @@ fn scan_inline_remainder(
             false
         }
     });
-    items
+    scanned.details_tags.retain_mut(|tag| {
+        let range = tag_range_mut(tag);
+        let start = map_inline_offset(&segments, range.start, false);
+        let end = map_inline_offset(&segments, range.end, true);
+        if let (Some(s), Some(e)) = (start, end)
+            && s < e
+        {
+            *range = s..e;
+            true
+        } else {
+            false
+        }
+    });
+    scanned
+}
+
+fn tag_range_mut(tag: &mut DetailsTag) -> &mut Range<usize> {
+    match tag {
+        DetailsTag::OpenDetails { range, .. }
+        | DetailsTag::CloseDetails { range }
+        | DetailsTag::OpenSummary { range }
+        | DetailsTag::CloseSummary { range } => range,
+    }
 }
 
 fn map_inline_offset(
@@ -354,22 +436,22 @@ fn map_inline_offset(
 }
 
 /// Scan an HTML fragment starting at `base` in the document for `<img ...>`
-/// tags and any enclosing `<a href="...">` targets while preserving cross-block
-/// raw-text element state (`<script>`, `<style>`, and similar elements),
-/// HTML comment state (`<!-- ... -->`), and anchor state (`<a>...</a>`).
+/// tags, `<details>`/`<summary>` tags, and any enclosing `<a href="...">`
+/// targets while preserving cross-block raw-text element, comment, CDATA,
+/// anchor, and details state.
 pub(super) fn scan_images_with_state(
     html: &str,
     base: usize,
     state: &mut HtmlScanState,
-) -> Vec<ScannedImage> {
+) -> ScannedHtml {
     let bytes = html.as_bytes();
-    let mut items = Vec::new();
+    let mut out = ScannedHtml::default();
     let mut i = 0;
     if state.in_comment {
         let Some(consumed) =
             advance_html_comment(bytes, &mut state.in_comment, &mut state.comment_dashes)
         else {
-            return items;
+            return out;
         };
         i = consumed;
     }
@@ -377,14 +459,14 @@ pub(super) fn scan_images_with_state(
         let Some(consumed) =
             advance_html_cdata(&bytes[i..], &mut state.in_cdata, &mut state.cdata_brackets)
         else {
-            return items;
+            return out;
         };
         i += consumed;
     }
     if let Some(expected) = state.raw_text_tag.as_deref() {
         let (next, closed) = skip_raw_text_element(bytes, i, expected.as_bytes());
         if !closed {
-            return items;
+            return out;
         }
         state.raw_text_tag = None;
         i = next;
@@ -428,17 +510,27 @@ pub(super) fn scan_images_with_state(
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-' || **b == b':')
                 .count();
-            if name_len > 0 {
+            let end = skip_tag_end(bytes, i + 2);
+            if name_len > 0
+                && after
+                    .get(name_len)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+            {
                 let close_name = &after[..name_len];
-                if close_name.eq_ignore_ascii_case(b"a")
-                    && after
-                        .get(name_len)
-                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
-                {
+                if close_name.eq_ignore_ascii_case(b"a") {
                     state.html_link = None;
+                } else if close_name.eq_ignore_ascii_case(b"details") {
+                    state.details_depth = state.details_depth.saturating_sub(1);
+                    out.details_tags.push(DetailsTag::CloseDetails {
+                        range: base + i..base + end,
+                    });
+                } else if close_name.eq_ignore_ascii_case(b"summary") {
+                    out.details_tags.push(DetailsTag::CloseSummary {
+                        range: base + i..base + end,
+                    });
                 }
             }
-            i = skip_tag_end(bytes, i + 2);
+            i = end;
             continue;
         }
         let tag = match parse_open_tag(bytes, i) {
@@ -457,10 +549,27 @@ pub(super) fn scan_images_with_state(
                 state.html_link = Some(Target::Url(href.into()));
             }
             i = tag.end;
+        } else if name.eq_ignore_ascii_case(b"details") {
+            if !tag.self_closing {
+                state.details_depth += 1;
+                let default_open = has_boolean_attr(&html[tag.attrs_start..tag.attrs_end], "open");
+                out.details_tags.push(DetailsTag::OpenDetails {
+                    range: base + i..base + tag.end,
+                    default_open,
+                });
+            }
+            i = tag.end;
+        } else if name.eq_ignore_ascii_case(b"summary") {
+            if !tag.self_closing {
+                out.details_tags.push(DetailsTag::OpenSummary {
+                    range: base + i..base + tag.end,
+                });
+            }
+            i = tag.end;
         } else if name.eq_ignore_ascii_case(b"img") {
             let img_range = base + i..base + tag.end;
             if let Some(image) = build_image(&html[tag.attrs_start..tag.attrs_end], img_range) {
-                items.push(ScannedImage {
+                out.images.push(ScannedImage {
                     image,
                     link_target: state.html_link.clone(),
                 });
@@ -480,7 +589,7 @@ pub(super) fn scan_images_with_state(
             i = tag.end;
         }
     }
-    items
+    out
 }
 
 fn skip_closed_html_comment(bytes: &[u8]) -> Option<usize> {
@@ -561,6 +670,7 @@ pub(super) fn scan_images(
 ) -> Vec<Image> {
     let mut state = HtmlScanState::default();
     scan_images_with_state(html, base, &mut state)
+        .images
         .into_iter()
         .map(|item| item.image)
         .collect()

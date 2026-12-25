@@ -18,6 +18,7 @@ use crate::images::ImageStore;
 use crate::images::write_delete_placements;
 use crate::images::write_free_image;
 use crate::layout::BreakHighlight;
+use crate::layout::DetailsRow;
 use crate::layout::Page;
 use crate::layout::printable;
 use crate::save_as::SavePromptView;
@@ -535,6 +536,10 @@ pub(crate) fn body(
             draw_block_image_row(frame, area.width, y, block);
             continue;
         }
+        if let Some(details) = &row.details_row {
+            draw_details_row(frame, area.width, y, details);
+            continue;
+        }
         for glyph in &row.glyphs {
             if glyph.text.is_empty() {
                 continue;
@@ -601,6 +606,65 @@ pub(crate) fn body(
         }
         Footer::Save(save) => {
             frame.render_widget(&save.line, bottom);
+        }
+    }
+}
+
+fn draw_details_row(
+    frame: &mut Frame,
+    width: u16,
+    y: u16,
+    details: &DetailsRow,
+) {
+    if width == 0 {
+        return;
+    }
+    match details {
+        DetailsRow::Header {
+            open,
+            text,
+            selected,
+            matched,
+            ..
+        } => {
+            let twisty = if *open { "\u{25BE} " } else { "\u{25B8} " };
+            let (twisty_style, text_style) = if *selected {
+                let s = Style::new().white().on_blue().add_modifier(Modifier::BOLD);
+                (s, s)
+            } else if *matched {
+                let s = Style::new()
+                    .black()
+                    .on_yellow()
+                    .add_modifier(Modifier::BOLD);
+                (s, s)
+            } else {
+                (
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::new().add_modifier(Modifier::BOLD),
+                )
+            };
+            frame
+                .buffer_mut()
+                .set_stringn(0, y, twisty, usize::from(width), twisty_style);
+            if width > 2 && !text.is_empty() {
+                frame
+                    .buffer_mut()
+                    .set_stringn(2, y, text, usize::from(width - 2), text_style);
+            }
+        }
+        DetailsRow::Footer {
+            selected, matched, ..
+        } => {
+            let style = if *selected {
+                Style::new().white().on_blue()
+            } else if *matched {
+                Style::new().black().on_yellow()
+            } else {
+                Style::new().add_modifier(Modifier::DIM)
+            };
+            frame
+                .buffer_mut()
+                .set_stringn(0, y, "└───", usize::from(width), style);
         }
     }
 }

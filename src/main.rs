@@ -1230,6 +1230,19 @@ impl Document {
             .get_or_init(|| markdown::Preview::new(self.source(), syntax))
     }
 
+    fn details_blocks_if_present(
+        &self,
+        syntax: &mut markdown::SyntaxCache,
+    ) -> Vec<markdown::DetailsBlock> {
+        if let Some(preview) = self.markdown.get() {
+            return preview.details_blocks();
+        }
+        if self.text.chunks().any(|c| c.contains('<')) {
+            return self.preview(syntax).details_blocks();
+        }
+        Vec::new()
+    }
+
     fn save(
         &mut self,
         path: &Path,
@@ -1378,6 +1391,19 @@ fn active_highlights<'a>(
     highlights
 }
 
+fn set_details_open(
+    overrides: &mut std::collections::HashMap<usize, bool>,
+    open_tag_start: usize,
+    default_open: bool,
+    next_open: bool,
+) {
+    if next_open == default_open {
+        overrides.remove(&open_tag_start);
+    } else {
+        overrides.insert(open_tag_start, next_open);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_find(
     outcome: find::FindOutcome,
@@ -1385,6 +1411,7 @@ fn apply_find(
     active: &mut usize,
     first_visible: &mut Option<usize>,
     find: &mut find::Find,
+    syntax: &mut markdown::SyntaxCache,
     follow: &mut bool,
     scrolled: &mut bool,
 ) {
@@ -1393,6 +1420,8 @@ fn apply_find(
         find::FindOutcome::Closed => *follow = !*scrolled,
         find::FindOutcome::Jump(range) => {
             let tab = &mut tabs[*active];
+            let blocks = tab.document.details_blocks_if_present(syntax);
+            tab.expand_details_for(&blocks, &range);
             let snapped = tab.document.snap_range(range.clone());
             tab.selection = Selection {
                 anchor: snapped.start,
@@ -1448,6 +1477,7 @@ fn apply_find(
                 active,
                 first_visible,
                 find,
+                syntax,
                 follow,
                 scrolled,
             );
@@ -1612,6 +1642,8 @@ impl Editor {
                 tab.last_match = None;
                 tab.preferred_caret = None;
                 tab.revealed_inline_image = None;
+                tab.revealed_details = None;
+                tab.details_open.clear();
                 tab.stable_image_preview = None;
                 self.images.refresh();
                 self.follow = !was_scrolled;
@@ -1690,6 +1722,7 @@ impl Editor {
             .replace('\r', "\n")
             .replace('\n', tab.newline);
         let range = tab.selection.range();
+        tab.adjust_details_after_edit(&range, normalized.len());
         update_stable_preview(
             &mut tab.stable_image_preview,
             &range,
@@ -1727,6 +1760,11 @@ impl Editor {
         self.first_visible = None;
         if let Err(e) = tabs::follow(&mut self.tabs, &mut self.active, target, new_tab) {
             self.message = format!(" Cannot follow link: {e}");
+        } else {
+            let tab = &mut self.tabs[self.active];
+            let cursor = tab.selection.cursor;
+            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+            tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
         }
     }
 
@@ -1773,11 +1811,12 @@ impl Editor {
         {
             let tab = &self.tabs[active];
             let index = tab.document.preview(&mut self.syntax);
-            caret_window = view.window_with_stable(
+            caret_window = view.window_with_state(
                 &tab.document.text,
                 index,
                 tab.selection.cursor,
                 tab.stable_image_preview.as_ref(),
+                &tab.details_open,
             );
             let mut img_ctx = layout::ImageContext {
                 store: &mut self.images,
@@ -1787,12 +1826,17 @@ impl Editor {
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: self.kitty_graphics,
             };
-            let mut next = view.page_with_images(
+            let details_ctx = layout::DetailsContext {
+                open: &tab.details_open,
+                revealed: tab.revealed_details,
+            };
+            let mut next = view.page_with_state(
                 &caret_window,
                 index,
                 tab.selection,
                 active_highlights(&self.find, tab),
                 Some(&mut img_ctx),
+                Some(&details_ctx),
             );
             next.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             caret_page = next;
@@ -1923,6 +1967,7 @@ impl Editor {
                                         &mut self.active,
                                         &mut self.first_visible,
                                         &mut self.find,
+                                        &mut self.syntax,
                                         &mut self.follow,
                                         &mut self.scrolled,
                                     );
@@ -1939,6 +1984,7 @@ impl Editor {
                                 &mut self.active,
                                 &mut self.first_visible,
                                 &mut self.find,
+                                &mut self.syntax,
                                 &mut self.follow,
                                 &mut self.scrolled,
                             ),
@@ -1954,6 +2000,7 @@ impl Editor {
                         &mut self.active,
                         &mut self.first_visible,
                         &mut self.find,
+                        &mut self.syntax,
                         &mut self.follow,
                         &mut self.scrolled,
                     );
@@ -2006,6 +2053,7 @@ impl Editor {
                                     &mut self.active,
                                     &mut self.first_visible,
                                     &mut self.find,
+                                    &mut self.syntax,
                                     &mut self.follow,
                                     &mut self.scrolled,
                                 );
@@ -2069,9 +2117,36 @@ impl Editor {
                             .then(|| page.caret_hint(index, m.column, tab.selection.cursor));
                         if let Some(hit) = hit
                             && let Some(modifiers) = self.clicks.released(m, hit.1)
-                            && (modifiers.is_empty() || modifiers == KeyModifiers::CONTROL)
                         {
-                            if modifiers == KeyModifiers::CONTROL {
+                            if on_row == Some(hit.0)
+                                && m.column < page.rows[hit.0].width
+                                && let Some((open_tag_start, default_open, currently_open)) =
+                                    page.details_header_at(hit.0)
+                            {
+                                if modifiers.is_empty() {
+                                    set_details_open(
+                                        &mut tab.details_open,
+                                        open_tag_start,
+                                        default_open,
+                                        !currently_open,
+                                    );
+                                    tab.revealed_details = None;
+                                    tab.selection = Selection::at(page.rows[hit.0].hit(0));
+                                    self.clicks.followed();
+                                } else if modifiers == KeyModifiers::SHIFT {
+                                    if !currently_open {
+                                        set_details_open(
+                                            &mut tab.details_open,
+                                            open_tag_start,
+                                            default_open,
+                                            true,
+                                        );
+                                    }
+                                    tab.revealed_details = Some(open_tag_start);
+                                    tab.selection = Selection::at(page.rows[hit.0].hit(0));
+                                    self.clicks.followed();
+                                }
+                            } else if modifiers == KeyModifiers::CONTROL {
                                 if let Some(target) = page.link(m.column, hit).cloned() {
                                     self.follow_link(target, true);
                                 } else if let Some(target) =
@@ -2082,16 +2157,18 @@ impl Editor {
                                         self.message = format!(" Cannot open image: {e}");
                                     }
                                 }
-                            } else if let Some(img) = &image_hit {
-                                if img.mode == images::ImageMode::Inline && !img.revealed {
-                                    tab.revealed_inline_image = Some(img.range.start);
-                                } else if img.mode == images::ImageMode::Inline
-                                    && let Some(target) = page.link(m.column, hit).cloned()
-                                {
+                            } else if modifiers.is_empty() {
+                                if let Some(img) = &image_hit {
+                                    if img.mode == images::ImageMode::Inline && !img.revealed {
+                                        tab.revealed_inline_image = Some(img.range.start);
+                                    } else if img.mode == images::ImageMode::Inline
+                                        && let Some(target) = page.link(m.column, hit).cloned()
+                                    {
+                                        self.follow_link(target, false);
+                                    }
+                                } else if let Some(target) = page.link(m.column, hit).cloned() {
                                     self.follow_link(target, false);
                                 }
-                            } else if let Some(target) = page.link(m.column, hit).cloned() {
-                                self.follow_link(target, false);
                             }
                         }
                     } else if tab.selection != before_sel && tab.selection.drag_reveal.is_none() {
@@ -2142,6 +2219,8 @@ impl Editor {
                     tab.active_match(),
                     forward,
                 ) {
+                    let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+                    tab.expand_details_for(&blocks, &range);
                     let snapped = tab.document.snap_range(range.clone());
                     tab.selection = Selection {
                         anchor: snapped.start,
@@ -2231,6 +2310,7 @@ impl Editor {
                             &mut self.active,
                             &mut self.first_visible,
                             &mut self.find,
+                            &mut self.syntax,
                             &mut self.follow,
                             &mut self.scrolled,
                         );
@@ -2257,7 +2337,11 @@ impl Editor {
                             tab.last_match = None;
                             tab.preferred_caret = None;
                             tab.revealed_inline_image = None;
+                            tab.revealed_details = None;
                             tab.stable_image_preview = None;
+                            let cursor = restored.cursor;
+                            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+                            tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
                         }
                     }
                     KeyCode::Char('o') if pending.is_none() => {}
@@ -2281,6 +2365,48 @@ impl Editor {
             }
             Event::Key(k) => {
                 let tab = &mut self.tabs[active];
+                if tab.selection.range().is_empty()
+                    && !k.modifiers.contains(KeyModifiers::SHIFT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && let Some((open_tag_start, default_open, currently_open)) =
+                        page.details_header_at(page.caret.0)
+                {
+                    match k.code {
+                        KeyCode::Enter | KeyCode::Char(' ') => {
+                            set_details_open(
+                                &mut tab.details_open,
+                                open_tag_start,
+                                default_open,
+                                !currently_open,
+                            );
+                            tab.revealed_details = None;
+                            tab.selection = Selection::at(page.rows[page.caret.0].hit(0));
+                            tab.last_match = None;
+                            tab.preferred_caret = None;
+                            return false;
+                        }
+                        KeyCode::Right => {
+                            if currently_open {
+                                tab.revealed_details = Some(open_tag_start);
+                            } else {
+                                tab.selection = Selection::at(page.rows[page.caret.0].end());
+                            }
+                            tab.last_match = None;
+                            tab.preferred_caret = None;
+                            return false;
+                        }
+                        KeyCode::Left if !currently_open => {
+                            let block_start = page.rows[page.caret.0].hit(0);
+                            if tab.selection.cursor > block_start {
+                                tab.selection = Selection::at(block_start);
+                                tab.last_match = None;
+                                tab.preferred_caret = None;
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match key_action(
                     k.code,
                     page,
@@ -2315,6 +2441,7 @@ impl Editor {
                         {
                             tab.revealed_inline_image = None;
                         }
+                        tab.adjust_details_after_edit(&range, value.len());
                         update_stable_preview(
                             &mut tab.stable_image_preview,
                             &range,
@@ -2374,11 +2501,12 @@ impl Editor {
             } else {
                 tab.top.offset
             };
-            window = view.window_with_stable(
+            window = view.window_with_state(
                 &tab.document.text,
                 index,
                 focus,
                 tab.stable_image_preview.as_ref(),
+                &tab.details_open,
             );
             let mut img_ctx = layout::ImageContext {
                 store: &mut self.images,
@@ -2388,12 +2516,17 @@ impl Editor {
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: self.kitty_graphics,
             };
-            page = view.page_with_images(
+            let details_ctx = layout::DetailsContext {
+                open: &tab.details_open,
+                revealed: tab.revealed_details,
+            };
+            page = view.page_with_state(
                 &window,
                 index,
                 tab.selection,
                 active_highlights(&self.find, tab),
                 Some(&mut img_ctx),
+                Some(&details_ctx),
             );
             page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
@@ -2463,6 +2596,11 @@ fn sync_tab_image_state(
     {
         tab.revealed_inline_image = None;
     }
+    if let Some(start) = tab.revealed_details
+        && !page.keeps_details_reveal(start, tab.selection.cursor)
+    {
+        tab.revealed_details = None;
+    }
 }
 
 fn step_editor<D, P, R, N>(
@@ -2513,11 +2651,12 @@ where
         } else {
             tab.top.offset
         };
-        window = view.window_with_stable(
+        window = view.window_with_state(
             &tab.document.text,
             index,
             focus,
             tab.stable_image_preview.as_ref(),
+            &tab.details_open,
         );
         let mut img_ctx = layout::ImageContext {
             store: &mut editor.images,
@@ -2527,12 +2666,17 @@ where
             stable_preview: tab.stable_image_preview.as_ref(),
             kitty_graphics: editor.kitty_graphics,
         };
-        page = view.page_with_images(
+        let details_ctx = layout::DetailsContext {
+            open: &tab.details_open,
+            revealed: tab.revealed_details,
+        };
+        page = view.page_with_state(
             &window,
             index,
             tab.selection,
             active_highlights(&editor.find, tab),
             Some(&mut img_ctx),
+            Some(&details_ctx),
         );
         page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
         let mut resolved = page.resolve(tab.top);

@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crop::Rope;
 
+use super::DetailsBlock;
 use super::Image;
 use super::Index;
 use super::Link;
 use super::Style;
 use super::SyntaxCache;
+use super::is_details_open;
 use super::parse;
 
 // Rebuild checkpoints once after a large paste or a long typing session.
@@ -125,6 +128,117 @@ impl Preview {
         }
         self.edit = Some(edit);
         true
+    }
+
+    pub fn details_blocks(&self) -> Vec<DetailsBlock> {
+        let Some(edit) = &self.edit else {
+            return self.original.details.clone();
+        };
+        let start = edit.original.start;
+        let shift = edit.end as isize - edit.original.end as isize;
+        let mut out = Vec::new();
+        for d in &self.original.details {
+            if d.range.end <= start {
+                out.push(d.clone());
+            }
+        }
+        for d in &edit.parsed.details {
+            out.push(shift_details(d, start as isize));
+        }
+        if edit.guard_len > 0 {
+            for d in &self.original.details {
+                if d.range.start >= edit.original.end {
+                    out.push(shift_details(d, shift));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn details_at(
+        &self,
+        offset: usize,
+        open: &HashMap<usize, bool>,
+    ) -> Range<usize> {
+        let mut span = offset..offset;
+        for block in self.details_blocks() {
+            if block.range.start > offset {
+                break;
+            }
+            if block.range.end < offset {
+                continue;
+            }
+            if !is_details_open(open, &block) {
+                span.start = span.start.min(block.range.start);
+                span.end = span.end.max(block.range.end);
+            } else if let Some(header) = &block.header
+                && header.start <= offset
+                && offset <= header.end
+            {
+                span.start = span.start.min(header.start);
+                span.end = span.end.max(header.end);
+            }
+        }
+        span
+    }
+
+    pub fn extra_details_lines_starting_in(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        open: &HashMap<usize, bool>,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        let mut covered_end = 0usize;
+        for block in self.details_blocks() {
+            if block.range.start < covered_end {
+                continue;
+            }
+            if !is_details_open(open, &block) {
+                covered_end = block.range.end;
+                if range.contains(&block.range.start) {
+                    total += image_extra_lines(text, &block.range, 0);
+                }
+            } else if let Some(header) = &block.header
+                && range.contains(&header.start)
+            {
+                total += image_extra_lines(text, header, 0);
+            }
+        }
+        total
+    }
+
+    pub fn extra_details_lines_ending_in(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        open: &HashMap<usize, bool>,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        let mut covered_end = 0usize;
+        for block in self.details_blocks() {
+            if block.range.start < covered_end {
+                continue;
+            }
+            if !is_details_open(open, &block) {
+                covered_end = block.range.end;
+                if block.range.end > range.start && block.range.end <= range.end {
+                    total += image_extra_lines(text, &block.range, 0);
+                }
+            } else if let Some(header) = &block.header
+                && header.end > range.start
+                && header.end <= range.end
+            {
+                total += image_extra_lines(text, header, 0);
+            }
+        }
+        total
     }
 
     pub fn table_at(
@@ -353,6 +467,26 @@ impl Index {
                 .take_while(|r| r.start < range.end)
                 .map(|r| shifted(r.clone(), shift)),
         );
+        result.details.extend(
+            self.details
+                .iter()
+                .filter(|d| d.range.end > range.start && d.range.start < range.end)
+                .map(|d| shift_details(d, shift)),
+        );
+    }
+}
+
+fn shift_details(
+    block: &DetailsBlock,
+    delta: isize,
+) -> DetailsBlock {
+    DetailsBlock {
+        range: shifted(block.range.clone(), delta),
+        open_tag: shifted(block.open_tag.clone(), delta),
+        header: block.header.clone().map(|r| shifted(r, delta)),
+        footer: block.footer.clone().map(|r| shifted(r, delta)),
+        summary: block.summary.clone(),
+        default_open: block.default_open,
     }
 }
 

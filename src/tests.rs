@@ -1965,6 +1965,7 @@ fn apply_find_snaps_combining_graphemes_switches_tabs_and_keeps_source_lazy() {
         &mut active,
         &mut first_visible,
         &mut find,
+        &mut Default::default(),
         &mut follow,
         &mut scrolled,
     );
@@ -1994,6 +1995,7 @@ fn apply_find_snaps_combining_graphemes_switches_tabs_and_keeps_source_lazy() {
         &mut active,
         &mut first_visible,
         &mut find,
+        &mut Default::default(),
         &mut follow,
         &mut scrolled,
     );
@@ -4243,6 +4245,315 @@ fn ctrl_r_reloads_document_confirms_dirty_edits_and_refreshes_images() {
     );
     assert_eq!(stdin_editor.tabs[0].document.source(), "piped");
     assert!(stdin_editor.status().contains("Refreshed images"));
+}
+
+#[test]
+fn details_blocks_collapse_expand_nest_and_support_click_keyboard_and_find() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let text = concat!(
+        "intro [jump](#secret)\n",
+        "<details>\n\n",
+        "<summary> Functionality </summary>\n\n",
+        "## Secret\n\n",
+        "Hidden **body** text\n\n",
+        "<details>\n",
+        "<summary>Nested</summary>\n",
+        "Inner line\n",
+        "</details>\n\n",
+        "</details>\n",
+        "<details open>\n",
+        "Default open body\n",
+        "</details>\n\n",
+        "```html\n",
+        "<details><summary>Code</summary></details>\n",
+        "```\n",
+        "<!-- <details><summary>Hidden</summary></details> -->\n",
+        "after\n"
+    );
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let now = Instant::now();
+
+    let render_lines = |editor: &mut crate::Editor, width: u16, height: u16| -> Vec<String> {
+        let tab = &editor.tabs[0];
+        let index = tab.document.preview(&mut editor.syntax);
+        let view = crate::layout::View {
+            width,
+            height,
+            kitty: false,
+        };
+        let window = view.window_with_state(
+            &tab.document.text,
+            index,
+            tab.selection.cursor,
+            None,
+            &tab.details_open,
+        );
+        let details_ctx = crate::layout::DetailsContext {
+            open: &tab.details_open,
+            revealed: tab.revealed_details,
+        };
+        let page = view.page_with_state(
+            &window,
+            index,
+            tab.selection,
+            crate::active_highlights(&editor.find, tab),
+            None,
+            Some(&details_ctx),
+        );
+        let top = page.follow(page.resolve(tab.top), height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height + 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    top,
+                    height,
+                    &crate::render::Footer::Status(""),
+                    &Default::default(),
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    // Initial render: first details block is collapsed with right-pointing
+    // twisty; second (<details open>) is expanded with default "Details" label
+    // and dim closing marker; fenced code <details> stays raw.
+    let initial = render_lines(&mut editor, 60, 12);
+    assert_eq!(initial[0], "intro [jump](#secret)");
+    assert_eq!(initial[1], "\u{25B8} Functionality");
+    assert_eq!(initial[2], "\u{25BE} Details");
+    assert_eq!(initial[3], "Default open body");
+    assert_eq!(initial[4], "└───");
+    assert_eq!(initial[5], "");
+    assert_eq!(initial[6], "```html");
+    assert_eq!(initial[7], "<details><summary>Code</summary></details>");
+    assert_eq!(initial[8], "```");
+    assert_eq!(
+        initial[9],
+        "<!-- <details><summary>Hidden</summary></details> -->"
+    );
+    assert_eq!(initial[10], "after");
+    assert!(!editor.tabs[0].document.dirty());
+
+    // Clicking the collapsed twisty row expands it without modifying the file.
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            50,
+            13,
+            now,
+        );
+    }
+    assert!(!editor.tabs[0].document.dirty());
+    let expanded = render_lines(&mut editor, 50, 14);
+    assert_eq!(expanded[1], "\u{25BE} Functionality");
+    assert!(expanded.iter().any(|l| l == "Hidden body text"));
+    // Nested details starts collapsed inside the expanded outer block.
+    assert!(expanded.iter().any(|l| l == "\u{25B8} Nested"));
+
+    // Keyboard Enter on the expanded twisty header collapses it back.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        50,
+        13,
+        now,
+    );
+    let recollapsed = render_lines(&mut editor, 50, 12);
+    assert_eq!(recollapsed[1], "\u{25B8} Functionality");
+    assert_eq!(recollapsed[2], "\u{25BE} Details");
+
+    // Keyboard Space expands it again, and Right reveals raw tags for editing.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+        50,
+        13,
+        now,
+    );
+    let reopened = render_lines(&mut editor, 50, 14);
+    assert_eq!(reopened[1], "\u{25BE} Functionality");
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        50,
+        13,
+        now,
+    );
+    let revealed = render_lines(&mut editor, 50, 14);
+    assert_eq!(revealed[1], "<details>");
+    assert_eq!(revealed[3], "<summary> Functionality </summary>");
+
+    // Collapse outer again, then search for "Inner line" with Ctrl-F: Find
+    // automatically expands both outer and nested details blocks.
+    editor.tabs[0].details_open.clear();
+    editor.tabs[0].revealed_details = None;
+    editor.tabs[0].selection = Selection::at(0);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        50,
+        13,
+        now,
+    );
+    editor.send(Event::Paste("Inner line".into()), 50, 13, now);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        50,
+        13,
+        now,
+    );
+    let after_find = render_lines(&mut editor, 50, 16);
+    assert!(after_find.iter().any(|l| l == "Inner line"));
+
+    // Collapse outer again, then click the #secret link: anchor navigation
+    // expands the enclosing details block automatically.
+    editor.tabs[0].details_open.clear();
+    editor.tabs[0].selection = Selection::at(0);
+    editor.tabs[0].top = Default::default();
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 8,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            50,
+            13,
+            now,
+        );
+    }
+    let after_link = render_lines(&mut editor, 50, 14);
+    assert!(after_link.iter().any(|l| l.contains("Secret")));
+
+    // Editing before an expanded details block shifts its tracked offset so
+    // it stays open.
+    editor.tabs[0].selection = Selection::at(0);
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)),
+        50,
+        13,
+        now,
+    );
+    let after_prefix_edit = render_lines(&mut editor, 50, 14);
+    assert_eq!(after_prefix_edit[1], "\u{25BE} Functionality");
+
+    // Shift-click on a collapsed details twisty expands and reveals raw tags
+    // for editing, and clicking the dim closing bar reveals `</details>`.
+    let simple = "<details>\n<summary>Info</summary>\nBody\n</details>\n";
+    let mut simple_ed = crate::Editor::new(
+        vec![Tab::new("s.md".into(), Document::new(simple.into()))],
+        false,
+    );
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        simple_ed.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            40,
+            10,
+            now,
+        );
+    }
+    let shift_revealed = render_lines(&mut simple_ed, 40, 8);
+    assert_eq!(shift_revealed[0], "<details>");
+    assert_eq!(shift_revealed[1], "<summary>Info</summary>");
+    assert_eq!(shift_revealed[2], "Body");
+    assert_eq!(shift_revealed[3], "└───");
+
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        simple_ed.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now,
+        );
+    }
+    let footer_revealed = render_lines(&mut simple_ed, 40, 8);
+    assert_eq!(footer_revealed[0], "\u{25BE} Info");
+    assert_eq!(footer_revealed[1], "Body");
+    assert_eq!(footer_revealed[2], "</details>");
+}
+
+#[test]
+fn large_collapsed_details_block_fills_viewport_after_closing_tag() {
+    let body = "hidden line\n".repeat(120);
+    let text = format!(
+        "top\n<details>\n<summary>Big</summary>\n{body}</details>\nvisible after\nfinal line\n"
+    );
+    let rope = crop::Rope::from(text.as_str());
+    let index = crate::markdown::Preview::new(&text, &mut Default::default());
+    let view = crate::layout::View {
+        width: 40,
+        height: 6,
+        kitty: false,
+    };
+    let open = std::collections::HashMap::new();
+    let window = view.window_with_state(&rope, &index, 0, None, &open);
+    let ctx = crate::layout::DetailsContext {
+        open: &open,
+        revealed: None,
+    };
+    let page = view.page_with_state(
+        &window,
+        &index,
+        Selection::at(0),
+        Default::default(),
+        None,
+        Some(&ctx),
+    );
+    assert_eq!(page.rows.len(), 5);
+    assert!(matches!(
+        page.rows[1].details_row,
+        Some(crate::layout::DetailsRow::Header { open: false, .. })
+    ));
+    let after_row: String = page.rows[2].glyphs.iter().map(|g| g.text).collect();
+    assert_eq!(after_row, "visible after");
 }
 
 mod images;

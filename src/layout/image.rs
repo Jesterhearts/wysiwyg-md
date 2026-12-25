@@ -156,6 +156,7 @@ pub(super) fn plan_images<'a>(
     window: &Range<usize>,
     images: &[Image],
     tables: &[Range<usize>],
+    hidden_ranges: &[Range<usize>],
     formats: &Formats,
     reveal_cursor: usize,
     selected: &Range<usize>,
@@ -182,7 +183,10 @@ pub(super) fn plan_images<'a>(
         if image.range.start < window.start || image.range.end > window.end {
             continue;
         }
-        if overlaps_any(&image.range, tables) || formats[image.range.start].heading.is_some() {
+        if overlaps_any(&image.range, tables)
+            || overlaps_any(&image.range, hidden_ranges)
+            || formats[image.range.start].heading.is_some()
+        {
             continue;
         }
         let is_selected = !selected.is_empty()
