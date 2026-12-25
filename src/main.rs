@@ -1,3 +1,4 @@
+mod clipboard;
 mod find;
 mod images;
 mod layout;
@@ -192,7 +193,8 @@ fn main() -> io::Result<()> {
         println!(
             "{USAGE}\nOpen each file in a tab, or read piped stdin. Use - to read stdin \
              explicitly.\nDefault file: untitled.md\nCtrl-N and Ctrl-P switch tabs. Ctrl-W closes \
-             a tab.\nCtrl-F finds text. Ctrl-Z undoes. Ctrl-Y redoes. Ctrl-S saves. Ctrl-Q quits."
+             a tab.\nCtrl-C copies. Ctrl-V pastes. Ctrl-F finds text. Ctrl-Z undoes. Ctrl-Y \
+             redoes. Ctrl-S saves. Ctrl-Q quits."
         );
         return Ok(());
     };
@@ -1423,6 +1425,9 @@ fn apply_find(
             *follow = true;
             *scrolled = false;
         }
+        find::FindOutcome::Copy | find::FindOutcome::Paste => {
+            unreachable!("clipboard find outcomes are handled by Editor")
+        }
         find::FindOutcome::NextTab | find::FindOutcome::PrevTab => {
             let count = tabs.len();
             *first_visible = None;
@@ -1469,6 +1474,7 @@ struct Editor {
     save_as: save_as::SavePrompt,
     syntax: markdown::SyntaxCache,
     images: images::ImageStore,
+    clipboard: clipboard::Clipboard,
     cell: images::CellSize,
     kitty: bool,
     kitty_graphics: bool,
@@ -1507,6 +1513,10 @@ impl Editor {
             save_as: save_as::SavePrompt::default(),
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
+            #[cfg(test)]
+            clipboard: clipboard::Clipboard::in_memory(),
+            #[cfg(not(test))]
+            clipboard: clipboard::Clipboard::system(),
             cell: images::CellSize::default(),
             kitty: caps.sizing,
             kitty_graphics: caps.graphics,
@@ -1607,6 +1617,42 @@ impl Editor {
             }
             Err(e) => self.message = format!(" Save failed: {e}"),
         }
+    }
+
+    fn copy_text(
+        &mut self,
+        text: &str,
+    ) {
+        match self.clipboard.copy(text) {
+            Ok(()) => self.message = " Copied".into(),
+            Err(e) => self.message = format!(" Copy failed: {e}"),
+        }
+    }
+
+    fn paste_into_active(
+        &mut self,
+        value: &str,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        let normalized = value
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', tab.newline);
+        let range = tab.selection.range();
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &range,
+            &normalized,
+            &tab.document.text,
+        );
+        tab.selection =
+            Selection::at(
+                tab.document
+                    .replace(tab.selection, range, &normalized, None),
+            );
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
     }
 
     fn follow_link(
@@ -1744,6 +1790,22 @@ impl Editor {
                             save_as::SavePromptOutcome::Submit(path) => {
                                 self.save_active_to(path, None);
                             }
+                            save_as::SavePromptOutcome::Copy => {
+                                if let Some(selected) =
+                                    self.save_as.selected_text().map(str::to_owned)
+                                {
+                                    self.copy_text(&selected);
+                                }
+                                self.follow = false;
+                            }
+                            save_as::SavePromptOutcome::Paste => {
+                                match self.clipboard.paste() {
+                                    Ok(value) if !value.is_empty() => self.save_as.paste(&value),
+                                    Ok(_) => {}
+                                    Err(e) => self.message = format!(" Paste failed: {e}"),
+                                }
+                                self.follow = false;
+                            }
                         }
                         return false;
                     }
@@ -1792,15 +1854,44 @@ impl Editor {
                     if let find::FindKey::Handled(outcome) =
                         self.find.handle_key(k, &self.tabs[active].document.text)
                     {
-                        apply_find(
-                            outcome,
-                            &mut self.tabs,
-                            &mut self.active,
-                            &mut self.first_visible,
-                            &mut self.find,
-                            &mut self.follow,
-                            &mut self.scrolled,
-                        );
+                        match outcome {
+                            find::FindOutcome::Copy => {
+                                if let Some(selected) = self.find.selected_text().map(str::to_owned)
+                                {
+                                    self.copy_text(&selected);
+                                }
+                                self.follow = false;
+                            }
+                            find::FindOutcome::Paste => match self.clipboard.paste() {
+                                Ok(value) if !value.is_empty() => {
+                                    let outcome =
+                                        self.find.paste(&value, &self.tabs[active].document.text);
+                                    apply_find(
+                                        outcome,
+                                        &mut self.tabs,
+                                        &mut self.active,
+                                        &mut self.first_visible,
+                                        &mut self.find,
+                                        &mut self.follow,
+                                        &mut self.scrolled,
+                                    );
+                                }
+                                Ok(_) => self.follow = false,
+                                Err(e) => {
+                                    self.message = format!(" Paste failed: {e}");
+                                    self.follow = false;
+                                }
+                            },
+                            other => apply_find(
+                                other,
+                                &mut self.tabs,
+                                &mut self.active,
+                                &mut self.first_visible,
+                                &mut self.find,
+                                &mut self.follow,
+                                &mut self.scrolled,
+                            ),
+                        }
                         return false;
                     }
                 }
@@ -1971,26 +2062,7 @@ impl Editor {
                 _ => {}
             },
             Event::Paste(value) => {
-                let tab = &mut self.tabs[active];
-                let normalized = value
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\n', tab.newline);
-                let range = tab.selection.range();
-                update_stable_preview(
-                    &mut tab.stable_image_preview,
-                    &range,
-                    &normalized,
-                    &tab.document.text,
-                );
-                tab.selection =
-                    Selection::at(
-                        tab.document
-                            .replace(tab.selection, range, &normalized, None),
-                    );
-                tab.last_match = None;
-                tab.preferred_caret = None;
-                tab.revealed_inline_image = None;
+                self.paste_into_active(&value);
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -2053,12 +2125,28 @@ impl Editor {
                     && !matches!(k.code, KeyCode::Left | KeyCode::Right) =>
             {
                 match k.code {
-                    KeyCode::Char('q' | 'c') => {
+                    KeyCode::Char('q' | 'Q') => {
                         if quitting == Some('q') || !self.tabs.iter().any(|t| t.document.dirty()) {
                             return true;
                         }
                         self.confirm = Some('q');
                     }
+                    KeyCode::Char('c' | 'C') => {
+                        let range = self.tabs[active].selection.range();
+                        if !range.is_empty() {
+                            let selected = self.tabs[active]
+                                .document
+                                .text
+                                .byte_slice(range)
+                                .to_string();
+                            self.copy_text(&selected);
+                        }
+                    }
+                    KeyCode::Char('v' | 'V') => match self.clipboard.paste() {
+                        Ok(value) if !value.is_empty() => self.paste_into_active(&value),
+                        Ok(_) => {}
+                        Err(e) => self.message = format!(" Paste failed: {e}"),
+                    },
                     KeyCode::Char('n') | KeyCode::Tab => {
                         self.first_visible = None;
                         self.active = (active + 1) % count;

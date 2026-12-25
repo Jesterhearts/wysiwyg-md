@@ -16,6 +16,8 @@ pub enum SavePromptOutcome {
     Stay,
     Closed,
     Submit(PathBuf),
+    Copy,
+    Paste,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,6 +53,11 @@ impl SavePrompt {
         }
     }
 
+    pub fn selected_text(&self) -> Option<&str> {
+        let range = self.selected_range();
+        (!range.is_empty()).then(|| &self.path[range])
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         if self.path.is_empty() {
@@ -81,7 +88,7 @@ impl SavePrompt {
                 self.close();
                 SavePromptKey::Handled(SavePromptOutcome::Closed)
             }
-            KeyCode::Char('q' | 'c' | 'w' | 'n' | 'N' | 'p' | 'P' | 'f' | 'F')
+            KeyCode::Char('q' | 'w' | 'n' | 'N' | 'p' | 'P' | 'f' | 'F')
             | KeyCode::Tab
             | KeyCode::BackTab
                 if ctrl =>
@@ -89,6 +96,8 @@ impl SavePrompt {
                 self.close();
                 SavePromptKey::PassThrough
             }
+            KeyCode::Char('c' | 'C') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Copy),
+            KeyCode::Char('v' | 'V') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Paste),
             KeyCode::Char('s' | 'S' | 'a' | 'A') if ctrl => {
                 self.select_all();
                 SavePromptKey::Handled(SavePromptOutcome::Stay)
@@ -362,7 +371,6 @@ mod tests {
 
         for code in [
             KeyCode::Char('q'),
-            KeyCode::Char('c'),
             KeyCode::Char('w'),
             KeyCode::Char('n'),
             KeyCode::Char('p'),

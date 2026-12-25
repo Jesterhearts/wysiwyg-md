@@ -35,6 +35,8 @@ pub enum FindOutcome {
     Closed,
     NextTab,
     PrevTab,
+    Copy,
+    Paste,
 }
 
 #[derive(Debug, PartialEq)]
@@ -95,6 +97,11 @@ impl Find {
         }
     }
 
+    pub fn selected_text(&self) -> Option<&str> {
+        let range = self.selected_range();
+        (!range.is_empty()).then(|| &self.query[range])
+    }
+
     pub fn open(
         &mut self,
         text: &Rope,
@@ -152,10 +159,12 @@ impl Find {
                 self.close();
                 FindKey::Handled(FindOutcome::Closed)
             }
-            KeyCode::Char('q' | 'c' | 'w' | 's') if ctrl => {
+            KeyCode::Char('q' | 'w' | 's') if ctrl => {
                 self.close();
                 FindKey::PassThrough
             }
+            KeyCode::Char('c' | 'C') if ctrl => FindKey::Handled(FindOutcome::Copy),
+            KeyCode::Char('v' | 'V') if ctrl => FindKey::Handled(FindOutcome::Paste),
             KeyCode::Char('n' | 'N') | KeyCode::Tab if ctrl => {
                 FindKey::Handled(FindOutcome::NextTab)
             }

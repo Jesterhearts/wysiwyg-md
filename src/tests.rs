@@ -3961,4 +3961,154 @@ fn shift_click_escape_sequences_and_link_editing() {
     assert_eq!(editor.tabs[0].selection, Selection::at(2));
 }
 
+#[test]
+fn ctrl_c_and_ctrl_v_copy_and_paste_without_quitting() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "note.md".into(),
+            Document::new("**bold** text\r\nsecond".into()),
+        )],
+        false,
+    );
+    let now = Instant::now();
+
+    // Ctrl-C with no selection does not quit and does not overwrite clipboard.
+    assert!(!editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    ));
+
+    // Select all and copy raw Markdown source.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert!(!editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    ));
+    assert_eq!(editor.status(), " Copied");
+    assert_eq!(editor.tabs[0].selection.range(), 0..21);
+
+    // Move to end and paste with Ctrl-V; line endings match the tab.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "**bold** text\r\nsecond\r\n**bold** text\r\nsecond"
+    );
+
+    // Undo reverses the paste in one step.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "**bold** text\r\nsecond\r\n"
+    );
+
+    // Ctrl-C and Ctrl-V also work inside the Find bar without closing it.
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert!(editor.find.is_open());
+    assert_eq!(editor.find.view().query, "bold");
+    assert!(!editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    ));
+    assert!(editor.find.is_open());
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(editor.find.view().query, "boldbold");
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+
+    // Ctrl-C and Ctrl-V also work inside the Save As prompt.
+    let mut stdin_editor = crate::Editor::new(
+        vec![Tab::from_stdin(Document::from_stdin("hello".into()))],
+        false,
+    );
+    stdin_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert!(stdin_editor.save_as.is_open());
+    assert!(!stdin_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    ));
+    assert!(stdin_editor.save_as.is_open());
+    stdin_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(stdin_editor.save_as.view().path, "");
+    stdin_editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    assert_eq!(stdin_editor.save_as.view().path, "untitled.md");
+}
+
 mod images;
