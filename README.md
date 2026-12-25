@@ -1,5 +1,17 @@
 # md-edit
 
+Yet another TUI Markdown editor. What makes this one any different?
+
+- A focus on what-you-see-is-what-you-get. Headings, images, and styling are fully rendered.
+- Styled elements remain styled as you edit them.
+- Headings are rendered using the kitty text sizing protocol so they appear properly styled
+  rather than as simple colored elements.
+- Images render inline using the kitty image protocols, allowing for rich document presentation.
+
+<details>
+
+<summary> Functionality </summary>
+
 Open one or more UTF-8 Markdown files with `cargo run --release -- notes.md draft.md`. Each distinct
 file opens in a tab, with the first file active. Press Ctrl-N or Ctrl-P to switch tabs.
 
@@ -135,3 +147,5 @@ still take longer to edit.
 The editor can reparse the entire note when you edit another section, change a fence or use
 reference links. Undo and redo also rebuild the index. When the edited section grows by more than 16
 KiB, the editor rebuilds the index so later edits can use the new paragraph boundaries.
+
+</details>
