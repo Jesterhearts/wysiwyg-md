@@ -73,7 +73,11 @@ impl OpenTarget {
 }
 
 pub(super) fn format_for_extension(path: &Path) -> Option<SupportedFormat> {
-    match image::ImageFormat::from_extension(path.extension()?)? {
+    let ext = path.extension()?;
+    if ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz") {
+        return Some(SupportedFormat::Svg);
+    }
+    match image::ImageFormat::from_extension(ext)? {
         image::ImageFormat::Png => Some(SupportedFormat::Png),
         image::ImageFormat::Jpeg => Some(SupportedFormat::Jpeg),
         image::ImageFormat::Gif => Some(SupportedFormat::Gif),
@@ -100,6 +104,9 @@ pub(super) fn validate_local_open_target(path: &Path) -> io::Result<PathBuf> {
             "image extension does not match file contents",
         ));
     }
+    if probed.format == SupportedFormat::Svg {
+        return Ok(stamp.path);
+    }
     let mut file = fs::File::open(&stamp.path)?;
     let file_len = file.metadata()?.len().min(MAX_FILE_BYTES);
     if probed.format == SupportedFormat::Jpeg {
@@ -108,7 +115,7 @@ pub(super) fn validate_local_open_target(path: &Path) -> io::Result<PathBuf> {
     }
     let limited = BufReader::new(LimitedFile::new(file, MAX_FILE_BYTES));
     let mut reader = ImageReader::new(limited).with_guessed_format()?;
-    if reader.format() != Some(probed.format.to_image_format()) {
+    if reader.format() != probed.format.to_image_format() {
         return Err(io::Error::other("unrecognized image contents"));
     }
     let mut limits = Limits::default();

@@ -10,6 +10,7 @@ use image::metadata::Orientation;
 
 use super::MAX_IMAGE_DIM;
 use super::MAX_IMAGE_PIXELS;
+use super::svg;
 
 const MAX_JPEG_SEGMENTS: usize = 256;
 const MAX_JPEG_HEADER_BYTES: usize = 64 * 1024;
@@ -24,16 +25,18 @@ pub(super) enum SupportedFormat {
     Gif,
     WebP,
     Bmp,
+    Svg,
 }
 
 impl SupportedFormat {
-    pub(super) fn to_image_format(self) -> image::ImageFormat {
+    pub(super) fn to_image_format(self) -> Option<image::ImageFormat> {
         match self {
-            Self::Png => image::ImageFormat::Png,
-            Self::Jpeg => image::ImageFormat::Jpeg,
-            Self::Gif => image::ImageFormat::Gif,
-            Self::WebP => image::ImageFormat::WebP,
-            Self::Bmp => image::ImageFormat::Bmp,
+            Self::Png => Some(image::ImageFormat::Png),
+            Self::Jpeg => Some(image::ImageFormat::Jpeg),
+            Self::Gif => Some(image::ImageFormat::Gif),
+            Self::WebP => Some(image::ImageFormat::WebP),
+            Self::Bmp => Some(image::ImageFormat::Bmp),
+            Self::Svg => None,
         }
     }
 }
@@ -71,6 +74,10 @@ impl ProbeError {
             message: message.into(),
             cacheable: true,
         }
+    }
+
+    pub(super) fn io_err(err: io::Error) -> Self {
+        Self::io(err)
     }
 
     fn io(err: io::Error) -> Self {
@@ -140,6 +147,8 @@ pub(super) fn probe_header_file(file: &mut fs::File) -> Result<ProbedHeader, Pro
         probe_webp(header, file)?
     } else if header.len() >= 2 && header[0] == 0xFF && header[1] == 0xD8 {
         probe_jpeg(file)?
+    } else if svg::looks_like_svg(header) {
+        svg::probe_svg(file)?
     } else {
         return Err(ProbeError::format("unsupported image format"));
     };

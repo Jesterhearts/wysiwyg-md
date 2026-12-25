@@ -20,6 +20,7 @@ mod decode;
 mod kitty;
 mod probe;
 mod source;
+mod svg;
 #[cfg(test)]
 mod tests;
 

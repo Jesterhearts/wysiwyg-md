@@ -27,6 +27,7 @@ use super::probe::oriented_dimensions;
 use super::probe::probe_header_file;
 use super::probe::verify_jpeg_complete;
 use super::source::file_stamp_from_meta;
+use super::svg::decode_svg_canvas;
 use crate::markdown::HtmlDimension;
 use crate::markdown::ImageSizeHint;
 
@@ -286,6 +287,9 @@ fn decode_canvas_inner(
             changed: true,
             allow_open: false,
         });
+    }
+    if probed.format == SupportedFormat::Svg {
+        return decode_svg_canvas(&mut file, key, max_alloc, max_file_bytes);
     }
     if probed.format == SupportedFormat::Jpeg {
         verify_jpeg_complete(&mut file, meta.len()).map_err(|err| DecodeError {
