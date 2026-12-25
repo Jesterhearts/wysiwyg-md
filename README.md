@@ -2,7 +2,7 @@
 
 Yet another TUI Markdown editor. What makes this one any different?
 
-- A focus on what-you-see-is-what-you-get. Headings, images, and styling are fully rendered.
+- A focus on what-you-see-is-what-you-get. Headings, images, tables, and styling are fully rendered.
 - Styled elements remain styled as you edit them.
 - Headings are rendered using the kitty text sizing protocol so they appear properly styled rather
   than as simple colored elements.
