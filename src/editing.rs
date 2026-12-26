@@ -28,71 +28,18 @@ pub fn toggle_inline(
                 selection,
             };
         }
-        // CommonMark emphasis cannot cross blank-line paragraph boundaries, so
-        // format or unwrap each non-empty paragraph block separately.
-        if let Some(op) = toggle_inline_across_paragraphs(source, &trimmed, marker) {
-            return op;
+        // Keep block containers (list markers, heading hashes, quote bars,
+        // task markers, and paragraph breaks) outside emphasis delimiters.
+        let blocks = editable_inline_blocks(source, &range);
+        if blocks.len() >= 2 {
+            return toggle_inline_blocks(source, &blocks, marker);
         }
-        let selected = &source[range.clone()];
-        if has_enclosed_marker(selected, marker) {
-            let inner = &selected[m..selected.len() - m];
-            return EditOp {
-                range: range.clone(),
-                replacement: inner.to_owned(),
-                selection: Selection {
-                    anchor: range.start,
-                    cursor: range.start + inner.len(),
-                    drag_reveal: None,
-                },
-            };
+        if let Some(block) = blocks.first()
+            && *block != trimmed
+        {
+            return toggle_inline_single(source, block, block, marker);
         }
-        if has_surrounding_marker(source, &range, marker) {
-            let outer = range.start - m..range.end + m;
-            return EditOp {
-                range: outer,
-                replacement: selected.to_owned(),
-                selection: Selection {
-                    anchor: range.start - m,
-                    cursor: range.end - m,
-                    drag_reveal: None,
-                },
-            };
-        }
-        let inner = &source[trimmed.clone()];
-        if has_enclosed_marker(inner, marker) {
-            let unwrapped = &inner[m..inner.len() - m];
-            return EditOp {
-                range: trimmed.clone(),
-                replacement: unwrapped.to_owned(),
-                selection: Selection {
-                    anchor: trimmed.start,
-                    cursor: trimmed.start + unwrapped.len(),
-                    drag_reveal: None,
-                },
-            };
-        }
-        if has_surrounding_marker(source, &trimmed, marker) {
-            let outer = trimmed.start - m..trimmed.end + m;
-            return EditOp {
-                range: outer,
-                replacement: inner.to_owned(),
-                selection: Selection {
-                    anchor: trimmed.start - m,
-                    cursor: trimmed.end - m,
-                    drag_reveal: None,
-                },
-            };
-        }
-        let replacement = format!("{marker}{inner}{marker}");
-        return EditOp {
-            range: trimmed.clone(),
-            replacement,
-            selection: Selection {
-                anchor: trimmed.start + m,
-                cursor: trimmed.end + m,
-                drag_reveal: None,
-            },
-        };
+        return toggle_inline_single(source, &range, &trimmed, marker);
     }
 
     let cursor = range.start;
@@ -110,6 +57,75 @@ pub fn toggle_inline(
     }
 }
 
+fn toggle_inline_single(
+    source: &str,
+    range: &Range<usize>,
+    trimmed: &Range<usize>,
+    marker: &str,
+) -> EditOp {
+    let m = marker.len();
+    let selected = &source[range.clone()];
+    if has_enclosed_marker(selected, marker) {
+        let inner = &selected[m..selected.len() - m];
+        return EditOp {
+            range: range.clone(),
+            replacement: inner.to_owned(),
+            selection: Selection {
+                anchor: range.start,
+                cursor: range.start + inner.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+    if has_surrounding_marker(source, range, marker) {
+        let outer = range.start - m..range.end + m;
+        return EditOp {
+            range: outer,
+            replacement: selected.to_owned(),
+            selection: Selection {
+                anchor: range.start - m,
+                cursor: range.end - m,
+                drag_reveal: None,
+            },
+        };
+    }
+    let inner = &source[trimmed.clone()];
+    if has_enclosed_marker(inner, marker) {
+        let unwrapped = &inner[m..inner.len() - m];
+        return EditOp {
+            range: trimmed.clone(),
+            replacement: unwrapped.to_owned(),
+            selection: Selection {
+                anchor: trimmed.start,
+                cursor: trimmed.start + unwrapped.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+    if has_surrounding_marker(source, trimmed, marker) {
+        let outer = trimmed.start - m..trimmed.end + m;
+        return EditOp {
+            range: outer,
+            replacement: inner.to_owned(),
+            selection: Selection {
+                anchor: trimmed.start - m,
+                cursor: trimmed.end - m,
+                drag_reveal: None,
+            },
+        };
+    }
+    let replacement = format!("{marker}{inner}{marker}");
+    EditOp {
+        range: trimmed.clone(),
+        replacement,
+        selection: Selection {
+            anchor: trimmed.start + m,
+            cursor: trimmed.end + m,
+            drag_reveal: None,
+        },
+    }
+}
+
 pub fn toggle_code(
     source: &str,
     selection: Selection,
@@ -118,6 +134,34 @@ pub fn toggle_code(
     if range.is_empty() {
         return toggle_inline(source, selection, "`");
     }
+    let trimmed = trim_range(source, &range);
+    if trimmed.is_empty() {
+        return EditOp {
+            range: range.start..range.start,
+            replacement: String::new(),
+            selection,
+        };
+    }
+
+    // Format each inline block separately when selection spans multiple
+    // paragraphs or list items (CommonMark code spans cannot cross blocks).
+    let blocks = editable_inline_blocks(source, &range);
+    if blocks.len() >= 2 {
+        return toggle_code_blocks(source, &blocks);
+    }
+    if let Some(block) = blocks.first()
+        && *block != trimmed
+    {
+        return toggle_code_single(source, block, block);
+    }
+    toggle_code_single(source, &range, &trimmed)
+}
+
+fn toggle_code_single(
+    source: &str,
+    range: &Range<usize>,
+    trimmed: &Range<usize>,
+) -> EditOp {
     let selected = &source[range.clone()];
 
     // Unwrap if the selection itself is a valid backtick code span.
@@ -133,13 +177,11 @@ pub fn toggle_code(
         };
     }
 
-    // Unwrap if matching backtick delimiters immediately surround the selection
-    // (including optional single-space code-span padding).
-    if let Some((outer, inner_len)) = surrounding_code_span(source, &range) {
-        let replacement = selected.to_owned();
+    // Unwrap if a single parsed code span in `source` encloses this selection.
+    if let Some((outer, inner_len)) = surrounding_code_span(source, range) {
         return EditOp {
             range: outer.clone(),
-            replacement,
+            replacement: selected.to_owned(),
             selection: Selection {
                 anchor: outer.start,
                 cursor: outer.start + inner_len,
@@ -148,30 +190,55 @@ pub fn toggle_code(
         };
     }
 
-    // Wrap with a backtick run longer than any run inside the selection, and
-    // add single-space padding when required by CommonMark code-span rules.
-    let fence_len = max_backtick_run(selected) + 1;
-    let fence = "`".repeat(fence_len);
-    let needs_pad = selected.starts_with('`')
-        || selected.ends_with('`')
-        || (selected.starts_with(' ')
-            && selected.ends_with(' ')
-            && selected.bytes().any(|b| b != b' '));
-    let pad = usize::from(needs_pad);
-    let replacement = if needs_pad {
-        format!("{fence} {selected} {fence}")
-    } else {
-        format!("{fence}{selected}{fence}")
-    };
+    let inner = &source[trimmed.clone()];
+    if let Some(unwrapped) = unwrap_code_span(inner) {
+        return EditOp {
+            range: trimmed.clone(),
+            replacement: unwrapped.to_owned(),
+            selection: Selection {
+                anchor: trimmed.start,
+                cursor: trimmed.start + unwrapped.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+    if let Some((outer, inner_len)) = surrounding_code_span(source, trimmed) {
+        return EditOp {
+            range: outer.clone(),
+            replacement: inner.to_owned(),
+            selection: Selection {
+                anchor: outer.start,
+                cursor: outer.start + inner_len,
+                drag_reveal: None,
+            },
+        };
+    }
+
+    let (replacement, fence_len, pad) = wrap_code_span(inner);
     EditOp {
-        range: range.clone(),
+        range: trimmed.clone(),
         replacement,
         selection: Selection {
-            anchor: range.start + fence_len + pad,
-            cursor: range.end + fence_len + pad,
+            anchor: trimmed.start + fence_len + pad,
+            cursor: trimmed.end + fence_len + pad,
             drag_reveal: None,
         },
     }
+}
+
+fn wrap_code_span(text: &str) -> (String, usize, usize) {
+    let fence_len = max_backtick_run(text) + 1;
+    let fence = "`".repeat(fence_len);
+    let needs_pad = text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' ') && text.bytes().any(|b| b != b' '));
+    let pad = usize::from(needs_pad);
+    let wrapped = if needs_pad {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    };
+    (wrapped, fence_len, pad)
 }
 
 pub fn insert_link(
@@ -253,49 +320,115 @@ pub fn set_heading(
     }
 }
 
-fn toggle_inline_across_paragraphs(
+fn editable_inline_blocks(
     source: &str,
-    range: &Range<usize>,
-    marker: &str,
-) -> Option<EditOp> {
-    let slice = &source[range.clone()];
-    let mut paragraphs: Vec<Range<usize>> = Vec::new();
-    let mut para_start: Option<usize> = None;
-    let mut offset = 0usize;
-    for raw_line in slice.split_inclusive('\n') {
-        let is_blank = raw_line.trim().is_empty();
-        if is_blank {
-            if let Some(start) = para_start.take() {
-                let end = offset;
-                let trimmed = trim_range(slice, &(start..end));
+    selection: &Range<usize>,
+) -> Vec<Range<usize>> {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+    use pulldown_cmark::TagEnd;
+
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    let mut current: Option<Range<usize>> = None;
+    let mut in_code_block = false;
+
+    let flush = |current: &mut Option<Range<usize>>, blocks: &mut Vec<Range<usize>>| {
+        if let Some(span) = current.take() {
+            let start = span.start.max(selection.start);
+            let end = span.end.min(selection.end);
+            if start < end {
+                let trimmed = trim_range(source, &(start..end));
                 if !trimmed.is_empty() {
-                    paragraphs.push(trimmed);
+                    blocks.push(trimmed);
                 }
             }
-        } else if para_start.is_none() {
-            para_start = Some(offset);
         }
-        offset += raw_line.len();
-    }
-    if let Some(start) = para_start {
-        let trimmed = trim_range(slice, &(start..slice.len()));
-        if !trimmed.is_empty() {
-            paragraphs.push(trimmed);
-        }
-    }
-    if paragraphs.len() < 2 {
-        return None;
-    }
+    };
 
+    for (event, range) in Parser::new_ext(source, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                flush(&mut current, &mut blocks);
+                in_code_block = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+            }
+            _ if in_code_block => {}
+            Event::Start(
+                Tag::Paragraph
+                | Tag::Heading { .. }
+                | Tag::Item
+                | Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Table(_)
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell
+                | Tag::HtmlBlock,
+            )
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell
+                | TagEnd::HtmlBlock,
+            )
+            | Event::Rule
+            | Event::TaskListMarker(_) => {
+                flush(&mut current, &mut blocks);
+            }
+            Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::FootnoteReference(_)
+            | Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            ) if range.start < range.end => match &mut current {
+                Some(span) => {
+                    span.start = span.start.min(range.start);
+                    span.end = span.end.max(range.end);
+                }
+                None => current = Some(range),
+            },
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut blocks);
+    blocks
+}
+
+fn toggle_inline_blocks(
+    source: &str,
+    blocks: &[Range<usize>],
+    marker: &str,
+) -> EditOp {
+    let first = blocks.first().expect("non-empty blocks");
+    let last = blocks.last().expect("non-empty blocks");
+    let span = first.start..last.end;
     let m = marker.len();
-    let unwrap_all = paragraphs
+    let unwrap_all = blocks
         .iter()
-        .all(|p| has_enclosed_marker(&slice[p.clone()], marker));
-    let mut out = String::with_capacity(slice.len() + paragraphs.len() * 2 * m);
-    let mut cursor = 0usize;
-    for p in &paragraphs {
-        out.push_str(&slice[cursor..p.start]);
-        let chunk = &slice[p.clone()];
+        .all(|b| has_enclosed_marker(&source[b.clone()], marker));
+    let mut out = String::with_capacity(span.len() + blocks.len() * 2 * m);
+    let mut cursor = span.start;
+    for b in blocks {
+        out.push_str(&source[cursor..b.start]);
+        let chunk = &source[b.clone()];
         if unwrap_all {
             out.push_str(&chunk[m..chunk.len() - m]);
         } else {
@@ -303,19 +436,55 @@ fn toggle_inline_across_paragraphs(
             out.push_str(chunk);
             out.push_str(marker);
         }
-        cursor = p.end;
+        cursor = b.end;
     }
-    out.push_str(&slice[cursor..]);
-    let next_end = range.start + out.len();
-    Some(EditOp {
-        range: range.clone(),
+    out.push_str(&source[cursor..span.end]);
+    let next_end = span.start + out.len();
+    EditOp {
+        range: span.clone(),
         replacement: out,
         selection: Selection {
-            anchor: range.start,
+            anchor: span.start,
             cursor: next_end,
             drag_reveal: None,
         },
-    })
+    }
+}
+
+fn toggle_code_blocks(
+    source: &str,
+    blocks: &[Range<usize>],
+) -> EditOp {
+    let first = blocks.first().expect("non-empty blocks");
+    let last = blocks.last().expect("non-empty blocks");
+    let span = first.start..last.end;
+    let unwrap_all = blocks
+        .iter()
+        .all(|b| unwrap_code_span(&source[b.clone()]).is_some());
+    let mut out = String::with_capacity(span.len() + blocks.len() * 4);
+    let mut cursor = span.start;
+    for b in blocks {
+        out.push_str(&source[cursor..b.start]);
+        let chunk = &source[b.clone()];
+        if unwrap_all {
+            out.push_str(unwrap_code_span(chunk).expect("verified code span"));
+        } else {
+            let (wrapped, _, _) = wrap_code_span(chunk);
+            out.push_str(&wrapped);
+        }
+        cursor = b.end;
+    }
+    out.push_str(&source[cursor..span.end]);
+    let next_end = span.start + out.len();
+    EditOp {
+        range: span.clone(),
+        replacement: out,
+        selection: Selection {
+            anchor: span.start,
+            cursor: next_end,
+            drag_reveal: None,
+        },
+    }
 }
 
 fn trim_range(
@@ -388,23 +557,32 @@ fn surrounding_code_span(
     source: &str,
     range: &Range<usize>,
 ) -> Option<(Range<usize>, usize)> {
-    let before = &source[..range.start];
-    let after = &source[range.end..];
-    for pad in [0usize, 1usize] {
-        if pad == 1 && (!before.ends_with(' ') || !after.starts_with(' ')) {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    for (event, code_range) in Parser::new_ext(source, opts).into_offset_iter() {
+        if !matches!(event, Event::Code(_)) {
             continue;
         }
-        let b_end = range.start - pad;
-        let a_start = range.end + pad;
-        let left = source[..b_end]
-            .bytes()
-            .rev()
-            .take_while(|&b| b == b'`')
-            .count();
-        let right = source[a_start..].bytes().take_while(|&b| b == b'`').count();
-        if left > 0 && left == right && !contains_exact_backtick_run(&source[b_end..a_start], left)
-        {
-            return Some((b_end - left..a_start + right, range.len()));
+        if code_range.start >= range.start || code_range.end <= range.end {
+            continue;
+        }
+        let raw = &source[code_range.clone()];
+        let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+        if ticks == 0 || raw.len() < 2 * ticks {
+            continue;
+        }
+        let inner_start = code_range.start + ticks;
+        let inner_end = code_range.end - ticks;
+        let has_pad = inner_end >= inner_start + 2
+            && source.as_bytes()[inner_start] == b' '
+            && source.as_bytes()[inner_end - 1] == b' '
+            && source[inner_start..inner_end].bytes().any(|b| b != b' ');
+        let pad = usize::from(has_pad);
+        if range.start == inner_start + pad && range.end == inner_end - pad {
+            return Some((code_range, range.len()));
         }
     }
     None
@@ -660,25 +838,31 @@ pub fn indent_list(
             delta += step as isize;
         } else {
             let after_quote = &raw_line[quote_len..];
-            let remove = if after_quote.starts_with('\t') {
-                1
-            } else {
-                after_quote
-                    .bytes()
-                    .take_while(|&b| b == b' ')
-                    .count()
-                    .min(step)
-            };
+            let base_col = advance_columns(0, &raw_line[..quote_len]);
+            let (remove, pad_spaces) = outdent_leading_ws(after_quote, base_col, step);
             out.push_str(&raw_line[..quote_len]);
+            for _ in 0..pad_spaces {
+                out.push(' ');
+            }
             out.push_str(&after_quote[remove..]);
             if remove > 0 {
                 changed = true;
                 let remove_range = insert_pos..insert_pos + remove;
-                new_anchor =
-                    shift_after_removal(selection.anchor, new_anchor, &remove_range, delta);
-                new_cursor =
-                    shift_after_removal(selection.cursor, new_cursor, &remove_range, delta);
-                delta -= remove as isize;
+                new_anchor = shift_after_replace(
+                    selection.anchor,
+                    new_anchor,
+                    &remove_range,
+                    pad_spaces,
+                    delta,
+                );
+                new_cursor = shift_after_replace(
+                    selection.cursor,
+                    new_cursor,
+                    &remove_range,
+                    pad_spaces,
+                    delta,
+                );
+                delta += pad_spaces as isize - remove as isize;
             }
         }
         line_offset += raw_line.len() + 1;
@@ -819,18 +1003,56 @@ fn task_marker_len(rest: &str) -> Option<usize> {
     }
 }
 
-fn shift_after_removal(
+fn outdent_leading_ws(
+    after_quote: &str,
+    base_col: usize,
+    remove_cols: usize,
+) -> (usize, usize) {
+    let bytes = after_quote.as_bytes();
+    let mut i = 0;
+    let mut col = base_col;
+    let mut removed = 0;
+    while i < bytes.len() && removed < remove_cols {
+        match bytes[i] {
+            b' ' => {
+                i += 1;
+                col += 1;
+                removed += 1;
+            }
+            b'\t' => {
+                let next_col = (col / 4 + 1) * 4;
+                let width = next_col - col;
+                i += 1;
+                if removed + width <= remove_cols {
+                    col = next_col;
+                    removed += width;
+                } else {
+                    let leftover_spaces = removed + width - remove_cols;
+                    return (i, leftover_spaces);
+                }
+            }
+            _ => break,
+        }
+    }
+    (i, 0)
+}
+
+fn shift_after_replace(
     original: usize,
     current: usize,
-    removed: &Range<usize>,
+    replaced: &Range<usize>,
+    inserted: usize,
     prior_delta: isize,
 ) -> usize {
-    if original <= removed.start {
+    if original <= replaced.start {
         current
-    } else if original >= removed.end {
-        current.saturating_sub(removed.len())
+    } else if original >= replaced.end {
+        current.saturating_add_signed(inserted as isize - replaced.len() as isize)
     } else {
-        removed.start.saturating_add_signed(prior_delta)
+        replaced
+            .start
+            .saturating_add_signed(prior_delta)
+            .saturating_add(inserted)
     }
 }
 

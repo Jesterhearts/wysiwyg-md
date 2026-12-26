@@ -6509,4 +6509,74 @@ fn round_five_review_regressions_for_utf8_tab_mid_rules_and_split_emphasis() {
     assert_ne!(editor.tabs[0].document.source(), "one** and **two");
 }
 
+#[test]
+fn round_six_review_regressions_for_list_emphasis_code_spans_and_tab_outdent() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Ctrl-B across adjacent list items preserves list markers and bolds
+    //    each item.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "lb.md".into(),
+            Document::new("- one\n- two".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "- **one**\n- **two**");
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "- one\n- two");
+
+    // 2. Ctrl-E on separator between two separate code spans does not fuse
+    //    them.
+    let sep_code = "`one` and `two`";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("sc.md".into(), Document::new(sep_code.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 5,
+        cursor: 10,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`one` `and` `two`");
+
+    // 3. Ctrl-E across paragraphs formats each paragraph as its own code span
+    //    and unwraps back.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "pc.md".into(),
+            Document::new("first\n\nsecond".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`first`\n\n`second`");
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "first\n\nsecond");
+
+    // 4. Outdenting a tab-indented child under a 2-space parent removes only 2
+    //    columns.
+    let tab_list = "- outer\n  - parent\n\t- child";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("tl.md".into(), Document::new(tab_list.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(tab_list.len());
+    press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "- outer\n  - parent\n  - child"
+    );
+}
+
 mod images;
