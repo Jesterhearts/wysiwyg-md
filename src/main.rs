@@ -1183,12 +1183,7 @@ fn save(
 const HISTORY_LIMIT: usize = 1000;
 const TYPING_PAUSE: Duration = Duration::from_millis(750);
 
-#[derive(Clone, Debug)]
-struct EditDelta {
-    start: usize,
-    removed_len: usize,
-    inserted_len: usize,
-}
+use editing::EditDelta;
 
 struct Change {
     before: Rope,
@@ -1374,6 +1369,24 @@ impl Document {
     ) -> usize {
         self.replace_inner(selection, range, insert, None, None, Some(deltas))
             .cursor
+    }
+
+    fn replace_with_selection_and_deltas(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        after_selection: Option<Selection>,
+        deltas: Vec<EditDelta>,
+    ) -> Selection {
+        self.replace_inner(
+            selection,
+            range,
+            insert,
+            after_selection,
+            None,
+            Some(deltas),
+        )
     }
 
     fn snap_selection(
@@ -2120,19 +2133,32 @@ impl Editor {
         op: editing::EditOp,
     ) {
         let tab = &mut self.tabs[self.active];
-        tab.adjust_details_after_edit(&op.range, op.replacement.len());
+        let deltas = op.deltas.unwrap_or_else(|| {
+            if op.range.is_empty() && op.replacement.is_empty() {
+                Vec::new()
+            } else {
+                vec![EditDelta {
+                    start: op.range.start,
+                    removed_len: op.range.len(),
+                    inserted_len: op.replacement.len(),
+                }]
+            }
+        });
+        for d in deltas.iter().rev() {
+            tab.adjust_details_after_edit(&(d.start..d.start + d.removed_len), d.inserted_len);
+        }
         update_stable_preview(
             &mut tab.stable_image_preview,
             &op.range,
             &op.replacement,
             &tab.document.text,
         );
-        tab.selection = tab.document.replace_with_selection(
+        tab.selection = tab.document.replace_with_selection_and_deltas(
             tab.selection,
             op.range,
             &op.replacement,
             Some(op.selection),
-            None,
+            deltas,
         );
         tab.last_match = None;
         tab.preferred_caret = None;

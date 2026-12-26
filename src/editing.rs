@@ -7,11 +7,34 @@ use crate::markdown::Preview;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditDelta {
+    pub start: usize,
+    pub removed_len: usize,
+    pub inserted_len: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditOp {
     pub range: Range<usize>,
     pub replacement: String,
     pub selection: Selection,
+    pub deltas: Option<Vec<EditDelta>>,
+}
+
+impl EditOp {
+    fn single(
+        range: Range<usize>,
+        replacement: String,
+        selection: Selection,
+    ) -> Self {
+        Self {
+            range,
+            replacement,
+            selection,
+            deltas: None,
+        }
+    }
 }
 
 pub fn toggle_inline(
@@ -28,6 +51,7 @@ pub fn toggle_inline(
                 range: range.start..range.start,
                 replacement: String::new(),
                 selection,
+                deltas: None,
             };
         }
         let clipped = range.start.max(body_start)..range.end;
@@ -37,6 +61,7 @@ pub fn toggle_inline(
                 range: range.start..range.start,
                 replacement: String::new(),
                 selection,
+                deltas: None,
             };
         }
         // Parse the document body once to find editable inline spans and
@@ -47,6 +72,7 @@ pub fn toggle_inline(
                 range: range.start..range.start,
                 replacement: String::new(),
                 selection,
+                deltas: None,
             };
         }
         if parsed.blocks.len() >= 2 {
@@ -74,6 +100,7 @@ pub fn toggle_inline(
             range: cursor..cursor,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     }
     let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
@@ -81,6 +108,7 @@ pub fn toggle_inline(
     if parsed
         .excluded_blocks
         .any_overlapping(&cursor_probe, true, |_| true)
+        || is_escaped_at(source, cursor)
         || cursor_in_parsed_delimiter(cursor, source, &parsed)
         || parsed
             .atomic_inlines
@@ -94,6 +122,7 @@ pub fn toggle_inline(
             range: cursor..cursor,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     }
     let op = if has_surrounding_marker(source, &(cursor..cursor), &parsed, marker).is_some() {
@@ -101,6 +130,7 @@ pub fn toggle_inline(
             range: cursor - m..cursor + m,
             replacement: String::new(),
             selection: Selection::at(cursor - m),
+            deltas: None,
         }
     } else {
         let lead_bs = usize::from(needs_leading_backslash_escape(source, cursor));
@@ -109,6 +139,7 @@ pub fn toggle_inline(
             range: cursor..cursor,
             replacement: format!("{lead}{marker}{marker}"),
             selection: Selection::at(cursor + lead_bs + m),
+            deltas: None,
         }
     };
     preserve_ref_link(source, op, &parsed.ref_links)
@@ -198,6 +229,7 @@ fn toggle_inline_single_inner(
             cursor: trimmed.start + delim_len + inner_sel.end,
             drag_reveal: None,
         },
+        deltas: None,
     }
 }
 
@@ -220,6 +252,7 @@ fn unwrap_emphasis(
                 cursor: outer.start + inner.len(),
                 drag_reveal: None,
             },
+            deltas: None,
         };
     }
 
@@ -233,6 +266,7 @@ fn unwrap_emphasis(
                 cursor: outer.start + inner.len(),
                 drag_reveal: None,
             },
+            deltas: None,
         };
     }
 
@@ -256,6 +290,7 @@ fn unwrap_emphasis(
                     cursor: check.end,
                     drag_reveal: None,
                 },
+                deltas: None,
             };
         }
     }
@@ -405,6 +440,7 @@ fn unwrap_converting_adjacent_underscores(
                             cursor: check.end,
                             drag_reveal: None,
                         },
+                        deltas: None,
                     });
                 }
             }
@@ -535,6 +571,7 @@ fn preserve_ref_link(
         range: op.range.start..rl.full.end,
         replacement,
         selection: op.selection,
+        deltas: None,
     }
 }
 
@@ -557,6 +594,7 @@ fn noop_edit(range: &Range<usize>) -> EditOp {
             cursor: range.end,
             drag_reveal: None,
         },
+        deltas: None,
     }
 }
 
@@ -685,6 +723,7 @@ fn split_enclosing_emphasis(
                         cursor: check.end,
                         drag_reveal: None,
                     },
+                    deltas: None,
                 };
             }
         }
@@ -775,6 +814,7 @@ fn split_enclosing_emphasis(
                         cursor: mid_after.end,
                         drag_reveal: None,
                     },
+                    deltas: None,
                 };
             }
         }
@@ -890,6 +930,7 @@ fn merge_adjacent_emphasis(
             cursor: union_start + delim_len + inner_sel.end,
             drag_reveal: None,
         },
+        deltas: None,
     })
 }
 
@@ -1167,6 +1208,7 @@ pub fn toggle_code(
             range: range.start..range.start,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     }
     let clipped = range.start.max(body_start)..range.end;
@@ -1176,6 +1218,7 @@ pub fn toggle_code(
             range: range.start..range.start,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     }
 
@@ -1187,6 +1230,7 @@ pub fn toggle_code(
             range: range.start..range.start,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     }
     if parsed.blocks.len() >= 2 {
@@ -1203,6 +1247,12 @@ pub fn toggle_code(
     if let Some(block) = parsed.blocks.first()
         && *block != trimmed
     {
+        if is_escaped_at(source, trimmed.start)
+            && block.start + 1 == trimmed.start
+            && block.end == trimmed.end
+        {
+            return toggle_code_single(ctx, block, &trimmed, &parsed);
+        }
         return toggle_code_single(ctx, block, block, &parsed);
     }
     toggle_code_single(ctx, &clipped, &trimmed, &parsed)
@@ -1267,18 +1317,26 @@ fn toggle_code_single_inner(
         return noop_edit(range);
     }
 
-    let Some((replacement, prefix_len, pad)) = wrap_code_in_context(ctx, trimmed, inner) else {
+    let edit_target = if is_escaped_at(source, trimmed.start)
+        && range.start + 1 == trimmed.start
+        && range.end == trimmed.end
+    {
+        range
+    } else {
+        trimmed
+    };
+    let Some((replacement, prefix_len, pad)) = wrap_code_in_context(ctx, edit_target, inner) else {
         return noop_edit(range);
     };
-    EditOp {
-        range: trimmed.clone(),
+    EditOp::single(
+        edit_target.clone(),
         replacement,
-        selection: Selection {
-            anchor: trimmed.start + prefix_len + pad,
-            cursor: trimmed.end + prefix_len + pad,
+        Selection {
+            anchor: edit_target.start + prefix_len + pad,
+            cursor: edit_target.start + prefix_len + pad + inner.len(),
             drag_reveal: None,
         },
-    }
+    )
 }
 
 fn needs_leading_backslash_escape(
@@ -1658,6 +1716,7 @@ fn unwrap_code_span_in_context(
                     cursor: outer.start + candidate.len(),
                     drag_reveal: None,
                 },
+                deltas: None,
             };
         }
     }
@@ -1749,6 +1808,7 @@ fn split_or_merge_code_span(
                         cursor: mid_start + mid_cand.len(),
                         drag_reveal: None,
                     },
+                    deltas: None,
                 });
             }
         }
@@ -1840,6 +1900,7 @@ fn split_or_merge_code_span(
             cursor: union_start + prefix_len + pad + mapped_end,
             drag_reveal: None,
         },
+        deltas: None,
     })
 }
 
@@ -1874,6 +1935,8 @@ pub fn insert_link(
         if parsed
             .excluded_blocks
             .any_overlapping(&start_probe, true, |_| true)
+            || is_escaped_at(source, start)
+            || cursor_in_parsed_delimiter(start, source, &parsed)
             || parsed
                 .links
                 .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
@@ -1899,6 +1962,7 @@ pub fn insert_link(
                 cursor: link_origin + 5,
                 drag_reveal: None,
             },
+            deltas: None,
         };
     }
     if range.end <= body_start {
@@ -1930,6 +1994,7 @@ pub fn insert_link(
         || parsed.images.any_overlapping(&target, false, |img| {
             !(target.start <= img.start && img.end <= target.end)
         })
+        || overlaps_inline_delimiter(&target, source, &parsed)
         || overlaps_atomic_interior(&target, &parsed.atomic_inlines)
         || crosses_inline_span(&target, &parsed.inlines)
     {
@@ -1947,6 +2012,7 @@ pub fn insert_link(
             range: edit_start..target.end,
             replacement: format!("{prefix}[]({dest})"),
             selection: Selection::at(link_origin + 1),
+            deltas: None,
         };
     }
     let label = escape_link_label(selected, &parsed.images, target.start);
@@ -1959,6 +2025,7 @@ pub fn insert_link(
             cursor: url_start + 3,
             drag_reveal: None,
         },
+        deltas: None,
     }
 }
 
@@ -2090,6 +2157,7 @@ pub fn set_heading(
             range: cursor..cursor,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     }
     if let Some(op) = set_setext_heading(source, selection, level, line_start, line_text_end) {
@@ -2100,6 +2168,7 @@ pub fn set_heading(
             range: cursor..cursor,
             replacement: String::new(),
             selection,
+            deltas: None,
         };
     };
     let content_line = &source[content_origin..line_text_end];
@@ -2175,6 +2244,7 @@ pub fn set_heading(
                         cursor: new_cursor,
                         drag_reveal: None,
                     },
+                    deltas: None,
                 })
             };
 
@@ -2189,6 +2259,7 @@ pub fn set_heading(
                 range: cursor..cursor,
                 replacement: String::new(),
                 selection,
+                deltas: None,
             };
         }
         Some((indent, _, len)) => (
@@ -2231,6 +2302,7 @@ pub fn set_heading(
                             cursor: adjust(selection.cursor),
                             drag_reveal: None,
                         },
+                        deltas: None,
                     };
                 }
             }
@@ -2248,6 +2320,7 @@ pub fn set_heading(
             cursor: new_cursor,
             drag_reveal: None,
         },
+        deltas: None,
     }
 }
 
@@ -2506,6 +2579,7 @@ fn set_setext_heading(
                             range: cursor..cursor,
                             replacement: String::new(),
                             selection,
+                            deltas: None,
                         });
                     };
                     let sep_len = replacement.len();
@@ -2527,6 +2601,7 @@ fn set_setext_heading(
                             cursor: adjust(selection.cursor),
                             drag_reveal: None,
                         },
+                        deltas: None,
                     });
                 }
                 let body = &source[range.start..prev_nl_start];
@@ -2556,6 +2631,7 @@ fn set_setext_heading(
                                 cursor: selection.cursor,
                                 drag_reveal: None,
                             },
+                            deltas: None,
                         });
                     }
                 }
@@ -2644,6 +2720,7 @@ fn set_setext_heading(
                         cursor: adjust(selection.cursor),
                         drag_reveal: None,
                     },
+                    deltas: None,
                 });
             }
             _ => {}
@@ -2902,6 +2979,7 @@ fn heading_content_origin(
 ) -> Option<usize> {
     use pulldown_cmark::CodeBlockKind;
     use pulldown_cmark::Event;
+    use pulldown_cmark::LinkType;
     use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
@@ -2976,6 +3054,35 @@ fn heading_content_origin(
                     active_containers = Some(containers.clone());
                 }
                 containers.pop();
+            }
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            )
+            | Event::Code(_)
+            | Event::InlineHtml(_) => {
+                let mut end = range.end;
+                if let Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) =
+                    &event
+                    && matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
+                    && source[end..].starts_with("[]")
+                {
+                    end += 2;
+                }
+                let crosses_start = range.start < line_start && end > line_start;
+                let crosses_end = range.start < line_text_end && end > line_text_end;
+                if crosses_start || crosses_end {
+                    return None;
+                }
+                if range.start >= line_start
+                    && range.start <= line_text_end
+                    && active_containers.is_none()
+                {
+                    active_containers = Some(containers.clone());
+                }
             }
             _ => {
                 if range.start >= line_start
@@ -3227,6 +3334,7 @@ struct ParsedDoc {
     excluded_blocks: SpanIndex,
     emphasis: SpanIndex,
     strong: SpanIndex,
+    strikethrough: SpanIndex,
     code: SpanIndex,
     links: SpanIndex,
     images: SpanIndex,
@@ -3282,6 +3390,7 @@ impl ParsedDoc {
         let mut excluded_blocks: Vec<Range<usize>> = Vec::new();
         let mut emphasis: Vec<Range<usize>> = Vec::new();
         let mut strong: Vec<Range<usize>> = Vec::new();
+        let mut strikethrough: Vec<Range<usize>> = Vec::new();
         let mut code: Vec<Range<usize>> = Vec::new();
         let mut links: Vec<Range<usize>> = Vec::new();
         let mut images: Vec<Range<usize>> = Vec::new();
@@ -3299,7 +3408,10 @@ impl ParsedDoc {
                      block_contexts: &mut Vec<(Range<usize>, bool)>,
                      in_table_cell: bool| {
             if let Some(span) = current.take() {
-                let start = span.start.max(selection.start);
+                let mut start = span.start.max(selection.start);
+                if is_escaped_at(source, start) && start > span.start {
+                    start -= 1;
+                }
                 let end = span.end.min(selection.end);
                 if start < end {
                     let trimmed = trim_range(source, &(start..end));
@@ -3544,6 +3656,7 @@ impl ParsedDoc {
                     }
                 }
                 Event::Start(Tag::Strikethrough) if range.start < range.end => {
+                    strikethrough.push(range.clone());
                     inlines.push(range.clone());
                     let start = expand_leading_escape(source, range.start);
                     extend_span(&mut current, start..range.end);
@@ -3575,6 +3688,7 @@ impl ParsedDoc {
             excluded_blocks: SpanIndex::new(excluded_blocks),
             emphasis: SpanIndex::new(emphasis),
             strong: SpanIndex::new(strong),
+            strikethrough: SpanIndex::new(strikethrough),
             code: SpanIndex::new(code),
             links: SpanIndex::new(links),
             images: SpanIndex::new(images),
@@ -3670,6 +3784,7 @@ fn toggle_inline_blocks(
                     range: b.clone(),
                     replacement: wrapped,
                     selection: Selection::at(b.start),
+                    deltas: None,
                 },
                 &parsed.ref_links,
             );
@@ -3695,6 +3810,7 @@ fn toggle_inline_blocks(
         .max(last_block.end);
     let span = span_start..span_end;
     let mut out = String::with_capacity(span.len() + blocks.len() * 2 * m);
+    let mut deltas = Vec::with_capacity(edits.len());
     let mut cursor = span.start;
     for (r, repl) in edits {
         if r.start < cursor {
@@ -3702,6 +3818,13 @@ fn toggle_inline_blocks(
         }
         out.push_str(&source[cursor..r.start]);
         out.push_str(&repl);
+        if repl != source[r.clone()] {
+            deltas.push(EditDelta {
+                start: r.start,
+                removed_len: r.len(),
+                inserted_len: repl.len(),
+            });
+        }
         cursor = r.end;
     }
     out.push_str(&source[cursor..span.end]);
@@ -3714,6 +3837,7 @@ fn toggle_inline_blocks(
             cursor: next_end,
             drag_reveal: None,
         },
+        deltas: Some(deltas),
     }
 }
 
@@ -3760,6 +3884,7 @@ fn toggle_code_blocks(
                     range: b.clone(),
                     replacement: wrapped,
                     selection: Selection::at(b.start),
+                    deltas: None,
                 },
                 &parsed.ref_links,
             );
@@ -3785,6 +3910,7 @@ fn toggle_code_blocks(
         .max(last_block.end);
     let span = span_start..span_end;
     let mut out = String::with_capacity(span.len() + blocks.len() * 4);
+    let mut deltas = Vec::with_capacity(edits.len());
     let mut cursor = span.start;
     for (r, repl) in edits {
         if r.start < cursor {
@@ -3792,6 +3918,13 @@ fn toggle_code_blocks(
         }
         out.push_str(&source[cursor..r.start]);
         out.push_str(&repl);
+        if repl != source[r.clone()] {
+            deltas.push(EditDelta {
+                start: r.start,
+                removed_len: r.len(),
+                inserted_len: repl.len(),
+            });
+        }
         cursor = r.end;
     }
     out.push_str(&source[cursor..span.end]);
@@ -3804,6 +3937,7 @@ fn toggle_code_blocks(
             cursor: next_end,
             drag_reveal: None,
         },
+        deltas: Some(deltas),
     }
 }
 
@@ -4026,11 +4160,54 @@ fn cursor_in_parsed_delimiter(
     }) {
         return true;
     }
+    if parsed.strikethrough.any_overlapping(&probe, true, |s| {
+        let d = source[s.clone()]
+            .bytes()
+            .take_while(|&b| b == b'~')
+            .count()
+            .min(2);
+        d >= 2
+            && s.len() >= 2 * d
+            && (strictly_inside(s.start, s.start + d) || strictly_inside(s.end - d, s.end))
+    }) {
+        return true;
+    }
     parsed.code.any_overlapping(&probe, true, |c| {
         let ticks = source[c.clone()].bytes().take_while(|&b| b == b'`').count();
         ticks >= 2
             && c.len() >= 2 * ticks
             && (strictly_inside(c.start, c.start + ticks) || strictly_inside(c.end - ticks, c.end))
+    })
+}
+
+fn overlaps_inline_delimiter(
+    target: &Range<usize>,
+    source: &str,
+    parsed: &ParsedDoc,
+) -> bool {
+    let check = |spans: &SpanIndex, delim_len: usize| {
+        spans.any_overlapping(target, false, |s| {
+            if target.start <= s.start && s.end <= target.end {
+                return false;
+            }
+            s.len() < 2 * delim_len
+                || target.start < s.start + delim_len
+                || target.end > s.end - delim_len
+        })
+    };
+    if check(&parsed.emphasis, 1) || check(&parsed.strong, 2) {
+        return true;
+    }
+    parsed.strikethrough.any_overlapping(target, false, |s| {
+        if target.start <= s.start && s.end <= target.end {
+            return false;
+        }
+        let d = source[s.clone()]
+            .bytes()
+            .take_while(|&b| b == b'~')
+            .count()
+            .min(2);
+        s.len() < 2 * d || target.start < s.start + d || target.end > s.end - d
     })
 }
 
@@ -4182,6 +4359,7 @@ pub fn smart_enter(
             range: cursor..cursor,
             replacement: inserted,
             selection: Selection::at(next_cursor),
+            deltas: None,
         });
     }
     let prefix_end = line_start + prefix.len;
@@ -4193,6 +4371,7 @@ pub fn smart_enter(
             range: line_start..line_content_end,
             replacement: prefix.empty_keep.clone(),
             selection: Selection::at(line_start + prefix.empty_keep.len()),
+            deltas: None,
         });
     }
     // On an actual parsed fenced-code opener inside a list (e.g. "- ~~~",
@@ -4212,6 +4391,7 @@ pub fn smart_enter(
             range: cursor..cursor,
             replacement: inserted,
             selection: Selection::at(next_cursor),
+            deltas: None,
         });
     }
     let inserted = format!("{newline}{}", prefix.continuation);
@@ -4220,6 +4400,7 @@ pub fn smart_enter(
         range: cursor..cursor,
         replacement: inserted,
         selection: Selection::at(next_cursor),
+        deltas: None,
     })
 }
 
@@ -4276,6 +4457,7 @@ pub fn indent_list(
     let spaces = " ".repeat(step);
 
     let mut out = String::with_capacity(block.len() + step * 2);
+    let mut deltas = Vec::new();
     let mut new_anchor = selection.anchor;
     let mut new_cursor = selection.cursor;
     let mut changed = false;
@@ -4295,6 +4477,11 @@ pub fn indent_list(
             out.push_str(&spaces);
             out.push_str(&raw_line[quote_len..]);
             changed = true;
+            deltas.push(EditDelta {
+                start: insert_pos,
+                removed_len: 0,
+                inserted_len: step,
+            });
             if selection.anchor >= insert_pos {
                 new_anchor = new_anchor.saturating_add(step);
             }
@@ -4313,6 +4500,11 @@ pub fn indent_list(
             out.push_str(&after_quote[remove..]);
             if remove > 0 {
                 changed = true;
+                deltas.push(EditDelta {
+                    start: insert_pos,
+                    removed_len: remove,
+                    inserted_len: pad_spaces,
+                });
                 let remove_range = insert_pos..insert_pos + remove;
                 new_anchor = shift_after_replace(
                     selection.anchor,
@@ -4345,6 +4537,7 @@ pub fn indent_list(
             cursor: new_cursor,
             drag_reveal: None,
         },
+        deltas: Some(deltas),
     })
 }
 

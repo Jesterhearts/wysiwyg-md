@@ -9057,4 +9057,176 @@ fn round_twenty_seven_review_regressions_for_loose_list_heading_removal_ref_imag
     );
 }
 
+#[test]
+fn round_twenty_eight_review_regressions_for_multiline_headings_link_delims_escapes_and_multiblock_details()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+
+    // 1. Adding a heading does not split multiline links, emphasis, or code
+    //    spans across a new block boundary.
+    for (initial, cursor) in [
+        ("hello [link\nlabel](url)", 12),
+        ("hello [link\nlabel](url)", 2),
+        ("hello **bold\nmore**", 14),
+        ("hello **bold\nmore**", 2),
+        ("hello `code\nspan`", 13),
+        ("hello `code\nspan`", 2),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("mlh.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            initial,
+            "{initial:?} cursor={cursor}"
+        );
+    }
+
+    // 2. Ctrl-K guards both collapsed carets and partial selections against
+    //    splitting emphasis or strikethrough delimiters, while still allowing
+    //    inner content or full-span selections.
+    for (initial, start, end) in [
+        ("**word**", 1, 1),
+        ("**word**", 7, 7),
+        ("**word**", 1, 3),
+        ("**word**", 5, 7),
+        ("~~word~~", 1, 1),
+        ("~~word~~", 1, 3),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ld.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            initial,
+            "{initial:?} {start}..{end}"
+        );
+    }
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "ld_ok.md".into(),
+            Document::new("**word**".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**[word](url)**");
+
+    // 3. Selecting escaped punctuation (`*literal` in `x \*literal`) keeps the
+    //    escape pair intact while leaving inserted link/formatting delimiters
+    //    unescaped.
+    let esc_src = "x \\*literal";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("le.md".into(), Document::new(esc_src.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 3,
+        cursor: 11,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    let after_k = editor.tabs[0].document.source().to_owned();
+    assert_eq!(after_k, "x [\\*literal](url)");
+    let mut in_link = false;
+    let mut link_text = String::new();
+    for ev in Parser::new_ext(&after_k, opts) {
+        match ev {
+            MdEvent::Start(Tag::Link { dest_url, .. }) if &*dest_url == "url" => in_link = true,
+            MdEvent::End(pulldown_cmark::TagEnd::Link) => in_link = false,
+            MdEvent::Text(t) if in_link => link_text.push_str(&t),
+            _ => {}
+        }
+    }
+    assert_eq!(link_text, "*literal", "expected parsed link in {after_k:?}");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("le_b.md".into(), Document::new(esc_src.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 3,
+        cursor: 11,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "x **\\*literal**");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("le_e.md".into(), Document::new(esc_src.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 3,
+        cursor: 11,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "x `*literal`");
+
+    // 4. Multi-block formatting (Ctrl-B / Ctrl-E) across an expanded
+    //    `<details>` block preserves its expansion state across apply, undo,
+    //    and redo.
+    let doc = "before\n\n<details>\n<summary>Info</summary>\n\nhidden body\n</details>\n\nafter\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("mb_det.md".into(), Document::new(doc.into()))],
+        false,
+    );
+    let open_pos = doc.find("<details>").unwrap();
+    editor.tabs[0].details_open.insert(open_pos, true);
+
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].details_open.get(&(open_pos + 4)),
+        Some(&true),
+        "details should stay expanded after multi-block Ctrl-B"
+    );
+
+    press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), doc);
+    assert_eq!(
+        editor.tabs[0].details_open.get(&open_pos),
+        Some(&true),
+        "details should stay expanded after undo"
+    );
+
+    press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].details_open.get(&(open_pos + 4)),
+        Some(&true),
+        "details should stay expanded after redo"
+    );
+}
+
 mod images;
