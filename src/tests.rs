@@ -5797,4 +5797,88 @@ fn formatting_shortcuts_toggle_inline_styles_links_and_headings() {
     assert_eq!(editor.tabs[0].document.source(), "`hello` [world](url)");
 }
 
+#[test]
+fn smart_enter_and_tab_continue_exit_and_indent_lists_and_quotes() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // Unordered list continues on Enter and exits on a second Enter.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("list.md".into(), Document::new("- first".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(7);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- first\n- ");
+    assert_eq!(editor.tabs[0].selection, Selection::at(10));
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- first\n");
+    assert_eq!(editor.tabs[0].selection, Selection::at(8));
+
+    // Task list continues with an unchecked marker even after a checked item.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "tasks.md".into(),
+            Document::new("- [x] done".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(10);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- [x] done\n- [ ] ");
+
+    // Ordered list increments the number automatically.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("num.md".into(), Document::new("1. one".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(6);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "1. one\n2. ");
+
+    // Blockquote continues and exits on empty quote line.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("q.md".into(), Document::new("> quote".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(7);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "> quote\n> ");
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "> quote\n");
+
+    // Tab indents list items by two spaces and BackTab outdents them.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "indent.md".into(),
+            Document::new("- one\n- two".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 9,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "  - one\n  - two");
+    press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(editor.tabs[0].document.source(), "- one\n- two");
+
+    // Inside a fenced code block, Enter does not add list prefixes.
+    let code = "```\n- item";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("code.md".into(), Document::new(code.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(code.len());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "```\n- item\n");
+}
+
 mod images;

@@ -2826,6 +2826,32 @@ impl Editor {
                         _ => {}
                     }
                 }
+                if !k.modifiers.contains(KeyModifiers::CONTROL) {
+                    let smart = match k.code {
+                        KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                            let tab = &self.tabs[active];
+                            editing::smart_enter(tab.document.source(), tab.selection, tab.newline)
+                        }
+                        KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                            let tab = &self.tabs[active];
+                            editing::indent_list(tab.document.source(), tab.selection, false)
+                        }
+                        KeyCode::BackTab => {
+                            let tab = &self.tabs[active];
+                            editing::indent_list(tab.document.source(), tab.selection, true)
+                        }
+                        KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                            let tab = &self.tabs[active];
+                            editing::indent_list(tab.document.source(), tab.selection, true)
+                        }
+                        _ => None,
+                    };
+                    if let Some(op) = smart {
+                        self.apply_edit(op);
+                        return false;
+                    }
+                }
+                let tab = &mut self.tabs[active];
                 match key_action(
                     k.code,
                     page,

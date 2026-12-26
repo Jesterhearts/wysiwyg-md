@@ -191,3 +191,297 @@ fn adjust_offset(
         edit.start + inserted
     }
 }
+
+pub fn smart_enter(
+    source: &str,
+    selection: Selection,
+    newline: &str,
+) -> Option<EditOp> {
+    if !selection.range().is_empty() {
+        return None;
+    }
+    let cursor = selection.cursor.min(source.len());
+    let line_start = source[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    if in_fenced_code(source, line_start) {
+        return None;
+    }
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |i| line_start + i);
+    let line = source[line_start..line_end].trim_end_matches('\r');
+    let line_content_end = line_start + line.len();
+    let prefix = parse_line_prefix(line)?;
+    let prefix_end = line_start + prefix.len;
+    if cursor < prefix_end {
+        return None;
+    }
+    if line[prefix.len..].trim().is_empty() {
+        let keep = if prefix.is_list {
+            &line[..prefix.quote_len]
+        } else {
+            ""
+        };
+        return Some(EditOp {
+            range: line_start..line_content_end,
+            replacement: keep.to_owned(),
+            selection: Selection::at(line_start + keep.len()),
+        });
+    }
+    let inserted = format!("{newline}{}", prefix.continuation);
+    let next_cursor = cursor + inserted.len();
+    Some(EditOp {
+        range: cursor..cursor,
+        replacement: inserted,
+        selection: Selection::at(next_cursor),
+    })
+}
+
+pub fn indent_list(
+    source: &str,
+    selection: Selection,
+    outdent: bool,
+) -> Option<EditOp> {
+    let range = selection.range();
+    let first_line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    if in_fenced_code(source, first_line_start) {
+        return None;
+    }
+    let effective_end = if !range.is_empty()
+        && range.end > range.start
+        && source.as_bytes()[range.end - 1] == b'\n'
+    {
+        range.end - 1
+    } else {
+        range.end
+    };
+    let last_line_end = source[effective_end..]
+        .find('\n')
+        .map_or(source.len(), |i| effective_end + i);
+
+    let block = &source[first_line_start..last_line_end];
+    let mut has_list_line = false;
+    for raw_line in block.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if parse_line_prefix(line).is_some_and(|p| p.is_list) {
+            has_list_line = true;
+            break;
+        }
+    }
+    if !outdent && !has_list_line {
+        return None;
+    }
+
+    let mut out = String::with_capacity(block.len() + 8);
+    let mut new_anchor = selection.anchor;
+    let mut new_cursor = selection.cursor;
+    let mut changed = false;
+    let mut line_offset = first_line_start;
+    let mut delta: isize = 0;
+
+    for (idx, raw_line) in block.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.trim_end_matches('\r');
+        let quote_len = quote_prefix_len(line);
+        let insert_pos = line_offset + quote_len;
+        if !outdent {
+            out.push_str(&raw_line[..quote_len]);
+            out.push_str("  ");
+            out.push_str(&raw_line[quote_len..]);
+            changed = true;
+            if selection.anchor >= insert_pos {
+                new_anchor = new_anchor.saturating_add_signed(2);
+            }
+            if selection.cursor >= insert_pos {
+                new_cursor = new_cursor.saturating_add_signed(2);
+            }
+            delta += 2;
+        } else {
+            let after_quote = &raw_line[quote_len..];
+            let remove = if after_quote.starts_with("  ") {
+                2
+            } else if after_quote.starts_with(' ') || after_quote.starts_with('\t') {
+                1
+            } else {
+                0
+            };
+            out.push_str(&raw_line[..quote_len]);
+            out.push_str(&after_quote[remove..]);
+            if remove > 0 {
+                changed = true;
+                let remove_range = insert_pos..insert_pos + remove;
+                new_anchor =
+                    shift_after_removal(selection.anchor, new_anchor, &remove_range, delta);
+                new_cursor =
+                    shift_after_removal(selection.cursor, new_cursor, &remove_range, delta);
+                delta -= remove as isize;
+            }
+        }
+        line_offset += raw_line.len() + 1;
+    }
+
+    if !changed {
+        return None;
+    }
+    Some(EditOp {
+        range: first_line_start..last_line_end,
+        replacement: out,
+        selection: Selection {
+            anchor: new_anchor,
+            cursor: new_cursor,
+            drag_reveal: None,
+        },
+    })
+}
+
+fn shift_after_removal(
+    original: usize,
+    current: usize,
+    removed: &Range<usize>,
+    prior_delta: isize,
+) -> usize {
+    if original <= removed.start {
+        current
+    } else if original >= removed.end {
+        current.saturating_sub(removed.len())
+    } else {
+        removed.start.saturating_add_signed(prior_delta)
+    }
+}
+
+struct LinePrefix {
+    len: usize,
+    quote_len: usize,
+    is_list: bool,
+    continuation: String,
+}
+
+fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
+    let quote_len = quote_prefix_len(line);
+    let quote = &line[..quote_len];
+    let rest = &line[quote_len..];
+
+    let indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let indent = &rest[..indent_len];
+    let after_indent = &rest[indent_len..];
+
+    // Unordered list or task list: "- ", "* ", "+ ", "- [ ] ", "- [x] ".
+    let bytes = after_indent.as_bytes();
+    if let Some(&marker @ (b'-' | b'*' | b'+')) = bytes.first()
+        && let Some(&ws @ (b' ' | b'\t')) = bytes.get(1)
+    {
+        let marker_char = marker as char;
+        let ws_char = ws as char;
+        let after_bullet = &after_indent[2..];
+        let task_bytes = after_bullet.as_bytes();
+        if task_bytes.len() >= 4
+            && task_bytes[0] == b'['
+            && matches!(task_bytes[1], b' ' | b'x' | b'X')
+            && task_bytes[2] == b']'
+            && matches!(task_bytes[3], b' ' | b'\t')
+        {
+            return Some(LinePrefix {
+                len: quote_len + indent_len + 6,
+                quote_len,
+                is_list: true,
+                continuation: format!("{quote}{indent}{marker_char}{ws_char}[ ] "),
+            });
+        }
+        return Some(LinePrefix {
+            len: quote_len + indent_len + 2,
+            quote_len,
+            is_list: true,
+            continuation: format!("{quote}{indent}{marker_char}{ws_char}"),
+        });
+    }
+
+    // Ordered list: "1. " or "1) ".
+    let digits = after_indent.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && let Some(&delim @ (b'.' | b')')) = bytes.get(digits)
+        && let Some(&ws @ (b' ' | b'\t')) = bytes.get(digits + 1)
+        && let Ok(num) = after_indent[..digits].parse::<u64>()
+    {
+        let next_num = num.saturating_add(1);
+        let delim_char = delim as char;
+        let ws_char = ws as char;
+        return Some(LinePrefix {
+            len: quote_len + indent_len + digits + 2,
+            quote_len,
+            is_list: true,
+            continuation: format!("{quote}{indent}{next_num}{delim_char}{ws_char}"),
+        });
+    }
+
+    // Plain blockquote line (not a list).
+    if quote_len > 0 {
+        let mut continuation = quote.to_owned();
+        if !continuation.ends_with([' ', '\t']) {
+            continuation.push(' ');
+        }
+        return Some(LinePrefix {
+            len: quote_len,
+            quote_len,
+            is_list: false,
+            continuation,
+        });
+    }
+
+    None
+}
+
+fn quote_prefix_len(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut end = 0;
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') && i - ws_start < 3 {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            end = i;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn in_fenced_code(
+    source: &str,
+    line_start: usize,
+) -> bool {
+    let mut active: Option<(u8, usize)> = None;
+    for raw in source[..line_start].split('\n') {
+        let line = raw.trim_end_matches('\r');
+        let quote_len = quote_prefix_len(line);
+        let trimmed = line[quote_len..].trim_start_matches(' ');
+        let bytes = trimmed.as_bytes();
+        let Some(&ch @ (b'`' | b'~')) = bytes.first() else {
+            continue;
+        };
+        let count = bytes.iter().take_while(|&&b| b == ch).count();
+        if count < 3 {
+            continue;
+        }
+        match active {
+            None => {
+                if ch != b'`' || !trimmed[count..].contains('`') {
+                    active = Some((ch, count));
+                }
+            }
+            Some((open_ch, open_count)) => {
+                if ch == open_ch && count >= open_count && trimmed[count..].trim().is_empty() {
+                    active = None;
+                }
+            }
+        }
+    }
+    active.is_some()
+}
