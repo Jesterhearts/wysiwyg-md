@@ -5674,4 +5674,127 @@ fn ctrl_x_cuts_selection_and_ctrl_h_replaces_single_and_all() {
     );
 }
 
+#[test]
+fn formatting_shortcuts_toggle_inline_styles_links_and_headings() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "fmt.md".into(),
+            Document::new("hello world".into()),
+        )],
+        false,
+    );
+    let now = Instant::now();
+
+    // Select "hello" and toggle bold with Ctrl-B, then italic inside bold with
+    // Ctrl-I, then unwrap italic and bold.
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 5,
+        drag_reveal: None,
+    };
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "**hello** world");
+    assert_eq!(editor.tabs[0].selection.range(), 2..7);
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "***hello*** world");
+    assert_eq!(editor.tabs[0].selection.range(), 3..8);
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "**hello** world");
+
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "hello world");
+
+    // Ctrl-E wraps selection in inline code, and with empty cursor inserts and
+    // removes ``.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "`hello` world");
+
+    editor.tabs[0].selection = Selection::at(editor.tabs[0].document.source().len());
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "`hello` world****");
+    assert_eq!(editor.tabs[0].selection, Selection::at(15));
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "`hello` world");
+
+    // Ctrl-K wraps selected text as a link and selects "url", and wraps a URL into [](url).
+    editor.tabs[0].selection = Selection {
+        anchor: 8,
+        cursor: 13,
+        drag_reveal: None,
+    };
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "`hello` [world](url)");
+    let url_range = editor.tabs[0].selection.range();
+    assert_eq!(&editor.tabs[0].document.source()[url_range], "url");
+
+    // Ctrl-2 sets heading level 2, Ctrl-3 changes to level 3, Ctrl-3 again
+    // removes heading.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "## `hello` [world](url)");
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "### `hello` [world](url)");
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "`hello` [world](url)");
+}
+
 mod images;

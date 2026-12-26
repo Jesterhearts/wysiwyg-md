@@ -1,4 +1,5 @@
 mod clipboard;
+mod editing;
 mod find;
 mod images;
 mod layout;
@@ -1935,6 +1936,26 @@ impl Editor {
         tab.revealed_inline_image = None;
     }
 
+    fn apply_edit(
+        &mut self,
+        op: editing::EditOp,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        tab.adjust_details_after_edit(&op.range, op.replacement.len());
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &op.range,
+            &op.replacement,
+            &tab.document.text,
+        );
+        tab.document
+            .replace(tab.selection, op.range, &op.replacement, None);
+        tab.selection = op.selection;
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+    }
+
     fn toggle_task(
         &mut self,
         task: &markdown::Task,
@@ -2707,6 +2728,32 @@ impl Editor {
                     }
                     KeyCode::Char('r' | 'R') => {
                         self.reload_active(quitting == Some('r'), was_scrolled);
+                    }
+                    KeyCode::Char('b' | 'B') => {
+                        let tab = &self.tabs[active];
+                        let op = editing::toggle_inline(tab.document.source(), tab.selection, "**");
+                        self.apply_edit(op);
+                    }
+                    KeyCode::Char('i' | 'I') => {
+                        let tab = &self.tabs[active];
+                        let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
+                        self.apply_edit(op);
+                    }
+                    KeyCode::Char('e' | 'E') => {
+                        let tab = &self.tabs[active];
+                        let op = editing::toggle_inline(tab.document.source(), tab.selection, "`");
+                        self.apply_edit(op);
+                    }
+                    KeyCode::Char('k' | 'K') => {
+                        let tab = &self.tabs[active];
+                        let op = editing::insert_link(tab.document.source(), tab.selection);
+                        self.apply_edit(op);
+                    }
+                    KeyCode::Char(d @ '1'..='6') => {
+                        let level = (d as u8 - b'0') as usize;
+                        let tab = &self.tabs[active];
+                        let op = editing::set_heading(tab.document.source(), tab.selection, level);
+                        self.apply_edit(op);
                     }
                     KeyCode::Char('s') => {
                         if let Some(path) = self.tabs[active].path.clone() {
