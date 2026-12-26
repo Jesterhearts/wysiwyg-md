@@ -51,10 +51,13 @@ pub fn toggle_inline(
         if parsed.blocks.len() >= 2 {
             return toggle_inline_blocks(source, body_start, &parsed, marker);
         }
+        let (ref span, in_table) = parsed.block_contexts[0];
         let ctx = BlockSlice {
             source,
             body_start,
-            span: &parsed.block_contexts[0],
+            span,
+            in_table,
+            ref_links: &parsed.ref_links,
         };
         if let Some(block) = parsed.blocks.first()
             && *block != trimmed
@@ -74,6 +77,10 @@ pub fn toggle_inline(
     }
     let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
     if cursor_in_parsed_delimiter(cursor, source, &parsed)
+        || parsed
+            .atomic_inlines
+            .iter()
+            .any(|a| a.start < cursor && cursor < a.end)
         || ((marker == "*" || marker == "**")
             && parsed
                 .code
@@ -107,6 +114,8 @@ struct BlockSlice<'a> {
     source: &'a str,
     body_start: usize,
     span: &'a Range<usize>,
+    in_table: bool,
+    ref_links: &'a [RefLink],
 }
 
 fn toggle_inline_single(
@@ -129,6 +138,11 @@ fn toggle_inline_single_inner(
 ) -> EditOp {
     let source = ctx.source;
     let m = marker.len();
+    if overlaps_atomic_interior(trimmed, &parsed.atomic_inlines)
+        || overlaps_atomic_interior(range, &parsed.atomic_inlines)
+    {
+        return noop_edit(range);
+    }
     if marker == "*" || marker == "**" {
         // Avoid treating literal markers inside a code span as emphasis
         // delimiters or injecting `*`/`**` inside backticks. If the selection
@@ -222,7 +236,53 @@ fn unwrap_emphasis(
     {
         return op;
     }
+
+    // Removing emphasis at the start of a block (such as `**# title**` or
+    // `**- item**`) can turn literal punctuation into block syntax. Escape
+    // the leading block marker so the paragraph keeps its visible content.
+    if let Some(escaped) = escape_leading_block_marker(inner) {
+        let check = outer.start..outer.start + escaped.len();
+        if edit_valid_in_context(ctx, outer, &escaped, marker, &check, false) {
+            return EditOp {
+                range: outer.clone(),
+                replacement: escaped,
+                selection: Selection {
+                    anchor: check.start,
+                    cursor: check.end,
+                    drag_reveal: None,
+                },
+            };
+        }
+    }
     noop_edit(orig_range)
+}
+
+fn escape_leading_block_marker(inner: &str) -> Option<String> {
+    let first = inner.as_bytes().first().copied()?;
+    if matches!(first, b'#' | b'-' | b'+' | b'*' | b'>' | b'`' | b'~') {
+        return Some(format!("\\{inner}"));
+    }
+    let digits = inner.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && inner
+            .as_bytes()
+            .get(digits)
+            .is_some_and(|&b| b == b'.' || b == b')')
+    {
+        return Some(format!("{}\\{}", &inner[..digits], &inner[digits..]));
+    }
+    None
+}
+
+fn overlaps_atomic_interior(
+    range: &Range<usize>,
+    atomics: &[Range<usize>],
+) -> bool {
+    atomics.iter().any(|a| {
+        a.start < range.end
+            && range.start < a.end
+            && !(range.start <= a.start && a.end <= range.end)
+    })
 }
 
 fn underscore_span_to_stars(
@@ -459,20 +519,46 @@ fn split_enclosing_emphasis(
         return noop_edit(orig_range);
     }
     if sel == enclosing.inner {
+        if enclosing.keep_outer.is_none() {
+            return unwrap_emphasis(
+                ctx,
+                orig_range,
+                &enclosing.outer,
+                &enclosing.inner,
+                parsed,
+                marker,
+            );
+        }
         let content = &source[enclosing.inner.clone()];
-        let (replacement, offset) = match enclosing.keep_outer {
-            Some(k) => (format!("{k}{content}{k}"), k.len()),
-            None => (content.to_owned(), 0),
-        };
-        return EditOp {
-            range: enclosing.outer.clone(),
-            replacement,
-            selection: Selection {
-                anchor: enclosing.outer.start + offset,
-                cursor: enclosing.outer.start + offset + content.len(),
-                drag_reveal: None,
-            },
-        };
+        let mut keep_candidates = Vec::with_capacity(2);
+        if let Some(k) = enclosing.keep_outer {
+            keep_candidates.push(k);
+            let fallback = match k {
+                "_" => Some("*"),
+                "__" => Some("**"),
+                _ => None,
+            };
+            if let Some(fb) = fallback {
+                keep_candidates.push(fb);
+            }
+        }
+        for k in keep_candidates {
+            let replacement = format!("{k}{content}{k}");
+            let check =
+                enclosing.outer.start + k.len()..enclosing.outer.start + k.len() + content.len();
+            if edit_valid_in_context(ctx, &enclosing.outer, &replacement, marker, &check, false) {
+                return EditOp {
+                    range: enclosing.outer.clone(),
+                    replacement,
+                    selection: Selection {
+                        anchor: check.start,
+                        cursor: check.end,
+                        drag_reveal: None,
+                    },
+                };
+            }
+        }
+        return noop_edit(orig_range);
     }
 
     // Reject splits that would bisect an inner link, image, code span, or
@@ -603,16 +689,30 @@ fn merge_adjacent_emphasis(
     }
 
     // Build the combined inner text while stripping the opening/closing
-    // delimiters of every overlapping same-kind span, and map the original
-    // selection endpoints into the merged inner string.
-    let mut skip: Vec<Range<usize>> = Vec::with_capacity(overlapping.len() * 2);
+    // delimiters of every overlapping same-kind span, preserving any shortcut
+    // or collapsed reference link keys whose labels are rewritten, and mapping
+    // the original selection endpoints into the merged inner string.
+    let mut patches: Vec<(Range<usize>, String)> = Vec::with_capacity(overlapping.len() * 2 + 2);
     for s in &overlapping {
-        skip.push(s.start..s.start + m);
-        skip.push(s.end - m..s.end);
+        patches.push((s.start..s.start + m, String::new()));
+        patches.push((s.end - m..s.end, String::new()));
     }
-    skip.sort_by_key(|r| r.start);
+    for rl in &parsed.ref_links {
+        if union.start <= rl.full.start
+            && rl.full.end <= union.end
+            && overlapping
+                .iter()
+                .any(|s| rl.label.start <= s.start && s.end <= rl.label.end)
+        {
+            patches.push((
+                rl.close_bracket + 1..rl.full.end,
+                format!("[{}]", &source[rl.label.clone()]),
+            ));
+        }
+    }
+    patches.sort_by_key(|(r, _)| r.start);
 
-    let mut merged = String::with_capacity(union.len());
+    let mut merged = String::with_capacity(union.len() + 16);
     let mut pos = union.start;
     let mut sel_start = None;
     let mut sel_end = None;
@@ -625,7 +725,7 @@ fn merge_adjacent_emphasis(
                 *sel_end = Some(out_len);
             }
         };
-    for sk in &skip {
+    for (sk, repl) in &patches {
         if sk.start > pos {
             if pos < trimmed.start && trimmed.start < sk.start {
                 sel_start = Some(merged.len() + (trimmed.start - pos));
@@ -636,6 +736,7 @@ fn merge_adjacent_emphasis(
             merged.push_str(&source[pos..sk.start]);
         }
         record_sel(sk.start, merged.len(), &mut sel_start, &mut sel_end);
+        merged.push_str(repl);
         pos = pos.max(sk.end);
         record_sel(pos, merged.len(), &mut sel_start, &mut sel_end);
     }
@@ -680,21 +781,31 @@ fn local_block_context(
     let source = ctx.source;
     let body_start = ctx.body_start;
     let span = ctx.span.start.min(edit_range.start)..ctx.span.end.max(edit_range.end);
-    if source[span.clone()].contains('\n') {
-        let line_start = source[body_start..span.start]
-            .rfind('\n')
-            .map_or(body_start, |i| body_start + i + 1);
-        if source[line_start..span.start].contains('>') {
-            let line_end = source[span.end..]
-                .find('\n')
-                .map_or(source.len(), |i| span.end + i);
-            return (line_start..line_end, "");
-        }
+    if ctx.in_table {
+        // Table cell text cannot trigger block-level syntax such as headings
+        // or lists; prefix with `"x "` so the isolated cell stays inline.
+        return (span, "x ");
     }
-    // Prefix with `"x "` so the isolated block always parses as inline text
-    // (never a heading, list, blockquote, or indented code block) while
-    // preserving start-of-paragraph whitespace flanking semantics.
-    (span, "x ")
+    let line_start = source[body_start..span.start]
+        .rfind('\n')
+        .map_or(body_start, |i| body_start + i + 1);
+    let line_end = source[span.end..]
+        .find('\n')
+        .map_or(source.len(), |i| span.end + i);
+    // Drop excess 4+ space indentation on line 0 (for example a nested list
+    // item or continuation paragraph inside a list) so the isolated block does
+    // not turn into an indented code block while still catching real block
+    // markers such as `# `, `- `, or `> `.
+    let lead_spaces = source[line_start..span.start]
+        .bytes()
+        .take_while(|&b| b == b' ')
+        .count();
+    let ctx_start = if lead_spaces >= 4 {
+        line_start + lead_spaces
+    } else {
+        line_start
+    };
+    (ctx_start..line_end, "")
 }
 
 fn visible_signature(markdown: &str) -> String {
@@ -746,14 +857,38 @@ fn edit_valid_in_context(
 
     let source = block.source;
     let (ctx, prefix) = local_block_context(block, edit_range);
-    let mut before = String::with_capacity(prefix.len() + ctx.len());
+    let mut ref_defs = String::new();
+    for rl in block.ref_links {
+        if rl.full.start < ctx.end && ctx.start < rl.full.end {
+            ref_defs.push_str("\n\n[");
+            ref_defs.push_str(&source[rl.label.clone()]);
+            ref_defs.push_str("]: u");
+        }
+    }
+    let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
-    let mut after = String::with_capacity(prefix.len() + ctx.len() + replacement.len());
+    before.push_str(&ref_defs);
+
+    let enclosing_rl = block
+        .ref_links
+        .iter()
+        .find(|rl| rl.label.start <= edit_range.start && edit_range.end <= rl.label.end);
+    let mut after =
+        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len() + 16);
     after.push_str(prefix);
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
-    after.push_str(&source[edit_range.end..ctx.end]);
+    if let Some(rl) = enclosing_rl {
+        after.push_str(&source[edit_range.end..rl.close_bracket]);
+        after.push_str("][");
+        after.push_str(&source[rl.label.clone()]);
+        after.push(']');
+        after.push_str(&source[rl.full.end..ctx.end]);
+    } else {
+        after.push_str(&source[edit_range.end..ctx.end]);
+    }
+    after.push_str(&ref_defs);
 
     if visible_signature(&before) != visible_signature(&after) {
         return false;
@@ -1003,7 +1138,10 @@ fn toggle_code_single_inner(
     if let Some(op) = split_or_merge_code_span(source, range, trimmed, &parsed.code) {
         return op;
     }
-    if crosses_inline_span(trimmed, &parsed.inlines) {
+    if overlaps_atomic_interior(trimmed, &parsed.atomic_inlines)
+        || overlaps_atomic_interior(range, &parsed.atomic_inlines)
+        || crosses_inline_span(trimmed, &parsed.inlines)
+    {
         return noop_edit(range);
     }
 
@@ -1217,8 +1355,24 @@ pub fn insert_link(
     selection: Selection,
 ) -> EditOp {
     let range = selection.range();
+    let body_start = frontmatter_end(source);
     if range.is_empty() {
         let start = range.start;
+        if start < body_start {
+            return noop_edit(&range);
+        }
+        let parsed = ParsedDoc::parse(source, body_start, &(start..start));
+        if parsed
+            .links
+            .iter()
+            .any(|l| l.start < start && start < l.end)
+            || parsed
+                .atomic_inlines
+                .iter()
+                .any(|a| a.start < start && start < a.end)
+        {
+            return noop_edit(&range);
+        }
         return EditOp {
             range,
             replacement: "[text](url)".into(),
@@ -1229,19 +1383,25 @@ pub fn insert_link(
             },
         };
     }
-    let body_start = frontmatter_end(source);
     if range.end <= body_start {
         return noop_edit(&range);
     }
     let clipped = range.start.max(body_start)..range.end;
     let parsed = ParsedDoc::parse(source, body_start, &clipped);
     // Links cannot span multiple Markdown blocks (such as paragraphs separated
-    // by a blank line) or wrap fenced/indented code blocks.
+    // by a blank line), wrap fenced/indented code blocks, or nest inside or
+    // around another link.
     if parsed.blocks.len() != 1 {
         return noop_edit(&range);
     }
     let target = parsed.blocks[0].clone();
-    if crosses_inline_span(&target, &parsed.inlines) {
+    if parsed
+        .links
+        .iter()
+        .any(|l| l.start < target.end && target.start < l.end)
+        || overlaps_atomic_interior(&target, &parsed.atomic_inlines)
+        || crosses_inline_span(&target, &parsed.inlines)
+    {
         return noop_edit(&range);
     }
     let selected = &source[target.clone()];
@@ -1481,11 +1641,13 @@ struct RefLink {
 
 struct ParsedDoc {
     blocks: Vec<Range<usize>>,
-    block_contexts: Vec<Range<usize>>,
+    block_contexts: Vec<(Range<usize>, bool)>,
     emphasis: Vec<Range<usize>>,
     strong: Vec<Range<usize>>,
     code: Vec<Range<usize>>,
+    links: Vec<Range<usize>>,
     inlines: Vec<Range<usize>>,
+    atomic_inlines: Vec<Range<usize>>,
     ref_links: Vec<RefLink>,
 }
 
@@ -1508,18 +1670,22 @@ impl ParsedDoc {
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_GFM;
         let mut blocks: Vec<Range<usize>> = Vec::new();
-        let mut block_contexts: Vec<Range<usize>> = Vec::new();
+        let mut block_contexts: Vec<(Range<usize>, bool)> = Vec::new();
         let mut emphasis: Vec<Range<usize>> = Vec::new();
         let mut strong: Vec<Range<usize>> = Vec::new();
         let mut code: Vec<Range<usize>> = Vec::new();
+        let mut links: Vec<Range<usize>> = Vec::new();
         let mut inlines: Vec<Range<usize>> = Vec::new();
+        let mut atomic_inlines: Vec<Range<usize>> = Vec::new();
         let mut ref_links: Vec<RefLink> = Vec::new();
         let mut current: Option<Range<usize>> = None;
         let mut in_code_block = false;
+        let mut in_table_cell = false;
 
         let flush = |current: &mut Option<Range<usize>>,
                      blocks: &mut Vec<Range<usize>>,
-                     block_contexts: &mut Vec<Range<usize>>| {
+                     block_contexts: &mut Vec<(Range<usize>, bool)>,
+                     in_table_cell: bool| {
             if let Some(span) = current.take() {
                 let start = span.start.max(selection.start);
                 let end = span.end.min(selection.end);
@@ -1527,7 +1693,7 @@ impl ParsedDoc {
                     let trimmed = trim_range(source, &(start..end));
                     if !trimmed.is_empty() {
                         blocks.push(trimmed);
-                        block_contexts.push(span);
+                        block_contexts.push((span, in_table_cell));
                     }
                 }
             }
@@ -1537,13 +1703,36 @@ impl ParsedDoc {
             let range = raw_range.start + body_start..raw_range.end + body_start;
             match event {
                 Event::Start(Tag::CodeBlock(_)) => {
-                    flush(&mut current, &mut blocks, &mut block_contexts);
+                    flush(
+                        &mut current,
+                        &mut blocks,
+                        &mut block_contexts,
+                        in_table_cell,
+                    );
                     in_code_block = true;
                 }
                 Event::End(TagEnd::CodeBlock) => {
                     in_code_block = false;
                 }
                 _ if in_code_block => {}
+                Event::Start(Tag::TableCell) => {
+                    flush(
+                        &mut current,
+                        &mut blocks,
+                        &mut block_contexts,
+                        in_table_cell,
+                    );
+                    in_table_cell = true;
+                }
+                Event::End(TagEnd::TableCell) => {
+                    flush(
+                        &mut current,
+                        &mut blocks,
+                        &mut block_contexts,
+                        in_table_cell,
+                    );
+                    in_table_cell = false;
+                }
                 Event::Start(
                     Tag::Paragraph
                     | Tag::Heading { .. }
@@ -1553,7 +1742,6 @@ impl ParsedDoc {
                     | Tag::Table(_)
                     | Tag::TableHead
                     | Tag::TableRow
-                    | Tag::TableCell
                     | Tag::FootnoteDefinition(_)
                     | Tag::HtmlBlock,
                 )
@@ -1566,13 +1754,17 @@ impl ParsedDoc {
                     | TagEnd::Table
                     | TagEnd::TableHead
                     | TagEnd::TableRow
-                    | TagEnd::TableCell
                     | TagEnd::FootnoteDefinition
                     | TagEnd::HtmlBlock,
                 )
                 | Event::Rule
                 | Event::TaskListMarker(_) => {
-                    flush(&mut current, &mut blocks, &mut block_contexts);
+                    flush(
+                        &mut current,
+                        &mut blocks,
+                        &mut block_contexts,
+                        in_table_cell,
+                    );
                 }
                 Event::Start(Tag::Emphasis) => {
                     if range.start < range.end {
@@ -1608,6 +1800,9 @@ impl ParsedDoc {
                     {
                         end += 2;
                     }
+                    if !is_image {
+                        links.push(range.start..end);
+                    }
                     let label_start = range.start + if is_image { 2 } else { 1 };
                     match link_type {
                         LinkType::Shortcut
@@ -1629,6 +1824,9 @@ impl ParsedDoc {
                                 close_bracket: end - 3,
                             });
                         }
+                        LinkType::Autolink | LinkType::Email => {
+                            atomic_inlines.push(range.start..end);
+                        }
                         _ => {}
                     }
                     inlines.push(range.start..end);
@@ -1640,13 +1838,13 @@ impl ParsedDoc {
                     let start = expand_leading_escape(source, range.start);
                     extend_span(&mut current, start..range.end);
                 }
-                Event::Text(_)
-                | Event::InlineHtml(_)
-                | Event::SoftBreak
-                | Event::HardBreak
-                | Event::FootnoteReference(_)
-                    if range.start < range.end =>
-                {
+                Event::InlineHtml(_) | Event::FootnoteReference(_) if range.start < range.end => {
+                    atomic_inlines.push(range.clone());
+                    inlines.push(range.clone());
+                    let start = expand_leading_escape(source, range.start);
+                    extend_span(&mut current, start..range.end);
+                }
+                Event::Text(_) | Event::SoftBreak | Event::HardBreak if range.start < range.end => {
                     // Include a leading backslash escape prefix so escaped text
                     // like `\# title` or `\**` stays intact inside the span.
                     let start = expand_leading_escape(source, range.start);
@@ -1655,14 +1853,21 @@ impl ParsedDoc {
                 _ => {}
             }
         }
-        flush(&mut current, &mut blocks, &mut block_contexts);
+        flush(
+            &mut current,
+            &mut blocks,
+            &mut block_contexts,
+            in_table_cell,
+        );
         Self {
             blocks,
             block_contexts,
             emphasis,
             strong,
             code,
+            links,
             inlines,
+            atomic_inlines,
             ref_links,
         }
     }
@@ -1708,11 +1913,13 @@ fn toggle_inline_blocks(
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
-    for (b, block_ctx) in blocks.iter().zip(&parsed.block_contexts) {
+    for (b, (block_ctx, in_table)) in blocks.iter().zip(&parsed.block_contexts) {
         let ctx = BlockSlice {
             source,
             body_start,
             span: block_ctx,
+            in_table: *in_table,
+            ref_links: &parsed.ref_links,
         };
         if all_formatted {
             let op = toggle_inline_single(ctx, b, b, parsed, marker);
@@ -1727,7 +1934,9 @@ fn toggle_inline_blocks(
         {
             let op = preserve_ref_link(source, op, &parsed.ref_links);
             edits.push((op.range, op.replacement));
-        } else if overlaps_code_interior(b, &parsed.code) || crosses_inline_span(b, &parsed.inlines)
+        } else if overlaps_code_interior(b, &parsed.code)
+            || overlaps_atomic_interior(b, &parsed.atomic_inlines)
+            || crosses_inline_span(b, &parsed.inlines)
         {
             edits.push((b.clone(), source[b.clone()].to_owned()));
         } else if let Some((wrapped, _, _)) = wrap_emphasis(ctx, b, marker) {
@@ -1814,7 +2023,9 @@ fn toggle_code_blocks(
         } else if let Some(op) = split_or_merge_code_span(source, b, b, &parsed.code) {
             let op = preserve_ref_link(source, op, &parsed.ref_links);
             edits.push((op.range, op.replacement));
-        } else if crosses_inline_span(b, &parsed.inlines) {
+        } else if overlaps_atomic_interior(b, &parsed.atomic_inlines)
+            || crosses_inline_span(b, &parsed.inlines)
+        {
             edits.push((b.clone(), source[b.clone()].to_owned()));
         } else {
             let (wrapped, _, _) = wrap_code_span(&source[b.clone()]);

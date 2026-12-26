@@ -7501,4 +7501,112 @@ fn round_fourteen_review_regressions_for_empty_delims_container_headings_multibl
     assert_eq!(editor.tabs[0].document.source(), link);
 }
 
+#[test]
+fn round_fifteen_review_regressions_for_nested_links_ref_keys_footnotes_clamped_unwrap_and_block_markers()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Ctrl-K does not nest links inside or around an existing link.
+    let linked = "[docs](target.md)";
+    for (start, end) in [(1, 5), (0, linked.len()), (3, 3)] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("nl.md".into(), Document::new(linked.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), linked);
+    }
+
+    // 2. Formatting a whole shortcut reference link whose inner emphasis is
+    //    merged preserves its original reference key.
+    let ref_em = "[a *b*]\n\n[a *b*]: target.md";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("rk.md".into(), Document::new(ref_em.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 7,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    let after_rk = editor.tabs[0].document.source().to_owned();
+    let md = crate::markdown::parse(&after_rk, &mut Default::default()).formats(
+        &after_rk,
+        0..after_rk.len(),
+        0,
+        None,
+    );
+    assert_eq!(md.links.len(), 1, "link broke in {after_rk:?}");
+    assert_eq!(md.links[0].target, Target::Url("target.md".into()));
+
+    // 3. Footnote references are treated as atomic ranges; partial selections
+    //    inside `[^foo]` do not insert formatting into the identifier.
+    let fn_doc = "a[^foo]\n\n[^foo]: note";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fn.md".into(), Document::new(fn_doc.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), fn_doc);
+
+    // 4. Selecting `**foo` (clamped full-content branch) next to `_bar_`
+    //    preserves neighboring underscore emphasis just like full unwrap.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "cu.md".into(),
+            Document::new("**foo**_bar_".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 5,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "foo*bar*");
+
+    // 5. Removing emphasis from leading block-triggering punctuation escapes
+    //    the marker so the line stays a paragraph with the same visible text.
+    for (initial, start, end, expected) in [
+        ("**# title**", 2, 9, "\\# title"),
+        ("**# title**", 0, 11, "\\# title"),
+        ("**- item**", 2, 8, "\\- item"),
+        ("**> quote**", 2, 9, "\\> quote"),
+        ("**1. item**", 2, 9, "1\\. item"),
+        ("**---**", 2, 5, "\\---"),
+        ("- **# title**", 4, 11, "- \\# title"),
+        ("> **# title**", 4, 11, "> \\# title"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("bm.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+    }
+}
+
 mod images;
