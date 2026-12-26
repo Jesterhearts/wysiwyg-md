@@ -6618,4 +6618,83 @@ fn round_six_review_regressions_for_list_emphasis_code_spans_and_tab_outdent() {
     assert_eq!(editor.tabs[0].document.source(), "> one\n> two");
 }
 
+#[test]
+fn round_eight_review_regressions_for_frontmatter_footnotes_underscores_escapes_tasks_and_collapsed_links()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Ctrl-A + Ctrl-B leaves YAML frontmatter untouched and formats only
+    //    body.
+    let fm_doc = "---\ntitle: foo\n---\nbody";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fm.md".into(), Document::new(fm_doc.into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "---\ntitle: foo\n---\n**body**"
+    );
+
+    // 2. Footnote definition marker stays outside bold and code delimiters.
+    let fn_doc = "[^note]: footnote";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fn.md".into(), Document::new(fn_doc.into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "[^note]: **footnote**");
+
+    // 3. Trailing backslash in selection is escaped so it does not break
+    //    closing marker.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("bs.md".into(), Document::new("hello\\".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**hello\\\\**");
+
+    // 4. Underscore bold/italic delimiters toggle off cleanly.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("u1.md".into(), Document::new("__hello__".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "hello");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("u2.md".into(), Document::new("_hello_".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "hello");
+
+    // 5. Empty task marker without trailing space clears cleanly on Enter.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("et.md".into(), Document::new("- [ ]\n".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(5);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "\n");
+
+    // 6. Collapsed reference links hide their trailing `[]`.
+    let collapsed = "See [docs][].\n\n[docs]: https://example.org\n";
+    assert_eq!(
+        preview(collapsed, collapsed.len()),
+        "See docs.\n\n[docs]: https://example.org\n"
+    );
+}
+
 mod images;

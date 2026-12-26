@@ -3,6 +3,7 @@ use std::ops::Range;
 use crop::Rope;
 
 use crate::markdown::BlockContext;
+use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,8 +20,17 @@ pub fn toggle_inline(
 ) -> EditOp {
     let range = selection.range();
     let m = marker.len();
+    let body_start = frontmatter_end(source);
     if !range.is_empty() {
-        let trimmed = trim_range(source, &range);
+        if range.end <= body_start {
+            return EditOp {
+                range: range.start..range.start,
+                replacement: String::new(),
+                selection,
+            };
+        }
+        let clipped = range.start.max(body_start)..range.end;
+        let trimmed = trim_range(source, &clipped);
         if trimmed.is_empty() {
             return EditOp {
                 range: range.start..range.start,
@@ -28,22 +38,37 @@ pub fn toggle_inline(
                 selection,
             };
         }
-        // Keep block containers (list markers, heading hashes, quote bars,
-        // task markers, and paragraph breaks) outside emphasis delimiters.
-        let blocks = editable_inline_blocks(source, &range);
-        if blocks.len() >= 2 {
-            return toggle_inline_blocks(source, &blocks, marker);
+        // Parse the document body once to find editable inline spans and
+        // existing emphasis/strong ranges in O(N) total time.
+        let parsed = ParsedDoc::parse(source, body_start, &clipped);
+        if parsed.blocks.len() >= 2 {
+            return toggle_inline_blocks(source, &parsed, marker);
         }
-        if let Some(block) = blocks.first()
+        if let Some(block) = parsed.blocks.first()
             && *block != trimmed
         {
-            return toggle_inline_single(source, block, block, marker);
+            return toggle_inline_single(source, block, block, &parsed, marker);
         }
-        return toggle_inline_single(source, &range, &trimmed, marker);
+        if range.start < body_start && parsed.blocks.is_empty() {
+            return EditOp {
+                range: range.start..range.start,
+                replacement: String::new(),
+                selection,
+            };
+        }
+        return toggle_inline_single(source, &clipped, &trimmed, &parsed, marker);
     }
 
     let cursor = range.start;
-    if has_surrounding_marker(source, &(cursor..cursor), marker) {
+    if cursor < body_start {
+        return EditOp {
+            range: cursor..cursor,
+            replacement: String::new(),
+            selection,
+        };
+    }
+    let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
+    if has_surrounding_marker(source, &(cursor..cursor), &parsed, marker).is_some() {
         return EditOp {
             range: cursor - m..cursor + m,
             replacement: String::new(),
@@ -61,11 +86,12 @@ fn toggle_inline_single(
     source: &str,
     range: &Range<usize>,
     trimmed: &Range<usize>,
+    parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
     let m = marker.len();
     let selected = &source[range.clone()];
-    if has_enclosed_marker(source, range, marker) {
+    if has_enclosed_marker(source, range, parsed, marker) {
         let inner = &selected[m..selected.len() - m];
         return EditOp {
             range: range.clone(),
@@ -77,20 +103,19 @@ fn toggle_inline_single(
             },
         };
     }
-    if has_surrounding_marker(source, range, marker) {
-        let outer = range.start - m..range.end + m;
+    if let Some(outer) = has_surrounding_marker(source, range, parsed, marker) {
         return EditOp {
-            range: outer,
+            range: outer.clone(),
             replacement: selected.to_owned(),
             selection: Selection {
-                anchor: range.start - m,
-                cursor: range.end - m,
+                anchor: outer.start,
+                cursor: outer.start + selected.len(),
                 drag_reveal: None,
             },
         };
     }
     let inner = &source[trimmed.clone()];
-    if has_enclosed_marker(source, trimmed, marker) {
+    if has_enclosed_marker(source, trimmed, parsed, marker) {
         let unwrapped = &inner[m..inner.len() - m];
         return EditOp {
             range: trimmed.clone(),
@@ -102,27 +127,40 @@ fn toggle_inline_single(
             },
         };
     }
-    if has_surrounding_marker(source, trimmed, marker) {
-        let outer = trimmed.start - m..trimmed.end + m;
+    if let Some(outer) = has_surrounding_marker(source, trimmed, parsed, marker) {
         return EditOp {
-            range: outer,
+            range: outer.clone(),
             replacement: inner.to_owned(),
             selection: Selection {
-                anchor: trimmed.start - m,
-                cursor: trimmed.end - m,
+                anchor: outer.start,
+                cursor: outer.start + inner.len(),
                 drag_reveal: None,
             },
         };
     }
-    let replacement = format!("{marker}{inner}{marker}");
+    let (replacement, inner_len) = wrap_emphasis(inner, marker);
     EditOp {
         range: trimmed.clone(),
         replacement,
         selection: Selection {
             anchor: trimmed.start + m,
-            cursor: trimmed.end + m,
+            cursor: trimmed.start + m + inner_len,
             drag_reveal: None,
         },
+    }
+}
+
+fn wrap_emphasis(
+    inner: &str,
+    marker: &str,
+) -> (String, usize) {
+    let trailing_bs = inner.bytes().rev().take_while(|&b| b == b'\\').count();
+    if trailing_bs % 2 == 1 {
+        let replacement = format!("{marker}{inner}\\{marker}");
+        (replacement, inner.len() + 1)
+    } else {
+        let replacement = format!("{marker}{inner}{marker}");
+        (replacement, inner.len())
     }
 }
 
@@ -131,10 +169,19 @@ pub fn toggle_code(
     selection: Selection,
 ) -> EditOp {
     let range = selection.range();
+    let body_start = frontmatter_end(source);
     if range.is_empty() {
         return toggle_inline(source, selection, "`");
     }
-    let trimmed = trim_range(source, &range);
+    if range.end <= body_start {
+        return EditOp {
+            range: range.start..range.start,
+            replacement: String::new(),
+            selection,
+        };
+    }
+    let clipped = range.start.max(body_start)..range.end;
+    let trimmed = trim_range(source, &clipped);
     if trimmed.is_empty() {
         return EditOp {
             range: range.start..range.start,
@@ -144,23 +191,31 @@ pub fn toggle_code(
     }
 
     // Format each inline block separately when selection spans multiple
-    // paragraphs or list items (CommonMark code spans cannot cross blocks).
-    let blocks = editable_inline_blocks(source, &range);
-    if blocks.len() >= 2 {
-        return toggle_code_blocks(source, &blocks);
+    // paragraphs, list items, or footnote definitions.
+    let parsed = ParsedDoc::parse(source, body_start, &clipped);
+    if parsed.blocks.len() >= 2 {
+        return toggle_code_blocks(source, &parsed.blocks);
     }
-    if let Some(block) = blocks.first()
+    if let Some(block) = parsed.blocks.first()
         && *block != trimmed
     {
-        return toggle_code_single(source, block, block);
+        return toggle_code_single(source, block, block, &parsed);
     }
-    toggle_code_single(source, &range, &trimmed)
+    if range.start < body_start && parsed.blocks.is_empty() {
+        return EditOp {
+            range: range.start..range.start,
+            replacement: String::new(),
+            selection,
+        };
+    }
+    toggle_code_single(source, &clipped, &trimmed, &parsed)
 }
 
 fn toggle_code_single(
     source: &str,
     range: &Range<usize>,
     trimmed: &Range<usize>,
+    parsed: &ParsedDoc,
 ) -> EditOp {
     let selected = &source[range.clone()];
 
@@ -178,7 +233,7 @@ fn toggle_code_single(
     }
 
     // Unwrap if a single parsed code span in `source` encloses this selection.
-    if let Some((outer, inner_len)) = surrounding_code_span(source, range) {
+    if let Some((outer, inner_len)) = surrounding_code_span(source, range, &parsed.code) {
         return EditOp {
             range: outer.clone(),
             replacement: selected.to_owned(),
@@ -202,7 +257,7 @@ fn toggle_code_single(
             },
         };
     }
-    if let Some((outer, inner_len)) = surrounding_code_span(source, trimmed) {
+    if let Some((outer, inner_len)) = surrounding_code_span(source, trimmed, &parsed.code) {
         return EditOp {
             range: outer.clone(),
             replacement: inner.to_owned(),
@@ -320,115 +375,175 @@ pub fn set_heading(
     }
 }
 
-fn editable_inline_blocks(
-    source: &str,
-    selection: &Range<usize>,
-) -> Vec<Range<usize>> {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-    use pulldown_cmark::TagEnd;
+struct ParsedDoc {
+    blocks: Vec<Range<usize>>,
+    emphasis: Vec<Range<usize>>,
+    strong: Vec<Range<usize>>,
+    code: Vec<Range<usize>>,
+}
 
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let mut blocks: Vec<Range<usize>> = Vec::new();
-    let mut current: Option<Range<usize>> = None;
-    let mut in_code_block = false;
+impl ParsedDoc {
+    fn parse(
+        source: &str,
+        body_start: usize,
+        selection: &Range<usize>,
+    ) -> Self {
+        use pulldown_cmark::Event;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+        use pulldown_cmark::TagEnd;
 
-    let flush = |current: &mut Option<Range<usize>>, blocks: &mut Vec<Range<usize>>| {
-        if let Some(span) = current.take() {
-            let start = span.start.max(selection.start);
-            let end = span.end.min(selection.end);
-            if start < end {
-                let trimmed = trim_range(source, &(start..end));
-                if !trimmed.is_empty() {
-                    blocks.push(trimmed);
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        let mut emphasis: Vec<Range<usize>> = Vec::new();
+        let mut strong: Vec<Range<usize>> = Vec::new();
+        let mut code: Vec<Range<usize>> = Vec::new();
+        let mut current: Option<Range<usize>> = None;
+        let mut in_code_block = false;
+
+        let flush = |current: &mut Option<Range<usize>>, blocks: &mut Vec<Range<usize>>| {
+            if let Some(span) = current.take() {
+                let start = span.start.max(selection.start);
+                let end = span.end.min(selection.end);
+                if start < end {
+                    let trimmed = trim_range(source, &(start..end));
+                    if !trimmed.is_empty() {
+                        blocks.push(trimmed);
+                    }
                 }
+            }
+        };
+
+        for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
+            let range = raw_range.start + body_start..raw_range.end + body_start;
+            match event {
+                Event::Start(Tag::CodeBlock(_)) => {
+                    flush(&mut current, &mut blocks);
+                    in_code_block = true;
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    in_code_block = false;
+                }
+                _ if in_code_block => {}
+                Event::Start(
+                    Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::Item
+                    | Tag::BlockQuote(_)
+                    | Tag::List(_)
+                    | Tag::Table(_)
+                    | Tag::TableHead
+                    | Tag::TableRow
+                    | Tag::TableCell
+                    | Tag::FootnoteDefinition(_)
+                    | Tag::HtmlBlock,
+                )
+                | Event::End(
+                    TagEnd::Paragraph
+                    | TagEnd::Heading(_)
+                    | TagEnd::Item
+                    | TagEnd::BlockQuote(_)
+                    | TagEnd::List(_)
+                    | TagEnd::Table
+                    | TagEnd::TableHead
+                    | TagEnd::TableRow
+                    | TagEnd::TableCell
+                    | TagEnd::FootnoteDefinition
+                    | TagEnd::HtmlBlock,
+                )
+                | Event::Rule
+                | Event::TaskListMarker(_) => {
+                    flush(&mut current, &mut blocks);
+                }
+                Event::Start(Tag::Emphasis) => {
+                    if range.start < range.end {
+                        emphasis.push(range.clone());
+                        let start = expand_leading_escape(source, range.start);
+                        extend_span(&mut current, start..range.end);
+                    }
+                }
+                Event::Start(Tag::Strong) => {
+                    if range.start < range.end {
+                        strong.push(range.clone());
+                        let start = expand_leading_escape(source, range.start);
+                        extend_span(&mut current, start..range.end);
+                    }
+                }
+                Event::Code(_) => {
+                    if range.start < range.end {
+                        code.push(range.clone());
+                        let start = expand_leading_escape(source, range.start);
+                        extend_span(&mut current, start..range.end);
+                    }
+                }
+                Event::Text(_)
+                | Event::InlineHtml(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::FootnoteReference(_)
+                | Event::Start(Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+                    if range.start < range.end =>
+                {
+                    // Include a leading backslash escape prefix so escaped text
+                    // like `\# title` or `\**` stays intact inside the span.
+                    let start = expand_leading_escape(source, range.start);
+                    extend_span(&mut current, start..range.end);
+                }
+                _ => {}
             }
         }
-    };
-
-    for (event, range) in Parser::new_ext(source, opts).into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) => {
-                flush(&mut current, &mut blocks);
-                in_code_block = true;
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                in_code_block = false;
-            }
-            _ if in_code_block => {}
-            Event::Start(
-                Tag::Paragraph
-                | Tag::Heading { .. }
-                | Tag::Item
-                | Tag::BlockQuote(_)
-                | Tag::List(_)
-                | Tag::Table(_)
-                | Tag::TableHead
-                | Tag::TableRow
-                | Tag::TableCell
-                | Tag::HtmlBlock,
-            )
-            | Event::End(
-                TagEnd::Paragraph
-                | TagEnd::Heading(_)
-                | TagEnd::Item
-                | TagEnd::BlockQuote(_)
-                | TagEnd::List(_)
-                | TagEnd::Table
-                | TagEnd::TableHead
-                | TagEnd::TableRow
-                | TagEnd::TableCell
-                | TagEnd::HtmlBlock,
-            )
-            | Event::Rule
-            | Event::TaskListMarker(_) => {
-                flush(&mut current, &mut blocks);
-            }
-            Event::Text(_)
-            | Event::Code(_)
-            | Event::InlineHtml(_)
-            | Event::SoftBreak
-            | Event::HardBreak
-            | Event::FootnoteReference(_)
-            | Event::Start(
-                Tag::Emphasis
-                | Tag::Strong
-                | Tag::Strikethrough
-                | Tag::Link { .. }
-                | Tag::Image { .. },
-            ) if range.start < range.end => {
-                // Include a leading backslash escape prefix so escaped text
-                // like `\# title` or `\**` stays intact inside the span.
-                let start = expand_leading_escape(source, range.start);
-                match &mut current {
-                    Some(span) => {
-                        span.start = span.start.min(start);
-                        span.end = span.end.max(range.end);
-                    }
-                    None => current = Some(start..range.end),
-                }
-            }
-            _ => {}
+        flush(&mut current, &mut blocks);
+        Self {
+            blocks,
+            emphasis,
+            strong,
+            code,
         }
     }
-    flush(&mut current, &mut blocks);
-    blocks
+
+    fn spans_for(
+        &self,
+        marker: &str,
+    ) -> &[Range<usize>] {
+        match marker {
+            "*" => &self.emphasis,
+            "**" => &self.strong,
+            _ => &[],
+        }
+    }
+}
+
+fn extend_span(
+    current: &mut Option<Range<usize>>,
+    range: Range<usize>,
+) {
+    match current {
+        Some(span) => {
+            span.start = span.start.min(range.start);
+            span.end = span.end.max(range.end);
+        }
+        None => *current = Some(range),
+    }
 }
 
 fn toggle_inline_blocks(
     source: &str,
-    blocks: &[Range<usize>],
+    parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
+    let blocks = &parsed.blocks;
     let first = blocks.first().expect("non-empty blocks");
     let last = blocks.last().expect("non-empty blocks");
     let span = first.start..last.end;
     let m = marker.len();
     let unwrap_all = blocks
         .iter()
-        .all(|b| has_enclosed_marker(source, b, marker));
+        .all(|b| has_enclosed_marker(source, b, parsed, marker));
     let mut out = String::with_capacity(span.len() + blocks.len() * 2 * m);
     let mut cursor = span.start;
     for b in blocks {
@@ -437,9 +552,8 @@ fn toggle_inline_blocks(
         if unwrap_all {
             out.push_str(&chunk[m..chunk.len() - m]);
         } else {
-            out.push_str(marker);
-            out.push_str(chunk);
-            out.push_str(marker);
+            let (wrapped, _) = wrap_emphasis(chunk, marker);
+            out.push_str(&wrapped);
         }
         cursor = b.end;
     }
@@ -561,17 +675,14 @@ fn unwrap_code_span(selected: &str) -> Option<&str> {
 fn surrounding_code_span(
     source: &str,
     range: &Range<usize>,
+    code_spans: &[Range<usize>],
 ) -> Option<(Range<usize>, usize)> {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
-    use pulldown_cmark::Parser;
-
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    for (event, code_range) in Parser::new_ext(source, opts).into_offset_iter() {
-        if !matches!(event, Event::Code(_)) {
-            continue;
+    let start_idx = code_spans.partition_point(|r| r.end <= range.start);
+    for code_range in &code_spans[start_idx..] {
+        if code_range.start >= range.start {
+            break;
         }
-        if code_range.start >= range.start || code_range.end <= range.end {
+        if code_range.end <= range.end {
             continue;
         }
         let raw = &source[code_range.clone()];
@@ -587,7 +698,7 @@ fn surrounding_code_span(
             && source[inner_start..inner_end].bytes().any(|b| b != b' ');
         let pad = usize::from(has_pad);
         if range.start == inner_start + pad && range.end == inner_end - pad {
-            return Some((code_range, range.len()));
+            return Some((code_range.clone(), range.len()));
         }
     }
     None
@@ -620,66 +731,79 @@ fn expand_leading_escape(
     }
 }
 
+fn matching_emphasis_delim(
+    selected: &str,
+    marker: &str,
+) -> Option<u8> {
+    let m = marker.len();
+    if selected.len() < 2 * m {
+        return None;
+    }
+    if marker == "*" || marker == "**" {
+        for delim in *b"*_" {
+            let pat = match (delim, m) {
+                (b'*', 1) => "*",
+                (b'*', 2) => "**",
+                (b'_', 1) => "_",
+                (b'_', 2) => "__",
+                _ => continue,
+            };
+            if selected.starts_with(pat) && selected.ends_with(pat) {
+                return Some(delim);
+            }
+        }
+        return None;
+    }
+    (selected.starts_with(marker) && selected.ends_with(marker)).then(|| marker.as_bytes()[0])
+}
+
 fn has_enclosed_marker(
     source: &str,
     range: &Range<usize>,
+    parsed: &ParsedDoc,
     marker: &str,
 ) -> bool {
     let selected = &source[range.clone()];
     let m = marker.len();
-    if selected.len() < 2 * m || !selected.starts_with(marker) || !selected.ends_with(marker) {
+    let Some(delim) = matching_emphasis_delim(selected, marker) else {
         return false;
-    }
+    };
     if marker == "*" || marker == "**" {
         if is_escaped_at(source, range.start) {
             return false;
         }
-        let left_stars = selected.bytes().take_while(|&b| b == b'*').count();
-        let right_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
-        if left_stars == selected.len() {
-            return left_stars == 2 * m;
+        let left_run = selected.bytes().take_while(|&b| b == delim).count();
+        let right_run = selected.bytes().rev().take_while(|&b| b == delim).count();
+        if left_run == selected.len() {
+            return left_run == 2 * m;
         }
-        if marker == "*" && (left_stars % 2 == 0 || right_stars % 2 == 0) {
+        if marker == "*" && (left_run % 2 == 0 || right_run % 2 == 0) {
             return false;
         }
-        // Expand across any shared contiguous star run on both sides (for
-        // example selecting `hello` inside `***hello***` where `Emphasis`
-        // wraps `Strong` at the outer boundary) and validate against the full
-        // document so enclosing container prefixes keep their meaning.
+        // Expand across any shared contiguous delimiter run on both sides
+        // (for example `***hello***` or `___hello___`) and validate in O(log N)
+        // against the pre-parsed emphasis/strong spans.
         let extra_left = source[..range.start]
             .bytes()
             .rev()
-            .take_while(|&b| b == b'*')
+            .take_while(|&b| b == delim)
             .count();
         let extra_right = source[range.end..]
             .bytes()
-            .take_while(|&b| b == b'*')
+            .take_while(|&b| b == delim)
             .count();
         let extra = extra_left.min(extra_right);
         let full_start = range.start - extra;
         let full_end = range.end + extra;
         let inner_start = range.start + m;
         let inner_end = range.end - m;
-        let opts = pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-            | pulldown_cmark::Options::ENABLE_TABLES
-            | pulldown_cmark::Options::ENABLE_TASKLISTS;
-        for (event, ev_range) in pulldown_cmark::Parser::new_ext(source, opts).into_offset_iter() {
-            let is_target = matches!(
-                (marker, event),
-                (
-                    "*",
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis)
-                ) | (
-                    "**",
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong)
-                )
-            );
-            if is_target
-                && ev_range.start >= full_start
-                && ev_range.end <= full_end
-                && ev_range.start < inner_start
-                && ev_range.end > inner_end
-            {
+        let spans = parsed.spans_for(marker);
+        let first = spans.partition_point(|r| r.start < full_start);
+        for ev_range in &spans[first..] {
+            if ev_range.start >= inner_start {
+                break;
+            }
+            if ev_range.end <= full_end && ev_range.end > inner_end {
                 return true;
             }
         }
@@ -691,29 +815,37 @@ fn has_enclosed_marker(
 fn has_surrounding_marker(
     source: &str,
     range: &Range<usize>,
+    parsed: &ParsedDoc,
     marker: &str,
-) -> bool {
+) -> Option<Range<usize>> {
     let before = &source[..range.start];
     let after = &source[range.end..];
-    if !before.ends_with(marker) || !after.starts_with(marker) {
-        return false;
-    }
-    // Avoid stripping one star from a **bold** wrapper when toggling *italic*.
-    if marker == "*" {
-        let left_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
-        let right_stars = after.bytes().take_while(|&b| b == b'*').count();
-        if left_stars % 2 == 0 || right_stars % 2 == 0 {
-            return false;
+    let m = marker.len();
+    let candidates: &[(&str, u8)] = match marker {
+        "*" => &[("*", b'*'), ("_", b'_')],
+        "**" => &[("**", b'*'), ("__", b'_')],
+        other => &[(other, other.as_bytes()[0])],
+    };
+    for &(pat, delim) in candidates {
+        if !before.ends_with(pat) || !after.starts_with(pat) {
+            continue;
+        }
+        if marker == "*" {
+            let left_run = before.bytes().rev().take_while(|&b| b == delim).count();
+            let right_run = after.bytes().take_while(|&b| b == delim).count();
+            if left_run % 2 == 0 || right_run % 2 == 0 {
+                continue;
+            }
+        }
+        if is_escaped_at(source, range.start - m) {
+            continue;
+        }
+        let outer = range.start - m..range.end + m;
+        if range.is_empty() || has_enclosed_marker(source, &outer, parsed, marker) {
+            return Some(outer);
         }
     }
-    let m = marker.len();
-    if is_escaped_at(source, range.start - m) {
-        return false;
-    }
-    if !range.is_empty() {
-        return has_enclosed_marker(source, &(range.start - m..range.end + m), marker);
-    }
-    true
+    None
 }
 
 fn existing_heading_prefix(line: &str) -> Option<(usize, usize, usize)> {
@@ -1044,13 +1176,18 @@ fn list_marker_width(
 
 fn task_marker_len(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
-    if bytes.len() >= 4
+    if bytes.len() >= 3
         && bytes[0] == b'['
         && matches!(bytes[1], b' ' | b'x' | b'X')
         && bytes[2] == b']'
-        && matches!(bytes[3], b' ' | b'\t')
     {
-        Some(4)
+        if bytes.len() == 3 {
+            Some(3)
+        } else if matches!(bytes[3], b' ' | b'\t') {
+            Some(4)
+        } else {
+            None
+        }
     } else {
         None
     }

@@ -525,14 +525,23 @@ pub(super) fn parse_fragment(
                 dest_url,
                 ..
             }) => {
+                let mut link_range = range;
+                // pulldown-cmark excludes the trailing `[]` from collapsed
+                // reference link ranges (`[docs][]`).
+                if matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
+                    && text[link_range.end..].starts_with("[]")
+                {
+                    link_range.end += 2;
+                }
                 let url = if link_type == LinkType::Email {
                     format!("mailto:{dest_url}")
                 } else {
                     dest_url.into_string()
                 };
-                let label = link_label_range(source, range.start, link_type);
+                let label =
+                    link_label_range(&text[link_range.clone()], link_range.start, link_type);
                 result.link(Link {
-                    range,
+                    range: link_range,
                     label,
                     target: Target::Url(url.into()),
                 });
@@ -1439,6 +1448,10 @@ fn find_matching_bracket(bytes: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+pub(crate) fn frontmatter_end(text: &str) -> usize {
+    leading_yaml_frontmatter(text).map_or(0, |fm| fm.full_end)
 }
 
 struct LeadingFrontmatter {
