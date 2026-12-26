@@ -247,6 +247,7 @@ pub struct Index {
     links: Vec<Link>,
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
+    pub(crate) fenced_code: Vec<Range<usize>>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     checkpoints: Vec<Range<usize>>,
@@ -408,6 +409,14 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let trimmed = source
+                    .strip_suffix('\n')
+                    .unwrap_or(source)
+                    .strip_suffix('\r')
+                    .unwrap_or_else(|| source.strip_suffix('\n').unwrap_or(source));
+                result
+                    .fenced_code
+                    .push(range.start..range.start + trimmed.len());
                 result.no_image(range);
                 html_state.advance_suppression_text(source);
                 let body = input

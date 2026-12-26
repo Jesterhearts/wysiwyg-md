@@ -38,8 +38,11 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use crossterm::event::KeyboardEnhancementFlags;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
+use crossterm::event::PopKeyboardEnhancementFlags;
+use crossterm::event::PushKeyboardEnhancementFlags;
 use crossterm::execute;
 use ratatui::DefaultTerminal;
 use selection::Clicks;
@@ -89,12 +92,16 @@ impl crossterm::Command for DisableShiftClick {
 
 struct Capture {
     kitty_graphics: bool,
+    keyboard_enhancement: bool,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         if self.kitty_graphics {
             let _ = images::write_delete_all(&mut io::stdout());
+        }
+        if self.keyboard_enhancement {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         }
         let _ = execute!(
             io::stdout(),
@@ -1180,7 +1187,7 @@ struct Change {
     before: Rope,
     selection: Selection,
     after: Rope,
-    cursor: usize,
+    after_selection: Selection,
     edit_start: usize,
     removed_len: usize,
     inserted_len: usize,
@@ -1321,7 +1328,7 @@ impl Document {
             History::Redo => {
                 let change = self.redo.pop()?;
                 self.text = change.after.clone();
-                let selection = Selection::at(change.cursor);
+                let selection = change.after_selection;
                 let replaced = change.edit_start..change.edit_start + change.removed_len;
                 let inserted = change.inserted_len;
                 self.undo.push_back(change);
@@ -1340,12 +1347,24 @@ impl Document {
         insert: &str,
         typed_at: Option<Instant>,
     ) -> usize {
+        self.replace_with_selection(selection, range, insert, None, typed_at)
+    }
+
+    fn replace_with_selection(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        after_selection: Option<Selection>,
+        typed_at: Option<Instant>,
+    ) -> usize {
         let previous = self.last_typed.take();
         let end = range.start + insert.len();
         if self.text.byte_slice(range.clone()) == insert {
             return end;
         }
-        let continuing = range.is_empty()
+        let continuing = after_selection.is_none()
+            && range.is_empty()
             && previous
                 .zip(typed_at)
                 .is_some_and(|(last, now)| now.duration_since(last) < TYPING_PAUSE);
@@ -1359,14 +1378,15 @@ impl Document {
             self.markdown.take();
         }
         let cursor = self.snap_cursor(end);
+        let final_selection = after_selection.unwrap_or_else(|| Selection::at(cursor));
         self.redo.clear();
         if continuing
             && let Some(change) = self.undo.back_mut()
-            && change.cursor == selection.cursor
+            && change.after_selection == Selection::at(selection.cursor)
             && range.start == change.edit_start + change.inserted_len
         {
             change.after = self.text.clone();
-            change.cursor = cursor;
+            change.after_selection = final_selection;
             change.inserted_len += insert.len();
             return cursor;
         }
@@ -1377,7 +1397,7 @@ impl Document {
             before,
             selection,
             after: self.text.clone(),
-            cursor,
+            after_selection: final_selection,
             edit_start: range.start,
             removed_len: range.len(),
             inserted_len: insert.len(),
@@ -2021,8 +2041,13 @@ impl Editor {
             &op.replacement,
             &tab.document.text,
         );
-        tab.document
-            .replace(tab.selection, op.range, &op.replacement, None);
+        tab.document.replace_with_selection(
+            tab.selection,
+            op.range,
+            &op.replacement,
+            Some(op.selection),
+            None,
+        );
         tab.selection = op.selection;
         tab.last_match = None;
         tab.preferred_caret = None;
@@ -2046,9 +2071,15 @@ impl Editor {
             replacement,
             &tab.document.text,
         );
-        tab.document
-            .replace(tab.selection, check_range, replacement, None);
-        tab.selection = Selection::at(task.range.start);
+        let final_sel = Selection::at(task.range.start);
+        tab.document.replace_with_selection(
+            tab.selection,
+            check_range,
+            replacement,
+            Some(final_sel),
+            None,
+        );
+        tab.selection = final_sel;
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
@@ -2858,6 +2889,39 @@ impl Editor {
                     _ => {}
                 }
             }
+            Event::Key(k)
+                if k.modifiers.contains(KeyModifiers::ALT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                match k.code {
+                    KeyCode::Char('i' | 'I') => {
+                        let tab = &self.tabs[active];
+                        let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
+                        self.apply_edit(op);
+                    }
+                    KeyCode::Char('s' | 'S') => {
+                        let current = self.tabs[active].path.clone();
+                        self.save_as.open_save_as(current.as_deref());
+                        self.follow = false;
+                    }
+                    KeyCode::Char(d @ '1'..='6') => {
+                        let level = (d as u8 - b'0') as usize;
+                        let tab = &self.tabs[active];
+                        let op = editing::set_heading(tab.document.source(), tab.selection, level);
+                        self.apply_edit(op);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Key(k)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+                    && k.code == KeyCode::F(12) =>
+            {
+                let current = self.tabs[active].path.clone();
+                self.save_as.open_save_as(current.as_deref());
+                self.follow = false;
+            }
             Event::Key(k) => {
                 if self.tabs[active].selection.range().is_empty()
                     && !k.modifiers.contains(KeyModifiers::SHIFT)
@@ -2918,23 +2982,47 @@ impl Editor {
                         _ => {}
                     }
                 }
-                if !k.modifiers.contains(KeyModifiers::CONTROL) {
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(k.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
+                {
+                    let in_code = {
+                        let tab = &self.tabs[active];
+                        let offset = tab.selection.range().start;
+                        tab.document
+                            .preview(&mut self.syntax)
+                            .in_fenced_code(offset)
+                    };
+                    let tab = &self.tabs[active];
                     let smart = match k.code {
                         KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            let tab = &self.tabs[active];
-                            editing::smart_enter(tab.document.source(), tab.selection, tab.newline)
+                            editing::smart_enter(
+                                tab.document.source(),
+                                tab.selection,
+                                tab.newline,
+                                in_code,
+                            )
                         }
                         KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            let tab = &self.tabs[active];
-                            editing::indent_list(tab.document.source(), tab.selection, false)
+                            editing::indent_list(
+                                tab.document.source(),
+                                tab.selection,
+                                false,
+                                in_code,
+                            )
                         }
-                        KeyCode::BackTab => {
-                            let tab = &self.tabs[active];
-                            editing::indent_list(tab.document.source(), tab.selection, true)
-                        }
+                        KeyCode::BackTab => editing::indent_list(
+                            tab.document.source(),
+                            tab.selection,
+                            true,
+                            in_code,
+                        ),
                         KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            let tab = &self.tabs[active];
-                            editing::indent_list(tab.document.source(), tab.selection, true)
+                            editing::indent_list(
+                                tab.document.source(),
+                                tab.selection,
+                                true,
+                                in_code,
+                            )
                         }
                         _ => None,
                     };
@@ -3335,8 +3423,14 @@ fn edit(
     caps: TerminalCapabilities,
     late_probe_filter: Option<LateProbeFilter>,
 ) -> io::Result<()> {
+    let keyboard_enhancement = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
     let _capture = Capture {
         kitty_graphics: caps.graphics,
+        keyboard_enhancement,
     };
     execute!(
         io::stdout(),
@@ -3354,6 +3448,7 @@ fn edit(
             size,
             |editor, page, top, width, height, bar| {
                 let kitty_graphics = editor.kitty_graphics;
+                let footer_rows = editor.footer_height(size.height, bar.height());
                 if editor.save_as.is_open() {
                     let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
                     render::draw(
@@ -3367,7 +3462,7 @@ fn edit(
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else if editor.find.is_open() {
-                    let find_bar = render::FindBar::new(&editor.find.view(), width);
+                    let find_bar = render::FindBar::new(&editor.find.view(), width, footer_rows);
                     render::draw(
                         terminal,
                         page,
@@ -3586,7 +3681,8 @@ where
         match read_fn()? {
             Event::Key(k) if k.kind == KeyEventKind::Release => continue,
             Event::Key(k)
-                if !(KeyModifiers::SHIFT | KeyModifiers::CONTROL).contains(k.modifiers) =>
+                if !(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    .contains(k.modifiers) =>
             {
                 continue;
             }

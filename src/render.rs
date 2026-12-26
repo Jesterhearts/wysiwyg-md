@@ -184,6 +184,7 @@ impl FindBar {
     pub fn new(
         view: &FindView<'_>,
         width: u16,
+        max_rows: u16,
     ) -> Self {
         let total_width = usize::from(width);
         let full_prefix = if view.case_sensitive {
@@ -211,7 +212,7 @@ impl FindBar {
         } else {
             0..0
         };
-        let (line, query_cursor_x) = build_input_bar(
+        let (query_line, query_cursor_x) = build_input_bar(
             prefix,
             view.query,
             view.cursor,
@@ -241,7 +242,7 @@ impl FindBar {
             hints,
             width,
         );
-        let (replace_line, replace_cursor_x) = if let Some(rep) = &view.replace {
+        let replace_parts = view.replace.as_ref().map(|rep| {
             let rep_prefix = if total_width >= 15 {
                 " Replace: "
             } else if total_width >= 6 {
@@ -256,7 +257,7 @@ impl FindBar {
             } else {
                 0..0
             };
-            let (rline, rx) = build_input_bar(
+            build_input_bar(
                 rep_prefix,
                 rep.value,
                 rep.cursor,
@@ -264,10 +265,30 @@ impl FindBar {
                 |_, _| String::new(),
                 "  |  Enter Replace  ^L All  Tab Find  Esc Close",
                 width,
-            );
-            (Some(rline), rx)
-        } else {
-            (None, None)
+            )
+        });
+        if max_rows < 2 {
+            return if view.mode == FindMode::ReplaceValue
+                && let Some((rline, rx)) = replace_parts
+            {
+                Self {
+                    line: rline,
+                    replace_line: None,
+                    cursor_x: rx,
+                    cursor_on_replace: false,
+                }
+            } else {
+                Self {
+                    line: query_line,
+                    replace_line: None,
+                    cursor_x: query_cursor_x,
+                    cursor_on_replace: false,
+                }
+            };
+        }
+        let (replace_line, replace_cursor_x) = match replace_parts {
+            Some((rline, rx)) => (Some(rline), rx),
+            None => (None, None),
         };
         let cursor_on_replace = view.mode == FindMode::ReplaceValue && replace_line.is_some();
         let cursor_x = if cursor_on_replace {
@@ -276,7 +297,7 @@ impl FindBar {
             query_cursor_x
         };
         Self {
-            line,
+            line: query_line,
             replace_line,
             cursor_x,
             cursor_on_replace,

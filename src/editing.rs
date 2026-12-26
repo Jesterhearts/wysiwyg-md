@@ -18,7 +18,7 @@ pub fn toggle_inline(
     let m = marker.len();
     if !range.is_empty() {
         let selected = &source[range.clone()];
-        if selected.len() >= 2 * m && selected.starts_with(marker) && selected.ends_with(marker) {
+        if has_enclosed_marker(selected, marker) {
             let inner = &selected[m..selected.len() - m];
             return EditOp {
                 range: range.clone(),
@@ -143,6 +143,27 @@ pub fn set_heading(
     }
 }
 
+fn has_enclosed_marker(
+    selected: &str,
+    marker: &str,
+) -> bool {
+    let m = marker.len();
+    if selected.len() < 2 * m || !selected.starts_with(marker) || !selected.ends_with(marker) {
+        return false;
+    }
+    // Avoid stripping one star from a fully selected **bold** span when
+    // toggling *italic*.
+    if marker == "*" {
+        let left_stars = selected.bytes().take_while(|&b| b == b'*').count();
+        let right_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
+        if left_stars == selected.len() {
+            return left_stars == 2;
+        }
+        return left_stars % 2 == 1 && right_stars % 2 == 1;
+    }
+    true
+}
+
 fn has_surrounding_marker(
     source: &str,
     range: &Range<usize>,
@@ -183,7 +204,7 @@ fn adjust_offset(
     edit: &Range<usize>,
     inserted: usize,
 ) -> usize {
-    if offset <= edit.start {
+    if offset < edit.start {
         offset
     } else if offset >= edit.end {
         offset - edit.len() + inserted
@@ -196,15 +217,13 @@ pub fn smart_enter(
     source: &str,
     selection: Selection,
     newline: &str,
+    in_fenced_code: bool,
 ) -> Option<EditOp> {
-    if !selection.range().is_empty() {
+    if in_fenced_code || !selection.range().is_empty() {
         return None;
     }
     let cursor = selection.cursor.min(source.len());
     let line_start = source[..cursor].rfind('\n').map_or(0, |i| i + 1);
-    if in_fenced_code(source, line_start) {
-        return None;
-    }
     let line_end = source[line_start..]
         .find('\n')
         .map_or(source.len(), |i| line_start + i);
@@ -240,12 +259,13 @@ pub fn indent_list(
     source: &str,
     selection: Selection,
     outdent: bool,
+    in_fenced_code: bool,
 ) -> Option<EditOp> {
-    let range = selection.range();
-    let first_line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
-    if in_fenced_code(source, first_line_start) {
+    if in_fenced_code {
         return None;
     }
+    let range = selection.range();
+    let first_line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
     let effective_end = if !range.is_empty()
         && range.end > range.start
         && source.as_bytes()[range.end - 1] == b'\n'
@@ -259,6 +279,11 @@ pub fn indent_list(
         .map_or(source.len(), |i| effective_end + i);
 
     let block = &source[first_line_start..last_line_end];
+    let first_line = block
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r');
     let mut has_list_line = false;
     for raw_line in block.split('\n') {
         let line = raw_line.trim_end_matches('\r');
@@ -271,7 +296,10 @@ pub fn indent_list(
         return None;
     }
 
-    let mut out = String::with_capacity(block.len() + 8);
+    let step = list_indent_step(source, first_line_start, first_line, outdent);
+    let spaces = " ".repeat(step);
+
+    let mut out = String::with_capacity(block.len() + step * 2);
     let mut new_anchor = selection.anchor;
     let mut new_cursor = selection.cursor;
     let mut changed = false;
@@ -287,24 +315,26 @@ pub fn indent_list(
         let insert_pos = line_offset + quote_len;
         if !outdent {
             out.push_str(&raw_line[..quote_len]);
-            out.push_str("  ");
+            out.push_str(&spaces);
             out.push_str(&raw_line[quote_len..]);
             changed = true;
             if selection.anchor >= insert_pos {
-                new_anchor = new_anchor.saturating_add_signed(2);
+                new_anchor = new_anchor.saturating_add(step);
             }
             if selection.cursor >= insert_pos {
-                new_cursor = new_cursor.saturating_add_signed(2);
+                new_cursor = new_cursor.saturating_add(step);
             }
-            delta += 2;
+            delta += step as isize;
         } else {
             let after_quote = &raw_line[quote_len..];
-            let remove = if after_quote.starts_with("  ") {
-                2
-            } else if after_quote.starts_with(' ') || after_quote.starts_with('\t') {
+            let remove = if after_quote.starts_with('\t') {
                 1
             } else {
-                0
+                after_quote
+                    .bytes()
+                    .take_while(|&b| b == b' ')
+                    .count()
+                    .min(step)
             };
             out.push_str(&raw_line[..quote_len]);
             out.push_str(&after_quote[remove..]);
@@ -335,6 +365,57 @@ pub fn indent_list(
     })
 }
 
+fn list_indent_step(
+    source: &str,
+    first_line_start: usize,
+    first_line: &str,
+    outdent: bool,
+) -> usize {
+    let quote_len = quote_prefix_len(first_line);
+    let quote = &first_line[..quote_len];
+    let after_quote = &first_line[quote_len..];
+    let cur_indent = after_quote.bytes().take_while(|&b| b == b' ').count();
+
+    // Look upward for the enclosing list item at the same quote nesting so
+    // ordered items (e.g. "1. " -> 3 columns, "10. " -> 4 columns) nest cleanly
+    // under CommonMark rules.
+    for raw in source[..first_line_start].rsplit('\n') {
+        let prev = raw.trim_end_matches('\r');
+        if prev.trim().is_empty() {
+            continue;
+        }
+        let prev_quote_len = quote_prefix_len(prev);
+        if &prev[..prev_quote_len] != quote {
+            break;
+        }
+        let Some(prefix) = parse_line_prefix(prev) else {
+            break;
+        };
+        if !prefix.is_list {
+            break;
+        }
+        let prev_indent = prev[prev_quote_len..]
+            .bytes()
+            .take_while(|&b| b == b' ')
+            .count();
+        let content_col = prev_indent + prefix.marker_width;
+        if !outdent {
+            if prev_indent <= cur_indent && content_col > cur_indent {
+                return (content_col - cur_indent).clamp(2, 12);
+            }
+        } else if prev_indent < cur_indent {
+            return (cur_indent - prev_indent).clamp(1, 12);
+        }
+    }
+
+    if let Some(prefix) = parse_line_prefix(first_line)
+        && prefix.is_list
+    {
+        return prefix.marker_width.clamp(2, 12);
+    }
+    2
+}
+
 fn shift_after_removal(
     original: usize,
     current: usize,
@@ -353,6 +434,7 @@ fn shift_after_removal(
 struct LinePrefix {
     len: usize,
     quote_len: usize,
+    marker_width: usize,
     is_list: bool,
     continuation: String,
 }
@@ -384,6 +466,7 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
             return Some(LinePrefix {
                 len: quote_len + indent_len + 6,
                 quote_len,
+                marker_width: 2,
                 is_list: true,
                 continuation: format!("{quote}{indent}{marker_char}{ws_char}[ ] "),
             });
@@ -391,6 +474,7 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
         return Some(LinePrefix {
             len: quote_len + indent_len + 2,
             quote_len,
+            marker_width: 2,
             is_list: true,
             continuation: format!("{quote}{indent}{marker_char}{ws_char}"),
         });
@@ -409,6 +493,7 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
         return Some(LinePrefix {
             len: quote_len + indent_len + digits + 2,
             quote_len,
+            marker_width: digits + 2,
             is_list: true,
             continuation: format!("{quote}{indent}{next_num}{delim_char}{ws_char}"),
         });
@@ -423,6 +508,7 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
         return Some(LinePrefix {
             len: quote_len,
             quote_len,
+            marker_width: 0,
             is_list: false,
             continuation,
         });
@@ -451,37 +537,4 @@ fn quote_prefix_len(line: &str) -> usize {
         }
     }
     end
-}
-
-fn in_fenced_code(
-    source: &str,
-    line_start: usize,
-) -> bool {
-    let mut active: Option<(u8, usize)> = None;
-    for raw in source[..line_start].split('\n') {
-        let line = raw.trim_end_matches('\r');
-        let quote_len = quote_prefix_len(line);
-        let trimmed = line[quote_len..].trim_start_matches(' ');
-        let bytes = trimmed.as_bytes();
-        let Some(&ch @ (b'`' | b'~')) = bytes.first() else {
-            continue;
-        };
-        let count = bytes.iter().take_while(|&&b| b == ch).count();
-        if count < 3 {
-            continue;
-        }
-        match active {
-            None => {
-                if ch != b'`' || !trimmed[count..].contains('`') {
-                    active = Some((ch, count));
-                }
-            }
-            Some((open_ch, open_count)) => {
-                if ch == open_ch && count >= open_count && trimmed[count..].trim().is_empty() {
-                    active = None;
-                }
-            }
-        }
-    }
-    active.is_some()
 }

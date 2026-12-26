@@ -155,7 +155,11 @@ impl TextField {
         key: KeyEvent,
     ) -> Option<bool> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if alt {
+            return None;
+        }
         match key.code {
             KeyCode::Char('a' | 'A') if ctrl => {
                 self.select_all();
@@ -438,7 +442,11 @@ impl Find {
         text: &Rope,
     ) -> FindKey {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if alt {
+            return FindKey::Handled(FindOutcome::Stay);
+        }
         match key.code {
             KeyCode::Esc => {
                 self.close();
@@ -506,7 +514,7 @@ impl Find {
                     replacement: self.replacement.text.clone(),
                 })
             }
-            KeyCode::Enter if !ctrl && self.mode == FindMode::ReplaceValue => {
+            KeyCode::Enter if !ctrl && !shift && self.mode == FindMode::ReplaceValue => {
                 if let Some(range) = self.current.and_then(|i| self.matches.get(i)).cloned() {
                     FindKey::Handled(FindOutcome::ReplaceOne {
                         range,

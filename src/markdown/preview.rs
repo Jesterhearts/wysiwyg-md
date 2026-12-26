@@ -242,6 +242,26 @@ impl Preview {
         total
     }
 
+    pub fn in_fenced_code(
+        &self,
+        offset: usize,
+    ) -> bool {
+        let (index, local) = match &self.edit {
+            Some(edit) if offset >= edit.end && edit.guard_len > 0 => {
+                (&self.original, edit.original.end + (offset - edit.end))
+            }
+            Some(edit) if offset >= edit.original.start => {
+                (&edit.parsed, offset - edit.original.start)
+            }
+            _ => (&self.original, offset),
+        };
+        let next = index.fenced_code.partition_point(|r| r.end < local);
+        index
+            .fenced_code
+            .get(next)
+            .is_some_and(|r| r.start < local && local <= r.end)
+    }
+
     pub fn table_at(
         &self,
         offset: usize,
@@ -463,6 +483,13 @@ impl Index {
         {
             result.no_image(shifted(r.clone(), shift));
         }
+        let first_code = self.fenced_code.partition_point(|r| r.end <= range.start);
+        result.fenced_code.extend(
+            self.fenced_code[first_code..]
+                .iter()
+                .take_while(|r| r.start < range.end)
+                .map(|r| shifted(r.clone(), shift)),
+        );
         let first = self.tables.partition_point(|r| r.start < range.start);
         result.tables.extend(
             self.tables[first..]

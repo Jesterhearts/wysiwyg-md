@@ -1844,7 +1844,7 @@ fn find_highlights_matches_in_text_inline_code_tables_and_scaled_headings() {
         assert!(osc.contains("\x1b[30;43m"));
 
         let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
-        let find_bar = crate::render::FindBar::new(&find.view(), 30);
+        let find_bar = crate::render::FindBar::new(&find.view(), 30, 2);
         terminal
             .draw(|frame| {
                 crate::render::body(
@@ -2036,7 +2036,7 @@ fn find_bar_renders_selection_counts_hints_and_scrolls_wide_queries() {
         &rope,
     );
 
-    let bar = crate::render::FindBar::new(&find.view(), 70);
+    let bar = crate::render::FindBar::new(&find.view(), 70, 2);
     assert_eq!(bar.cursor_x, Some(12));
     let page = layout("hello world hello", 0, 70, 3, false);
     let mut terminal = Terminal::new(TestBackend::new(70, 4)).unwrap();
@@ -2065,7 +2065,7 @@ fn find_bar_renders_selection_counts_hints_and_scrolls_wide_queries() {
     wide_find.open(&rope, Selection::at(0), None);
     wide_find.paste("a界界界bc", &rope);
     for width in 0..40 {
-        let bar = crate::render::FindBar::new(&wide_find.view(), width);
+        let bar = crate::render::FindBar::new(&wide_find.view(), width, 2);
         if width == 0 {
             assert_eq!(bar.cursor_x, None);
         } else {
@@ -2077,7 +2077,7 @@ fn find_bar_renders_selection_counts_hints_and_scrolls_wide_queries() {
     // Verify actual rendered text on narrow bars with wide chars, tabs,
     // reversed selection, and a cursor inside a scrolled query.
     let render_bar = |find: &crate::find::Find, width: u16| -> (String, Vec<Color>, Option<u16>) {
-        let bar = crate::render::FindBar::new(&find.view(), width);
+        let bar = crate::render::FindBar::new(&find.view(), width, 2);
         let page = layout("x", 0, width, 1, false);
         let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
         terminal
@@ -3672,7 +3672,7 @@ fn word_wrap_backward_find_scrolls_consumed_space_match_into_view() {
     assert_eq!(top, 0);
 
     let mut terminal = Terminal::new(TestBackend::new(10, 6)).unwrap();
-    let find_bar = crate::render::FindBar::new(&editor.find.view(), 10);
+    let find_bar = crate::render::FindBar::new(&editor.find.view(), 10, 2);
     terminal
         .draw(|frame| {
             crate::render::body(
@@ -5992,6 +5992,165 @@ fn find_expands_collapsed_yaml_frontmatter_without_html_tags() {
         );
     }
     assert_eq!(editor.tabs[0].details_open.get(&0), Some(&true));
+}
+
+#[test]
+fn review_regressions_for_shortcuts_find_replace_headings_lists_and_redo() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Shift-Enter in Replace field navigates backward instead of replacing.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "rep.md".into(),
+            Document::new("one foo two foo".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 4,
+        cursor: 7,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    assert!(editor.find.is_replace());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(editor.tabs[0].document.source(), "one foo two foo");
+    assert_eq!(editor.tabs[0].selection.range(), 12..15);
+
+    // 2. Inserting a heading at an empty line advances the caret past the
+    //    prefix.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("h.md".into(), Document::new(String::new()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('H'), KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "## H");
+
+    // 3. Toggling italic on fully selected **bold** wraps it to ***bold***.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("b.md".into(), Document::new("**hello**".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 9,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::ALT);
+    assert_eq!(editor.tabs[0].document.source(), "***hello***");
+    assert_eq!(editor.tabs[0].selection.range(), 1..10);
+
+    // 4. List-contained fenced code blocks disable smart Enter and Tab.
+    let fenced_in_list = "- ~~~\n  - code";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "code.md".into(),
+            Document::new(fenced_in_list.into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(fenced_in_list.len());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- ~~~\n  - code\n");
+
+    // 5. Tab on ordered list item indents enough columns to nest under parent.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "ord.md".into(),
+            Document::new("1. one\n1. two".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(10);
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "1. one\n   1. two");
+    let nested_events: Vec<_> = pulldown_cmark::Parser::new(editor.tabs[0].document.source())
+        .filter(|e| {
+            matches!(
+                e,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
+            )
+        })
+        .collect();
+    assert_eq!(nested_events.len(), 2);
+    press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(editor.tabs[0].document.source(), "1. one\n1. two");
+
+    let mut wide_ord = crate::Editor::new(
+        vec![Tab::new(
+            "wide.md".into(),
+            Document::new("10. ten\n1. sub".into()),
+        )],
+        false,
+    );
+    wide_ord.tabs[0].selection = Selection::at(11);
+    press(&mut wide_ord, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(wide_ord.tabs[0].document.source(), "10. ten\n    1. sub");
+    let wide_nested: Vec<_> = pulldown_cmark::Parser::new(wide_ord.tabs[0].document.source())
+        .filter(|e| {
+            matches!(
+                e,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
+            )
+        })
+        .collect();
+    assert_eq!(wide_nested.len(), 2);
+
+    // 6. Redo preserves custom post-edit selection (caret inside **** and link
+    //    placeholder).
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("redo.md".into(), Document::new(String::new()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "****");
+    assert_eq!(editor.tabs[0].selection, Selection::at(2));
+    press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "");
+    press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "****");
+    assert_eq!(editor.tabs[0].selection, Selection::at(2));
+
+    // 7. Fallback Save As (F12 and Alt-S) and Alt-1..6 headings work.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fb.md".into(), Document::new("Title".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('1'), KeyModifiers::ALT);
+    assert_eq!(editor.tabs[0].document.source(), "# Title");
+    press(&mut editor, KeyCode::F(12), KeyModifiers::NONE);
+    assert!(editor.save_as.is_open());
+    press(&mut editor, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!editor.save_as.is_open());
+    press(&mut editor, KeyCode::Char('s'), KeyModifiers::ALT);
+    assert!(editor.save_as.is_open());
+
+    // 8. On a 3-row terminal, FindBar respects the 1-row footer budget reserved
+    //    by layout.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "small.md".into(),
+            Document::new("line 1\nline 2".into()),
+        )],
+        false,
+    );
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+        40,
+        3,
+        now,
+    );
+    let reserved = editor.footer_height(3, 0);
+    assert_eq!(reserved, 1);
+    let bar = crate::render::FindBar::new(&editor.find.view(), 40, reserved);
+    assert_eq!(bar.height(), 1);
 }
 
 mod images;

@@ -176,7 +176,11 @@ impl SavePrompt {
         key: KeyEvent,
     ) -> SavePromptKey {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if alt {
+            return SavePromptKey::Handled(SavePromptOutcome::Stay);
+        }
         match key.code {
             KeyCode::Esc => {
                 self.close();

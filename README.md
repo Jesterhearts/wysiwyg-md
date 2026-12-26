@@ -23,9 +23,9 @@ Yet another TUI Markdown editor. What makes this one any different?
   untitled tab, or Ctrl-O to open a file from disk (press Tab in the Open or Save As prompt to
   complete paths). An asterisk marks tabs with unsaved edits. When tabs overflow the screen, click
   `<` or `>` to scroll the tab bar.
-- Press Ctrl-S to save, or Ctrl-Shift-S to save under a new filename. On an unnamed tab, Ctrl-S
-  prompts for a filename. If the target file already exists or changed on disk, press Ctrl-O to
-  overwrite it or Esc to cancel.
+- Press Ctrl-S to save, or Ctrl-Shift-S (fallback: Alt-S or F12) to save under a new filename. On an
+  unnamed tab, Ctrl-S prompts for a filename. If the target file already exists or changed on disk,
+  press Ctrl-O to overwrite it or Esc to cancel.
 - Press Ctrl-R to reload the current file from disk and refresh all images. If the tab has unsaved
   edits, press Ctrl-R again to discard them.
 - Press Ctrl-W to close the current tab, or Ctrl-Q to quit. If there are unsaved edits, press the
@@ -35,12 +35,12 @@ Yet another TUI Markdown editor. What makes this one any different?
 
 - **Inline styles**: Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or
   ~~strikethrough~~ to reveal the Markdown delimiters while keeping the style. Move outside to hide
-  the delimiters again. Use Ctrl-B (bold), Ctrl-I (italic), Ctrl-E (inline code), and Ctrl-K (link)
-  to toggle or insert formatting around the cursor or selection.
+  the delimiters again. Use Ctrl-B (bold), Ctrl-I or Alt-I (italic), Ctrl-E (inline code), and
+  Ctrl-K (link) to toggle or insert formatting around the cursor or selection.
 - **Headings**: Type one to six `#` characters followed by a space, or press Ctrl-1 through Ctrl-6
-  to toggle a heading level on the current line. The heading grows as you type and stays large while
-  you edit the line. Use `--kitty` to force scaled headings and images, or `--plain` to disable
-  them.
+  (or Alt-1 through Alt-6) to toggle a heading level on the current line. The heading grows as you
+  type and stays large while you edit the line. Use `--kitty` to force scaled headings and images,
+  or `--plain` to disable them.
 - **Lists and task lists**: Ordered lists count up automatically from the first number, even if you
   type `1.` on each line. Unordered bullets render with nested bullet glyphs when the cursor is
   outside the marker. Task list checkboxes (`- [ ]` and `- [x]`) render as checkboxes; click a
