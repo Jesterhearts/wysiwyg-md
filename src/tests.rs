@@ -6203,6 +6203,36 @@ fn review_regressions_for_shortcuts_find_replace_headings_lists_and_redo() {
             assert!(!editor.find.is_open());
         }
     }
+    // 12. Parsed fence context distinguishes task text ("- [x] ~~~") from real
+    //     nested fences ("- > ~~~"), and unrelated indented paragraphs stop the
+    //     list-indent parent scan.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("tf.md".into(), Document::new("- [x] ~~~".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(9);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- [x] ~~~\n- [ ] ");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("nqf.md".into(), Document::new("- > ~~~".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(7);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- > ~~~\n");
+
+    let sep = "10. old\n\n paragraph\n\n- new";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("sep.md".into(), Document::new(sep.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(sep.len());
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "10. old\n\n paragraph\n\n  - new"
+    );
 }
 
 mod images;

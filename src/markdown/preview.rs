@@ -4,6 +4,8 @@ use std::ops::Range;
 use crop::Rope;
 
 use super::DetailsBlock;
+use super::FencedCodeSpan;
+use super::FencedCodeState;
 use super::Image;
 use super::Index;
 use super::Link;
@@ -242,10 +244,10 @@ impl Preview {
         total
     }
 
-    pub fn in_fenced_code(
+    pub fn fenced_code_at(
         &self,
         offset: usize,
-    ) -> bool {
+    ) -> FencedCodeState {
         let (index, local) = match &self.edit {
             Some(edit) if offset >= edit.end && edit.guard_len > 0 => {
                 (&self.original, edit.original.end + (offset - edit.end))
@@ -256,10 +258,17 @@ impl Preview {
             _ => (&self.original, offset),
         };
         let next = index.fenced_code.partition_point(|r| r.end < local);
-        index
-            .fenced_code
-            .get(next)
-            .is_some_and(|r| r.start <= local && local <= r.end)
+        let Some(span) = index.fenced_code.get(next) else {
+            return FencedCodeState::None;
+        };
+        if local < span.start || local > span.end {
+            return FencedCodeState::None;
+        }
+        if span.body_start.is_some_and(|bs| local >= bs) {
+            FencedCodeState::Body
+        } else {
+            FencedCodeState::OpeningLine
+        }
     }
 
     pub fn table_at(
@@ -488,7 +497,13 @@ impl Index {
             self.fenced_code[first_code..]
                 .iter()
                 .take_while(|r| r.start < range.end)
-                .map(|r| shifted(r.clone(), shift)),
+                .map(|r| FencedCodeSpan {
+                    start: r.start.checked_add_signed(shift).expect("offset"),
+                    body_start: r
+                        .body_start
+                        .map(|bs| bs.checked_add_signed(shift).expect("offset")),
+                    end: r.end.checked_add_signed(shift).expect("offset"),
+                }),
         );
         let first = self.tables.partition_point(|r| r.start < range.start);
         result.tables.extend(

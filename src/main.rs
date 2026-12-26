@@ -2985,12 +2985,12 @@ impl Editor {
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
                 {
-                    let in_code = {
+                    let fence_state = {
                         let tab = &self.tabs[active];
                         let offset = tab.selection.range().start;
                         tab.document
                             .preview(&mut self.syntax)
-                            .in_fenced_code(offset)
+                            .fenced_code_at(offset)
                     };
                     let tab = &self.tabs[active];
                     let smart = match k.code {
@@ -2999,7 +2999,7 @@ impl Editor {
                                 tab.document.source(),
                                 tab.selection,
                                 tab.newline,
-                                in_code,
+                                fence_state,
                             )
                         }
                         KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -3007,21 +3007,21 @@ impl Editor {
                                 tab.document.source(),
                                 tab.selection,
                                 false,
-                                in_code,
+                                fence_state,
                             )
                         }
                         KeyCode::BackTab => editing::indent_list(
                             tab.document.source(),
                             tab.selection,
                             true,
-                            in_code,
+                            fence_state,
                         ),
                         KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
                             editing::indent_list(
                                 tab.document.source(),
                                 tab.selection,
                                 true,
-                                in_code,
+                                fence_state,
                             )
                         }
                         _ => None,

@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::markdown::FencedCodeState;
 use crate::selection::Selection;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -217,9 +218,9 @@ pub fn smart_enter(
     source: &str,
     selection: Selection,
     newline: &str,
-    in_fenced_code: bool,
+    fence_state: FencedCodeState,
 ) -> Option<EditOp> {
-    if in_fenced_code || !selection.range().is_empty() {
+    if fence_state == FencedCodeState::Body || !selection.range().is_empty() {
         return None;
     }
     let cursor = selection.cursor.min(source.len());
@@ -246,10 +247,10 @@ pub fn smart_enter(
             selection: Selection::at(line_start + keep.len()),
         });
     }
-    // If a list item opens a fenced code block (e.g. "- ~~~" or "> - ```"),
-    // continue only any enclosing blockquote prefix instead of repeating the
-    // list marker inside the code block.
-    if prefix.is_list && starts_with_fence(&line[prefix.len..]) {
+    // On an actual parsed fenced-code opener (e.g. "> ~~~", "- ~~~", "- >
+    // ~~~"), continue only an enclosing top-level blockquote prefix instead of
+    // repeating any list marker into the code block.
+    if fence_state == FencedCodeState::OpeningLine && prefix.is_list {
         if prefix.quote_len == 0 {
             return None;
         }
@@ -278,9 +279,9 @@ pub fn indent_list(
     source: &str,
     selection: Selection,
     outdent: bool,
-    in_fenced_code: bool,
+    fence_state: FencedCodeState,
 ) -> Option<EditOp> {
-    if in_fenced_code {
+    if fence_state == FencedCodeState::Body {
         return None;
     }
     let range = selection.range();
@@ -398,6 +399,7 @@ fn list_indent_step(
     // Look upward for the enclosing list item at the same quote nesting so
     // ordered items (e.g. "1. " -> 3 columns, "10. " -> 4 columns) nest cleanly
     // under CommonMark rules.
+    let mut min_nonlist_indent = usize::MAX;
     for raw in source[..first_line_start].rsplit('\n') {
         let prev = raw.trim_end_matches('\r');
         if prev.trim().is_empty() {
@@ -412,20 +414,26 @@ fn list_indent_step(
             .take_while(|&b| b == b' ')
             .count();
         let Some(prefix) = parse_line_prefix(prev) else {
-            // Skip indented continuation lines belonging to an enclosing list
-            // item.
+            // Skip indented continuation lines that could belong to an
+            // enclosing list item; record their minimum indent so unrelated
+            // less-indented paragraphs stop the scan.
             if prev_indent > 0 {
+                min_nonlist_indent = min_nonlist_indent.min(prev_indent);
                 continue;
             }
             break;
         };
         if !prefix.is_list {
             if prev_indent > 0 {
+                min_nonlist_indent = min_nonlist_indent.min(prev_indent);
                 continue;
             }
             break;
         }
         let content_col = prev_indent + prefix.marker_width;
+        if min_nonlist_indent < content_col {
+            break;
+        }
         if !outdent {
             if prev_indent <= cur_indent && content_col > cur_indent {
                 return (content_col - cur_indent).clamp(2, 12);
@@ -564,14 +572,4 @@ fn quote_prefix_len(line: &str) -> usize {
         }
     }
     end
-}
-
-fn starts_with_fence(rest: &str) -> bool {
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    let bytes = trimmed.as_bytes();
-    let Some(&ch @ (b'`' | b'~')) = bytes.first() else {
-        return false;
-    };
-    let count = bytes.iter().take_while(|&&b| b == ch).count();
-    count >= 3 && (ch != b'`' || !trimmed[count..].contains('`'))
 }

@@ -241,13 +241,27 @@ struct Span {
     furthest_end: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FencedCodeState {
+    None,
+    OpeningLine,
+    Body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FencedCodeSpan {
+    pub start: usize,
+    pub body_start: Option<usize>,
+    pub end: usize,
+}
+
 #[derive(Default)]
 pub struct Index {
     spans: Vec<Span>,
     links: Vec<Link>,
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
-    pub(crate) fenced_code: Vec<Range<usize>>,
+    pub(crate) fenced_code: Vec<FencedCodeSpan>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     checkpoints: Vec<Range<usize>>,
@@ -409,18 +423,18 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                // Record the fenced body (after the opening fence line) so the
-                // opening line can still continue enclosing blockquote prefixes
-                // while lines inside the fence suppress smart list edits.
-                if let Some(body_rel) = source.find('\n') {
-                    let body_start = range.start + body_rel + 1;
-                    let without_lf = source.strip_suffix('\n').unwrap_or(source);
-                    let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
-                    let body_end = range.start + trimmed.len();
-                    if body_start <= body_end {
-                        result.fenced_code.push(body_start..body_end);
-                    }
-                }
+                let without_lf = source.strip_suffix('\n').unwrap_or(source);
+                let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+                let end = range.start + trimmed.len();
+                let body_start = source
+                    .find('\n')
+                    .map(|rel| range.start + rel + 1)
+                    .filter(|&bs| bs <= end);
+                result.fenced_code.push(FencedCodeSpan {
+                    start: range.start,
+                    body_start,
+                    end,
+                });
                 result.no_image(range);
                 html_state.advance_suppression_text(source);
                 let body = input
