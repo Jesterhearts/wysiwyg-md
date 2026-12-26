@@ -1103,6 +1103,38 @@ fn rows<'a>(
             line.push_hidden(i, end_offset, format.visibility, cursor == i);
             continue;
         }
+        if format.rule {
+            let cells = line.scale;
+            let count = (limit.saturating_sub(line.used) / cells).max(1);
+            let matched = has_match(window_matches, i..end_offset);
+            for position in 0..count {
+                line.push_glyph(
+                    LineGlyph {
+                        glyph: Glyph {
+                            text: "\u{2500}",
+                            x: 0,
+                            offset: i,
+                            modifiers: format.modifiers,
+                            foreground: format.foreground,
+                            selected: selected.contains(&i),
+                            matched,
+                        },
+                        end_offset,
+                        cells,
+                        is_caret: cursor == i && position == 0,
+                        break_kind: BreakKind::None,
+                        inline_image: None,
+                    },
+                    view,
+                    limit,
+                    &mut rows,
+                    &mut caret,
+                    follow_active,
+                    &mut active_match_rows,
+                );
+            }
+            continue;
+        }
         let number = format.list_number.map(|n| n.to_string());
         let digits = number.iter().flat_map(|s| s.bytes()).map(|b| {
             let digit = (b - b'0') as usize;

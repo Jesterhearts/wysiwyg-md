@@ -831,8 +831,16 @@ fn syntax_colors_follow_edits_to_prefixes_language_and_code() {
             crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0, None);
         let start = text.find("42").unwrap();
         assert_eq!(markdown.formats[start].foreground, expected, "{text}");
-        for (i, _) in text.match_indices(['>', '\t']) {
+        for (i, _) in text.match_indices('\t') {
             assert_eq!(markdown.formats[i].foreground, Color::Reset);
+        }
+        for (i, _) in text.match_indices('>') {
+            let expected_bar = if i == 0 {
+                Color::Reset
+            } else {
+                Color::DarkGray
+            };
+            assert_eq!(markdown.formats[i].foreground, expected_bar);
         }
     }
 }
@@ -844,7 +852,8 @@ fn quoted_code_preserves_source_offsets_and_multiline_state() {
     let text = "> ~~~rs\r\n> /*\r\n> 界 */ let x = 1;\r\n> ~~~";
     let cursor = text.find("let").unwrap();
     let page = layout(text, cursor, 9, 12, false);
-    assert_eq!(page.rows[2].glyphs[0].foreground, Color::Reset);
+    assert_eq!(page.rows[2].glyphs[0].text, "\u{2502}");
+    assert_eq!(page.rows[2].glyphs[0].foreground, Color::DarkGray);
     assert_eq!(page.rows[2].glyphs[2].foreground, Color::DarkGray);
     let (row, x) = page.caret;
     assert_eq!((row, x), (3, 0));
@@ -1335,11 +1344,17 @@ fn table_cells_keep_unicode_styles_and_links() {
 
 #[test]
 fn table_layout_preserves_enclosing_markers() {
-    for text in [
-        "> |a|b|\n> |-| -|\n> |1|2|",
-        "- |a|b|\n  |-|-|\n  |1|2|",
-        "[^1]: |a|b|\n    |-|-|\n    |1|2|",
-        "|aaaa|b|\n|-|-|\n|c|dddddd|",
+    for (text, expected) in [
+        (
+            "> |a|b|\n> |-| -|\n> |1|2|",
+            "> |a|b|\u{2502} |-| -|\u{2502} |1|2|",
+        ),
+        ("- |a|b|\n  |-|-|\n  |1|2|", "- |a|b|  |-|-|  |1|2|"),
+        (
+            "[^1]: |a|b|\n    |-|-|\n    |1|2|",
+            "[^1]: |a|b|    |-|-|    |1|2|",
+        ),
+        ("|aaaa|b|\n|-|-|\n|c|dddddd|", "|aaaa|b||-|-||c|dddddd|"),
     ] {
         let page = layout(text, 0, 12, 24, false);
         let rendered: String = page
@@ -1348,7 +1363,7 @@ fn table_layout_preserves_enclosing_markers() {
             .flat_map(|row| &row.glyphs)
             .map(|g| g.text)
             .collect();
-        assert_eq!(rendered, text.replace('\n', ""));
+        assert_eq!(rendered, expected);
     }
     // Even when a footnote-prefixed table wraps at a word boundary, it does
     // not turn into box-drawing table borders.
@@ -1546,7 +1561,7 @@ fn ordered_lists_count_siblings_and_leave_code_alone() {
     let text = "1. one\n1. **two**\n\n   3) child\n   1) child\n   - bullet\n1. three";
     assert_eq!(
         preview(text, 0),
-        "1. one\n2. two\n\n   3) child\n   4) child\n   - bullet\n3. three"
+        "1. one\n2. two\n\n   3) child\n   4) child\n   \u{2022} bullet\n3. three"
     );
     let text = "1. one\n1. two\n\n```\n1. a\n1. b\n```\n\n8. new\n1. next";
     assert_eq!(
@@ -1558,7 +1573,7 @@ fn ordered_lists_count_siblings_and_leave_code_alone() {
 #[test]
 fn ordered_lists_preserve_indentation_and_quote_prefixes() {
     assert_eq!(preview("  1. a\n  1. b", 0), "  1. a\n  2. b");
-    assert_eq!(preview("> 1. a\n> 1. b", 0), "> 1. a\n> 2. b");
+    assert_eq!(preview("> 1. a\n> 1. b", 0), "> 1. a\n\u{2502} 2. b");
 }
 
 #[test]
@@ -5264,7 +5279,7 @@ fn task_lists_render_checkboxes_and_toggle_on_click_and_space() {
             .collect::<String>()
     };
     assert_eq!(rendered_line(&mut editor, 0), "- \u{2610} Todo");
-    assert_eq!(rendered_line(&mut editor, 1), "- \u{2611} Done");
+    assert_eq!(rendered_line(&mut editor, 1), "\u{2022} \u{2611} Done");
 
     // Click column 2 on row 0 (the checkbox) to toggle it on.
     let now = Instant::now();
@@ -5285,7 +5300,7 @@ fn task_lists_render_checkboxes_and_toggle_on_click_and_space() {
         );
     }
     assert_eq!(editor.tabs[0].document.source(), "- [x] Todo\n- [x] Done\n");
-    assert_eq!(rendered_line(&mut editor, 0), "- \u{2611} Todo");
+    assert_eq!(rendered_line(&mut editor, 0), "\u{2022} \u{2611} Todo");
 
     // Pressing Space while cursor sits on the checkbox toggles it back off.
     editor.send(
@@ -5295,7 +5310,7 @@ fn task_lists_render_checkboxes_and_toggle_on_click_and_space() {
         now,
     );
     assert_eq!(editor.tabs[0].document.source(), "- [ ] Todo\n- [x] Done\n");
-    assert_eq!(rendered_line(&mut editor, 0), "- \u{2610} Todo");
+    assert_eq!(rendered_line(&mut editor, 0), "\u{2022} \u{2610} Todo");
 
     // Ctrl-Z undoes the toggle.
     editor.send(
@@ -5324,7 +5339,79 @@ fn task_lists_render_checkboxes_and_toggle_on_click_and_space() {
             later,
         );
     }
-    assert_eq!(rendered_line(&mut editor, 0), "- [x] Todo");
+    assert_eq!(rendered_line(&mut editor, 0), "\u{2022} [x] Todo");
+}
+
+#[test]
+fn blockquotes_callouts_rules_and_nested_bullets_render_and_reveal() {
+    use ratatui::style::Color;
+
+    // Nested unordered bullets use distinct glyphs by depth and reveal when
+    // editing.
+    let bullets = "- top\n  * nested\n    + deep\n";
+    let end = bullets.len();
+    assert_eq!(
+        preview(bullets, end),
+        "\u{2022} top\n  \u{25E6} nested\n    \u{25AA} deep\n"
+    );
+    assert_eq!(
+        preview(bullets, 0),
+        "- top\n  \u{25E6} nested\n    \u{25AA} deep\n"
+    );
+
+    // Blockquotes and nested blockquotes replace leading > with vertical bars.
+    let quotes = "> outer\n> > inner\n> > line 2\n";
+    assert_eq!(
+        preview(quotes, quotes.len()),
+        "\u{2502} outer\n\u{2502} \u{2502} inner\n\u{2502} \u{2502} line 2\n"
+    );
+    assert_eq!(
+        preview(quotes, 0),
+        "> outer\n\u{2502} \u{2502} inner\n\u{2502} \u{2502} line 2\n"
+    );
+
+    // GFM callouts style the bar and bold tag, hiding [! and ] while cursor is
+    // away.
+    for (tag, expected_color) in [
+        ("NOTE", Color::Blue),
+        ("TIP", Color::Green),
+        ("IMPORTANT", Color::Magenta),
+        ("WARNING", Color::Yellow),
+        ("CAUTION", Color::Red),
+    ] {
+        let doc = format!("> [!{tag}]\n> Body text\n");
+        let page = layout(&doc, doc.len(), 40, 10, false);
+        let row0: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        let row1: String = page.rows[1].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(row0, format!("\u{2502} {tag}"));
+        assert_eq!(row1, "\u{2502} Body text");
+        assert_eq!(page.rows[0].glyphs[0].foreground, expected_color);
+        assert_eq!(page.rows[1].glyphs[0].foreground, expected_color);
+        assert_eq!(page.rows[0].glyphs[2].foreground, expected_color);
+        assert!(page.rows[0].glyphs[2].modifiers.contains(Modifier::BOLD));
+
+        // Moving cursor inside the tag reveals raw [!TAG].
+        let inside = doc.find("[!").unwrap() + 2;
+        let revealed = layout(&doc, inside, 40, 10, false);
+        let raw_row0: String = revealed.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(raw_row0, format!("\u{2502} [!{tag}]"));
+    }
+
+    // Horizontal rules fill the available row width and reveal raw dashes on
+    // cursor entry.
+    let rule_doc = "above\n\n---\n\nbelow";
+    let page = layout(rule_doc, 0, 12, 10, false);
+    let rule_row: String = page.rows[2].glyphs.iter().map(|g| g.text).collect();
+    assert_eq!(rule_row, "\u{2500}".repeat(11));
+    assert_eq!(page.rows[2].glyphs[0].foreground, Color::DarkGray);
+    let on_rule = rule_doc.find("---").unwrap();
+    let revealed_rule = layout(rule_doc, on_rule, 12, 10, false);
+    let raw_rule: String = revealed_rule.rows[2]
+        .glyphs
+        .iter()
+        .map(|g| g.text)
+        .collect();
+    assert_eq!(raw_rule, "---");
 }
 
 mod images;
