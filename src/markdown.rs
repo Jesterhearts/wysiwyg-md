@@ -242,14 +242,14 @@ struct Span {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FencedCodeState {
-    None,
-    OpeningLine,
-    Body,
+pub enum BlockContext {
+    Normal,
+    FencedCodeOpening,
+    Suppressed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FencedCodeSpan {
+pub(crate) struct BlockSpan {
     pub start: usize,
     pub body_start: Option<usize>,
     pub end: usize,
@@ -261,7 +261,7 @@ pub struct Index {
     links: Vec<Link>,
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
-    pub(crate) fenced_code: Vec<FencedCodeSpan>,
+    pub(crate) suppressed_blocks: Vec<BlockSpan>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     checkpoints: Vec<Range<usize>>,
@@ -430,7 +430,7 @@ pub(super) fn parse_fragment(
                     .find('\n')
                     .map(|rel| range.start + rel + 1)
                     .filter(|&bs| bs <= end);
-                result.fenced_code.push(FencedCodeSpan {
+                result.suppressed_blocks.push(BlockSpan {
                     start: range.start,
                     body_start,
                     end,
@@ -448,6 +448,13 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                let without_lf = source.strip_suffix('\n').unwrap_or(source);
+                let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+                result.suppressed_blocks.push(BlockSpan {
+                    start: range.start,
+                    body_start: Some(range.start),
+                    end: range.start + trimmed.len(),
+                });
                 result.no_image(range);
                 let track_close = html_state.has_open_state();
                 let mut body = String::new();
@@ -704,6 +711,13 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Rule => {
+                let without_lf = source.strip_suffix('\n').unwrap_or(source);
+                let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+                result.suppressed_blocks.push(BlockSpan {
+                    start: range.start,
+                    body_start: Some(range.start),
+                    end: range.start + trimmed.len(),
+                });
                 result.push(range, Style::Rule);
                 continue;
             }
@@ -1092,7 +1106,17 @@ fn blockquote(
             .map_or(scan_end, |i| line_start + i);
         let raw_line = text[line_start..line_end].trim_end_matches('\r');
         let line_len = raw_line.len();
-        if let Some(bar_rel) = nth_quote_marker(raw_line, depth) {
+        let is_first_line =
+            base + line_start <= range.start && range.start < base + line_start + line_len;
+        let bar_rel = if is_first_line {
+            let rel = range.start - (base + line_start);
+            (raw_line.as_bytes().get(rel) == Some(&b'>'))
+                .then_some(rel)
+                .or_else(|| nth_quote_marker(raw_line, depth))
+        } else {
+            nth_quote_marker(raw_line, depth)
+        };
+        if let Some(bar_rel) = bar_rel {
             let bar_local = line_start + bar_rel;
             let bar_global = base + bar_local;
             if bar_global >= range.start && bar_global < range.end {
@@ -1104,8 +1128,7 @@ fn blockquote(
                 }
             }
             if let Some(kind) = callout
-                && base + line_start <= range.start
-                && range.start <= base + line_start + line_len
+                && is_first_line
             {
                 style_callout_header(
                     raw_line,

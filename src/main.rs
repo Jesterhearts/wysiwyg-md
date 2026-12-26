@@ -1348,6 +1348,32 @@ impl Document {
         typed_at: Option<Instant>,
     ) -> usize {
         self.replace_with_selection(selection, range, insert, None, typed_at)
+            .cursor
+    }
+
+    fn snap_selection(
+        &self,
+        sel: Selection,
+    ) -> Selection {
+        let len = self.text.byte_len();
+        let a = sel.anchor.min(len);
+        let c = sel.cursor.min(len);
+        if a == c {
+            return Selection::at(self.snap_cursor(c));
+        }
+        if a < c {
+            Selection {
+                anchor: self.snap_boundary(a, false),
+                cursor: self.snap_boundary(c, true),
+                drag_reveal: None,
+            }
+        } else {
+            Selection {
+                anchor: self.snap_boundary(a, true),
+                cursor: self.snap_boundary(c, false),
+                drag_reveal: None,
+            }
+        }
     }
 
     fn replace_with_selection(
@@ -1357,11 +1383,13 @@ impl Document {
         insert: &str,
         after_selection: Option<Selection>,
         typed_at: Option<Instant>,
-    ) -> usize {
+    ) -> Selection {
         let previous = self.last_typed.take();
         let end = range.start + insert.len();
         if self.text.byte_slice(range.clone()) == insert {
-            return end;
+            return after_selection
+                .map(|s| self.snap_selection(s))
+                .unwrap_or_else(|| Selection::at(self.snap_cursor(end)));
         }
         let continuing = after_selection.is_none()
             && range.is_empty()
@@ -1378,7 +1406,9 @@ impl Document {
             self.markdown.take();
         }
         let cursor = self.snap_cursor(end);
-        let final_selection = after_selection.unwrap_or_else(|| Selection::at(cursor));
+        let final_selection = after_selection
+            .map(|s| self.snap_selection(s))
+            .unwrap_or_else(|| Selection::at(cursor));
         self.redo.clear();
         if continuing
             && let Some(change) = self.undo.back_mut()
@@ -1388,7 +1418,7 @@ impl Document {
             change.after = self.text.clone();
             change.after_selection = final_selection;
             change.inserted_len += insert.len();
-            return cursor;
+            return final_selection;
         }
         if self.undo.len() == HISTORY_LIMIT {
             self.undo.pop_front();
@@ -1402,7 +1432,7 @@ impl Document {
             removed_len: range.len(),
             inserted_len: insert.len(),
         });
-        cursor
+        final_selection
     }
 
     fn snap_cursor(
@@ -2041,14 +2071,13 @@ impl Editor {
             &op.replacement,
             &tab.document.text,
         );
-        tab.document.replace_with_selection(
+        tab.selection = tab.document.replace_with_selection(
             tab.selection,
             op.range,
             &op.replacement,
             Some(op.selection),
             None,
         );
-        tab.selection = op.selection;
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
@@ -2071,15 +2100,13 @@ impl Editor {
             replacement,
             &tab.document.text,
         );
-        let final_sel = Selection::at(task.range.start);
-        tab.document.replace_with_selection(
+        tab.selection = tab.document.replace_with_selection(
             tab.selection,
             check_range,
             replacement,
-            Some(final_sel),
+            Some(Selection::at(task.range.start)),
             None,
         );
-        tab.selection = final_sel;
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
@@ -2859,7 +2886,7 @@ impl Editor {
                     }
                     KeyCode::Char('e' | 'E') => {
                         let tab = &self.tabs[active];
-                        let op = editing::toggle_inline(tab.document.source(), tab.selection, "`");
+                        let op = editing::toggle_code(tab.document.source(), tab.selection);
                         self.apply_edit(op);
                     }
                     KeyCode::Char('k' | 'K') => {
@@ -2985,12 +3012,12 @@ impl Editor {
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
                 {
-                    let fence_state = {
+                    let block_ctx = {
                         let tab = &self.tabs[active];
                         let offset = tab.selection.range().start;
                         tab.document
                             .preview(&mut self.syntax)
-                            .fenced_code_at(offset)
+                            .block_context_at(offset)
                     };
                     let tab = &self.tabs[active];
                     let smart = match k.code {
@@ -2999,7 +3026,7 @@ impl Editor {
                                 tab.document.source(),
                                 tab.selection,
                                 tab.newline,
-                                fence_state,
+                                block_ctx,
                             )
                         }
                         KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -3007,21 +3034,21 @@ impl Editor {
                                 tab.document.source(),
                                 tab.selection,
                                 false,
-                                fence_state,
+                                block_ctx,
                             )
                         }
                         KeyCode::BackTab => editing::indent_list(
                             tab.document.source(),
                             tab.selection,
                             true,
-                            fence_state,
+                            block_ctx,
                         ),
                         KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
                             editing::indent_list(
                                 tab.document.source(),
                                 tab.selection,
                                 true,
-                                fence_state,
+                                block_ctx,
                             )
                         }
                         _ => None,

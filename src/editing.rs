@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::markdown::FencedCodeState;
+use crate::markdown::BlockContext;
 use crate::selection::Selection;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,13 +43,48 @@ pub fn toggle_inline(
                 },
             };
         }
-        let replacement = format!("{marker}{selected}{marker}");
+        // Keep leading and trailing whitespace outside emphasis delimiters so
+        // selections like "hello\n" or " hello " produce valid CommonMark.
+        let trimmed = trim_range(source, &range);
+        if trimmed.is_empty() {
+            return EditOp {
+                range: range.start..range.start,
+                replacement: String::new(),
+                selection,
+            };
+        }
+        let inner = &source[trimmed.clone()];
+        if has_enclosed_marker(inner, marker) {
+            let unwrapped = &inner[m..inner.len() - m];
+            return EditOp {
+                range: trimmed.clone(),
+                replacement: unwrapped.to_owned(),
+                selection: Selection {
+                    anchor: trimmed.start,
+                    cursor: trimmed.start + unwrapped.len(),
+                    drag_reveal: None,
+                },
+            };
+        }
+        if has_surrounding_marker(source, &trimmed, marker) {
+            let outer = trimmed.start - m..trimmed.end + m;
+            return EditOp {
+                range: outer,
+                replacement: inner.to_owned(),
+                selection: Selection {
+                    anchor: trimmed.start - m,
+                    cursor: trimmed.end - m,
+                    drag_reveal: None,
+                },
+            };
+        }
+        let replacement = format!("{marker}{inner}{marker}");
         return EditOp {
-            range: range.clone(),
+            range: trimmed.clone(),
             replacement,
             selection: Selection {
-                anchor: range.start + m,
-                cursor: range.end + m,
+                anchor: trimmed.start + m,
+                cursor: trimmed.end + m,
                 drag_reveal: None,
             },
         };
@@ -67,6 +102,70 @@ pub fn toggle_inline(
         range: cursor..cursor,
         replacement: format!("{marker}{marker}"),
         selection: Selection::at(cursor + m),
+    }
+}
+
+pub fn toggle_code(
+    source: &str,
+    selection: Selection,
+) -> EditOp {
+    let range = selection.range();
+    if range.is_empty() {
+        return toggle_inline(source, selection, "`");
+    }
+    let selected = &source[range.clone()];
+
+    // Unwrap if the selection itself is a valid backtick code span.
+    if let Some(unwrapped) = unwrap_code_span(selected) {
+        return EditOp {
+            range: range.clone(),
+            replacement: unwrapped.to_owned(),
+            selection: Selection {
+                anchor: range.start,
+                cursor: range.start + unwrapped.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+
+    // Unwrap if matching backtick delimiters immediately surround the selection
+    // (including optional single-space code-span padding).
+    if let Some((outer, inner_len)) = surrounding_code_span(source, &range) {
+        let replacement = selected.to_owned();
+        return EditOp {
+            range: outer.clone(),
+            replacement,
+            selection: Selection {
+                anchor: outer.start,
+                cursor: outer.start + inner_len,
+                drag_reveal: None,
+            },
+        };
+    }
+
+    // Wrap with a backtick run longer than any run inside the selection, and
+    // add single-space padding when required by CommonMark code-span rules.
+    let fence_len = max_backtick_run(selected) + 1;
+    let fence = "`".repeat(fence_len);
+    let needs_pad = selected.starts_with('`')
+        || selected.ends_with('`')
+        || (selected.starts_with(' ')
+            && selected.ends_with(' ')
+            && selected.bytes().any(|b| b != b' '));
+    let pad = usize::from(needs_pad);
+    let replacement = if needs_pad {
+        format!("{fence} {selected} {fence}")
+    } else {
+        format!("{fence}{selected}{fence}")
+    };
+    EditOp {
+        range: range.clone(),
+        replacement,
+        selection: Selection {
+            anchor: range.start + fence_len + pad,
+            cursor: range.end + fence_len + pad,
+            drag_reveal: None,
+        },
     }
 }
 
@@ -144,6 +243,98 @@ pub fn set_heading(
     }
 }
 
+fn trim_range(
+    source: &str,
+    range: &Range<usize>,
+) -> Range<usize> {
+    let slice = &source[range.clone()];
+    let lead = slice.len() - slice.trim_start().len();
+    let trimmed = slice[lead..].trim_end();
+    range.start + lead..range.start + lead + trimmed.len()
+}
+
+fn max_backtick_run(text: &str) -> usize {
+    let mut best = 0;
+    let mut current = 0;
+    for b in text.bytes() {
+        if b == b'`' {
+            current += 1;
+            best = best.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    best
+}
+
+fn contains_exact_backtick_run(
+    text: &str,
+    target: usize,
+) -> bool {
+    let mut current = 0;
+    for b in text.bytes() {
+        if b == b'`' {
+            current += 1;
+        } else {
+            if current == target {
+                return true;
+            }
+            current = 0;
+        }
+    }
+    current == target
+}
+
+fn unwrap_code_span(selected: &str) -> Option<&str> {
+    let left = selected.bytes().take_while(|&b| b == b'`').count();
+    let right = selected.bytes().rev().take_while(|&b| b == b'`').count();
+    if left == 0 || left != right || selected.len() < 2 * left {
+        return None;
+    }
+    if left == selected.len() {
+        return (left == 2).then_some("");
+    }
+    let inner = &selected[left..selected.len() - right];
+    if contains_exact_backtick_run(inner, left) {
+        return None;
+    }
+    if inner.len() >= 2
+        && inner.starts_with(' ')
+        && inner.ends_with(' ')
+        && inner.bytes().any(|b| b != b' ')
+    {
+        Some(&inner[1..inner.len() - 1])
+    } else {
+        Some(inner)
+    }
+}
+
+fn surrounding_code_span(
+    source: &str,
+    range: &Range<usize>,
+) -> Option<(Range<usize>, usize)> {
+    let before = &source[..range.start];
+    let after = &source[range.end..];
+    for pad in [0usize, 1usize] {
+        if pad == 1 && (!before.ends_with(' ') || !after.starts_with(' ')) {
+            continue;
+        }
+        let b_end = range.start - pad;
+        let a_start = range.end + pad;
+        let left = source[..b_end]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'`')
+            .count();
+        let right = source[a_start..].bytes().take_while(|&b| b == b'`').count();
+        if left > 0 && left == right && !contains_exact_backtick_run(&source[b_end..a_start], left)
+        {
+            return Some((b_end - left..a_start + right, range.len()));
+        }
+    }
+    None
+}
+
 fn has_enclosed_marker(
     selected: &str,
     marker: &str,
@@ -218,9 +409,9 @@ pub fn smart_enter(
     source: &str,
     selection: Selection,
     newline: &str,
-    fence_state: FencedCodeState,
+    context: BlockContext,
 ) -> Option<EditOp> {
-    if fence_state == FencedCodeState::Body || !selection.range().is_empty() {
+    if context == BlockContext::Suppressed || !selection.range().is_empty() {
         return None;
     }
     let cursor = selection.cursor.min(source.len());
@@ -250,7 +441,7 @@ pub fn smart_enter(
     // On an actual parsed fenced-code opener (e.g. "> ~~~", "- ~~~", "- >
     // ~~~"), continue only an enclosing top-level blockquote prefix instead of
     // repeating any list marker into the code block.
-    if fence_state == FencedCodeState::OpeningLine && prefix.is_list {
+    if context == BlockContext::FencedCodeOpening && prefix.is_list {
         if prefix.quote_len == 0 {
             return None;
         }
@@ -279,9 +470,9 @@ pub fn indent_list(
     source: &str,
     selection: Selection,
     outdent: bool,
-    fence_state: FencedCodeState,
+    context: BlockContext,
 ) -> Option<EditOp> {
-    if fence_state == FencedCodeState::Body {
+    if context == BlockContext::Suppressed {
         return None;
     }
     let range = selection.range();
@@ -393,12 +584,11 @@ fn list_indent_step(
 ) -> usize {
     let quote_len = quote_prefix_len(first_line);
     let quote = &first_line[..quote_len];
-    let after_quote = &first_line[quote_len..];
-    let cur_indent = after_quote.bytes().take_while(|&b| b == b' ').count();
+    let cur_indent = leading_indent_cols(first_line, quote_len);
 
     // Look upward for the enclosing list item at the same quote nesting so
-    // ordered items (e.g. "1. " -> 3 columns, "10. " -> 4 columns) nest cleanly
-    // under CommonMark rules.
+    // ordered items and padded markers (e.g. "1. ", "-   ") nest cleanly under
+    // CommonMark rules.
     let mut min_nonlist_indent = usize::MAX;
     for raw in source[..first_line_start].rsplit('\n') {
         let prev = raw.trim_end_matches('\r');
@@ -409,10 +599,7 @@ fn list_indent_step(
         if &prev[..prev_quote_len] != quote {
             break;
         }
-        let prev_indent = prev[prev_quote_len..]
-            .bytes()
-            .take_while(|&b| b == b' ')
-            .count();
+        let prev_indent = leading_indent_cols(prev, prev_quote_len);
         let Some(prefix) = parse_line_prefix(prev) else {
             // Skip indented continuation lines that could belong to an
             // enclosing list item; record their minimum indent so unrelated
@@ -436,19 +623,77 @@ fn list_indent_step(
         }
         if !outdent {
             if prev_indent <= cur_indent && content_col > cur_indent {
-                return (content_col - cur_indent).clamp(2, 12);
+                return (content_col - cur_indent).clamp(2, 16);
             }
         } else if prev_indent < cur_indent {
-            return (cur_indent - prev_indent).clamp(1, 12);
+            return (cur_indent - prev_indent).clamp(1, 16);
         }
     }
 
     if let Some(prefix) = parse_line_prefix(first_line)
         && prefix.is_list
     {
-        return prefix.marker_width.clamp(2, 12);
+        return prefix.marker_width.clamp(2, 16);
     }
     2
+}
+
+fn advance_columns(
+    start_col: usize,
+    text: &str,
+) -> usize {
+    let mut col = start_col;
+    for b in text.bytes() {
+        if b == b'\t' {
+            col = (col / 4 + 1) * 4;
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+fn leading_indent_cols(
+    line: &str,
+    quote_len: usize,
+) -> usize {
+    let base_col = advance_columns(0, &line[..quote_len]);
+    let rest = &line[quote_len..];
+    let ws_bytes = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    advance_columns(base_col, &rest[..ws_bytes]) - base_col
+}
+
+fn list_marker_width(
+    marker_start_col: usize,
+    marker_len: usize,
+    after_marker: &str,
+) -> (usize, usize) {
+    let ws_bytes = after_marker.len() - after_marker.trim_start_matches([' ', '\t']).len();
+    let after_marker_col = marker_start_col + marker_len;
+    let content_col = advance_columns(after_marker_col, &after_marker[..ws_bytes]);
+    let pad_cols = content_col - after_marker_col;
+    // CommonMark Spec 5.2: an empty item or >= 5 spaces of padding after the
+    // marker uses a 1-column content offset after the marker.
+    let effective_pad = if after_marker[ws_bytes..].is_empty() || pad_cols >= 5 {
+        1
+    } else {
+        pad_cols.max(1)
+    };
+    (ws_bytes, marker_len + effective_pad)
+}
+
+fn task_marker_len(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'['
+        && matches!(bytes[1], b' ' | b'x' | b'X')
+        && bytes[2] == b']'
+        && matches!(bytes[3], b' ' | b'\t')
+    {
+        Some(4)
+    } else {
+        None
+    }
 }
 
 fn shift_after_removal(
@@ -482,6 +727,7 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
     let indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
     let indent = &rest[..indent_len];
     let after_indent = &rest[indent_len..];
+    let marker_start_col = advance_columns(0, &line[..quote_len + indent_len]);
 
     // Unordered list or task list: "- ", "* ", "+ ", "- [ ] ", "- [x] ".
     let bytes = after_indent.as_bytes();
@@ -490,18 +736,13 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
     {
         let marker_char = marker as char;
         let ws_char = ws as char;
-        let after_bullet = &after_indent[2..];
-        let task_bytes = after_bullet.as_bytes();
-        if task_bytes.len() >= 4
-            && task_bytes[0] == b'['
-            && matches!(task_bytes[1], b' ' | b'x' | b'X')
-            && task_bytes[2] == b']'
-            && matches!(task_bytes[3], b' ' | b'\t')
-        {
+        let (ws_bytes, marker_width) = list_marker_width(marker_start_col, 1, &after_indent[1..]);
+        let after_bullet = &after_indent[1 + ws_bytes..];
+        if let Some(task_len) = task_marker_len(after_bullet) {
             return Some(LinePrefix {
-                len: quote_len + indent_len + 6,
+                len: quote_len + indent_len + 1 + ws_bytes + task_len,
                 quote_len,
-                marker_width: 2,
+                marker_width,
                 is_list: true,
                 continuation: format!("{quote}{indent}{marker_char}{ws_char}[ ] "),
             });
@@ -509,13 +750,13 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
         return Some(LinePrefix {
             len: quote_len + indent_len + 2,
             quote_len,
-            marker_width: 2,
+            marker_width,
             is_list: true,
             continuation: format!("{quote}{indent}{marker_char}{ws_char}"),
         });
     }
 
-    // Ordered list: "1. " or "1) ".
+    // Ordered list or ordered task list: "1. ", "1) ", "1. [ ] ", "1. [x] ".
     let digits = after_indent.bytes().take_while(u8::is_ascii_digit).count();
     if (1..=9).contains(&digits)
         && let Some(&delim @ (b'.' | b')')) = bytes.get(digits)
@@ -525,10 +766,23 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
         let next_num = num.saturating_add(1);
         let delim_char = delim as char;
         let ws_char = ws as char;
+        let marker_len = digits + 1;
+        let (ws_bytes, marker_width) =
+            list_marker_width(marker_start_col, marker_len, &after_indent[marker_len..]);
+        let after_num = &after_indent[marker_len + ws_bytes..];
+        if let Some(task_len) = task_marker_len(after_num) {
+            return Some(LinePrefix {
+                len: quote_len + indent_len + marker_len + ws_bytes + task_len,
+                quote_len,
+                marker_width,
+                is_list: true,
+                continuation: format!("{quote}{indent}{next_num}{delim_char}{ws_char}[ ] "),
+            });
+        }
         return Some(LinePrefix {
-            len: quote_len + indent_len + digits + 2,
+            len: quote_len + indent_len + marker_len + 1,
             quote_len,
-            marker_width: digits + 2,
+            marker_width,
             is_list: true,
             continuation: format!("{quote}{indent}{next_num}{delim_char}{ws_char}"),
         });

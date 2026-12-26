@@ -6235,4 +6235,124 @@ fn review_regressions_for_shortcuts_find_replace_headings_lists_and_redo() {
     );
 }
 
+#[test]
+fn full_review_regressions_for_emphasis_code_lists_graphemes_and_list_quotes() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use ratatui::style::Color;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Boundary whitespace stays outside emphasis delimiters (Ctrl-A +
+    //    Ctrl-B).
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ws.md".into(), Document::new("hello\n".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**hello**\n");
+    assert_eq!(editor.tabs[0].selection.range(), 2..7);
+
+    // 2. Indented code and thematic breaks do not trigger smart list
+    //    continuation.
+    for sample in ["    - code", "- - -"] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("blk.md".into(), Document::new(sample.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(sample.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), format!("{sample}\n"));
+    }
+
+    // 3. Padded list markers ("-   parent") compute actual content column
+    //    width.
+    let padded = "-   parent\n- child";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("pad.md".into(), Document::new(padded.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(padded.len());
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "-   parent\n    - child");
+    let list_count = pulldown_cmark::Parser::new(editor.tabs[0].document.source())
+        .filter(|e| {
+            matches!(
+                e,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
+            )
+        })
+        .count();
+    assert_eq!(list_count, 2);
+
+    // 4. Ordered task lists continue with an unchecked marker and exit when
+    //    empty.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "otask.md".into(),
+            Document::new("1. [x] done".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(11);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n2. [ ] ");
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n");
+
+    // 5. Ctrl-E chooses a longer backtick delimiter when selection contains
+    //    backticks.
+    let raw = "code with `ticks` inside";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ticks.md".into(), Document::new(raw.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: raw.len(),
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "``code with `ticks` inside``"
+    );
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), raw);
+
+    // 6. Post-edit selection snaps to grapheme boundaries when unwrapping joins
+    //    a combining mark.
+    let comb = "**a**\u{0301}";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("comb.md".into(), Document::new(comb.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 3,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "a\u{0301}");
+    assert_eq!(editor.tabs[0].selection.range(), 0..3);
+    press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].selection.range(), 0..3);
+
+    // 7. Blockquotes and callouts inside lists render vertical bars and callout
+    //    styling on line 1.
+    let lq = "- > [!NOTE]\n  > body\n";
+    let page = layout(lq, lq.len(), 40, 10, false);
+    let row0: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+    let row1: String = page.rows[1].glyphs.iter().map(|g| g.text).collect();
+    assert_eq!(row0, "\u{2022} \u{2502} NOTE");
+    assert_eq!(row1, "  \u{2502} body");
+    assert_eq!(page.rows[0].glyphs[2].foreground, Color::Blue);
+    assert_eq!(page.rows[1].glyphs[2].foreground, Color::Blue);
+}
+
 mod images;

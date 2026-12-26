@@ -3,9 +3,9 @@ use std::ops::Range;
 
 use crop::Rope;
 
+use super::BlockContext;
+use super::BlockSpan;
 use super::DetailsBlock;
-use super::FencedCodeSpan;
-use super::FencedCodeState;
 use super::Image;
 use super::Index;
 use super::Link;
@@ -244,10 +244,10 @@ impl Preview {
         total
     }
 
-    pub fn fenced_code_at(
+    pub fn block_context_at(
         &self,
         offset: usize,
-    ) -> FencedCodeState {
+    ) -> BlockContext {
         let (index, local) = match &self.edit {
             Some(edit) if offset >= edit.end && edit.guard_len > 0 => {
                 (&self.original, edit.original.end + (offset - edit.end))
@@ -257,17 +257,17 @@ impl Preview {
             }
             _ => (&self.original, offset),
         };
-        let next = index.fenced_code.partition_point(|r| r.end < local);
-        let Some(span) = index.fenced_code.get(next) else {
-            return FencedCodeState::None;
+        let next = index.suppressed_blocks.partition_point(|r| r.end < local);
+        let Some(span) = index.suppressed_blocks.get(next) else {
+            return BlockContext::Normal;
         };
         if local < span.start || local > span.end {
-            return FencedCodeState::None;
+            return BlockContext::Normal;
         }
         if span.body_start.is_some_and(|bs| local >= bs) {
-            FencedCodeState::Body
+            BlockContext::Suppressed
         } else {
-            FencedCodeState::OpeningLine
+            BlockContext::FencedCodeOpening
         }
     }
 
@@ -492,12 +492,14 @@ impl Index {
         {
             result.no_image(shifted(r.clone(), shift));
         }
-        let first_code = self.fenced_code.partition_point(|r| r.end <= range.start);
-        result.fenced_code.extend(
-            self.fenced_code[first_code..]
+        let first_block = self
+            .suppressed_blocks
+            .partition_point(|r| r.end <= range.start);
+        result.suppressed_blocks.extend(
+            self.suppressed_blocks[first_block..]
                 .iter()
                 .take_while(|r| r.start < range.end)
-                .map(|r| FencedCodeSpan {
+                .map(|r| BlockSpan {
                     start: r.start.checked_add_signed(shift).expect("offset"),
                     body_start: r
                         .body_start
