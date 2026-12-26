@@ -1001,6 +1001,17 @@ fn edit_valid_in_context(
     if visible_signature(&before) != visible_signature(&after) {
         return false;
     }
+    let local_edit_start = edit_range.start - ctx.start + prefix.len();
+    let local_before_edit = local_edit_start..edit_range.end - ctx.start + prefix.len();
+    let lead_bs = usize::from(
+        replacement.starts_with('\\') && needs_leading_backslash_escape(source, edit_range.start),
+    );
+    let local_after_edit = local_edit_start + lead_bs..local_edit_start + replacement.len();
+    if neighbor_style_signature(&before, &local_before_edit)
+        != neighbor_style_signature(&after, &local_after_edit)
+    {
+        return false;
+    }
     let local_check =
         check_range.start - ctx.start + prefix.len()..check_range.end - ctx.start + prefix.len();
     let opts = Options::ENABLE_STRIKETHROUGH

@@ -8080,4 +8080,49 @@ fn round_nineteen_review_regressions_for_utf8_escape_sel_merge_prefix_nested_ent
     assert!(saw_heading, "expected H1 heading in {after_lh:?}");
 }
 
+#[test]
+fn round_twenty_review_regressions_for_unrelated_neighbor_styles_and_multiline_inline_code_enter() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Toggling italic does not accept an edit that silently removes bold
+    //    from unselected neighboring text (`and` in `**_one_**and**two**`).
+    let tricky = "**_one_**and**two**";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ns.md".into(), Document::new(tricky.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 3,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), tricky);
+
+    // 2. Smart Enter and list indentation are suppressed inside multiline
+    //    inline code spans (`first\n2. second`).
+    let code_doc = "`first\n2. second`";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("mic.md".into(), Document::new(code_doc.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(code_doc.len() - 1);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "`first\n2. second\n`");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("mic2.md".into(), Document::new(code_doc.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(code_doc.len() - 1);
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "`first\n2. second\t`");
+}
+
 mod images;

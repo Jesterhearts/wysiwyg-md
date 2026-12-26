@@ -864,10 +864,26 @@ pub(super) fn parse_fragment(
             ),
             Event::Code(_) => {
                 html_state.advance_suppression_text(source);
-                (
-                    source.bytes().take_while(|&b| b == b'`').count(),
-                    Modifier::REVERSED,
-                )
+                let ticks = source.bytes().take_while(|&b| b == b'`').count();
+                if source.contains('\n') && range.len() >= 2 * ticks {
+                    let start = range.start + ticks;
+                    let line_end = text[range.end..]
+                        .find('\n')
+                        .map_or(text.len(), |i| range.end + i);
+                    let end = text[range.end..line_end].trim_end_matches('\r').len() + range.end;
+                    if let Some(prev) = result.suppressed_blocks.last_mut()
+                        && prev.end >= start
+                    {
+                        prev.end = prev.end.max(end);
+                    } else {
+                        result.suppressed_blocks.push(BlockSpan {
+                            start,
+                            body_start: Some(start),
+                            end,
+                        });
+                    }
+                }
+                (ticks, Modifier::REVERSED)
             }
             Event::Text(_) => {
                 html_state.advance_suppression_text(source);
