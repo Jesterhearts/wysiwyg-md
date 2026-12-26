@@ -8764,4 +8764,108 @@ fn round_twenty_five_review_regressions_for_code_unwrap_literal_text_and_heading
     }
 }
 
+#[test]
+fn round_twenty_six_review_regressions_for_surrounding_heading_removal_and_grapheme_replace_advance()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+
+    // 1. Toggling a heading off validates against surrounding blocks so
+    //    `paragraph\n## ===` does not become a Setext H1 and `## Title\n---` or
+    //    `Title\n===\n---` preserves the following rule/paragraph cleanly.
+    for (initial, cursor, digit, expected, expect_rules, expect_text) in [
+        (
+            "paragraph\n## ===",
+            15,
+            '2',
+            "paragraph\n\\===",
+            0,
+            "paragraph===",
+        ),
+        (
+            "paragraph\n## -",
+            13,
+            '2',
+            "paragraph\n\\-",
+            0,
+            "paragraph-",
+        ),
+        ("## Title\n---", 5, '2', "Title\n\n---", 1, "Title"),
+        ("## Title\n===", 5, '2', "Title\n\n===", 0, "Title==="),
+        ("> ## Title\n> ---", 6, '2', "> Title\n>\n> ---", 1, "Title"),
+        ("Title\n===\n---", 2, '1', "Title\n\n---", 1, "Title"),
+        (
+            "a | b\n## --- | ---",
+            12,
+            '2',
+            "a | b\n\\--- | ---",
+            0,
+            "a | b--- | ---",
+        ),
+        (
+            "## a | b\n--- | ---",
+            4,
+            '2',
+            "a | b\n\n--- | ---",
+            0,
+            "a | b--- | ---",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("shr.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+        let mut headings = 0usize;
+        let mut rules = 0usize;
+        let mut tables = 0usize;
+        let mut text = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::Heading { .. }) => headings += 1,
+                MdEvent::Start(Tag::Table(_)) => tables += 1,
+                MdEvent::Rule => rules += 1,
+                MdEvent::Text(t) => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(headings, 0, "heading still present in {src:?}");
+        assert_eq!(tables, 0, "unexpected table in {src:?}");
+        assert_eq!(rules, expect_rules, "rule count mismatch in {src:?}");
+        assert_eq!(text, expect_text, "rendered text mismatch in {src:?}");
+    }
+
+    // 2. Single-match replace advances from the exact replacement end so
+    //    multiple matches inside a single grapheme cluster visit each match.
+    let grapheme = "a\u{0301}\u{0301}";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("gr.md".into(), Document::new(grapheme.into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('\u{0301}'), KeyModifiers::NONE);
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut editor, KeyCode::Char('\u{0301}'), KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].active_match(), Some(&(1..3)));
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].active_match(), Some(&(3..5)));
+}
+
 mod images;

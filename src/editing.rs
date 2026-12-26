@@ -2098,15 +2098,37 @@ pub fn set_heading(
             let closing_len = atx_closing_len(&content_line[indent + len..]);
             let content_end = line_text_end - closing_len;
             let content = &source[content_start..content_end];
-            let esc_pos = heading_toggle_off_escape_pos(content);
-            if closing_len > 0 || esc_pos.is_some() {
-                let mut replacement = String::with_capacity(content.len() + 1);
+            let has_following_line = line_end < source.len();
+            let nl = if source[line_text_end..].starts_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let sep_line = format!(
+                "{nl}{}",
+                blank_quote_prefix(&source[line_start..prefix_start])
+            );
+            let esc_candidate = leading_block_escape_pos(content);
+
+            let try_plan = |esc_pos: Option<usize>, add_sep: bool| -> Option<EditOp> {
+                if add_sep && !has_following_line {
+                    return None;
+                }
+                let sep = if add_sep { sep_line.as_str() } else { "" };
+                let mut replacement = String::with_capacity(
+                    content.len() + usize::from(esc_pos.is_some()) + sep.len(),
+                );
                 if let Some(pos) = esc_pos {
                     replacement.push_str(&content[..pos]);
                     replacement.push('\\');
                     replacement.push_str(&content[pos..]);
                 } else {
                     replacement.push_str(content);
+                }
+                replacement.push_str(sep);
+                let edit_range = prefix_start..line_text_end;
+                if !heading_removal_valid(source, body_start, &edit_range, &replacement) {
+                    return None;
                 }
                 let new_anchor = adjust_heading_toggle_off(
                     selection.anchor,
@@ -2115,6 +2137,7 @@ pub fn set_heading(
                     content_end,
                     line_text_end,
                     esc_pos,
+                    sep.len(),
                 );
                 let new_cursor = adjust_heading_toggle_off(
                     selection.cursor,
@@ -2123,10 +2146,48 @@ pub fn set_heading(
                     content_end,
                     line_text_end,
                     esc_pos,
+                    sep.len(),
+                );
+                Some(EditOp {
+                    range: edit_range,
+                    replacement,
+                    selection: Selection {
+                        anchor: new_anchor,
+                        cursor: new_cursor,
+                        drag_reveal: None,
+                    },
+                })
+            };
+
+            if let Some(op) = try_plan(None, false)
+                .or_else(|| esc_candidate.and_then(|pos| try_plan(Some(pos), false)))
+                .or_else(|| try_plan(None, true))
+                .or_else(|| esc_candidate.and_then(|pos| try_plan(Some(pos), true)))
+            {
+                return op;
+            }
+            if closing_len > 0 {
+                let new_anchor = adjust_heading_toggle_off(
+                    selection.anchor,
+                    prefix_start,
+                    content_start,
+                    content_end,
+                    line_text_end,
+                    None,
+                    0,
+                );
+                let new_cursor = adjust_heading_toggle_off(
+                    selection.cursor,
+                    prefix_start,
+                    content_start,
+                    content_end,
+                    line_text_end,
+                    None,
+                    0,
                 );
                 return EditOp {
                     range: prefix_start..line_text_end,
-                    replacement,
+                    replacement: content.to_owned(),
                     selection: Selection {
                         anchor: new_anchor,
                         cursor: new_cursor,
@@ -2221,22 +2282,8 @@ fn atx_closing_len(rest: &str) -> usize {
     rest.len() - (before_hashes.len() - ws_before)
 }
 
-fn heading_toggle_off_escape_pos(content: &str) -> Option<usize> {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
+fn leading_block_escape_pos(content: &str) -> Option<usize> {
     if content.trim().is_empty() {
-        return None;
-    }
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
-    let first_event = Parser::new_ext(content, opts).next();
-    if matches!(first_event, Some(Event::Start(Tag::Paragraph))) {
         return None;
     }
     let lead = content.len() - content.trim_start_matches([' ', '\t']).len();
@@ -2244,7 +2291,7 @@ fn heading_toggle_off_escape_pos(content: &str) -> Option<usize> {
     let first = trimmed.as_bytes().first().copied()?;
     if matches!(
         first,
-        b'#' | b'-' | b'+' | b'*' | b'>' | b'`' | b'~' | b'_' | b'<' | b'['
+        b'#' | b'-' | b'+' | b'*' | b'>' | b'`' | b'~' | b'_' | b'<' | b'[' | b'=' | b'|'
     ) {
         return Some(lead);
     }
@@ -2260,6 +2307,132 @@ fn heading_toggle_off_escape_pos(content: &str) -> Option<usize> {
     None
 }
 
+fn blank_quote_prefix(prefix: &str) -> String {
+    let Some(last_gt) = prefix.rfind('>') else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(last_gt + 1);
+    for ch in prefix[..=last_gt].chars() {
+        if matches!(ch, '>' | ' ' | '\t') {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+#[derive(PartialEq, Eq)]
+struct HeadingRemovalSummary {
+    headings: usize,
+    non_para_blocks: [usize; 8],
+    visible: String,
+}
+
+fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut headings = 0usize;
+    let mut non_para_blocks = [0usize; 8];
+    let mut visible = String::with_capacity(markdown.len());
+    for event in Parser::new_ext(markdown, opts) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => headings += 1,
+            Event::Start(Tag::List(_)) => non_para_blocks[0] += 1,
+            Event::Start(Tag::Item) => non_para_blocks[1] += 1,
+            Event::Start(Tag::BlockQuote(_)) => non_para_blocks[2] += 1,
+            Event::Start(Tag::CodeBlock(_)) => non_para_blocks[3] += 1,
+            Event::Start(Tag::HtmlBlock) => non_para_blocks[4] += 1,
+            Event::Start(Tag::Table(_)) => non_para_blocks[5] += 1,
+            Event::Start(Tag::FootnoteDefinition(_)) => non_para_blocks[6] += 1,
+            Event::Rule => non_para_blocks[7] += 1,
+            Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) => visible.push_str(&t),
+            _ => {}
+        }
+    }
+    HeadingRemovalSummary {
+        headings,
+        non_para_blocks,
+        visible,
+    }
+}
+
+fn heading_removal_window(
+    source: &str,
+    body_start: usize,
+    edit_range: &Range<usize>,
+) -> Range<usize> {
+    let mut win_start = source[body_start..edit_range.start]
+        .rfind('\n')
+        .map_or(body_start, |i| body_start + i + 1);
+    let mut back_lines = 0usize;
+    while win_start > body_start {
+        let prev_end = win_start - 1;
+        let prev_start = source[body_start..prev_end]
+            .rfind('\n')
+            .map_or(body_start, |i| body_start + i + 1);
+        let prev_line = source[prev_start..prev_end].trim_end_matches('\r');
+        if prev_line.trim().is_empty() {
+            break;
+        }
+        win_start = prev_start;
+        back_lines += 1;
+        if back_lines >= 128 && prev_line.bytes().take_while(|&b| b == b' ').count() < 4 {
+            break;
+        }
+    }
+
+    let mut win_end = source[edit_range.end..]
+        .find('\n')
+        .map_or(source.len(), |i| edit_range.end + i);
+    let mut fwd_lines = 0usize;
+    while win_end < source.len() && fwd_lines < 64 {
+        let next_start = win_end + 1;
+        if next_start >= source.len() {
+            break;
+        }
+        let next_end = source[next_start..]
+            .find('\n')
+            .map_or(source.len(), |i| next_start + i);
+        let next_line = source[next_start..next_end].trim_end_matches('\r');
+        if next_line.trim().is_empty() {
+            break;
+        }
+        win_end = next_end;
+        fwd_lines += 1;
+    }
+
+    win_start..win_end
+}
+
+fn heading_removal_valid(
+    source: &str,
+    body_start: usize,
+    edit_range: &Range<usize>,
+    replacement: &str,
+) -> bool {
+    let win = heading_removal_window(source, body_start, edit_range);
+    let before = &source[win.clone()];
+    let mut after = String::with_capacity(before.len() + replacement.len());
+    after.push_str(&source[win.start..edit_range.start]);
+    after.push_str(replacement);
+    after.push_str(&source[edit_range.end..win.end]);
+
+    let before_sum = heading_removal_summary(before);
+    let after_sum = heading_removal_summary(&after);
+    after_sum.headings + 1 == before_sum.headings
+        && after_sum.non_para_blocks == before_sum.non_para_blocks
+        && after_sum.visible == before_sum.visible
+}
+
 fn adjust_heading_toggle_off(
     offset: usize,
     prefix_start: usize,
@@ -2267,6 +2440,7 @@ fn adjust_heading_toggle_off(
     content_end: usize,
     line_end: usize,
     escape_rel: Option<usize>,
+    trailing_extra: usize,
 ) -> usize {
     let prefix_len = content_start - prefix_start;
     let extra = usize::from(escape_rel.is_some());
@@ -2281,7 +2455,7 @@ fn adjust_heading_toggle_off(
     } else if offset <= line_end {
         prefix_start + (content_end - content_start) + extra
     } else {
-        offset - removed + extra
+        offset - removed + extra + trailing_extra
     }
 }
 
@@ -2369,14 +2543,35 @@ fn set_setext_heading(
                 };
                 if old_level == level {
                     let remove = prev_nl_start..h_end;
-                    let new_anchor = adjust_offset(selection.anchor, &remove, 0);
-                    let new_cursor = adjust_offset(selection.cursor, &remove, 0);
+                    let replacement = if heading_removal_valid(source, body_start, &remove, "") {
+                        String::new()
+                    } else {
+                        let nl = &source[prev_nl_start..=prev_nl_end];
+                        let underline_line = &source[prev_nl_end + 1..h_end];
+                        let sep = format!("{nl}{}", blank_quote_prefix(underline_line));
+                        if heading_removal_valid(source, body_start, &remove, &sep) {
+                            sep
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let sep_len = replacement.len();
+                    let remove_len = remove.len();
+                    let adjust = |offset: usize| {
+                        if offset <= prev_nl_start {
+                            offset
+                        } else if offset <= h_end {
+                            prev_nl_start
+                        } else {
+                            offset - remove_len + sep_len
+                        }
+                    };
                     return Some(EditOp {
                         range: remove,
-                        replacement: String::new(),
+                        replacement,
                         selection: Selection {
-                            anchor: new_anchor,
-                            cursor: new_cursor,
+                            anchor: adjust(selection.anchor),
+                            cursor: adjust(selection.cursor),
                             drag_reveal: None,
                         },
                     });

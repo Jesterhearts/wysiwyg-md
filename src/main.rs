@@ -1955,6 +1955,7 @@ impl Editor {
             replacement,
             &tab.document.text,
         );
+        let search_from = range.start + replacement.len();
         let end = tab
             .document
             .replace(tab.selection, range, replacement, None);
@@ -1962,7 +1963,7 @@ impl Editor {
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
-        let outcome = self.find.after_replace(&tab.document.text, end);
+        let outcome = self.find.after_replace(&tab.document.text, search_from);
         apply_find(
             outcome,
             &mut self.tabs,
@@ -2009,12 +2010,13 @@ impl Editor {
             &built,
             &tab.document.text,
         );
+        let search_from = span.start + built.len();
         let end = tab.document.replace(tab.selection, span, &built, None);
         tab.selection = Selection::at(end);
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
-        let outcome = self.find.after_replace(&tab.document.text, end);
+        let outcome = self.find.after_replace(&tab.document.text, search_from);
         apply_find(
             outcome,
             &mut self.tabs,
