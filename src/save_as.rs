@@ -408,7 +408,10 @@ fn path_candidates(input: &str) -> Vec<String> {
             continue;
         }
         let mut candidate = format!("{dir_prefix}{name}");
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        if entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()))
+        {
             candidate.push('/');
         }
         matches.push(candidate);

@@ -1043,19 +1043,21 @@ fn wrap_emphasis_text(
     marker: &str,
 ) -> Option<(String, usize, usize)> {
     let m = marker.len();
+    let lead_bs = usize::from(needs_leading_backslash_escape(ctx.source, range.start));
+    let lead = if lead_bs > 0 { "\\" } else { "" };
     let base_body = escape_trailing_backslash(inner);
-    let primary = format!("{marker}{base_body}{marker}");
+    let primary = format!("{lead}{marker}{base_body}{marker}");
     if marker != "*" && marker != "**" {
-        return Some((primary, m, base_body.len()));
+        return Some((primary, lead_bs + m, base_body.len()));
     }
 
     let valid = |candidate: &str| {
-        let check = range.start..range.start + candidate.len();
+        let check = range.start + lead_bs..range.start + candidate.len();
         edit_valid_in_context(ctx, range, candidate, marker, &check, true)
     };
 
     if valid(&primary) {
-        return Some((primary, m, base_body.len()));
+        return Some((primary, lead_bs + m, base_body.len()));
     }
 
     // Try the alternate delimiter (_ / __) when `*` / `**` conflicts with
@@ -1066,18 +1068,18 @@ fn wrap_emphasis_text(
         _ => None,
     };
     if let Some(alt_marker) = alt {
-        let candidate = format!("{alt_marker}{base_body}{alt_marker}");
+        let candidate = format!("{lead}{alt_marker}{base_body}{alt_marker}");
         if valid(&candidate) {
-            return Some((candidate, alt_marker.len(), base_body.len()));
+            return Some((candidate, lead_bs + alt_marker.len(), base_body.len()));
         }
     }
 
     // Fall back to escaping literal asterisks that are outside parsed
     // emphasis/code spans in `inner`, validating in paragraph context.
     let escaped = escape_literal_asterisks(&base_body);
-    let replacement = format!("{marker}{escaped}{marker}");
+    let replacement = format!("{lead}{marker}{escaped}{marker}");
     if valid(&replacement) {
-        return Some((replacement, m, escaped.len()));
+        return Some((replacement, lead_bs + m, escaped.len()));
     }
     None
 }
@@ -1156,24 +1158,32 @@ pub fn toggle_code(
         };
     }
     if parsed.blocks.len() >= 2 {
-        return toggle_code_blocks(source, &parsed);
+        return toggle_code_blocks(source, body_start, &parsed);
     }
+    let (ref span, in_table) = parsed.block_contexts[0];
+    let ctx = BlockSlice {
+        source,
+        body_start,
+        span,
+        in_table,
+        ref_links: &parsed.ref_links,
+    };
     if let Some(block) = parsed.blocks.first()
         && *block != trimmed
     {
-        return toggle_code_single(source, block, block, &parsed);
+        return toggle_code_single(ctx, block, block, &parsed);
     }
-    toggle_code_single(source, &clipped, &trimmed, &parsed)
+    toggle_code_single(ctx, &clipped, &trimmed, &parsed)
 }
 
 fn toggle_code_single(
-    source: &str,
+    ctx: BlockSlice<'_>,
     range: &Range<usize>,
     trimmed: &Range<usize>,
     parsed: &ParsedDoc,
 ) -> EditOp {
-    let op = toggle_code_single_inner(source, range, trimmed, parsed);
-    preserve_ref_link(source, op, &parsed.ref_links)
+    let op = toggle_code_single_inner(ctx, range, trimmed, parsed);
+    preserve_ref_link(ctx.source, op, &parsed.ref_links)
 }
 
 fn is_parsed_code_span(
@@ -1184,11 +1194,12 @@ fn is_parsed_code_span(
 }
 
 fn toggle_code_single_inner(
-    source: &str,
+    ctx: BlockSlice<'_>,
     range: &Range<usize>,
     trimmed: &Range<usize>,
     parsed: &ParsedDoc,
 ) -> EditOp {
+    let source = ctx.source;
     let selected = &source[range.clone()];
 
     // Unwrap only if the selection is an actual parsed code span in `source`,
@@ -1246,7 +1257,7 @@ fn toggle_code_single_inner(
         };
     }
 
-    if let Some(op) = split_or_merge_code_span(source, range, trimmed, parsed) {
+    if let Some(op) = split_or_merge_code_span(ctx, range, trimmed, parsed) {
         return op;
     }
     if overlaps_atomic_interior(trimmed, &parsed.atomic_inlines)
@@ -1256,15 +1267,90 @@ fn toggle_code_single_inner(
         return noop_edit(range);
     }
 
-    let (replacement, fence_len, pad) = wrap_code_span(inner);
+    let Some((replacement, prefix_len, pad)) = wrap_code_in_context(ctx, trimmed, inner) else {
+        return noop_edit(range);
+    };
     EditOp {
         range: trimmed.clone(),
         replacement,
         selection: Selection {
-            anchor: trimmed.start + fence_len + pad,
-            cursor: trimmed.end + fence_len + pad,
+            anchor: trimmed.start + prefix_len + pad,
+            cursor: trimmed.end + prefix_len + pad,
             drag_reveal: None,
         },
+    }
+}
+
+fn needs_leading_backslash_escape(
+    source: &str,
+    offset: usize,
+) -> bool {
+    if offset == 0 || is_escaped_at(source, offset) {
+        return false;
+    }
+    let bs = source[..offset]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    bs % 2 == 1
+}
+
+fn code_wrap_valid_in_context(
+    block: BlockSlice<'_>,
+    edit_range: &Range<usize>,
+    replacement: &str,
+    code_range: &Range<usize>,
+) -> bool {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let source = block.source;
+    let (ctx, prefix) = local_block_context(block, edit_range);
+    let mut after = String::with_capacity(prefix.len() + ctx.len() + replacement.len());
+    after.push_str(prefix);
+    after.push_str(&source[ctx.start..edit_range.start]);
+    after.push_str(replacement);
+    after.push_str(&source[edit_range.end..ctx.end]);
+
+    let local_code =
+        code_range.start - ctx.start + prefix.len()..code_range.end - ctx.start + prefix.len();
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut saw_code = false;
+    for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::CodeBlock(_))) {
+            return false;
+        }
+        if matches!(event, Event::Code(_)) && r == local_code {
+            saw_code = true;
+        }
+    }
+    saw_code
+}
+
+fn wrap_code_in_context(
+    ctx: BlockSlice<'_>,
+    range: &Range<usize>,
+    inner: &str,
+) -> Option<(String, usize, usize)> {
+    let lead_bs = usize::from(needs_leading_backslash_escape(ctx.source, range.start));
+    let (wrapped, fence_len, pad) = wrap_code_span(inner);
+    let replacement = if lead_bs > 0 {
+        format!("\\{wrapped}")
+    } else {
+        wrapped
+    };
+    let code_range = range.start + lead_bs..range.start + replacement.len();
+    if code_wrap_valid_in_context(ctx, range, &replacement, &code_range) {
+        Some((replacement, lead_bs + fence_len, pad))
+    } else {
+        None
     }
 }
 
@@ -1294,11 +1380,12 @@ fn escape_plain_backticks(text: &str) -> String {
 }
 
 fn split_or_merge_code_span(
-    source: &str,
+    ctx: BlockSlice<'_>,
     orig_range: &Range<usize>,
     trimmed: &Range<usize>,
     parsed: &ParsedDoc,
 ) -> Option<EditOp> {
+    let source = ctx.source;
     let code_spans = &parsed.code;
     // Check if `trimmed` is inside a single existing code span.
     if let Some(code_range) = code_spans.innermost_enclosing(trimmed, 2) {
@@ -1437,15 +1524,17 @@ fn split_or_merge_code_span(
         }
         merged.push_str(&source[pos..union_end]);
     }
-    let (replacement, fence_len, pad) = wrap_code_span(&merged);
+    let Some((replacement, prefix_len, pad)) = wrap_code_in_context(ctx, &union, &merged) else {
+        return Some(noop_edit(orig_range));
+    };
     let mapped_start = sel_start.unwrap_or(0);
     let mapped_end = sel_end.unwrap_or(merged.len()).max(mapped_start);
     Some(EditOp {
-        range: union_start..union_end,
+        range: union,
         replacement,
         selection: Selection {
-            anchor: union_start + fence_len + pad + mapped_start,
-            cursor: union_start + fence_len + pad + mapped_end,
+            anchor: union_start + prefix_len + pad + mapped_start,
+            cursor: union_start + prefix_len + pad + mapped_end,
             drag_reveal: None,
         },
     })
@@ -1483,17 +1572,22 @@ pub fn insert_link(
             .links
             .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
             || parsed
+                .code
+                .any_overlapping(&start_probe, true, |c| c.start < start && start < c.end)
+            || parsed
                 .atomic_inlines
                 .any_overlapping(&start_probe, true, |a| a.start < start && start < a.end)
         {
             return noop_edit(&range);
         }
+        let (edit_start, prefix) = link_boundary_prefix(source, start);
+        let link_origin = edit_start + prefix.len();
         return EditOp {
-            range,
-            replacement: "[text](url)".into(),
+            range: edit_start..start,
+            replacement: format!("{prefix}[text](url)"),
             selection: Selection {
-                anchor: start + 1,
-                cursor: start + 5,
+                anchor: link_origin + 1,
+                cursor: link_origin + 5,
                 drag_reveal: None,
             },
         };
@@ -1509,38 +1603,58 @@ pub fn insert_link(
     if parsed.blocks.len() != 1 {
         return noop_edit(&range);
     }
-    let target = parsed.blocks[0].clone();
+    let mut target = parsed.blocks[0].clone();
+    // If the selection is the full inner content of a code span, expand to
+    // wrap the entire code span rather than injecting link syntax inside ticks.
+    if let Some((code_outer, _)) = surrounding_code_span(source, &target, &parsed.code) {
+        target = code_outer;
+    } else if overlaps_code_interior(&target, &parsed.code) {
+        return noop_edit(&range);
+    }
     if parsed.links.any_overlapping(&target, false, |_| true)
         || overlaps_atomic_interior(&target, &parsed.atomic_inlines)
         || crosses_inline_span(&target, &parsed.inlines)
     {
         return noop_edit(&range);
     }
+    let (edit_start, prefix) = link_boundary_prefix(source, target.start);
+    let link_origin = edit_start + prefix.len();
     let selected = &source[target.clone()];
     let is_url = selected.starts_with("http://")
         || selected.starts_with("https://")
         || selected.starts_with("mailto:");
     if is_url {
-        let start = target.start;
         let dest = escape_link_destination(selected);
         return EditOp {
-            range: target,
-            replacement: format!("[]({dest})"),
-            selection: Selection::at(start + 1),
+            range: edit_start..target.end,
+            replacement: format!("{prefix}[]({dest})"),
+            selection: Selection::at(link_origin + 1),
         };
     }
-    let start = target.start;
     let label = escape_link_label(selected, &parsed.images, target.start);
-    let url_start = start + 1 + label.len() + 2;
+    let url_start = link_origin + 1 + label.len() + 2;
     EditOp {
-        range: target,
-        replacement: format!("[{label}](url)"),
+        range: edit_start..target.end,
+        replacement: format!("{prefix}[{label}](url)"),
         selection: Selection {
             anchor: url_start,
             cursor: url_start + 3,
             drag_reveal: None,
         },
     }
+}
+
+fn link_boundary_prefix(
+    source: &str,
+    offset: usize,
+) -> (usize, &'static str) {
+    if offset > 0 && source.as_bytes()[offset - 1] == b'!' && !is_escaped_at(source, offset - 1) {
+        return (offset - 1, "\\!");
+    }
+    if needs_leading_backslash_escape(source, offset) {
+        return (offset, "\\");
+    }
+    (offset, "")
 }
 
 fn escape_link_destination(dest: &str) -> String {
@@ -2457,6 +2571,7 @@ fn toggle_inline_blocks(
 
 fn toggle_code_blocks(
     source: &str,
+    body_start: usize,
     parsed: &ParsedDoc,
 ) -> EditOp {
     let blocks = &parsed.blocks;
@@ -2467,24 +2582,30 @@ fn toggle_code_blocks(
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
-    for b in blocks {
+    for (b, (block_ctx, in_table)) in blocks.iter().zip(&parsed.block_contexts) {
+        let ctx = BlockSlice {
+            source,
+            body_start,
+            span: block_ctx,
+            in_table: *in_table,
+            ref_links: &parsed.ref_links,
+        };
         if all_code {
-            let op = toggle_code_single(source, b, b, parsed);
+            let op = toggle_code_single(ctx, b, b, parsed);
             edits.push((op.range, op.replacement));
         } else if is_parsed_code_span(b, &parsed.code)
             || parsed.code.innermost_enclosing(b, 2).is_some()
         {
             // Already formatted inside an existing code span.
             edits.push((b.clone(), source[b.clone()].to_owned()));
-        } else if let Some(op) = split_or_merge_code_span(source, b, b, parsed) {
+        } else if let Some(op) = split_or_merge_code_span(ctx, b, b, parsed) {
             let op = preserve_ref_link(source, op, &parsed.ref_links);
             edits.push((op.range, op.replacement));
         } else if overlaps_atomic_interior(b, &parsed.atomic_inlines)
             || crosses_inline_span(b, &parsed.inlines)
         {
             edits.push((b.clone(), source[b.clone()].to_owned()));
-        } else {
-            let (wrapped, _, _) = wrap_code_span(&source[b.clone()]);
+        } else if let Some((wrapped, _, _)) = wrap_code_in_context(ctx, b, &source[b.clone()]) {
             let op = preserve_ref_link(
                 source,
                 EditOp {
@@ -2495,6 +2616,8 @@ fn toggle_code_blocks(
                 &parsed.ref_links,
             );
             edits.push((op.range, op.replacement));
+        } else {
+            edits.push((b.clone(), source[b.clone()].to_owned()));
         }
     }
 

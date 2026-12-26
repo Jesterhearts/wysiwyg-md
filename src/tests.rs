@@ -7839,4 +7839,139 @@ fn round_seventeen_review_regressions_for_nested_list_headings_linked_images_sca
     assert!(saw_em && !saw_strong, "unexpected styles in {after_ne:?}");
 }
 
+#[test]
+fn round_eighteen_review_regressions_for_code_fence_backslashes_code_links_prefixes_and_symlinks() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Multi-line inline code wrapping that would form a triple-backtick
+    //    fenced code block leaves the paragraph unchanged instead of swallowing
+    //    following content.
+    let fence_risk = "first\nsecond with ``ticks``\n\nafter";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fr.md".into(), Document::new(fence_risk.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 27,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), fence_risk);
+
+    // 2. Literal backslashes immediately before a selection are doubled so the
+    //    inserted code or emphasis delimiter is not escaped.
+    let bs_doc = "foo\\bar";
+    for (key, expected) in [
+        ('e', "foo\\\\`bar`"),
+        ('b', "foo\\\\**bar**"),
+        ('i', "foo\\\\*bar*"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("bs.md".into(), Document::new(bs_doc.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 4,
+            cursor: 7,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), expected, "Ctrl-{key}");
+    }
+
+    // 3. Ctrl-K inside inline code expands full-content selection outside the
+    //    backticks and ignores partial or collapsed cursor positions inside
+    //    code spans.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ck1.md".into(), Document::new("`abc`".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 1,
+        cursor: 4,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "[`abc`](url)");
+
+    for (start, end) in [(1, 3), (2, 2)] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ck2.md".into(), Document::new("`abc`".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`abc`");
+    }
+
+    // 4. Ctrl-K preserves preceding `!` (without turning the link into an
+    //    image) and preceding literal `\`.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("bang.md".into(), Document::new("!hello".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 1,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "\\![hello](url)");
+    let src = editor.tabs[0].document.source().to_owned();
+    let mut saw_link = false;
+    let mut saw_img = false;
+    for ev in pulldown_cmark::Parser::new(&src) {
+        match ev {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }) => saw_link = true,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => saw_img = true,
+            _ => {}
+        }
+    }
+    assert!(saw_link && !saw_img, "unexpected parse of {src:?}");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("sl.md".into(), Document::new("\\hello".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 1,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "\\\\[hello](url)");
+
+    // 5. Path completion follows directory symlinks and appends `/`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_dir");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("note.md"), "hi").unwrap();
+        let link = dir.path().join("link_dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut prompt = crate::save_as::SavePrompt::default();
+        prompt.open_file(Some(dir.path()));
+        prompt.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        prompt.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        prompt.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let expected_dir = format!("{}/", link.display());
+        assert_eq!(prompt.view().path, expected_dir);
+        prompt.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(prompt.view().path, format!("{expected_dir}note.md"));
+    }
+}
+
 mod images;
