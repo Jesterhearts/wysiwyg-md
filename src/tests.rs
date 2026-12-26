@@ -6322,7 +6322,10 @@ fn full_review_regressions_for_emphasis_code_lists_graphemes_and_list_quotes() {
         "``code with `ticks` inside``"
     );
     press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
-    assert_eq!(editor.tabs[0].document.source(), raw);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "code with \\`ticks\\` inside"
+    );
 
     // 6. Post-edit selection snaps to grapheme boundaries when unwrapping joins
     //    a combining mark.
@@ -8634,6 +8637,130 @@ fn round_twenty_four_review_regression_for_trailing_literal_hashes_when_adding_h
             expected_heading,
             "re-toggle {initial:?}"
         );
+    }
+}
+
+#[test]
+fn round_twenty_five_review_regressions_for_code_unwrap_literal_text_and_heading_toggle_off_blocks()
+{
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+
+    // 1. Removing inline code escapes syntax-triggering content so the visible
+    //    literal text and block structure stay intact, while keeping ordinary
+    //    plain text clean.
+    for (initial, start, end, expected_src, expected_text) in [
+        ("`a &amp; b`", 0, 11, "a \\&amp; b", "a &amp; b"),
+        ("`a &amp; b`", 1, 10, "a \\&amp; b", "a &amp; b"),
+        ("`*bold*`", 0, 8, "\\*bold\\*", "*bold*"),
+        ("`[docs](url)`", 0, 13, "\\[docs\\](url)", "[docs](url)"),
+        ("`# title`", 0, 9, "\\# title", "# title"),
+        ("`- item`", 0, 8, "\\- item", "- item"),
+        ("`1. item`", 0, 9, "1\\. item", "1. item"),
+        ("`---`", 0, 5, "\\---", "---"),
+        ("`<b>hi</b>`", 0, 11, "\\<b>hi\\</b>", "<b>hi</b>"),
+        ("`hello`", 0, 7, "hello", "hello"),
+        ("`foo_bar`", 0, 9, "foo_bar", "foo_bar"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("cu.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected_src, "{initial:?}");
+        let mut rendered = String::new();
+        let mut saw_non_para = false;
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Text(t) => rendered.push_str(&t),
+                MdEvent::Start(Tag::Paragraph)
+                | MdEvent::End(pulldown_cmark::TagEnd::Paragraph) => {}
+                _ => saw_non_para = true,
+            }
+        }
+        assert!(!saw_non_para, "unexpected syntax in {src:?}");
+        assert_eq!(rendered, expected_text, "literal mismatch in {src:?}");
+    }
+
+    // Splitting a code span around an HTML entity also preserves literal text.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "cs.md".into(),
+            Document::new("`a &amp; c`".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 3,
+        cursor: 8,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    let split_src = editor.tabs[0].document.source().to_owned();
+    assert_eq!(split_src, "`a` \\&amp; `c`");
+
+    // 2. Toggling an ATX heading off escapes newly exposed block markers so the
+    //    line becomes plain paragraph text with the same visible content, while
+    //    keeping inline emphasis intact.
+    for (initial, digit, expected_src, expected_text) in [
+        ("# # Title", '1', "\\# Title", "# Title"),
+        ("# # Title ##", '1', "\\# Title", "# Title"),
+        ("## - item", '2', "\\- item", "- item"),
+        ("## 1. item", '2', "1\\. item", "1. item"),
+        ("## > quote", '2', "\\> quote", "> quote"),
+        ("## ---", '2', "\\---", "---"),
+        ("## ___", '2', "\\___", "___"),
+        ("## ```rust", '2', "\\```rust", "```rust"),
+        (
+            "## [id]: https://example.com",
+            '2',
+            "\\[id]: https://example.com",
+            "[id]: https://example.com",
+        ),
+        ("## *italic*", '2', "*italic*", "italic"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ht.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(initial.len());
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected_src, "{initial:?} Ctrl-{digit}");
+        let mut first_block = None;
+        let mut rendered = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            if first_block.is_none()
+                && let MdEvent::Start(tag) = &ev
+            {
+                first_block = Some(matches!(tag, Tag::Paragraph));
+            }
+            if let MdEvent::Text(t) = ev {
+                rendered.push_str(&t);
+            }
+        }
+        assert_eq!(first_block, Some(true), "expected paragraph in {src:?}");
+        assert_eq!(rendered, expected_text, "text mismatch in {src:?}");
     }
 }
 

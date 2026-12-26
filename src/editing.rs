@@ -1239,54 +1239,22 @@ fn toggle_code_single_inner(
     if is_parsed_code_span(range, &parsed.code)
         && let Some(unwrapped) = unwrap_code_span(selected)
     {
-        return EditOp {
-            range: range.clone(),
-            replacement: unwrapped.to_owned(),
-            selection: Selection {
-                anchor: range.start,
-                cursor: range.start + unwrapped.len(),
-                drag_reveal: None,
-            },
-        };
+        return unwrap_code_span_in_context(ctx, range, range, unwrapped);
     }
 
     // Unwrap if a single parsed code span in `source` encloses this selection.
-    if let Some((outer, inner_len)) = surrounding_code_span(source, range, &parsed.code) {
-        return EditOp {
-            range: outer.clone(),
-            replacement: selected.to_owned(),
-            selection: Selection {
-                anchor: outer.start,
-                cursor: outer.start + inner_len,
-                drag_reveal: None,
-            },
-        };
+    if let Some((outer, _)) = surrounding_code_span(source, range, &parsed.code) {
+        return unwrap_code_span_in_context(ctx, range, &outer, selected);
     }
 
     let inner = &source[trimmed.clone()];
     if is_parsed_code_span(trimmed, &parsed.code)
         && let Some(unwrapped) = unwrap_code_span(inner)
     {
-        return EditOp {
-            range: trimmed.clone(),
-            replacement: unwrapped.to_owned(),
-            selection: Selection {
-                anchor: trimmed.start,
-                cursor: trimmed.start + unwrapped.len(),
-                drag_reveal: None,
-            },
-        };
+        return unwrap_code_span_in_context(ctx, range, trimmed, unwrapped);
     }
-    if let Some((outer, inner_len)) = surrounding_code_span(source, trimmed, &parsed.code) {
-        return EditOp {
-            range: outer.clone(),
-            replacement: inner.to_owned(),
-            selection: Selection {
-                anchor: outer.start,
-                cursor: outer.start + inner_len,
-                drag_reveal: None,
-            },
-        };
+    if let Some((outer, _)) = surrounding_code_span(source, trimmed, &parsed.code) {
+        return unwrap_code_span_in_context(ctx, range, &outer, inner);
     }
 
     if let Some(op) = split_or_merge_code_span(ctx, range, trimmed, parsed) {
@@ -1386,29 +1354,314 @@ fn wrap_code_in_context(
     }
 }
 
-fn escape_plain_backticks(text: &str) -> String {
-    if !text.contains('`') {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 4);
-    let mut backslashes = 0usize;
-    for ch in text.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            out.push('\\');
-        } else if ch == '`' {
-            for _ in 0..backslashes {
-                out.push('\\');
+fn code_span_literal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
             }
-            backslashes = 0;
-            out.push('\\');
-            out.push('`');
+            out.push(' ');
+        } else if ch == '\n' {
+            out.push(' ');
         } else {
-            backslashes = 0;
             out.push(ch);
         }
     }
     out
+}
+
+fn looks_like_html_entity(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('&') else {
+        return false;
+    };
+    let Some(semi) = rest.bytes().take(33).position(|b| b == b';') else {
+        return false;
+    };
+    let body = &rest[..semi];
+    if let Some(num) = body.strip_prefix('#') {
+        if let Some(hex) = num.strip_prefix(['x', 'X']) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+        }
+    } else {
+        body.len() >= 2
+            && body.as_bytes()[0].is_ascii_alphabetic()
+            && body.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
+fn escape_markdown_literal(
+    raw: &str,
+    in_table: bool,
+    escape_all_punct: bool,
+) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    if escape_all_punct {
+        for ch in raw.chars() {
+            if ch.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        return out;
+    }
+
+    let bytes = raw.as_bytes();
+    let mut at_line_start = true;
+    let mut order_delim_at: Option<usize> = None;
+    for (i, ch) in raw.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            out.push(ch);
+            at_line_start = true;
+            order_delim_at = None;
+            continue;
+        }
+        if at_line_start && matches!(ch, ' ' | '\t') {
+            out.push(ch);
+            continue;
+        }
+        if at_line_start {
+            at_line_start = false;
+            let rest = &raw[i..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits)
+                && rest
+                    .as_bytes()
+                    .get(digits)
+                    .is_some_and(|&b| b == b'.' || b == b')')
+            {
+                order_delim_at = Some(i + digits);
+            }
+            if matches!(ch, '#' | '-' | '+' | '=' | '>') {
+                out.push('\\');
+                out.push(ch);
+                continue;
+            }
+        }
+        if order_delim_at == Some(i) {
+            order_delim_at = None;
+            out.push('\\');
+            out.push(ch);
+            continue;
+        }
+        let needs_escape = match ch {
+            '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '<' => true,
+            '&' => looks_like_html_entity(&raw[i..]),
+            '!' => bytes.get(i + 1) == Some(&b'['),
+            '|' => in_table,
+            '#' => {
+                let tail = &raw[i..];
+                let line_tail = tail.split(['\r', '\n']).next().unwrap_or(tail);
+                line_tail
+                    .trim_end_matches([' ', '\t'])
+                    .bytes()
+                    .all(|b| b == b'#')
+            }
+            _ => false,
+        };
+        if needs_escape {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn block_skeleton(markdown: &str) -> Vec<u8> {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::HeadingLevel;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+    use pulldown_cmark::TagEnd;
+
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut out = Vec::new();
+    for event in Parser::new_ext(markdown, opts) {
+        let code = match event {
+            Event::Start(Tag::Paragraph) => 1,
+            Event::End(TagEnd::Paragraph) => 2,
+            Event::Start(Tag::Heading { level, .. }) => match level {
+                HeadingLevel::H1 => 11,
+                HeadingLevel::H2 => 12,
+                HeadingLevel::H3 => 13,
+                HeadingLevel::H4 => 14,
+                HeadingLevel::H5 => 15,
+                HeadingLevel::H6 => 16,
+            },
+            Event::End(TagEnd::Heading(_)) => 19,
+            Event::Start(Tag::BlockQuote(_)) => 20,
+            Event::End(TagEnd::BlockQuote(_)) => 21,
+            Event::Start(Tag::CodeBlock(_)) => 22,
+            Event::End(TagEnd::CodeBlock) => 23,
+            Event::Start(Tag::HtmlBlock) => 24,
+            Event::End(TagEnd::HtmlBlock) => 25,
+            Event::Start(Tag::List(_)) => 26,
+            Event::End(TagEnd::List(_)) => 27,
+            Event::Start(Tag::Item) => 28,
+            Event::End(TagEnd::Item) => 29,
+            Event::Start(Tag::FootnoteDefinition(_)) => 30,
+            Event::End(TagEnd::FootnoteDefinition) => 31,
+            Event::Start(Tag::Table(_)) => 32,
+            Event::End(TagEnd::Table) => 33,
+            Event::Start(Tag::TableHead) => 34,
+            Event::End(TagEnd::TableHead) => 35,
+            Event::Start(Tag::TableRow) => 36,
+            Event::End(TagEnd::TableRow) => 37,
+            Event::Start(Tag::TableCell) => 38,
+            Event::End(TagEnd::TableCell) => 39,
+            Event::Rule => 40,
+            Event::TaskListMarker(_) => 41,
+            _ => continue,
+        };
+        out.push(code);
+    }
+    out
+}
+
+fn has_unescaped_pipe(s: &str) -> bool {
+    for (i, ch) in s.char_indices() {
+        if ch == '|' && !is_escaped_at(s, i) {
+            return true;
+        }
+    }
+    false
+}
+
+fn code_unwrap_valid_in_context(
+    block: BlockSlice<'_>,
+    edit_range: &Range<usize>,
+    replacement: &str,
+    mid_rel: &Range<usize>,
+    expected_literal: &str,
+) -> bool {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    if block.in_table && has_unescaped_pipe(&replacement[mid_rel.clone()]) {
+        return false;
+    }
+
+    let source = block.source;
+    let (ctx, prefix) = local_block_context(block, edit_range);
+    let mut ref_defs = String::new();
+    for rl in block.ref_links.overlapping(&ctx) {
+        ref_defs.push_str("\n\n[");
+        ref_defs.push_str(&source[rl.key.clone()]);
+        ref_defs.push_str("]: u");
+    }
+    let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
+    before.push_str(prefix);
+    before.push_str(&source[ctx.clone()]);
+    before.push_str(&ref_defs);
+
+    let mut after =
+        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
+    after.push_str(prefix);
+    after.push_str(&source[ctx.start..edit_range.start]);
+    after.push_str(replacement);
+    after.push_str(&source[edit_range.end..ctx.end]);
+    after.push_str(&ref_defs);
+
+    if block_skeleton(&before) != block_skeleton(&after) {
+        return false;
+    }
+
+    let local_edit_start = edit_range.start - ctx.start + prefix.len();
+    let local_before_edit = local_edit_start..edit_range.end - ctx.start + prefix.len();
+    let local_after_edit = local_edit_start..local_edit_start + replacement.len();
+    let local_check = local_edit_start + mid_rel.start..local_edit_start + mid_rel.end;
+
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut rendered = String::with_capacity(expected_literal.len());
+    for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
+        let overlaps = r.start < local_check.end && r.end > local_check.start;
+        if !overlaps {
+            continue;
+        }
+        let strictly_encloses = r.start < local_check.start && r.end > local_check.end;
+        match event {
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            ) => {
+                if !strictly_encloses {
+                    return false;
+                }
+            }
+            Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::Html(_)
+            | Event::FootnoteReference(_)
+            | Event::HardBreak => return false,
+            Event::Text(t) => {
+                if r.start >= local_check.start && r.end <= local_check.end {
+                    rendered.push_str(&t);
+                } else if t.len() == r.len() {
+                    let s = local_check.start.saturating_sub(r.start);
+                    let e = local_check.end.min(r.end) - r.start;
+                    rendered.push_str(&t[s..e]);
+                } else {
+                    return false;
+                }
+            }
+            Event::SoftBreak if r.start >= local_check.start && r.end <= local_check.end => {
+                rendered.push(' ');
+            }
+            _ => {}
+        }
+    }
+    if rendered != expected_literal {
+        return false;
+    }
+    neighbor_style_signature(&before, &local_before_edit)
+        == neighbor_style_signature(&after, &local_after_edit)
+}
+
+fn unwrap_code_span_in_context(
+    ctx: BlockSlice<'_>,
+    orig_range: &Range<usize>,
+    outer: &Range<usize>,
+    raw: &str,
+) -> EditOp {
+    let expected = code_span_literal_text(raw);
+    let may_resolve_ref = raw.contains('[') && raw.contains(']') && ctx.source.contains("]:");
+    let candidates = [
+        (!may_resolve_ref).then(|| raw.to_owned()),
+        Some(escape_markdown_literal(raw, ctx.in_table, false)),
+        Some(escape_markdown_literal(raw, ctx.in_table, true)),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let rel = 0..candidate.len();
+        if code_unwrap_valid_in_context(ctx, outer, &candidate, &rel, &expected) {
+            return EditOp {
+                range: outer.clone(),
+                replacement: candidate.clone(),
+                selection: Selection {
+                    anchor: outer.start,
+                    cursor: outer.start + candidate.len(),
+                    drag_reveal: None,
+                },
+            };
+        }
+    }
+    noop_edit(orig_range)
 }
 
 fn split_or_merge_code_span(
@@ -1442,15 +1695,9 @@ fn split_or_merge_code_span(
         }
         if sel_start == content_start && sel_end == content_end {
             let content = &source[content_start..content_end];
-            return Some(EditOp {
-                range: code_range.clone(),
-                replacement: content.to_owned(),
-                selection: Selection {
-                    anchor: code_range.start,
-                    cursor: code_range.start + content.len(),
-                    drag_reveal: None,
-                },
-            });
+            return Some(unwrap_code_span_in_context(
+                ctx, orig_range, code_range, content,
+            ));
         }
         let left_raw = &source[content_start..sel_start];
         let mid = &source[sel_start..sel_end];
@@ -1459,29 +1706,53 @@ fn split_or_merge_code_span(
         let left_ws = &left_raw[left_core.len()..];
         let right_core = right_raw.trim_start();
         let right_ws = &right_raw[..right_raw.len() - right_core.len()];
-        let mut out = String::with_capacity(raw.len() + 4);
+        let mut prefix_part = String::new();
         if !left_core.is_empty() {
             let (w, _, _) = wrap_code_span(left_core);
-            out.push_str(&w);
+            prefix_part.push_str(&w);
         }
-        out.push_str(left_ws);
-        let mid_escaped = escape_plain_backticks(mid);
-        let mid_start = code_range.start + out.len();
-        out.push_str(&mid_escaped);
-        out.push_str(right_ws);
+        prefix_part.push_str(left_ws);
+        let mut suffix_part = String::new();
+        suffix_part.push_str(right_ws);
         if !right_core.is_empty() {
             let (w, _, _) = wrap_code_span(right_core);
-            out.push_str(&w);
+            suffix_part.push_str(&w);
         }
-        return Some(EditOp {
-            range: code_range.clone(),
-            replacement: out,
-            selection: Selection {
-                anchor: mid_start,
-                cursor: mid_start + mid_escaped.len(),
-                drag_reveal: None,
-            },
-        });
+        let expected = code_span_literal_text(mid);
+        let may_resolve_ref = mid.contains('[') && mid.contains(']') && source.contains("]:");
+        let candidates = [
+            (!may_resolve_ref).then(|| mid.to_owned()),
+            Some(escape_markdown_literal(mid, ctx.in_table, false)),
+            Some(escape_markdown_literal(mid, ctx.in_table, true)),
+        ];
+        for mid_cand in candidates.into_iter().flatten() {
+            let mut out =
+                String::with_capacity(prefix_part.len() + mid_cand.len() + suffix_part.len());
+            out.push_str(&prefix_part);
+            let mid_rel_start = out.len();
+            out.push_str(&mid_cand);
+            let mid_rel_end = out.len();
+            out.push_str(&suffix_part);
+            if code_unwrap_valid_in_context(
+                ctx,
+                code_range,
+                &out,
+                &(mid_rel_start..mid_rel_end),
+                &expected,
+            ) {
+                let mid_start = code_range.start + mid_rel_start;
+                return Some(EditOp {
+                    range: code_range.clone(),
+                    replacement: out,
+                    selection: Selection {
+                        anchor: mid_start,
+                        cursor: mid_start + mid_cand.len(),
+                        drag_reveal: None,
+                    },
+                });
+            }
+        }
+        return Some(noop_edit(orig_range));
     }
 
     // Check if `trimmed` touches or partially straddles existing code spans at
@@ -1825,14 +2096,25 @@ pub fn set_heading(
             let prefix_start = content_origin + indent;
             let content_start = prefix_start + len;
             let closing_len = atx_closing_len(&content_line[indent + len..]);
-            if closing_len > 0 {
-                let content_end = line_text_end - closing_len;
+            let content_end = line_text_end - closing_len;
+            let content = &source[content_start..content_end];
+            let esc_pos = heading_toggle_off_escape_pos(content);
+            if closing_len > 0 || esc_pos.is_some() {
+                let mut replacement = String::with_capacity(content.len() + 1);
+                if let Some(pos) = esc_pos {
+                    replacement.push_str(&content[..pos]);
+                    replacement.push('\\');
+                    replacement.push_str(&content[pos..]);
+                } else {
+                    replacement.push_str(content);
+                }
                 let new_anchor = adjust_heading_toggle_off(
                     selection.anchor,
                     prefix_start,
                     content_start,
                     content_end,
                     line_text_end,
+                    esc_pos,
                 );
                 let new_cursor = adjust_heading_toggle_off(
                     selection.cursor,
@@ -1840,10 +2122,11 @@ pub fn set_heading(
                     content_start,
                     content_end,
                     line_text_end,
+                    esc_pos,
                 );
                 return EditOp {
                     range: prefix_start..line_text_end,
-                    replacement: source[content_start..content_end].to_owned(),
+                    replacement,
                     selection: Selection {
                         anchor: new_anchor,
                         cursor: new_cursor,
@@ -1938,25 +2221,67 @@ fn atx_closing_len(rest: &str) -> usize {
     rest.len() - (before_hashes.len() - ws_before)
 }
 
+fn heading_toggle_off_escape_pos(content: &str) -> Option<usize> {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    if content.trim().is_empty() {
+        return None;
+    }
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let first_event = Parser::new_ext(content, opts).next();
+    if matches!(first_event, Some(Event::Start(Tag::Paragraph))) {
+        return None;
+    }
+    let lead = content.len() - content.trim_start_matches([' ', '\t']).len();
+    let trimmed = &content[lead..];
+    let first = trimmed.as_bytes().first().copied()?;
+    if matches!(
+        first,
+        b'#' | b'-' | b'+' | b'*' | b'>' | b'`' | b'~' | b'_' | b'<' | b'['
+    ) {
+        return Some(lead);
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && trimmed
+            .as_bytes()
+            .get(digits)
+            .is_some_and(|&b| b == b'.' || b == b')')
+    {
+        return Some(lead + digits);
+    }
+    None
+}
+
 fn adjust_heading_toggle_off(
     offset: usize,
     prefix_start: usize,
     content_start: usize,
     content_end: usize,
     line_end: usize,
+    escape_rel: Option<usize>,
 ) -> usize {
     let prefix_len = content_start - prefix_start;
+    let extra = usize::from(escape_rel.is_some());
     let removed = prefix_len + (line_end - content_end);
     if offset <= prefix_start {
         offset
     } else if offset < content_start {
         prefix_start
     } else if offset <= content_end {
-        offset - prefix_len
+        let bump = usize::from(escape_rel.is_some_and(|rel| offset > content_start + rel));
+        offset - prefix_len + bump
     } else if offset <= line_end {
-        prefix_start + (content_end - content_start)
+        prefix_start + (content_end - content_start) + extra
     } else {
-        offset - removed
+        offset - removed + extra
     }
 }
 
