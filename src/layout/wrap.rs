@@ -39,7 +39,7 @@ pub(super) struct PendingInlineImage {
     pub(super) cols: u16,
     pub(super) ready: Option<(u32, u32, u32)>,
     pub(super) decode_key: Option<usize>,
-    pub(super) caption: String,
+    pub(super) caption: Option<String>,
     pub(super) label: Option<String>,
     pub(super) kind: ImageLabelKind,
     pub(super) offset: usize,

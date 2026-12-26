@@ -242,6 +242,7 @@ pub(super) fn draw_block_image_row(
                 .buffer_mut()
                 .set_stringn(0, y, text, usize::from(width), style);
         }
+        BlockImageRow::Blank => {}
     }
 }
 
@@ -343,6 +344,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             text,
@@ -398,6 +400,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             text,
@@ -452,6 +455,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             text,
@@ -628,6 +632,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             text,
@@ -711,6 +716,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = crate::layout::layout_with_images(
                 source,
@@ -793,6 +799,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut page = view.page_with_images(
             &window,

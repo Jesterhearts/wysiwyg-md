@@ -21,6 +21,7 @@ use super::MAX_DECODE_ALLOC;
 use super::MAX_FILE_BYTES;
 use super::MAX_IMAGE_DIM;
 use super::MAX_IMAGE_PIXELS;
+use super::math::render_math_canvas;
 use super::probe::DecoderWorkBuffers;
 use super::probe::SupportedFormat;
 use super::probe::oriented_dimensions;
@@ -28,10 +29,11 @@ use super::probe::probe_header_file;
 use super::probe::verify_jpeg_complete;
 use super::source::file_stamp_from_meta;
 use super::svg::decode_svg_canvas;
+use super::types::DecodeSource;
 use crate::markdown::HtmlDimension;
 use crate::markdown::ImageSizeHint;
 
-const MAX_BLOCK_ROWS: u16 = 24;
+pub(super) const MAX_BLOCK_ROWS: u16 = 24;
 const MAX_INLINE_COLS: u16 = 16;
 
 #[derive(Debug)]
@@ -208,6 +210,10 @@ fn decode_canvas_inner(
     max_alloc: u64,
     max_file_bytes: u64,
 ) -> Result<Vec<u8>, DecodeError> {
+    let file_src = match &key.source {
+        DecodeSource::Math(math) => return render_math_canvas(math, key, max_alloc),
+        DecodeSource::File(file_src) => file_src,
+    };
     let io_err = |e: io::Error| DecodeError {
         message: e.to_string(),
         is_io: true,
@@ -221,9 +227,9 @@ fn decode_canvas_inner(
             // A truncated file whose on-disk metadata has not changed will keep
             // hitting EOF; treat it as a persistent decode failure instead of
             // retrying and bouncing the layout between loading and error rows.
-            let changed = super::source::file_stamp(&key.stamp.path)
+            let changed = super::source::file_stamp(&file_src.stamp.path)
                 .ok()
-                .is_some_and(|fresh| fresh != key.stamp);
+                .is_some_and(|fresh| fresh != file_src.stamp);
             return DecodeError {
                 is_io: false,
                 allow_open: false,
@@ -238,7 +244,7 @@ fn decode_canvas_inner(
             changed: false,
         }
     };
-    let mut file = fs::File::open(&key.stamp.path).map_err(io_err)?;
+    let mut file = fs::File::open(&file_src.stamp.path).map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > max_file_bytes {
         return Err(DecodeError {
@@ -248,8 +254,8 @@ fn decode_canvas_inner(
             allow_open: false,
         });
     }
-    let opened_stamp = file_stamp_from_meta(key.stamp.path.clone(), &meta);
-    if opened_stamp != key.stamp {
+    let opened_stamp = file_stamp_from_meta(file_src.stamp.path.clone(), &meta);
+    if opened_stamp != file_src.stamp {
         return Err(DecodeError {
             message: "image file changed while queued".into(),
             is_io: false,
@@ -277,9 +283,9 @@ fn decode_canvas_inner(
             }
         }
     })?;
-    if (probed.width, probed.height) != key.probed_dims
-        || probed.orientation != key.orientation
-        || probed.decoder_buffers != key.decoder_buffers
+    if (probed.width, probed.height) != file_src.probed_dims
+        || probed.orientation != file_src.orientation
+        || probed.decoder_buffers != file_src.decoder_buffers
     {
         return Err(DecodeError {
             message: "image header changed while queued".into(),
@@ -330,7 +336,7 @@ fn decode_canvas_inner(
     let total_bytes = decoder.total_bytes();
     // Resize in unrotated coordinates before applying EXIF orientation so
     // large rotated photos never allocate a full-resolution rotated copy.
-    let (unrot_w, unrot_h) = oriented_dimensions(key.draw_w, key.draw_h, key.orientation);
+    let (unrot_w, unrot_h) = oriented_dimensions(key.draw_w, key.draw_h, file_src.orientation);
     let out_bytes = u64::from(unrot_w)
         .saturating_mul(u64::from(unrot_h))
         .saturating_mul(4);
@@ -340,7 +346,7 @@ fn decode_canvas_inner(
         total_bytes,
         decoder.color_type(),
         meta.len(),
-        key.decoder_buffers,
+        file_src.decoder_buffers,
     );
     let convert_peak = if decoder.color_type() == image::ColorType::Rgba8 {
         total_bytes
@@ -361,7 +367,7 @@ fn decode_canvas_inner(
             .saturating_add(out_bytes)
     };
     let rotates_into_copy = matches!(
-        key.orientation,
+        file_src.orientation,
         Orientation::Rotate90
             | Orientation::Rotate270
             | Orientation::Rotate90FlipH
@@ -408,7 +414,7 @@ fn decode_canvas_inner(
     };
     // Apply the exact orientation decision computed during header probing so
     // geometry planning and pixel rendering always agree.
-    let oriented = apply_orientation_rgba(resized, key.orientation);
+    let oriented = apply_orientation_rgba(resized, file_src.orientation);
     let canvas_w = key.canvas_w as usize;
     let canvas_h = key.canvas_h as usize;
     let draw_w = key.draw_w as usize;
@@ -774,6 +780,36 @@ mod tests {
         );
     }
 
+    use crate::images::types::DecodeSource;
+    use crate::images::types::FileDecodeSource;
+
+    #[allow(clippy::too_many_arguments)]
+    fn file_decode_key(
+        stamp: crate::images::source::FileStamp,
+        probed_dims: (u32, u32),
+        orientation: Orientation,
+        decoder_buffers: DecoderWorkBuffers,
+        canvas_w: u32,
+        canvas_h: u32,
+        draw_w: u32,
+        draw_h: u32,
+        center_y: bool,
+    ) -> DecodeKey {
+        DecodeKey {
+            source: DecodeSource::File(FileDecodeSource {
+                stamp,
+                probed_dims,
+                orientation,
+                decoder_buffers,
+            }),
+            canvas_w,
+            canvas_h,
+            draw_w,
+            draw_h,
+            center_y,
+        }
+    }
+
     #[test]
     fn decode_enforces_allocation_limit_and_webp_exif_prefix_matches_probe() {
         let dir = tempfile::tempdir().unwrap();
@@ -788,17 +824,17 @@ mod tests {
         image::DynamicImage::ImageRgba16(wide16)
             .save(&png16_path)
             .unwrap();
-        let key16 = DecodeKey {
-            stamp: file_stamp(&png16_path).unwrap(),
-            probed_dims: (100, 100),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::None,
-            canvas_w: 100,
-            canvas_h: 100,
-            draw_w: 100,
-            draw_h: 100,
-            center_y: false,
-        };
+        let key16 = file_decode_key(
+            file_stamp(&png16_path).unwrap(),
+            (100, 100),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::None,
+            100,
+            100,
+            100,
+            100,
+            false,
+        );
         let err = decode_canvas_with_limit(&key16, 40_000, MAX_FILE_BYTES).unwrap_err();
         assert!(!err.is_io);
         assert!(err.message.contains("memory limit"));
@@ -809,17 +845,17 @@ mod tests {
             .save(&rgba8_path)
             .unwrap();
         let rgba_stamp = file_stamp(&rgba8_path).unwrap();
-        let rgba_key = DecodeKey {
-            stamp: rgba_stamp.clone(),
-            probed_dims: (100, 100),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::None,
-            canvas_w: 100,
-            canvas_h: 100,
-            draw_w: 100,
-            draw_h: 100,
-            center_y: false,
-        };
+        let rgba_key = file_decode_key(
+            rgba_stamp.clone(),
+            (100, 100),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::None,
+            100,
+            100,
+            100,
+            100,
+            false,
+        );
         assert!(decode_canvas_with_limit(&rgba_key, 90_000, MAX_FILE_BYTES).is_ok());
 
         let rot_jpg_base = dir.path().join("rot100_base.jpg");
@@ -835,31 +871,31 @@ mod tests {
         fs::write(&rot_jpg, &rot_bytes).unwrap();
         let rot_probed = probe_header(&rot_jpg).unwrap();
         assert_eq!(rot_probed.orientation, Orientation::Rotate90);
-        let rot_key = DecodeKey {
-            stamp: file_stamp(&rot_jpg).unwrap(),
-            probed_dims: (rot_probed.width, rot_probed.height),
-            orientation: rot_probed.orientation,
-            decoder_buffers: rot_probed.decoder_buffers,
-            canvas_w: 100,
-            canvas_h: 100,
-            draw_w: 100,
-            draw_h: 100,
-            center_y: false,
-        };
+        let rot_key = file_decode_key(
+            file_stamp(&rot_jpg).unwrap(),
+            (rot_probed.width, rot_probed.height),
+            rot_probed.orientation,
+            rot_probed.decoder_buffers,
+            100,
+            100,
+            100,
+            100,
+            false,
+        );
         assert!(decode_canvas_with_limit(&rot_key, 70_000, MAX_FILE_BYTES).is_err());
         assert!(decode_canvas_with_limit(&rot_key, 90_000, MAX_FILE_BYTES).is_ok());
 
-        let resize_key = DecodeKey {
-            stamp: rgba_stamp,
-            probed_dims: (100, 100),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::None,
-            canvas_w: 80,
-            canvas_h: 80,
-            draw_w: 80,
-            draw_h: 80,
-            center_y: false,
-        };
+        let resize_key = file_decode_key(
+            rgba_stamp,
+            (100, 100),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::None,
+            80,
+            80,
+            80,
+            80,
+            false,
+        );
         assert!(decode_canvas_with_limit(&resize_key, 150_000, MAX_FILE_BYTES).is_err());
         assert!(decode_canvas_with_limit(&resize_key, 210_000, MAX_FILE_BYTES).is_ok());
 
@@ -948,17 +984,17 @@ mod tests {
             .save(&path)
             .unwrap();
         let old_stamp = file_stamp(&path).unwrap();
-        let key = DecodeKey {
-            stamp: old_stamp,
-            probed_dims: (20, 20),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::None,
-            canvas_w: 20,
-            canvas_h: 20,
-            draw_w: 20,
-            draw_h: 20,
-            center_y: false,
-        };
+        let key = file_decode_key(
+            old_stamp,
+            (20, 20),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::None,
+            20,
+            20,
+            20,
+            20,
+            false,
+        );
 
         // Replacing the file while queued triggers `changed: true`.
         let replacement = dir.path().join("replacement.png");
@@ -970,10 +1006,17 @@ mod tests {
         assert!(err.changed);
 
         // Enforce file size limit on the opened file descriptor.
-        let fresh_key = DecodeKey {
-            stamp: file_stamp(&path).unwrap(),
-            ..key
-        };
+        let fresh_key = file_decode_key(
+            file_stamp(&path).unwrap(),
+            (20, 20),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::None,
+            20,
+            20,
+            20,
+            20,
+            false,
+        );
         let too_big = decode_canvas_with_limit(&fresh_key, MAX_DECODE_ALLOC, 16).unwrap_err();
         assert!(too_big.changed);
 
@@ -1006,7 +1049,10 @@ mod tests {
         ) else {
             panic!("expected Pending");
         };
-        assert_eq!(tall_key.probed_dims, (40, 80));
+        let DecodeSource::File(ref tall_file) = tall_key.source else {
+            panic!("expected file source");
+        };
+        assert_eq!(tall_file.probed_dims, (40, 80));
         {
             let mut w = fs::OpenOptions::new().write(true).open(&bmp_path).unwrap();
             w.write_all(&wide_bytes).unwrap();
@@ -1014,7 +1060,9 @@ mod tests {
             w.set_modified(orig_mtime).unwrap();
         }
         let mut stale_key = tall_key;
-        stale_key.stamp = file_stamp(&bmp_path).unwrap();
+        if let DecodeSource::File(ref mut file) = stale_key.source {
+            file.stamp = file_stamp(&bmp_path).unwrap();
+        }
         let err = decode_canvas(&stale_key)
             .expect_err("dimension change under same FileStamp must fail with changed=true");
         assert!(err.changed);
@@ -1064,17 +1112,17 @@ mod tests {
         assert_eq!(probed.decoder_buffers, DecoderWorkBuffers::WebPAnimated);
         assert_eq!((probed.width, probed.height), (40, 20));
 
-        let anim_key = DecodeKey {
-            stamp: file_stamp(&anim_path).unwrap(),
-            probed_dims: (40, 20),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::WebPAnimated,
-            canvas_w: 40,
-            canvas_h: 20,
-            draw_w: 40,
-            draw_h: 20,
-            center_y: false,
-        };
+        let anim_key = file_decode_key(
+            file_stamp(&anim_path).unwrap(),
+            (40, 20),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::WebPAnimated,
+            40,
+            20,
+            40,
+            20,
+            false,
+        );
         let err = decode_canvas_with_limit(&anim_key, 12_000, MAX_FILE_BYTES).unwrap_err();
         assert!(err.message.contains("memory limit"));
         assert!(decode_canvas_with_limit(&anim_key, 16_000, MAX_FILE_BYTES).is_ok());
@@ -1125,17 +1173,17 @@ mod tests {
             alpha_probed.decoder_buffers,
             DecoderWorkBuffers::WebPStaticAlpha
         );
-        let alpha_key = DecodeKey {
-            stamp: file_stamp(&static_alpha_path).unwrap(),
-            probed_dims: (40, 20),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::WebPStaticAlpha,
-            canvas_w: 40,
-            canvas_h: 20,
-            draw_w: 40,
-            draw_h: 20,
-            center_y: false,
-        };
+        let alpha_key = file_decode_key(
+            file_stamp(&static_alpha_path).unwrap(),
+            (40, 20),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::WebPStaticAlpha,
+            40,
+            20,
+            40,
+            20,
+            false,
+        );
         let alpha_err = decode_canvas_with_limit(&alpha_key, 11_000, MAX_FILE_BYTES).unwrap_err();
         assert!(alpha_err.message.contains("memory limit"));
         let decoded_alpha = decode_canvas_with_limit(&alpha_key, 12_500, MAX_FILE_BYTES).unwrap();
@@ -1177,17 +1225,17 @@ mod tests {
         );
         assert_eq!((prog_probed.width, prog_probed.height), (48, 32));
 
-        let prog_key = DecodeKey {
-            stamp: file_stamp(&prog_path).unwrap(),
-            probed_dims: (48, 32),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::JpegProgressive(3),
-            canvas_w: 48,
-            canvas_h: 32,
-            draw_w: 48,
-            draw_h: 32,
-            center_y: false,
-        };
+        let prog_key = file_decode_key(
+            file_stamp(&prog_path).unwrap(),
+            (48, 32),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::JpegProgressive(3),
+            48,
+            32,
+            48,
+            32,
+            false,
+        );
         let prog_err = decode_canvas_with_limit(&prog_key, 14_300, MAX_FILE_BYTES).unwrap_err();
         assert!(prog_err.message.contains("memory limit"));
         let decoded_prog = decode_canvas_with_limit(&prog_key, 16_000, MAX_FILE_BYTES).unwrap();
@@ -1203,17 +1251,17 @@ mod tests {
             vp8l_probed.decoder_buffers,
             DecoderWorkBuffers::WebPLossless
         );
-        let vp8l_key = DecodeKey {
-            stamp: file_stamp(&vp8l_400_path).unwrap(),
-            probed_dims: (400, 400),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::WebPLossless,
-            canvas_w: 4,
-            canvas_h: 4,
-            draw_w: 4,
-            draw_h: 4,
-            center_y: true,
-        };
+        let vp8l_key = file_decode_key(
+            file_stamp(&vp8l_400_path).unwrap(),
+            (400, 400),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::WebPLossless,
+            4,
+            4,
+            4,
+            4,
+            true,
+        );
         let vp8l_err = decode_canvas_with_limit(&vp8l_key, 700_000, MAX_FILE_BYTES).unwrap_err();
         assert!(vp8l_err.message.contains("memory limit"));
         assert!(decode_canvas_with_limit(&vp8l_key, 800_000, MAX_FILE_BYTES).is_ok());
@@ -1222,17 +1270,17 @@ mod tests {
         image::RgbImage::from_pixel(400, 400, image::Rgb([20, 60, 140]))
             .save(&vp8l_rgb_path)
             .unwrap();
-        let vp8l_rgb_key = DecodeKey {
-            stamp: file_stamp(&vp8l_rgb_path).unwrap(),
-            probed_dims: (400, 400),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::WebPLossless,
-            canvas_w: 4,
-            canvas_h: 4,
-            draw_w: 4,
-            draw_h: 4,
-            center_y: true,
-        };
+        let vp8l_rgb_key = file_decode_key(
+            file_stamp(&vp8l_rgb_path).unwrap(),
+            (400, 400),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::WebPLossless,
+            4,
+            4,
+            4,
+            4,
+            true,
+        );
         let rgb_err =
             decode_canvas_with_limit(&vp8l_rgb_key, 1_150_000, MAX_FILE_BYTES).unwrap_err();
         assert!(rgb_err.message.contains("memory limit"));
@@ -1253,17 +1301,17 @@ mod tests {
             DecoderWorkBuffers::WebPLossless
         );
         assert!(validate_local_open_target(&tiny_webp_path).is_ok());
-        let tiny_key = DecodeKey {
-            stamp: file_stamp(&tiny_webp_path).unwrap(),
-            probed_dims: (1, 1),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::WebPLossless,
-            canvas_w: 1,
-            canvas_h: 1,
-            draw_w: 1,
-            draw_h: 1,
-            center_y: false,
-        };
+        let tiny_key = file_decode_key(
+            file_stamp(&tiny_webp_path).unwrap(),
+            (1, 1),
+            Orientation::NoTransforms,
+            DecoderWorkBuffers::WebPLossless,
+            1,
+            1,
+            1,
+            1,
+            false,
+        );
         assert_eq!(
             decode_canvas_with_limit(&tiny_key, MAX_DECODE_ALLOC, MAX_FILE_BYTES)
                 .unwrap()

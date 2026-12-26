@@ -74,6 +74,38 @@ impl Index {
                     images.push(self.images[i].clone());
                     continue;
                 }
+                Style::Math { display } => {
+                    let width = if display { 2 } else { 1 };
+                    if range.len() <= 2 * width {
+                        continue;
+                    }
+                    for format in &mut result[local(range.start)..local(range.end)] {
+                        format.foreground = Color::Cyan;
+                    }
+                    let (reveal_start, reveal_end) = if display {
+                        math_line_bounds(text, base, range)
+                    } else {
+                        (range.start, range.end)
+                    };
+                    if range.start < revealed
+                        || (reveal_start..=reveal_end).contains(&cursor)
+                        || active_match.is_some_and(|m| overlaps(m, range.clone()))
+                    {
+                        revealed = revealed.max(range.end);
+                        continue;
+                    }
+                    hide(
+                        &mut result,
+                        local(range.start)..local(range.start + width),
+                        Visibility::HiddenOpening,
+                    );
+                    hide(
+                        &mut result,
+                        local(range.end - width)..local(range.end),
+                        Visibility::HiddenClosing,
+                    );
+                    continue;
+                }
                 Style::Task(checked) => {
                     if range.start >= base && range.end <= window.end {
                         let start = range.start - base;
@@ -236,6 +268,31 @@ fn overlaps(
     b: Range<usize>,
 ) -> bool {
     a.start < b.end && b.start < a.end
+}
+
+fn math_line_bounds(
+    text: &str,
+    base: usize,
+    range: &Range<usize>,
+) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut start = range.start;
+    if start >= base && start <= base + bytes.len() {
+        let mut local = start - base;
+        while local > 0 && matches!(bytes[local - 1], b' ' | b'\t') {
+            local -= 1;
+        }
+        start = base + local;
+    }
+    let mut end = range.end;
+    if end >= base && end <= base + bytes.len() {
+        let mut local = end - base;
+        while local < bytes.len() && matches!(bytes[local], b' ' | b'\t') {
+            local += 1;
+        }
+        end = base + local;
+    }
+    (start, end)
 }
 
 fn number_item(

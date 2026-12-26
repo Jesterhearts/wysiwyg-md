@@ -578,9 +578,7 @@ impl Index {
                     let image = &self.images[i];
                     result.image(Image {
                         range,
-                        src: image.src.clone(),
-                        alt: image.alt.clone(),
-                        size: image.size,
+                        kind: image.kind.clone(),
                     });
                 }
                 other => result.push(range, other),

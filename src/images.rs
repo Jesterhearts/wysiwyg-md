@@ -11,9 +11,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::markdown::ImageSizeHint;
+use crate::terminal::TerminalTheme;
 
 mod decode;
 mod kitty;
+mod math;
 mod probe;
 mod source;
 mod svg;
@@ -30,6 +32,9 @@ pub use kitty::write_delete_placements;
 pub use kitty::write_free_image;
 pub use kitty::write_place_image;
 pub use kitty::write_transmit_rgba;
+use math::MathMetrics;
+use math::compute_math_layout;
+use math::probe_math;
 use probe::ProbeError;
 use probe::ProbedHeader;
 use probe::probe_header;
@@ -47,9 +52,11 @@ use source::stable_path_key;
 pub(crate) use types::AdmitOutcome;
 pub use types::CellSize;
 pub(crate) use types::DecodeKey;
+use types::DecodeSource;
 pub use types::DisplayLayout;
 pub use types::FallbackImage;
 pub use types::FallbackKind;
+use types::FileDecodeSource;
 #[cfg(test)]
 pub use types::ImageDisplay;
 pub use types::ImageMode;
@@ -65,6 +72,7 @@ use types::MAX_IMAGE_DIM;
 use types::MAX_IMAGE_PIXELS;
 use types::MAX_PENDING_OPENS;
 use types::MAX_TRANSIENT_RETRIES;
+use types::MathDecodeSource;
 pub use types::OpenTarget;
 pub(crate) use types::PlannedDisplay;
 pub use types::ReadyImage;
@@ -78,21 +86,45 @@ use worker::OpenWorkerHandle;
 use worker::WorkerHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PlanSource {
+    File {
+        src: String,
+        alt: String,
+        size: ImageSizeHint,
+        base_dir: Option<PathBuf>,
+    },
+    Math {
+        latex: String,
+        display: bool,
+        theme: TerminalTheme,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PlanCacheKey {
-    src: String,
-    alt: String,
-    size: ImageSizeHint,
+    source: PlanSource,
     mode: ImageMode,
-    base_dir: Option<PathBuf>,
     viewport: (u16, u16),
     cell: CellSize,
     kitty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MathProbeKey {
+    latex: String,
+    display: bool,
+}
+
+struct CachedMathHeader {
+    metrics: Result<MathMetrics, String>,
+    last_used: u64,
 }
 
 #[derive(Clone, Default)]
 struct PlanPins {
     stamp_pin: Option<(OsString, Result<FileStamp, StampError>)>,
     header_pin: Option<FileStamp>,
+    math_header_pin: Option<MathProbeKey>,
     failed_pins: Vec<DecodeKey>,
     probe_retry_pin: Option<OsString>,
     retry_at: Option<Instant>,
@@ -151,6 +183,8 @@ pub struct ImageStore {
     max_failed_entries: usize,
     headers: HashMap<FileStamp, CachedHeader>,
     frame_headers: HashSet<FileStamp>,
+    math_headers: HashMap<MathProbeKey, CachedMathHeader>,
+    frame_math_headers: HashSet<MathProbeKey>,
     decoded: HashMap<DecodeKey, CachedImage>,
     by_id: HashMap<u32, DecodeKey>,
     failed: HashMap<DecodeKey, FailedEntry>,
@@ -195,6 +229,8 @@ impl Default for ImageStore {
             max_failed_entries: MAX_FAILED_ENTRIES,
             headers: HashMap::new(),
             frame_headers: HashSet::new(),
+            math_headers: HashMap::new(),
+            frame_math_headers: HashSet::new(),
             decoded: HashMap::new(),
             by_id: HashMap::new(),
             failed: HashMap::new(),
@@ -300,7 +336,7 @@ impl ImageStore {
                 queue
                     .pending
                     .iter()
-                    .map(|key| key.stamp.path.clone())
+                    .filter_map(|key| key.file_stamp().map(|stamp| stamp.path.clone()))
                     .collect()
             },
         )
@@ -358,6 +394,7 @@ impl ImageStore {
         // leave the viewport during a frozen gesture or queued-input burst are
         // released immediately; reused frozen plans reapply their own pins.
         self.frame_headers.clear();
+        self.frame_math_headers.clear();
         self.frame_failed.clear();
         self.frame_probe_retries.clear();
         self.frame_retry_at = None;
@@ -388,6 +425,7 @@ impl ImageStore {
     /// oversized caches whose previous frame pins have expired.
     pub fn end_frame(&mut self) {
         self.evict_headers_if_needed();
+        self.evict_math_headers_if_needed();
         self.evict_failed_if_needed();
         self.evict_probe_retries_if_needed();
         self.evict_if_needed();
@@ -612,11 +650,13 @@ impl ImageStore {
                     list.push(key.clone());
                 }
             };
-            insert_path(key.stamp.path.clone());
+            if let Some(stamp) = key.file_stamp() {
+                insert_path(stamp.path.clone());
+            }
             if let Some(source) = &entry.source_path {
                 insert_path(source.clone());
                 let stable = stable_path_key(source);
-                if stable != *source && stable != key.stamp.path {
+                if stable != *source && key.file_stamp().is_none_or(|s| stable != s.path) {
                     insert_path(stable);
                 }
             }
@@ -815,6 +855,8 @@ impl ImageStore {
         self.worker = None;
         self.headers.clear();
         self.frame_headers.clear();
+        self.math_headers.clear();
+        self.frame_math_headers.clear();
         self.decoded.clear();
         self.by_id.clear();
         self.failed.clear();
@@ -853,11 +895,13 @@ impl ImageStore {
         kitty: bool,
     ) -> PlannedDisplay {
         let plan_key = PlanCacheKey {
-            src: src.to_owned(),
-            alt: alt.to_owned(),
-            size,
+            source: PlanSource::File {
+                src: src.to_owned(),
+                alt: alt.to_owned(),
+                size,
+                base_dir: base_dir.map(Path::to_path_buf),
+            },
             mode,
-            base_dir: base_dir.map(Path::to_path_buf),
             viewport,
             cell,
             kitty,
@@ -889,6 +933,9 @@ impl ImageStore {
         }
         if let Some(stamp) = &pins.header_pin {
             self.frame_headers.insert(stamp.clone());
+        }
+        if let Some(math_key) = &pins.math_header_pin {
+            self.frame_math_headers.insert(math_key.clone());
         }
         for key in &pins.failed_pins {
             self.frame_failed.insert(key.clone());
@@ -1036,10 +1083,12 @@ impl ImageStore {
                     cell,
                 );
                 let key = DecodeKey {
-                    stamp,
-                    probed_dims: (probed.width, probed.height),
-                    orientation: probed.orientation,
-                    decoder_buffers: probed.decoder_buffers,
+                    source: DecodeSource::File(FileDecodeSource {
+                        stamp,
+                        probed_dims: (probed.width, probed.height),
+                        orientation: probed.orientation,
+                        decoder_buffers: probed.decoder_buffers,
+                    }),
                     canvas_w: layout.canvas_w,
                     canvas_h: layout.canvas_h,
                     draw_w: layout.draw_w,
@@ -1085,8 +1134,8 @@ impl ImageStore {
                                 rows: layout.rows,
                                 px_w: entry.width,
                                 px_h: entry.height,
-                                caption: caption_text,
-                                open_target,
+                                caption: Some(caption_text),
+                                open_target: Some(open_target),
                             },
                             key,
                         ),
@@ -1098,12 +1147,166 @@ impl ImageStore {
                     key,
                     cols: layout.cols,
                     rows: layout.rows,
-                    caption: caption_text,
-                    open_target,
+                    caption: Some(caption_text),
+                    open_target: Some(open_target),
                 }
             }
         };
         CachedPlan { display, pins }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_math_geometry(
+        &mut self,
+        latex: &str,
+        display_style: bool,
+        mode: ImageMode,
+        viewport: (u16, u16),
+        cell: CellSize,
+        kitty: bool,
+        theme: TerminalTheme,
+    ) -> PlannedDisplay {
+        let plan_key = PlanCacheKey {
+            source: PlanSource::Math {
+                latex: latex.to_owned(),
+                display: display_style,
+                theme,
+            },
+            mode,
+            viewport,
+            cell,
+            kitty,
+        };
+        if let Some(cached) = self.curr_frame_plans.get(&plan_key) {
+            return cached.display.clone();
+        }
+        let cached = if self.gesture_frozen
+            && let Some(prev) = self.last_frame_plans.get(&plan_key).cloned()
+        {
+            self.reapply_cached_plan_pins(&prev.pins);
+            prev
+        } else {
+            self.plan_math_geometry_uncached(
+                latex,
+                display_style,
+                mode,
+                viewport,
+                cell,
+                kitty,
+                theme,
+            )
+        };
+        let display = cached.display.clone();
+        self.curr_frame_plans.insert(plan_key, cached);
+        display
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_math_geometry_uncached(
+        &mut self,
+        latex: &str,
+        display_style: bool,
+        mode: ImageMode,
+        viewport: (u16, u16),
+        cell: CellSize,
+        kitty: bool,
+        theme: TerminalTheme,
+    ) -> CachedPlan {
+        let mut pins = PlanPins::default();
+        if !kitty {
+            return CachedPlan {
+                display: PlannedDisplay::Fallback(FallbackImage {
+                    label: sanitize_text(latex),
+                    kind: FallbackKind::Plain,
+                    open_target: None,
+                }),
+                pins,
+            };
+        }
+        let probe_key = MathProbeKey {
+            latex: latex.to_owned(),
+            display: display_style,
+        };
+        pins.math_header_pin = Some(probe_key.clone());
+        let metrics = match self.read_math_header(&probe_key) {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let label = match mode {
+                    ImageMode::Inline => format!("[math err: {reason}]"),
+                    ImageMode::Block => format!("[Math error: {reason}]"),
+                };
+                return CachedPlan {
+                    display: PlannedDisplay::Fallback(FallbackImage {
+                        label,
+                        kind: FallbackKind::Error,
+                        open_target: None,
+                    }),
+                    pins,
+                };
+            }
+        };
+        let layout = compute_math_layout(metrics, mode, viewport, cell);
+        let key = DecodeKey {
+            source: DecodeSource::Math(MathDecodeSource {
+                latex: latex.to_owned(),
+                display: display_style,
+                theme,
+                font_size_milli: layout.font_size_milli,
+                padding_milli: layout.padding_milli,
+                y_offset: layout.y_offset,
+            }),
+            canvas_w: layout.display.canvas_w,
+            canvas_h: layout.display.canvas_h,
+            draw_w: layout.display.draw_w,
+            draw_h: layout.display.draw_h,
+            center_y: false,
+        };
+        if let Some(entry) = self.failed.get_mut(&key) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            let reason = entry.reason.clone();
+            pins.failed_pins.push(key.clone());
+            self.frame_failed.insert(key);
+            let label = match mode {
+                ImageMode::Inline => format!("[math err: {reason}]"),
+                ImageMode::Block => format!("[Math error: {reason}]"),
+            };
+            return CachedPlan {
+                display: PlannedDisplay::Fallback(FallbackImage {
+                    label,
+                    kind: FallbackKind::Error,
+                    open_target: None,
+                }),
+                pins,
+            };
+        }
+        if let Some(entry) = self.decoded.get(&key) {
+            return CachedPlan {
+                display: PlannedDisplay::Ready(
+                    ReadyImage {
+                        id: entry.id,
+                        cols: layout.display.cols,
+                        rows: layout.display.rows,
+                        px_w: entry.width,
+                        px_h: entry.height,
+                        caption: None,
+                        open_target: None,
+                    },
+                    key,
+                ),
+                pins,
+            };
+        }
+        CachedPlan {
+            display: PlannedDisplay::Pending {
+                key,
+                cols: layout.display.cols,
+                rows: layout.display.rows,
+                caption: None,
+                open_target: None,
+            },
+            pins,
+        }
     }
 
     /// Stage 2: Admit a planned image into the active frame budget and enqueue
@@ -1192,6 +1395,86 @@ impl ImageStore {
     ) -> ImageDisplay {
         match self.plan_geometry(src, alt, size, mode, base_dir, viewport, cell, kitty) {
             PlannedDisplay::Fallback(fb) => ImageDisplay::Fallback(fb),
+            PlannedDisplay::Ready(ready, key) => {
+                let cap = ready.caption.as_deref().unwrap_or("image");
+                match self.admit_and_request(&key) {
+                    AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
+                        id,
+                        px_w,
+                        px_h,
+                        ..ready
+                    }),
+                    AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
+                        cols: ready.cols,
+                        rows: ready.rows,
+                        caption: Some(format!("Loading {cap}...")),
+                        open_target: ready.open_target,
+                    }),
+                    AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
+                        label: format_badge(mode, "Image", cap, None),
+                        kind: FallbackKind::Plain,
+                        open_target: ready.open_target,
+                    }),
+                    AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
+                        label: format_badge(mode, "Unreadable image", cap, Some(&reason)),
+                        kind: FallbackKind::Error,
+                        open_target: None,
+                    }),
+                }
+            }
+            PlannedDisplay::Pending {
+                key,
+                cols,
+                rows,
+                caption,
+                open_target,
+            } => {
+                let cap = caption.as_deref().unwrap_or("image");
+                match self.admit_and_request(&key) {
+                    AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
+                        id,
+                        cols,
+                        rows,
+                        px_w,
+                        px_h,
+                        caption,
+                        open_target,
+                    }),
+                    AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
+                        cols,
+                        rows,
+                        caption: Some(format!("Loading {cap}...")),
+                        open_target,
+                    }),
+                    AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
+                        label: format_badge(mode, "Image", cap, None),
+                        kind: FallbackKind::Plain,
+                        open_target,
+                    }),
+                    AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
+                        label: format_badge(mode, "Unreadable image", cap, Some(&reason)),
+                        kind: FallbackKind::Error,
+                        open_target: None,
+                    }),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_math(
+        &mut self,
+        latex: &str,
+        display_style: bool,
+        mode: ImageMode,
+        viewport: (u16, u16),
+        cell: CellSize,
+        kitty: bool,
+        theme: TerminalTheme,
+    ) -> ImageDisplay {
+        match self.plan_math_geometry(latex, display_style, mode, viewport, cell, kitty, theme) {
+            PlannedDisplay::Fallback(fb) => ImageDisplay::Fallback(fb),
             PlannedDisplay::Ready(ready, key) => match self.admit_and_request(&key) {
                 AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
                     id,
@@ -1202,26 +1485,22 @@ impl ImageStore {
                 AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
                     cols: ready.cols,
                     rows: ready.rows,
-                    caption: format!("Loading {}...", ready.caption),
-                    open_target: ready.open_target,
+                    caption: None,
+                    open_target: None,
                 }),
                 AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
-                    label: format_badge(mode, "Image", &ready.caption, None),
+                    label: sanitize_text(latex),
                     kind: FallbackKind::Plain,
-                    open_target: Some(ready.open_target),
+                    open_target: None,
                 }),
                 AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
-                    label: format_badge(mode, "Unreadable image", &ready.caption, Some(&reason)),
+                    label: format!("[Math error: {reason}]"),
                     kind: FallbackKind::Error,
                     open_target: None,
                 }),
             },
             PlannedDisplay::Pending {
-                key,
-                cols,
-                rows,
-                caption,
-                open_target,
+                key, cols, rows, ..
             } => match self.admit_and_request(&key) {
                 AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
                     id,
@@ -1229,22 +1508,22 @@ impl ImageStore {
                     rows,
                     px_w,
                     px_h,
-                    caption,
-                    open_target,
+                    caption: None,
+                    open_target: None,
                 }),
                 AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
                     cols,
                     rows,
-                    caption: format!("Loading {caption}..."),
-                    open_target,
+                    caption: None,
+                    open_target: None,
                 }),
                 AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
-                    label: format_badge(mode, "Image", &caption, None),
+                    label: sanitize_text(latex),
                     kind: FallbackKind::Plain,
-                    open_target: Some(open_target),
+                    open_target: None,
                 }),
                 AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
-                    label: format_badge(mode, "Unreadable image", &caption, Some(&reason)),
+                    label: format!("[Math error: {reason}]"),
                     kind: FallbackKind::Error,
                     open_target: None,
                 }),
@@ -1312,6 +1591,57 @@ impl ImageStore {
                 }
                 Err(err)
             }
+        }
+    }
+
+    fn read_math_header(
+        &mut self,
+        key: &MathProbeKey,
+    ) -> Result<MathMetrics, String> {
+        self.frame_math_headers.insert(key.clone());
+        if let Some(cached) = self.math_headers.get_mut(key) {
+            self.clock += 1;
+            cached.last_used = self.clock;
+            return cached.metrics.clone();
+        }
+        let metrics = probe_math(&key.latex, key.display);
+        self.clock += 1;
+        self.math_headers.insert(
+            key.clone(),
+            CachedMathHeader {
+                metrics: metrics.clone(),
+                last_used: self.clock,
+            },
+        );
+        if self.math_headers.len() >= self.max_header_entries.saturating_mul(2) {
+            self.evict_math_headers_if_needed();
+        }
+        metrics
+    }
+
+    fn evict_math_headers_if_needed(&mut self) {
+        let excess = self
+            .math_headers
+            .len()
+            .saturating_sub(self.max_header_entries);
+        if excess == 0 || self.math_headers.len() <= self.frame_math_headers.len() {
+            return;
+        }
+        let mut candidates: Vec<(u64, MathProbeKey)> = self
+            .math_headers
+            .iter()
+            .filter(|(k, _)| !self.frame_math_headers.contains(*k))
+            .map(|(k, entry)| (entry.last_used, k.clone()))
+            .collect();
+        let to_remove = excess.min(candidates.len());
+        if to_remove == 0 {
+            return;
+        }
+        if to_remove < candidates.len() {
+            candidates.select_nth_unstable_by_key(to_remove, |(ts, _)| *ts);
+        }
+        for (_, key) in candidates.into_iter().take(to_remove) {
+            self.math_headers.remove(&key);
         }
     }
 
@@ -1476,7 +1806,9 @@ impl ImageStore {
                     // The file was replaced or modified while queued; drop the
                     // stale header and trigger a redraw so the new file is
                     // probed and decoded cleanly without recording a failure.
-                    self.headers.remove(&response.key.stamp);
+                    if let Some(stamp) = response.key.file_stamp() {
+                        self.headers.remove(stamp);
+                    }
                     if self.failed.remove(&response.key).is_some() {
                         self.retry_failed_index_dirty = true;
                     }
@@ -1485,7 +1817,9 @@ impl ImageStore {
                 if err.is_io {
                     // Drop any stale cached header so a subsequent permission
                     // or replacement change is re-probed cleanly.
-                    self.headers.remove(&response.key.stamp);
+                    if let Some(stamp) = response.key.file_stamp() {
+                        self.headers.remove(stamp);
+                    }
                 }
                 self.clock += 1;
                 let prev_attempts = self.failed.get(&response.key).map_or(0, |e| e.attempts);
@@ -1859,10 +2193,12 @@ mod tests {
         let make_key = |name: &str| {
             let p = dir.path().join(name);
             DecodeKey {
-                stamp: file_stamp(&p).unwrap(),
-                probed_dims: (20, 20),
-                orientation: Orientation::NoTransforms,
-                decoder_buffers: DecoderWorkBuffers::None,
+                source: DecodeSource::File(FileDecodeSource {
+                    stamp: file_stamp(&p).unwrap(),
+                    probed_dims: (20, 20),
+                    orientation: Orientation::NoTransforms,
+                    decoder_buffers: DecoderWorkBuffers::None,
+                }),
                 canvas_w: 20,
                 canvas_h: 20,
                 draw_w: 20,
@@ -1897,9 +2233,9 @@ mod tests {
         assert_eq!(
             reprio.queued_decode_paths(),
             vec![
-                keys[2].stamp.path.clone(),
-                keys[3].stamp.path.clone(),
-                keys[1].stamp.path.clone(),
+                keys[2].file_stamp().unwrap().path.clone(),
+                keys[3].file_stamp().unwrap().path.clone(),
+                keys[1].file_stamp().unwrap().path.clone(),
             ]
         );
         assert!(!reprio.in_flight.contains(&keys[0]));
@@ -1923,10 +2259,12 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<DecodeResponse>(WORKER_RESPONSE_BOUND);
         store.worker = Some(WorkerHandle { queue, rx });
         let k0 = DecodeKey {
-            stamp: file_stamp(&p0).unwrap(),
-            probed_dims: (20, 20),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::None,
+            source: DecodeSource::File(FileDecodeSource {
+                stamp: file_stamp(&p0).unwrap(),
+                probed_dims: (20, 20),
+                orientation: Orientation::NoTransforms,
+                decoder_buffers: DecoderWorkBuffers::None,
+            }),
             canvas_w: 20,
             canvas_h: 20,
             draw_w: 20,
@@ -1934,10 +2272,12 @@ mod tests {
             center_y: false,
         };
         let k1 = DecodeKey {
-            stamp: file_stamp(&p1).unwrap(),
-            probed_dims: (20, 20),
-            orientation: Orientation::NoTransforms,
-            decoder_buffers: DecoderWorkBuffers::None,
+            source: DecodeSource::File(FileDecodeSource {
+                stamp: file_stamp(&p1).unwrap(),
+                probed_dims: (20, 20),
+                orientation: Orientation::NoTransforms,
+                decoder_buffers: DecoderWorkBuffers::None,
+            }),
             canvas_w: 20,
             canvas_h: 20,
             draw_w: 20,
@@ -2412,10 +2752,12 @@ mod tests {
             let mut st = base_retry_stamp.clone();
             st.path = dir.path().join(format!("pinned_fail_{i}.png"));
             let fk = DecodeKey {
-                stamp: st,
-                probed_dims: (20, 20),
-                orientation: Orientation::NoTransforms,
-                decoder_buffers: DecoderWorkBuffers::None,
+                source: DecodeSource::File(FileDecodeSource {
+                    stamp: st,
+                    probed_dims: (20, 20),
+                    orientation: Orientation::NoTransforms,
+                    decoder_buffers: DecoderWorkBuffers::None,
+                }),
                 canvas_w: 20,
                 canvas_h: 20,
                 draw_w: 20,
@@ -2624,10 +2966,12 @@ mod tests {
             let mut st = base_stamp.clone();
             st.path = dir.path().join(format!("unrelated_{i}.png"));
             let k = DecodeKey {
-                stamp: st,
-                probed_dims: (20, 20),
-                orientation: Orientation::NoTransforms,
-                decoder_buffers: DecoderWorkBuffers::None,
+                source: DecodeSource::File(FileDecodeSource {
+                    stamp: st,
+                    probed_dims: (20, 20),
+                    orientation: Orientation::NoTransforms,
+                    decoder_buffers: DecoderWorkBuffers::None,
+                }),
                 canvas_w: 20,
                 canvas_h: 20,
                 draw_w: 20,

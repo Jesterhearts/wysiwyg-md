@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::env;
 #[cfg(all(unix, not(target_os = "macos")))]
 use std::fs;
 use std::io;
@@ -6,15 +6,23 @@ use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::Instant;
 
 use crossterm::event::Event;
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyEventKind;
-use crossterm::event::KeyModifiers;
 
 use super::TerminalCapabilities;
+use super::TerminalTheme;
+#[cfg(unix)]
+use super::raw_input::PendingProbes;
+#[cfg(unix)]
+use super::raw_input::RawInputFd;
+#[cfg(unix)]
+use super::raw_input::RawLateProbeReader;
+#[cfg(unix)]
+use super::raw_input::RawPoll;
+#[cfg(unix)]
+use super::raw_input::RawRead;
 
 #[cfg(any(unix, test))]
 pub(crate) fn kitty_graphics_probe_reply(data: &[u8]) -> Option<bool> {
@@ -37,8 +45,108 @@ pub(crate) fn is_kitty_graphics_probe_ok(data: &[u8]) -> bool {
 pub(crate) struct CapabilityProbeActor {
     pub(crate) sizing: bool,
     pub(crate) graphics: bool,
+    pub(crate) dsr_theme: Option<TerminalTheme>,
+    pub(crate) osc11_theme: Option<TerminalTheme>,
     pub(crate) saw_cpr: bool,
     pub(crate) saw_probe_reply: bool,
+    pub(crate) saw_dsr_theme: bool,
+    pub(crate) saw_osc11_theme: bool,
+}
+
+pub(crate) fn parse_osc_rgb(spec: &[u8]) -> Option<(f32, f32, f32)> {
+    let text = std::str::from_utf8(spec).ok()?.trim();
+    if let Some(rest) = text
+        .strip_prefix("rgb:")
+        .or_else(|| text.strip_prefix("RGB:"))
+    {
+        let mut parts = rest.split('/');
+        let r = parse_scaled_hex(parts.next()?)?;
+        let g = parse_scaled_hex(parts.next()?)?;
+        let b = parse_scaled_hex(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
+    if let Some(rest) = text
+        .strip_prefix("rgba:")
+        .or_else(|| text.strip_prefix("RGBA:"))
+    {
+        let mut parts = rest.split('/');
+        let r = parse_scaled_hex(parts.next()?)?;
+        let g = parse_scaled_hex(parts.next()?)?;
+        let b = parse_scaled_hex(parts.next()?)?;
+        let _a = parse_scaled_hex(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
+    if let Some(hex) = text.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let step = match hex.len() {
+            3 => 1,
+            6 => 2,
+            9 => 3,
+            12 => 4,
+            _ => return None,
+        };
+        let r = parse_scaled_hex(&hex[0..step])?;
+        let g = parse_scaled_hex(&hex[step..2 * step])?;
+        let b = parse_scaled_hex(&hex[2 * step..3 * step])?;
+        return Some((r, g, b));
+    }
+    None
+}
+
+fn parse_scaled_hex(component: &str) -> Option<f32> {
+    let len = component.len();
+    if !(1..=4).contains(&len) || !component.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(component, 16).ok()?;
+    let max = (1u32 << (len * 4)) - 1;
+    Some(value as f32 / max as f32)
+}
+
+pub(crate) fn theme_from_rgb(
+    r: f32,
+    g: f32,
+    b: f32,
+) -> TerminalTheme {
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma >= 0.5 {
+        TerminalTheme::Light
+    } else {
+        TerminalTheme::Dark
+    }
+}
+
+pub(crate) fn theme_from_colorfgbg(value: Option<&str>) -> Option<TerminalTheme> {
+    let bg = value?.rsplit(';').next()?.trim().parse::<u8>().ok()?;
+    match bg {
+        0..=6 | 8 => Some(TerminalTheme::Dark),
+        7 | 9..=15 => Some(TerminalTheme::Light),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_theme(
+    dsr_theme: Option<TerminalTheme>,
+    osc11_theme: Option<TerminalTheme>,
+    colorfgbg: Option<&str>,
+) -> TerminalTheme {
+    dsr_theme
+        .or(osc11_theme)
+        .or_else(|| theme_from_colorfgbg(colorfgbg))
+        .unwrap_or(TerminalTheme::Dark)
+}
+
+fn fallback_theme() -> TerminalTheme {
+    let colorfgbg = env::var("COLORFGBG").ok();
+    resolve_theme(None, None, colorfgbg.as_deref())
 }
 
 #[cfg(any(unix, test))]
@@ -83,8 +191,14 @@ impl vtparse::VTActor for CapabilityProbeActor {
 
     fn osc_dispatch(
         &mut self,
-        _params: &[&[u8]],
+        params: &[&[u8]],
     ) {
+        if let [b"11", color, ..] = params {
+            self.saw_osc11_theme = true;
+            if let Some((r, g, b)) = parse_osc_rgb(color) {
+                self.osc11_theme = Some(theme_from_rgb(r, g, b));
+            }
+        }
     }
 
     fn csi_dispatch(
@@ -93,8 +207,10 @@ impl vtparse::VTActor for CapabilityProbeActor {
         parameters_truncated: bool,
         byte: u8,
     ) {
+        if parameters_truncated {
+            return;
+        }
         if byte == b'R'
-            && !parameters_truncated
             && let [
                 vtparse::CsiParam::Integer(row),
                 vtparse::CsiParam::P(b';'),
@@ -103,6 +219,24 @@ impl vtparse::VTActor for CapabilityProbeActor {
         {
             self.saw_cpr = true;
             self.sizing = *row == 1 && *col == 3;
+            return;
+        }
+        // DEC private DSR color scheme report: CSI ? 997 ; 1 n (dark) or
+        // CSI ? 997 ; 2 n (light).
+        if byte == b'n'
+            && let [
+                vtparse::CsiParam::P(b'?'),
+                vtparse::CsiParam::Integer(997),
+                vtparse::CsiParam::P(b';'),
+                vtparse::CsiParam::Integer(mode),
+            ] = params
+        {
+            self.saw_dsr_theme = true;
+            match *mode {
+                1 => self.dsr_theme = Some(TerminalTheme::Dark),
+                2 => self.dsr_theme = Some(TerminalTheme::Light),
+                _ => {}
+            }
         }
     }
 
@@ -119,658 +253,131 @@ impl vtparse::VTActor for CapabilityProbeActor {
     }
 }
 
-fn is_kitty_header_prefix(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix('G') else {
-        return s.is_empty();
-    };
-    if rest.is_empty() {
-        return true;
-    }
-    let mut parts = rest.split(',').peekable();
-    while let Some(part) = parts.next() {
-        let is_last = parts.peek().is_none();
-        if part.is_empty() {
-            return is_last;
-        }
-        let bytes = part.as_bytes();
-        if !bytes[0].is_ascii_alphabetic() {
-            return false;
-        }
-        if bytes.len() == 1 {
-            return is_last;
-        }
-        if bytes[1] != b'=' {
-            return false;
-        }
-        if bytes.len() == 2 {
-            return is_last;
-        }
-        if !bytes[2..].iter().all(u8::is_ascii_digit) {
-            return false;
-        }
-    }
-    true
-}
-
-fn has_probe_id_header(s: &str) -> bool {
-    is_kitty_header_prefix(s)
-        && !s.ends_with([',', '='])
-        && s.strip_prefix('G')
-            .is_some_and(|hdr| hdr.split(',').any(|kv| kv == "i=31"))
-}
-
-#[derive(Default)]
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
-enum LateProbeState {
-    #[default]
-    Idle,
-    /// `vtparse` timed out right after a bare `\x1b`; if `[` or `_` arrives
-    /// immediately after handoff, finish consuming the partial CSI/APC reply.
-    PendingPartialEsc {
-        expires_at: Instant,
-    },
-    /// `vtparse` timed out after consuming `\x1b` of ST (`\x1b\\`); swallow
-    /// the trailing `\` if it arrives shortly after handoff.
-    PendingStBackslash {
-        expires_at: Instant,
-    },
-    /// `vtparse` timed out mid-CSI (for example `\x1b[1;3` before `R`);
-    /// swallow the remaining CSI bytes through its final byte.
-    PendingCsi {
-        expires_at: Instant,
-    },
-    AfterEsc {
-        expires_at: Instant,
-    },
-    Tentative {
-        pending: Vec<Event>,
-        header: String,
-        need_g: bool,
-        flush_at: Option<Instant>,
-    },
-    InConfirmedBody {
-        body: String,
-        body_len: usize,
-        saw_esc: bool,
-        expires_at: Instant,
-    },
-}
-
-impl LateProbeState {
-    fn flush_at(&self) -> Option<Instant> {
-        match self {
-            Self::Tentative { flush_at, .. } => *flush_at,
-            Self::Idle
-            | Self::PendingPartialEsc { .. }
-            | Self::PendingStBackslash { .. }
-            | Self::PendingCsi { .. }
-            | Self::AfterEsc { .. }
-            | Self::InConfirmedBody { .. } => None,
-        }
-    }
-}
-
-/// Active when the startup graphics probe has not yet received a reply or when
-/// `vtparse` timed out mid-sequence, so trailing protocol bytes arriving via
-/// Crossterm are discarded instead of editing the document.
-#[derive(Default)]
+/// Active when the startup graphics or theme probes have not yet received
+/// replies or when `vtparse` timed out mid-sequence. On Unix it reads directly
+/// from the TTY fd through `vtparse` before Crossterm initializes its input
+/// reader so late `CSI ? 997`, `OSC 11`, and Kitty `APC` replies never stall
+/// Crossterm's CSI parser or leak into the document.
 pub struct LateProbeFilter {
-    buffered: VecDeque<Event>,
-    state: LateProbeState,
-    active: bool,
-    split_esc_deadline: Option<Instant>,
+    #[cfg(unix)]
+    raw: Option<RawLateProbeReader>,
+    pending_theme: Option<TerminalTheme>,
 }
 
 impl LateProbeFilter {
-    #[cfg(any(unix, test))]
-    pub fn new() -> Self {
+    #[cfg(unix)]
+    fn from_raw(reader: RawLateProbeReader) -> Self {
         Self {
-            buffered: VecDeque::new(),
-            state: LateProbeState::Idle,
-            active: true,
-            split_esc_deadline: Some(Instant::now() + Duration::from_secs(2)),
+            raw: Some(reader),
+            pending_theme: None,
         }
-    }
-
-    #[cfg(any(unix, test))]
-    pub fn from_partial_probe(
-        tail: &[u8],
-        awaiting_apc: bool,
-    ) -> Self {
-        let now = Instant::now();
-        let mut filter = Self {
-            buffered: VecDeque::new(),
-            state: LateProbeState::Idle,
-            active: awaiting_apc,
-            split_esc_deadline: awaiting_apc.then(|| now + Duration::from_secs(2)),
-        };
-        let last_st = tail
-            .windows(2)
-            .rposition(|w| w == b"\x1b\\")
-            .map(|p| p + 2)
-            .max(tail.iter().rposition(|&b| b == 0x9c).map(|p| p + 1));
-        let tail = match last_st {
-            Some(end) => &tail[end..],
-            None => tail,
-        };
-        let last_apc = tail.windows(2).rposition(|w| w == b"\x1b_");
-        let last_csi = tail.windows(2).rposition(|w| w == b"\x1b[");
-        if let Some(pos) = last_csi
-            && last_apc.is_none_or(|apc_pos| pos > apc_pos)
-        {
-            filter.state = LateProbeState::PendingCsi {
-                expires_at: now + Duration::from_millis(250),
-            };
-            return filter;
-        }
-        if let Some(pos) = last_apc {
-            let after = &tail[pos + 2..];
-            if let Ok(text) = std::str::from_utf8(after) {
-                let (body, ends_esc) = match text.strip_suffix('\x1b') {
-                    Some(stripped) => (stripped, true),
-                    None => (text, false),
-                };
-                if ends_esc && !awaiting_apc {
-                    // `vtparse` already dispatched the complete APC on `\x1b`
-                    // and only the trailing `\` of ST remains.
-                    filter.state = LateProbeState::PendingStBackslash {
-                        expires_at: now + Duration::from_millis(250),
-                    };
-                    return filter;
-                }
-                if let Some((hdr, payload)) = body.split_once(';') {
-                    if has_probe_id_header(hdr) {
-                        filter.state = LateProbeState::InConfirmedBody {
-                            body: payload.chars().take(16).collect(),
-                            body_len: payload.len(),
-                            saw_esc: ends_esc,
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                        return filter;
-                    }
-                } else if !ends_esc {
-                    if body.is_empty() {
-                        filter.state = LateProbeState::Tentative {
-                            pending: Vec::new(),
-                            header: String::new(),
-                            need_g: true,
-                            flush_at: None,
-                        };
-                        return filter;
-                    }
-                    if is_kitty_header_prefix(body) {
-                        filter.state = LateProbeState::Tentative {
-                            pending: Vec::new(),
-                            header: body.to_owned(),
-                            need_g: false,
-                            flush_at: None,
-                        };
-                        return filter;
-                    }
-                }
-            }
-        } else if tail.ends_with(b"\x1b") {
-            filter.state = LateProbeState::PendingPartialEsc {
-                expires_at: now + Duration::from_millis(250),
-            };
-        }
-        filter
     }
 
     fn ignored_event() -> Event {
-        Event::Key(KeyEvent::new_with_kind(
-            KeyCode::Null,
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
+        Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            crossterm::event::KeyCode::Null,
+            crossterm::event::KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
         ))
     }
 
-    fn within_split_esc_window(
-        &mut self,
-        now: Instant,
-    ) -> bool {
-        if !self.active {
-            self.split_esc_deadline = None;
-            return false;
-        }
-        match self.split_esc_deadline {
-            Some(deadline) if now < deadline => true,
-            Some(_) => {
-                self.split_esc_deadline = None;
-                false
-            }
-            None => false,
-        }
+    pub fn take_theme_update(&mut self) -> Option<TerminalTheme> {
+        self.pending_theme.take()
+    }
+
+    #[cfg(all(unix, test))]
+    fn is_active(&self) -> bool {
+        self.raw.is_some()
+    }
+
+    #[cfg(all(unix, test))]
+    fn pending(&self) -> Option<PendingProbes> {
+        self.raw.as_ref().map(RawLateProbeReader::pending)
     }
 
     pub fn poll<P>(
-        &self,
+        &mut self,
         timeout: Duration,
         mut raw_poll: P,
     ) -> io::Result<bool>
     where
         P: FnMut(Duration) -> io::Result<bool>,
     {
-        if !self.buffered.is_empty() {
+        if self.pending_theme.is_some() {
             return Ok(true);
         }
-        if let Some(flush_at) = self.state.flush_at() {
-            let remaining = flush_at.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(true);
-            }
-            let wait = timeout.min(remaining);
-            if raw_poll(wait)? {
-                return Ok(true);
-            }
-            return Ok(Instant::now() >= flush_at);
+        #[cfg(unix)]
+        if let Some(reader) = self.raw.as_mut() {
+            return match reader.poll_event(timeout)? {
+                RawPoll::Ready => Ok(true),
+                RawPoll::Theme { theme, handoff } => {
+                    self.pending_theme = Some(theme);
+                    if handoff {
+                        self.raw = None;
+                    }
+                    Ok(true)
+                }
+                RawPoll::Timeout => Ok(false),
+                RawPoll::Handoff(remaining) => {
+                    self.raw = None;
+                    raw_poll(remaining)
+                }
+            };
         }
         raw_poll(timeout)
     }
 
-    pub fn read<P, R>(
+    pub fn read<R>(
         &mut self,
-        mut raw_poll: P,
         mut raw_read: R,
     ) -> io::Result<Event>
     where
-        P: FnMut(Duration) -> io::Result<bool>,
         R: FnMut() -> io::Result<Event>,
     {
-        if let Some(ev) = self.buffered.pop_front() {
-            return Ok(ev);
+        if self.pending_theme.is_some() {
+            return Ok(Self::ignored_event());
         }
-        if let Some(flush_at) = self.state.flush_at() {
-            let remaining = flush_at.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !raw_poll(remaining)? {
-                if let LateProbeState::Tentative { pending, .. } = std::mem::take(&mut self.state) {
-                    self.buffered.extend(pending);
-                }
-                return Ok(self
-                    .buffered
-                    .pop_front()
-                    .unwrap_or_else(Self::ignored_event));
-            }
-        }
-        let ev = raw_read()?;
-        Ok(self.feed(ev, Instant::now()))
-    }
-
-    pub(crate) fn feed(
-        &mut self,
-        event: Event,
-        now: Instant,
-    ) -> Event {
-        if !self.active && matches!(self.state, LateProbeState::Idle) {
-            return event;
-        }
-        let is_release =
-            |ev: &Event| matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Release);
-        let is_alt_underscore = |ev: &Event| {
-            matches!(
-                ev,
-                Event::Key(k)
-                    if k.kind != KeyEventKind::Release
-                        && k.code == KeyCode::Char('_')
-                        && k.modifiers.contains(KeyModifiers::ALT)
-            )
-        };
-        let is_bare_esc = |ev: &Event| {
-            matches!(
-                ev,
-                Event::Key(k)
-                    if k.kind != KeyEventKind::Release
-                        && k.code == KeyCode::Esc
-                        && k.modifiers.is_empty()
-            )
-        };
-        let plain_char = |ev: &Event| match ev {
-            Event::Key(k)
-                if k.kind != KeyEventKind::Release
-                    && !k
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                match k.code {
-                    KeyCode::Char(c) => Some(c),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-
-        match std::mem::take(&mut self.state) {
-            LateProbeState::Idle => {
-                if is_alt_underscore(&event) {
-                    self.state = LateProbeState::Tentative {
-                        pending: vec![event],
-                        header: String::new(),
-                        need_g: true,
-                        flush_at: None,
-                    };
-                    Self::ignored_event()
-                } else if is_bare_esc(&event) && self.within_split_esc_window(now) {
-                    self.state = LateProbeState::AfterEsc {
-                        expires_at: now + Duration::from_millis(250),
-                    };
-                    event
-                } else {
-                    event
-                }
-            }
-            LateProbeState::PendingPartialEsc { expires_at } => {
-                if is_release(&event) || matches!(event, Event::Resize(..)) {
-                    if now < expires_at {
-                        self.state = LateProbeState::PendingPartialEsc { expires_at };
+        #[cfg(unix)]
+        if let Some(reader) = self.raw.as_mut() {
+            match reader.read_event()? {
+                RawRead::Event(ev) => return Ok(ev),
+                RawRead::Theme { theme, handoff } => {
+                    self.pending_theme = Some(theme);
+                    if handoff {
+                        self.raw = None;
                     }
-                    return event;
+                    return Ok(Self::ignored_event());
                 }
-                if now < expires_at {
-                    if plain_char(&event) == Some('[') {
-                        self.state = LateProbeState::PendingCsi {
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                        return Self::ignored_event();
-                    }
-                    if self.active && plain_char(&event) == Some('_') {
-                        self.state = LateProbeState::Tentative {
-                            pending: Vec::new(),
-                            header: String::new(),
-                            need_g: true,
-                            flush_at: None,
-                        };
-                        return Self::ignored_event();
-                    }
+                RawRead::Handoff => {
+                    self.raw = None;
                 }
-                self.feed(event, now)
-            }
-            LateProbeState::PendingStBackslash { expires_at } => {
-                if is_release(&event) || matches!(event, Event::Resize(..)) {
-                    if now < expires_at {
-                        self.state = LateProbeState::PendingStBackslash { expires_at };
-                    }
-                    return event;
-                }
-                if now < expires_at && plain_char(&event) == Some('\\') {
-                    return Self::ignored_event();
-                }
-                self.feed(event, now)
-            }
-            LateProbeState::PendingCsi { expires_at } => {
-                if is_release(&event) || matches!(event, Event::Resize(..)) {
-                    if now < expires_at {
-                        self.state = LateProbeState::PendingCsi { expires_at };
-                    }
-                    return event;
-                }
-                if now < expires_at
-                    && let Some(ch) = plain_char(&event)
-                    && ch.is_ascii()
-                {
-                    let b = ch as u8;
-                    if (0x20..=0x3f).contains(&b) {
-                        self.state = LateProbeState::PendingCsi {
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                        return Self::ignored_event();
-                    }
-                    if (0x40..=0x7e).contains(&b) {
-                        return Self::ignored_event();
-                    }
-                }
-                self.feed(event, now)
-            }
-            LateProbeState::AfterEsc { expires_at } => {
-                if is_release(&event) || matches!(event, Event::Resize(..)) {
-                    if now < expires_at {
-                        self.state = LateProbeState::AfterEsc { expires_at };
-                    }
-                    return event;
-                }
-                if now < expires_at && plain_char(&event) == Some('_') {
-                    self.state = LateProbeState::Tentative {
-                        pending: vec![event],
-                        header: String::new(),
-                        need_g: true,
-                        flush_at: Some(now + Duration::from_millis(250)),
-                    };
-                    return Self::ignored_event();
-                }
-                if is_alt_underscore(&event) {
-                    self.state = LateProbeState::Tentative {
-                        pending: vec![event],
-                        header: String::new(),
-                        need_g: true,
-                        flush_at: None,
-                    };
-                    return Self::ignored_event();
-                }
-                if is_bare_esc(&event) && self.within_split_esc_window(now) {
-                    self.state = LateProbeState::AfterEsc {
-                        expires_at: now + Duration::from_millis(250),
-                    };
-                }
-                event
-            }
-            LateProbeState::Tentative {
-                mut pending,
-                mut header,
-                need_g,
-                flush_at,
-            } => {
-                if is_release(&event) || matches!(event, Event::Resize(..)) {
-                    self.state = LateProbeState::Tentative {
-                        pending,
-                        header,
-                        need_g,
-                        flush_at,
-                    };
-                    return event;
-                }
-                if let Some(ch) = plain_char(&event)
-                    && pending.len() < 64
-                {
-                    if need_g && ch == 'G' {
-                        header.push('G');
-                        pending.push(event);
-                        let next_flush = flush_at.map(|_| now + Duration::from_millis(250));
-                        self.state = LateProbeState::Tentative {
-                            pending,
-                            header,
-                            need_g: false,
-                            flush_at: next_flush,
-                        };
-                        return Self::ignored_event();
-                    }
-                    if !need_g && ch == ';' && has_probe_id_header(&header) {
-                        self.state = LateProbeState::InConfirmedBody {
-                            body: String::new(),
-                            body_len: 0,
-                            saw_esc: false,
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                        return Self::ignored_event();
-                    }
-                    if !need_g {
-                        header.push(ch);
-                        if is_kitty_header_prefix(&header) {
-                            pending.push(event);
-                            let next_flush = if flush_at.is_some() && !header.contains('=') {
-                                Some(now + Duration::from_millis(250))
-                            } else {
-                                None
-                            };
-                            self.state = LateProbeState::Tentative {
-                                pending,
-                                header,
-                                need_g: false,
-                                flush_at: next_flush,
-                            };
-                            return Self::ignored_event();
-                        }
-                    }
-                }
-                let mut iter = pending.into_iter();
-                if let Some(first) = iter.next() {
-                    self.buffered.extend(iter);
-                    if self.active && is_alt_underscore(&event) {
-                        self.state = LateProbeState::Tentative {
-                            pending: vec![event],
-                            header: String::new(),
-                            need_g: true,
-                            flush_at: None,
-                        };
-                    } else {
-                        if is_bare_esc(&event) && self.within_split_esc_window(now) {
-                            self.state = LateProbeState::AfterEsc {
-                                expires_at: now + Duration::from_millis(250),
-                            };
-                        }
-                        self.buffered.push_back(event);
-                    }
-                    first
-                } else if self.active && is_alt_underscore(&event) {
-                    self.state = LateProbeState::Tentative {
-                        pending: vec![event],
-                        header: String::new(),
-                        need_g: true,
-                        flush_at: None,
-                    };
-                    Self::ignored_event()
-                } else {
-                    if is_bare_esc(&event) && self.within_split_esc_window(now) {
-                        self.state = LateProbeState::AfterEsc {
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                    }
-                    event
-                }
-            }
-            LateProbeState::InConfirmedBody {
-                mut body,
-                body_len,
-                saw_esc,
-                expires_at,
-            } => {
-                if is_release(&event) || matches!(event, Event::Resize(..)) {
-                    if now < expires_at {
-                        self.state = LateProbeState::InConfirmedBody {
-                            body,
-                            body_len,
-                            saw_esc,
-                            expires_at,
-                        };
-                    }
-                    return event;
-                }
-                if now >= expires_at {
-                    return self.feed(event, now);
-                }
-                if saw_esc {
-                    if plain_char(&event) == Some('\\') {
-                        self.active = false;
-                        self.split_esc_deadline = None;
-                        return Self::ignored_event();
-                    }
-                    return self.feed(event, now);
-                }
-                if let Event::Key(k) = event {
-                    if (k.code == KeyCode::Char('\\') && k.modifiers.contains(KeyModifiers::ALT))
-                        || k.code == KeyCode::Char('\u{9c}')
-                    {
-                        self.active = false;
-                        self.split_esc_deadline = None;
-                        return Self::ignored_event();
-                    }
-                    if k.code == KeyCode::Esc && k.modifiers.is_empty() {
-                        self.state = LateProbeState::InConfirmedBody {
-                            body,
-                            body_len,
-                            saw_esc: true,
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                        return Self::ignored_event();
-                    }
-                    // A Kitty `OK` reply has no payload characters after `OK`.
-                    // If a printable character arrives after `OK` (for example
-                    // when Crossterm silently dropped a raw 0x9c C1 ST byte),
-                    // end the reply and deliver the typed character.
-                    if body == "OK" {
-                        self.active = false;
-                        self.split_esc_deadline = None;
-                        return event;
-                    }
-                    if let KeyCode::Char(c) = k.code
-                        && (c.is_ascii_graphic() || c == ' ')
-                        && !k
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && body_len < 256
-                    {
-                        if body.len() < 16 {
-                            body.push(c);
-                        }
-                        self.state = LateProbeState::InConfirmedBody {
-                            body,
-                            body_len: body_len + 1,
-                            saw_esc: false,
-                            expires_at: now + Duration::from_millis(250),
-                        };
-                        return Self::ignored_event();
-                    }
-                }
-                event
             }
         }
+        raw_read()
     }
 }
 
 #[cfg(unix)]
-pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFilter>) {
-    use std::os::fd::AsFd;
-
+fn run_unix_probe_on_fd(
+    fd: RawInputFd,
+    out: &mut impl Write,
+    probe: &[u8],
+    expect_graphics_reply: bool,
+    probe_timeout: Duration,
+) -> Option<(CapabilityProbeActor, Option<LateProbeFilter>)> {
     use rustix::event::PollFd;
     use rustix::event::PollFlags;
     use rustix::event::Timespec;
 
-    let stdin = io::stdin();
-    let tty_file: Option<fs::File> = if stdin.is_terminal() {
-        None
-    } else {
-        // On macOS, `poll()` does not support `/dev/tty`; fall back to text
-        // sizing detection via Crossterm without sending a graphics APC query.
-        #[cfg(target_os = "macos")]
-        {
-            return (detect_text_sizing_only(), None);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            fs::File::open("/dev/tty").ok()
-        }
-    };
-    let fd = match &tty_file {
-        Some(file) => file.as_fd(),
-        None if stdin.is_terminal() => stdin.as_fd(),
-        None => return (TerminalCapabilities::PLAIN, None),
-    };
-
-    // Measure OSC 66 text-sizing advance and query Kitty graphics support in a
-    // single round-trip before Crossterm initializes its event reader. Reading
-    // one byte at a time stops immediately on the trailing CPR (`R`) byte so
-    // any keyboard input arriving right after the probe stays in the terminal
-    // buffer for Crossterm.
-    let probe = b"\x1b[H\x1b]66;s=2;X\x1b\\\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[6n";
-    let mut out = io::stdout();
     if out.write_all(probe).is_err() || out.flush().is_err() {
-        return (TerminalCapabilities::PLAIN, None);
+        return None;
     }
 
     // Match `crossterm::cursor::position()`'s 2-second timeout so slow SSH
     // links finish probing cleanly; local terminals exit as soon as CPR arrives
     // (typically ~1 ms). If a sequence is mid-flight at the deadline, allow a
-    // short bounded grace period so `vtparse` finishes consuming it instead of
-    // leaving trailing protocol bytes for Crossterm.
-    let deadline = Instant::now() + Duration::from_millis(2000);
+    // short bounded grace period so `vtparse` finishes consuming it.
+    let deadline = Instant::now() + probe_timeout;
     let mut seq_deadline: Option<Instant> = None;
     let mut parser = vtparse::VTParser::new();
     let mut actor = CapabilityProbeActor::default();
@@ -793,7 +400,8 @@ pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFil
             tv_sec: remaining.as_secs() as _,
             tv_nsec: remaining.subsec_nanos() as _,
         };
-        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let raw_fd = fd.as_fd();
+        let mut fds = [PollFd::new(&raw_fd, PollFlags::IN)];
         match rustix::event::poll(&mut fds, Some(&ts)) {
             Ok(0) => break,
             Ok(_) => {
@@ -803,7 +411,7 @@ pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFil
                 {
                     break;
                 }
-                match rustix::io::read(fd, &mut byte) {
+                match rustix::io::read(raw_fd, &mut byte) {
                     Ok(0) => break,
                     Ok(n) => {
                         total_bytes += n;
@@ -826,33 +434,118 @@ pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFil
         }
     }
 
-    let late_filter = (!actor.saw_probe_reply || !parser.is_ground()).then(|| {
-        if parser.is_ground() {
-            LateProbeFilter::new()
-        } else {
-            LateProbeFilter::from_partial_probe(&partial_seq, !actor.saw_probe_reply)
-        }
+    let pending = PendingProbes {
+        apc: expect_graphics_reply && !actor.saw_probe_reply,
+        osc11: !actor.saw_osc11_theme,
+        dsr: !actor.saw_dsr_theme,
+        cpr: !actor.saw_cpr,
+    };
+    let partial_was_bare_esc = !parser.is_ground() && partial_seq == b"\x1b";
+    let late_filter = (pending.any() || !parser.is_ground()).then(|| {
+        LateProbeFilter::from_raw(RawLateProbeReader::new(
+            fd,
+            parser,
+            partial_was_bare_esc,
+            pending,
+            actor.dsr_theme,
+            actor.osc11_theme,
+        ))
     });
+    Some((actor, late_filter))
+}
+
+#[cfg(unix)]
+fn run_unix_probe(
+    probe: &[u8],
+    expect_graphics_reply: bool,
+) -> Option<(CapabilityProbeActor, Option<LateProbeFilter>)> {
+    let stdin = io::stdin();
+    let fd = if stdin.is_terminal() {
+        RawInputFd::Stdin(stdin)
+    } else {
+        // On macOS, `poll()` does not support `/dev/tty`.
+        #[cfg(target_os = "macos")]
+        {
+            return None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            RawInputFd::File(fs::File::open("/dev/tty").ok()?)
+        }
+    };
+    run_unix_probe_on_fd(
+        fd,
+        &mut io::stdout(),
+        probe,
+        expect_graphics_reply,
+        Duration::from_millis(2000),
+    )
+}
+
+#[cfg(unix)]
+pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFilter>) {
+    // Measure OSC 66 text-sizing advance, query Kitty graphics support, query
+    // DEC color scheme preference (CSI ? 996 n), and query OSC 11 background
+    // color in a single round-trip before Crossterm initializes its event
+    // reader. Reading one byte at a time stops immediately on the trailing CPR
+    // (`R`) byte so any keyboard input arriving right after the probe stays in
+    // the terminal buffer for Crossterm.
+    let probe = b"\x1b[H\x1b]66;s=2;X\x1b\\\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[?996n\x1b]11;?\x1b\\\x1b[6n";
+    let Some((actor, late_filter)) = run_unix_probe(probe, true) else {
+        #[cfg(target_os = "macos")]
+        {
+            return (detect_text_sizing_only(), None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return (
+                TerminalCapabilities {
+                    theme: fallback_theme(),
+                    ..TerminalCapabilities::PLAIN
+                },
+                None,
+            );
+        }
+    };
+    let colorfgbg = env::var("COLORFGBG").ok();
+    let theme = resolve_theme(actor.dsr_theme, actor.osc11_theme, colorfgbg.as_deref());
     (
         TerminalCapabilities {
             sizing: actor.sizing,
             graphics: actor.graphics,
+            theme,
         },
         late_filter,
     )
+}
+
+#[cfg(unix)]
+pub fn detect_theme_capabilities() -> (TerminalTheme, Option<LateProbeFilter>) {
+    let probe = b"\x1b[?996n\x1b]11;?\x1b\\\x1b[6n";
+    let Some((actor, late_filter)) = run_unix_probe(probe, false) else {
+        return (fallback_theme(), None);
+    };
+    let colorfgbg = env::var("COLORFGBG").ok();
+    let theme = resolve_theme(actor.dsr_theme, actor.osc11_theme, colorfgbg.as_deref());
+    (theme, late_filter)
 }
 
 #[cfg(any(not(unix), target_os = "macos"))]
 fn detect_text_sizing_only() -> TerminalCapabilities {
     let probe = b"\x1b[H\x1b]66;s=2;X\x1b\\";
     let mut out = io::stdout();
+    let theme = fallback_theme();
     if out.write_all(probe).is_err() || out.flush().is_err() {
-        return TerminalCapabilities::PLAIN;
+        return TerminalCapabilities {
+            theme,
+            ..TerminalCapabilities::PLAIN
+        };
     }
     let sizing = matches!(crossterm::cursor::position(), Ok((2, 0)));
     TerminalCapabilities {
         sizing,
         graphics: false,
+        theme,
     }
 }
 
@@ -861,8 +554,14 @@ pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFil
     (detect_text_sizing_only(), None)
 }
 
+#[cfg(not(unix))]
+pub fn detect_theme_capabilities() -> (TerminalTheme, Option<LateProbeFilter>) {
+    (fallback_theme(), None)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use std::time::Instant;
 
     use crossterm::event::KeyCode;
@@ -931,6 +630,7 @@ mod tests {
             crate::terminal::TerminalCapabilities {
                 sizing: true,
                 graphics: false,
+                theme: crate::terminal::TerminalTheme::Dark,
             },
         );
         ed.images = crate::images::ImageStore::synchronous();
@@ -1000,258 +700,432 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn late_probe_filter_consumes_partial_and_delayed_replies() {
+    fn raw_late_probe_filter_consumes_dsr_osc11_apc_and_hands_off_cleanly() {
+        use std::io::Read;
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
         use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
 
-        // LateProbeFilter discards a late `Gi=31;OK` reply after probe timeout
-        // while preserving user typing that follows it.
-        let late = crate::terminal::LateProbeFilter::new();
-        let late_raw = std::cell::RefCell::new(std::collections::VecDeque::from([
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('_'),
-                KeyModifiers::ALT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('G'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('i'),
-                KeyModifiers::NONE,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('='),
-                KeyModifiers::NONE,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('3'),
-                KeyModifiers::NONE,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('1'),
-                KeyModifiers::NONE,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char(';'),
-                KeyModifiers::NONE,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('O'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('K'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('\\'),
-                KeyModifiers::ALT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            )),
-        ]));
-        let mut late_store = crate::images::ImageStore::default();
-        let late_cell = std::cell::RefCell::new(late);
-        let ev = crate::terminal::poll_next_input_or_image(
-            &mut late_store,
-            false,
-            |timeout| {
-                late_cell
-                    .borrow()
-                    .poll(timeout, |_| Ok(!late_raw.borrow().is_empty()))
-            },
-            || {
-                late_cell.borrow_mut().read(
-                    |_| Ok(!late_raw.borrow().is_empty()),
-                    || Ok(late_raw.borrow_mut().pop_front().expect("late")),
-                )
-            },
+        use super::run_unix_probe_on_fd;
+        use crate::terminal::raw_input::PendingProbes;
+        use crate::terminal::raw_input::RawInputFd;
+        use crate::terminal::raw_input::RawLateProbeReader;
+
+        // 1. CPR arrives first; late CSI ? 997 ; 1 n, OSC 11, and Kitty APC
+        //    arrive afterward, followed by user input. All late probe replies
+        //    are consumed at the raw byte layer and the filter hands off right
+        //    before the user's bytes so Crossterm never sees `CSI ? 997`.
+        let (reader_sock, mut writer_sock) = UnixStream::pair().unwrap();
+        let mut handoff_sock = reader_sock.try_clone().unwrap();
+        let reader_fd = OwnedFd::from(reader_sock);
+        writer_sock.write_all(b"\x1b[1;3R").unwrap();
+        let mut sink = Vec::new();
+        let (actor, filter) = run_unix_probe_on_fd(
+            RawInputFd::Owned(reader_fd),
+            &mut sink,
+            b"\x1b[?996n\x1b]11;?\x1b\\\x1b[6n",
+            true,
+            Duration::from_millis(500),
         )
-        .unwrap();
-        assert_eq!(
-            ev,
-            Some(Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            )))
-        );
-        assert!(!late_cell.borrow().active);
+        .expect("probe result");
+        assert!(actor.saw_cpr);
+        assert!(actor.sizing);
+        let mut filter = filter.expect("late filter active when replies are pending");
+        assert!(filter.is_active());
 
-        // A reply split across the probe timeout (`\x1b_Gi=31;` parsed by
-        // vtparse, `OK\x1b\\` arriving later via Crossterm) discards the
-        // trailing payload, and split ST (`\x1b` before `\`) or split CSI
-        // (`\x1b[1;3` before `R`) also discards only its trailing byte.
-        let partial = std::cell::RefCell::new(
-            crate::terminal::LateProbeFilter::from_partial_probe(b"\x1b_Gi=31;", true),
+        // Send all three late probe replies followed by `hi` + Ctrl-Q.
+        writer_sock
+            .write_all(b"\x1b[?997;1n\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b_Gi=31;OK\x1b\\hi\x11")
+            .unwrap();
+
+        let mut handed_off = false;
+        let ready = filter
+            .poll(Duration::from_millis(200), |_t| {
+                handed_off = true;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(ready);
+        // Late `CSI ? 997 ; 1 n` surfaces a Dark theme update immediately; the
+        // subsequent `OSC 11` (Light) does NOT override DSR, and then APC
+        // finishes and triggers handoff right before `hi\x11`.
+        assert_eq!(
+            filter.take_theme_update(),
+            Some(crate::terminal::TerminalTheme::Dark)
         );
-        let partial_raw = std::cell::RefCell::new(std::collections::VecDeque::from([
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('O'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('K'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('\\'),
-                KeyModifiers::ALT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('y'),
-                KeyModifiers::NONE,
-            )),
-        ]));
-        let ev_partial = crate::terminal::poll_next_input_or_image(
-            &mut late_store,
+        let ready2 = filter
+            .poll(Duration::from_millis(200), |_t| {
+                handed_off = true;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(ready2);
+        assert_eq!(
+            filter.take_theme_update(),
+            None,
+            "late OSC 11 must not override an already-received DSR theme"
+        );
+        assert!(
+            handed_off,
+            "filter must hand off immediately once all awaited replies arrive"
+        );
+        assert!(!filter.is_active());
+        let mut remaining = [0u8; 3];
+        handoff_sock.read_exact(&mut remaining).unwrap();
+        assert_eq!(
+            &remaining, b"hi\x11",
+            "handoff must stop right after the last late reply and leave user bytes for Crossterm"
+        );
+
+        // 2. When one probe never replies (e.g. OSC 11 unsupported), the late
+        //    `CSI ? 997 ; 2 n` is still consumed at the raw byte layer AND
+        //    surfaces a Light theme update while user typing, Ctrl-Q, Kitty CSI
+        //    u, arrows, tilde keys, UTF-8, SGR mouse, and bracketed paste all
+        //    decode immediately without stalling.
+        let (reader_sock2, mut writer_sock2) = UnixStream::pair().unwrap();
+        let mut filter2 = super::LateProbeFilter::from_raw(RawLateProbeReader::new(
+            RawInputFd::Owned(OwnedFd::from(reader_sock2)),
+            vtparse::VTParser::new(),
             false,
-            |timeout| {
-                partial
-                    .borrow()
-                    .poll(timeout, |_| Ok(!partial_raw.borrow().is_empty()))
+            PendingProbes {
+                apc: true,
+                osc11: true,
+                dsr: true,
+                cpr: false,
             },
-            || {
-                partial.borrow_mut().read(
-                    |_| Ok(!partial_raw.borrow().is_empty()),
-                    || Ok(partial_raw.borrow_mut().pop_front().expect("partial")),
-                )
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            ev_partial,
-            Some(Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('y'),
-                KeyModifiers::NONE,
-            )))
-        );
-        assert!(!partial.borrow().active);
-
-        // Split ST backslash after completed APC (`awaiting_apc = false`) and
-        // split CSI final byte (`R`) are swallowed without leaking into the
-        // doc.
-        for (tail, awaiting, leaked_byte) in [
-            (&b"\x1b_Gi=31;OK\x1b"[..], false, '\\'),
-            (&b"\x1b[1;3"[..], false, 'R'),
-        ] {
-            let f = std::cell::RefCell::new(crate::terminal::LateProbeFilter::from_partial_probe(
-                tail, awaiting,
-            ));
-            let q = std::cell::RefCell::new(std::collections::VecDeque::from([
-                Event::Key(crossterm::event::KeyEvent::new(
-                    KeyCode::Char(leaked_byte),
-                    KeyModifiers::NONE,
-                )),
-                Event::Key(crossterm::event::KeyEvent::new(
-                    KeyCode::Char('k'),
-                    KeyModifiers::NONE,
-                )),
-            ]));
-            let got = crate::terminal::poll_next_input_or_image(
-                &mut late_store,
-                false,
-                |t| f.borrow().poll(t, |_| Ok(!q.borrow().is_empty())),
-                || {
-                    f.borrow_mut().read(
-                        |_| Ok(!q.borrow().is_empty()),
-                        || Ok(q.borrow_mut().pop_front().expect("tail")),
-                    )
-                },
+            None,
+            None,
+        ));
+        writer_sock2
+            .write_all(
+                b"\x1b[?997;2n\x1b_Gi=31;OK\x9c\
+                  a\xc3\xa9\x11\x1b[113;5u\x1b[1;5D\x1b[5D\x1b[2D\x1b[3C\x1b[3~\x1b[5~\x1b[<0;5;3M\x1b[<0;5;3m\
+                  \x1b[200~hello\n\x1b[31mred\x1b[0m\x1b[201~\x7f\r",
             )
             .unwrap();
-            assert_eq!(
-                got,
-                Some(Event::Key(crossterm::event::KeyEvent::new(
-                    KeyCode::Char('k'),
+        // First read consumes `\x1b[?997;2n` and surfaces the Light theme
+        // update.
+        let _ignored = filter2.read(|| panic!("must stay in raw mode")).unwrap();
+        assert_eq!(
+            filter2.take_theme_update(),
+            Some(crate::terminal::TerminalTheme::Light)
+        );
+        let expected = vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('\u{00e9}'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)),
+            Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 4,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Paste("hello\n\x1b[31mred\x1b[0m".into()),
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ];
+        for exp in expected {
+            let got = filter2
+                .read(|| panic!("must decode in raw mode while OSC 11 is still awaited"))
+                .unwrap();
+            assert_eq!(got, exp);
+        }
+        let pending = filter2.pending().expect("still awaiting osc11");
+        assert!(!pending.dsr, "CSI ? 997 ; 2 n must clear dsr");
+        assert!(!pending.apc, "C1-terminated APC must clear apc");
+        assert!(pending.osc11);
+
+        // Now send the remaining late OSC 11 (Dark, BEL terminated) followed by
+        // 'z': DSR (Light) already won so OSC 11 must not override it, and
+        // handoff leaves 'z' untouched in the socket for Crossterm.
+        writer_sock2
+            .write_all(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07z")
+            .unwrap();
+        let mut fallback_called = false;
+        let ev = filter2
+            .read(|| {
+                fallback_called = true;
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('z'),
                     KeyModifiers::NONE,
                 )))
+            })
+            .unwrap();
+        assert!(fallback_called);
+        assert_eq!(filter2.take_theme_update(), None);
+        assert!(!filter2.is_active());
+        assert_eq!(
+            ev,
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE))
+        );
+
+        // 3. Partial mid-sequence timeout (`run_unix_probe` ends mid-CSI or
+        //    mid-OSC or mid-APC ST) seamlessly completes in RawLateProbeReader
+        //    using the live VTParser state without leaking trailing bytes.
+        for (before_timeout, after_timeout) in [
+            (&b"\x1b[?997;"[..], &b"1nX"[..]),
+            (&b"\x1b]11;rgb:ff/ff"[..], &b"/ff\x1b\\X"[..]),
+            (&b"\x1b_Gi=31;OK\x1b"[..], &b"\\X"[..]),
+            (&b"\x1b[1;3"[..], &b"RX"[..]),
+            (&b"\x1b"[..], &b"[?997;1nX"[..]),
+        ] {
+            let (r_sock, mut w_sock) = UnixStream::pair().unwrap();
+            let mut parser = vtparse::VTParser::new();
+            let mut probe_actor = crate::terminal::CapabilityProbeActor::default();
+            parser.parse(before_timeout, &mut probe_actor);
+            let partial_was_bare_esc = !parser.is_ground() && before_timeout == b"\x1b";
+            let mut f = super::LateProbeFilter::from_raw(RawLateProbeReader::new(
+                RawInputFd::Owned(OwnedFd::from(r_sock)),
+                parser,
+                partial_was_bare_esc,
+                PendingProbes {
+                    apc: true,
+                    osc11: true,
+                    dsr: true,
+                    cpr: !probe_actor.saw_cpr,
+                },
+                probe_actor.dsr_theme,
+                probe_actor.osc11_theme,
+            ));
+            w_sock.write_all(after_timeout).unwrap();
+            let mut got = f
+                .read(|| panic!("must stay in raw mode until 'X' is decoded"))
+                .unwrap();
+            if f.take_theme_update().is_some() {
+                got = f
+                    .read(|| panic!("must stay in raw mode until 'X' is decoded"))
+                    .unwrap();
+            }
+            assert_eq!(
+                got,
+                Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
             );
         }
 
-        // `InConfirmedBody` exits after `OK` when a raw 0x9c C1 ST was dropped
-        // by Crossterm.
-        let c1_filter = std::cell::RefCell::new(
-            crate::terminal::LateProbeFilter::from_partial_probe(b"\x1b_Gi=31;", true),
-        );
-        let c1_raw = std::cell::RefCell::new(std::collections::VecDeque::from([
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('O'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('K'),
-                KeyModifiers::SHIFT,
-            )),
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('h'),
-                KeyModifiers::NONE,
-            )),
-        ]));
-        let ev_c1 = crate::terminal::poll_next_input_or_image(
-            &mut late_store,
+        // 4. Bare Esc pressed during the late-probe window resolves after the
+        //    short escape timeout without blocking.
+        let (esc_r, mut esc_w) = UnixStream::pair().unwrap();
+        let mut esc_filter = super::LateProbeFilter::from_raw(RawLateProbeReader::new(
+            RawInputFd::Owned(OwnedFd::from(esc_r)),
+            vtparse::VTParser::new(),
             false,
-            |t| {
-                c1_filter
-                    .borrow()
-                    .poll(t, |_| Ok(!c1_raw.borrow().is_empty()))
+            PendingProbes {
+                apc: false,
+                osc11: false,
+                dsr: true,
+                cpr: false,
             },
-            || {
-                c1_filter.borrow_mut().read(
-                    |_| Ok(!c1_raw.borrow().is_empty()),
-                    || Ok(c1_raw.borrow_mut().pop_front().expect("c1")),
-                )
-            },
-        )
-        .unwrap();
+            None,
+            None,
+        ));
+        esc_w.write_all(b"\x1b").unwrap();
+        let ev = esc_filter
+            .read(|| panic!("must decode bare Esc before handoff"))
+            .unwrap();
         assert_eq!(
-            ev_c1,
-            Some(Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('h'),
-                KeyModifiers::NONE,
-            )))
+            ev,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
         );
 
-        // Partial ESC at probe timeout followed by `[1;3R` is swallowed even
-        // when `awaiting_apc` is false (graphics reply already received).
-        let partial_esc = std::cell::RefCell::new(
-            crate::terminal::LateProbeFilter::from_partial_probe(b"\x1b_Gi=31;OK\x1b\\\x1b", false),
-        );
-        let partial_csi_q = std::cell::RefCell::new(std::collections::VecDeque::from(
-            "[1;3RQ"
-                .chars()
-                .map(|c| {
-                    Event::Key(crossterm::event::KeyEvent::new(
-                        KeyCode::Char(c),
-                        KeyModifiers::NONE,
-                    ))
-                })
-                .collect::<Vec<_>>(),
-        ));
-        let got_after_csi = crate::terminal::poll_next_input_or_image(
-            &mut late_store,
+        // 5. Outstanding probes remain filtered without timing out into
+        //    Crossterm, and closing the stream hands off cleanly.
+        let (eof_r, eof_w) = UnixStream::pair().unwrap();
+        let mut eof_filter = super::LateProbeFilter::from_raw(RawLateProbeReader::new(
+            RawInputFd::Owned(OwnedFd::from(eof_r)),
+            vtparse::VTParser::new(),
             false,
-            |t| {
-                partial_esc
-                    .borrow()
-                    .poll(t, |_| Ok(!partial_csi_q.borrow().is_empty()))
+            PendingProbes {
+                apc: false,
+                osc11: true,
+                dsr: true,
+                cpr: false,
             },
-            || {
-                partial_esc.borrow_mut().read(
-                    |_| Ok(!partial_csi_q.borrow().is_empty()),
-                    || Ok(partial_csi_q.borrow_mut().pop_front().expect("csi")),
-                )
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            got_after_csi,
-            Some(Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('Q'),
-                KeyModifiers::NONE,
-            )))
+            None,
+            None,
+        ));
+        assert!(
+            !eof_filter
+                .poll(Duration::from_millis(20), |_| panic!("must not hand off"))
+                .unwrap()
         );
+        assert!(eof_filter.is_active());
+        drop(eof_w);
+        let mut saw_handoff = false;
+        let ev = eof_filter
+            .read(|| {
+                saw_handoff = true;
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::CONTROL,
+                )))
+            })
+            .unwrap();
+        assert!(saw_handoff);
+        assert!(!eof_filter.is_active());
+        assert_eq!(
+            ev,
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+        );
+
+        // 6. End-to-end: CPR arrives before a light theme report (both DSR and
+        //    OSC 11 cases); `step_editor_with_theme` wakes from idle and
+        //    updates `editor.theme` from Dark to Light even when no key is
+        //    pressed.
+        for late_theme_reply in [
+            &b"\x1b[?997;2n"[..],
+            &b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\"[..],
+        ] {
+            let (r_sock, mut w_sock) = UnixStream::pair().unwrap();
+            w_sock.write_all(b"\x1b[1;3R").unwrap();
+            let mut probe_sink = Vec::new();
+            let (probe_actor, late) = run_unix_probe_on_fd(
+                RawInputFd::Owned(OwnedFd::from(r_sock)),
+                &mut probe_sink,
+                b"\x1b[?996n\x1b]11;?\x1b\\\x1b[6n",
+                false,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+            let initial_theme =
+                super::resolve_theme(probe_actor.dsr_theme, probe_actor.osc11_theme, None);
+            assert_eq!(initial_theme, crate::terminal::TerminalTheme::Dark);
+            let late_cell = std::cell::RefCell::new(late.expect("late filter"));
+            let mut ed = crate::editor::Editor::with_capabilities(
+                vec![Tab::new("math.md".into(), Document::new("$$x$$\n".into()))],
+                crate::terminal::TerminalCapabilities {
+                    sizing: true,
+                    graphics: true,
+                    theme: initial_theme,
+                },
+            );
+            ed.images = crate::images::ImageStore::synchronous();
+            // Deliver the late light-theme report right after frame 0 draws
+            // (while the editor is idle with no user keystrokes).
+            let mut drawn_theme = crate::terminal::TerminalTheme::Dark;
+            let quit = crate::editor::step_editor_with_theme(
+                &mut ed,
+                ratatui::layout::Size::new(60, 10),
+                |editor, _page, _top, _w, _h, _bar| {
+                    drawn_theme = editor.theme;
+                    w_sock.write_all(late_theme_reply).unwrap();
+                    Ok(())
+                },
+                |t| late_cell.borrow_mut().poll(t, |_| Ok(false)),
+                || {
+                    late_cell
+                        .borrow_mut()
+                        .read(|| panic!("late theme reply must wake without user input"))
+                },
+                || late_cell.borrow_mut().take_theme_update(),
+                Instant::now,
+            )
+            .unwrap();
+            assert!(!quit);
+            assert_eq!(drawn_theme, crate::terminal::TerminalTheme::Dark);
+            assert_eq!(
+                ed.theme,
+                crate::terminal::TerminalTheme::Light,
+                "late theme report must update editor.theme even when idle"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_probe_parses_dsr_color_scheme_osc11_and_colorfgbg() {
+        use super::parse_osc_rgb;
+        use super::resolve_theme;
+        use super::theme_from_colorfgbg;
+        use super::theme_from_rgb;
+        use crate::terminal::TerminalTheme;
+
+        // 1. CSI ? 997 ; 1 n (dark) and CSI ? 997 ; 2 n (light) via vtparse.
+        let mut vt_dark = vtparse::VTParser::new();
+        let mut actor_dark = crate::terminal::CapabilityProbeActor::default();
+        for chunk in [&b"\x1b[?997;"[..], &b"1n\x1b[1;2R"[..]] {
+            vt_dark.parse(chunk, &mut actor_dark);
+        }
+        assert_eq!(actor_dark.dsr_theme, Some(TerminalTheme::Dark));
+        assert!(actor_dark.saw_cpr);
+
+        let mut vt_light = vtparse::VTParser::new();
+        let mut actor_light = crate::terminal::CapabilityProbeActor::default();
+        vt_light.parse(b"\x1b[?997;2n\x1b[1;2R", &mut actor_light);
+        assert_eq!(actor_light.dsr_theme, Some(TerminalTheme::Light));
+
+        // 2. OSC 11 background RGB replies (ST and BEL terminators, 4-digit and
+        //    2-digit hex, #RRGGBB).
+        let mut vt_osc_light = vtparse::VTParser::new();
+        let mut actor_osc_light = crate::terminal::CapabilityProbeActor::default();
+        vt_osc_light.parse(
+            b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\\x1b[1;2R",
+            &mut actor_osc_light,
+        );
+        assert_eq!(actor_osc_light.osc11_theme, Some(TerminalTheme::Light));
+
+        let mut vt_osc_dark = vtparse::VTParser::new();
+        let mut actor_osc_dark = crate::terminal::CapabilityProbeActor::default();
+        vt_osc_dark.parse(
+            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b[1;2R",
+            &mut actor_osc_dark,
+        );
+        assert_eq!(actor_osc_dark.osc11_theme, Some(TerminalTheme::Dark));
+
+        let (r, g, b) = parse_osc_rgb(b"#ffffff").expect("hex rgb");
+        assert_eq!(theme_from_rgb(r, g, b), TerminalTheme::Light);
+        let (r, g, b) = parse_osc_rgb(b"rgb:00/2b/36").expect("2-digit rgb");
+        assert_eq!(theme_from_rgb(r, g, b), TerminalTheme::Dark);
+        let (r, g, b) = parse_osc_rgb(b"rgba:ff/ff/ff/ff").expect("rgba");
+        assert_eq!(theme_from_rgb(r, g, b), TerminalTheme::Light);
+        assert!(parse_osc_rgb(b"not-a-color").is_none());
+
+        // 3. Precedence: DSR color scheme > OSC 11 > COLORFGBG > Dark default.
+        assert_eq!(
+            resolve_theme(
+                Some(TerminalTheme::Light),
+                Some(TerminalTheme::Dark),
+                Some("15;0"),
+            ),
+            TerminalTheme::Light
+        );
+        assert_eq!(
+            resolve_theme(None, Some(TerminalTheme::Light), Some("15;0")),
+            TerminalTheme::Light
+        );
+        assert_eq!(
+            resolve_theme(None, None, Some("0;15")),
+            TerminalTheme::Light
+        );
+        assert_eq!(resolve_theme(None, None, Some("15;0")), TerminalTheme::Dark);
+        assert_eq!(resolve_theme(None, None, None), TerminalTheme::Dark);
+        assert_eq!(
+            theme_from_colorfgbg(Some("0;7")),
+            Some(TerminalTheme::Light)
+        );
+        assert_eq!(
+            theme_from_colorfgbg(Some("15;8")),
+            Some(TerminalTheme::Dark)
+        );
+        assert_eq!(theme_from_colorfgbg(Some("bad")), None);
     }
 }

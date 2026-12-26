@@ -185,7 +185,10 @@ fn escape_link_label(
     // spans, images, autolinks, and inline HTML take precedence over or belong
     // inside link labels in CommonMark, so preserve their brackets intact.
     let probe = format!("x{label}");
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
     let mut protected = vec![false; label.len()];
     let label_span = label_offset..label_offset + label.len();
     for img in parsed_images.overlapping(&label_span, false) {
@@ -200,6 +203,8 @@ fn escape_link_label(
             event,
             Event::Code(_)
                 | Event::InlineHtml(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
                 | Event::Start(Tag::Image { .. })
                 | Event::Start(Tag::Link {
                     link_type: LinkType::Autolink | LinkType::Email,

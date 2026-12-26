@@ -467,6 +467,8 @@ fn code_unwrap_valid_in_context(
             | Event::InlineHtml(_)
             | Event::Html(_)
             | Event::FootnoteReference(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
             | Event::HardBreak => return false,
             Event::Text(t) => {
                 if r.start >= local_check.start && r.end <= local_check.end {

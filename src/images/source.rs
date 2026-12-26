@@ -633,14 +633,14 @@ mod tests {
         let idx = crate::markdown::parse(md_doc, &mut cache);
         let md = idx.formats(md_doc, 0..md_doc.len(), usize::MAX, None);
         assert_eq!(md.images.len(), 2);
-        assert_eq!(md.images[0].src, " photo.png");
+        assert_eq!(md.images[0].file_src(), " photo.png");
         assert_eq!(
-            resolve_source(&md.images[0].src, Some(dir.path())),
+            resolve_source(md.images[0].file_src(), Some(dir.path())),
             ResolvedSource::Local(dir.path().join(" photo.png"))
         );
-        assert_eq!(md.images[1].src, "photo.png");
+        assert_eq!(md.images[1].file_src(), "photo.png");
         assert_eq!(
-            resolve_source(&md.images[1].src, Some(dir.path())),
+            resolve_source(md.images[1].file_src(), Some(dir.path())),
             ResolvedSource::Local(dir.path().join("photo.png"))
         );
     }

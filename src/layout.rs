@@ -26,6 +26,7 @@ pub use image::ImageHit;
 pub use image::ImageLabelKind;
 pub use image::InlineImageSpan;
 pub use image::StableBlockPreview;
+pub(crate) use image::StablePreviewSource;
 use wrap::BreakKind;
 use wrap::LineGlyph;
 use wrap::PendingInlineImage;

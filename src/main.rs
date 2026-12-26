@@ -27,6 +27,7 @@ use editor::edit;
 use tabs::Tab;
 use terminal::TerminalCapabilities;
 use terminal::detect_kitty_capabilities;
+use terminal::detect_theme_capabilities;
 
 fn run_editor(
     tabs: Vec<Tab>,
@@ -40,13 +41,17 @@ fn run_editor(
         }
     };
     let (caps, late_probe_filter) = match kitty {
-        Some(true) => (
-            TerminalCapabilities {
-                sizing: true,
-                graphics: true,
-            },
-            None,
-        ),
+        Some(true) => {
+            let (theme, filter) = detect_theme_capabilities();
+            (
+                TerminalCapabilities {
+                    sizing: true,
+                    graphics: true,
+                    theme,
+                },
+                filter,
+            )
+        }
         Some(false) => (TerminalCapabilities::PLAIN, None),
         None => detect_kitty_capabilities(),
     };

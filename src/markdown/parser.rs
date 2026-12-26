@@ -13,6 +13,7 @@ use super::BlockSpan;
 use super::Callout;
 use super::DetailsBlock;
 use super::Image;
+use super::ImageKind;
 use super::ImageSizeHint;
 use super::Index;
 use super::Link;
@@ -359,9 +360,11 @@ pub(super) fn parse_fragment(
                     }
                     let idx = result.image(Image {
                         range: img_range,
-                        src: dest_url.into_string(),
-                        alt: String::new(),
-                        size: ImageSizeHint::default(),
+                        kind: ImageKind::File {
+                            src: dest_url.into_string(),
+                            alt: String::new(),
+                            size: ImageSizeHint::default(),
+                        },
                     });
                     image_stack.push(idx);
                 } else {
@@ -383,23 +386,27 @@ pub(super) fn parse_fragment(
                 }
                 continue;
             }
-            Event::Text(s) | Event::Code(s) if !image_stack.is_empty() => {
+            Event::Text(s) | Event::Code(s) | Event::InlineMath(s) | Event::DisplayMath(s)
+                if !image_stack.is_empty() =>
+            {
                 // Scan raw source bytes so character references such as
                 // `--&gt;` or `]]&gt;` cannot prematurely close an open HTML
                 // comment or CDATA section.
                 html_state.advance_suppression_text(source);
                 if let Some(&idx) = image_stack.first()
                     && idx != usize::MAX
+                    && let ImageKind::File { alt, .. } = &mut result.images[idx].kind
                 {
-                    result.images[idx].alt.push_str(&s);
+                    alt.push_str(&s);
                 }
                 continue;
             }
             Event::SoftBreak | Event::HardBreak if !image_stack.is_empty() => {
                 if let Some(&idx) = image_stack.first()
                     && idx != usize::MAX
+                    && let ImageKind::File { alt, .. } = &mut result.images[idx].kind
                 {
-                    result.images[idx].alt.push(' ');
+                    alt.push(' ');
                 }
                 continue;
             }
@@ -582,6 +589,34 @@ pub(super) fn parse_fragment(
                 }
                 (ticks, Modifier::REVERSED)
             }
+            Event::InlineMath(tex) => {
+                record_math(
+                    tex.into_string(),
+                    false,
+                    range,
+                    source,
+                    text,
+                    heading_depth,
+                    table_depth,
+                    &mut html_state,
+                    &mut result,
+                );
+                continue;
+            }
+            Event::DisplayMath(tex) => {
+                record_math(
+                    tex.into_string(),
+                    true,
+                    range,
+                    source,
+                    text,
+                    heading_depth,
+                    table_depth,
+                    &mut html_state,
+                    &mut result,
+                );
+                continue;
+            }
             Event::Text(_) => {
                 html_state.advance_suppression_text(source);
                 continue;
@@ -608,6 +643,60 @@ pub(super) fn parse_fragment(
     result.unresolved_link = unresolved_link;
     result.has_cross_block_html = has_cross_block_html;
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_math(
+    latex: String,
+    display: bool,
+    range: Range<usize>,
+    source: &str,
+    text: &str,
+    heading_depth: usize,
+    table_depth: usize,
+    html_state: &mut html_image::HtmlScanState,
+    result: &mut Index,
+) {
+    if html_state.suppresses_images() {
+        html_state.advance_suppression_text(source);
+        return;
+    }
+    let delim_width = if display { 2 } else { 1 };
+    if latex.trim().is_empty() || range.len() <= 2 * delim_width {
+        return;
+    }
+    if source.contains('\n') {
+        let start = range.start + delim_width;
+        let line_end = text[range.end..]
+            .find('\n')
+            .map_or(text.len(), |i| range.end + i);
+        let end = text[range.end..line_end].trim_end_matches('\r').len() + range.end;
+        if let Some(prev) = result.suppressed_blocks.last_mut()
+            && prev.end >= start
+        {
+            prev.end = prev.end.max(end);
+        } else {
+            result.suppressed_blocks.push(BlockSpan {
+                start,
+                body_start: Some(start),
+                end,
+            });
+        }
+    }
+    result.push(range.clone(), Style::Math { display });
+    if heading_depth == 0 && table_depth == 0 {
+        if let Some(target) = html_state.html_link.clone() {
+            result.link(Link {
+                range: range.clone(),
+                label: None,
+                target,
+            });
+        }
+        result.image(Image {
+            range,
+            kind: ImageKind::Math { latex, display },
+        });
+    }
 }
 
 struct ActiveLink {
@@ -880,5 +969,158 @@ mod tests {
         assert_eq!(md.links.len(), 1);
         assert_eq!(md.links[0].target, Target::Url("url".into()));
         assert!(md.details.is_empty());
+    }
+
+    #[test]
+    fn parses_inline_and_display_math_respects_exclusions_and_styles_plain_mode() {
+        use ratatui::style::Color;
+
+        use crate::markdown::BlockContext;
+        use crate::markdown::ImageKind;
+        use crate::markdown::Preview;
+        use crate::markdown::SyntaxCache;
+        use crate::markdown::anchor;
+
+        let doc = concat!(
+            "# Formula $x^2$\n\n",
+            "Inline $E = mc^2$ and cost $5 to $10 or \\$x\\$.\n\n",
+            "$$\n\\sum_{i=1}^n i\n$$\n\n",
+            "Inline code `$a$` and `$$b$$`.\n\n",
+            "```\n$c$\n$$\nd\n$$\n```\n\n",
+            "<!-- $hidden$ -->\n\n",
+            "| $cell$ |\n| --- |\n\n",
+            "![alt $img$](pic.png)\n",
+        );
+        let mut cache = SyntaxCache::default();
+        let index = crate::markdown::parse(doc, &mut cache);
+        let md = index.formats(doc, 0..doc.len(), usize::MAX, None);
+
+        // Expect: inline `$E = mc^2$`, display `$$\n\sum...\n$$`, and file
+        // image `pic.png` (with alt preserving `img`).
+        assert_eq!(md.images.len(), 3);
+        assert_eq!(
+            md.images[0].kind,
+            ImageKind::Math {
+                latex: "E = mc^2".into(),
+                display: false,
+            }
+        );
+        assert_eq!(&doc[md.images[0].range.clone()], "$E = mc^2$");
+        assert_eq!(
+            md.images[1].kind,
+            ImageKind::Math {
+                latex: "\n\\sum_{i=1}^n i\n".into(),
+                display: true,
+            }
+        );
+        assert_eq!(&doc[md.images[1].range.clone()], "$$\n\\sum_{i=1}^n i\n$$");
+        assert_eq!(md.images[2].file_src(), "pic.png");
+        assert_eq!(md.images[2].file_alt(), "alt img");
+
+        // Heading anchor still includes inline math text.
+        assert_eq!(anchor(doc, "formula-x2"), Some(0));
+
+        // Multi-line display math suppresses Markdown list continuation.
+        let preview = Preview::new(doc, &mut cache);
+        let inside_display = doc.find("\\sum").unwrap();
+        assert_eq!(
+            preview.block_context_at(inside_display),
+            BlockContext::Suppressed
+        );
+
+        // Plain-mode formatting colors math Cyan and hides `$` / `$$` when the
+        // cursor is outside, revealing delimiters when cursor enters or a find
+        // match hits inside the math span.
+        let inline_range = md.images[0].range.clone();
+        assert!(md.formats[inline_range.start].is_hidden());
+        assert!(md.formats[inline_range.end - 1].is_hidden());
+        assert_eq!(md.formats[inline_range.start + 1].foreground, Color::Cyan);
+
+        let revealed = index.formats(doc, 0..doc.len(), inline_range.start + 2, None);
+        assert!(!revealed.formats[inline_range.start].is_hidden());
+        assert!(!revealed.formats[inline_range.end - 1].is_hidden());
+        assert_eq!(revealed.formats[inline_range.start].foreground, Color::Cyan);
+
+        let match_revealed = index.formats(
+            doc,
+            0..doc.len(),
+            usize::MAX,
+            Some(&(inline_range.start + 1..inline_range.start + 2)),
+        );
+        assert!(!match_revealed.formats[inline_range.start].is_hidden());
+        assert!(!match_revealed.formats[inline_range.end - 1].is_hidden());
+
+        // Incremental Preview::update succeeds when editing inside a math
+        // paragraph.
+        let mut inc_doc = Document::new("Intro\n\nValue $x^2$ here.\n\nOutro".into());
+        let _ = inc_doc.preview(&mut cache);
+        let pos = inc_doc.source().find("x^2").unwrap();
+        inc_doc.replace(Selection::at(pos), pos..pos + 3, "y^3", None);
+        let updated = inc_doc.preview(&mut cache);
+        let src = inc_doc.source().to_owned();
+        let updated_md = updated
+            .window(0..src.len())
+            .formats(&src, 0..src.len(), usize::MAX, None);
+        assert_eq!(
+            updated_md.images[0].kind,
+            ImageKind::Math {
+                latex: "y^3".into(),
+                display: false,
+            }
+        );
+
+        // Editing shortcuts (Ctrl-B, Ctrl-E, Ctrl-K) treat math spans as
+        // atomic inline elements instead of silently excluding them.
+        let apply = |source: &str, sel: Selection, op: crate::editing::EditOp| -> String {
+            let mut out = source.to_owned();
+            out.replace_range(op.range, &op.replacement);
+            let _ = sel;
+            out
+        };
+        let sel_all = |s: &str| Selection {
+            anchor: 0,
+            cursor: s.len(),
+            drag_reveal: None,
+        };
+        let code_all = apply(
+            "$x$ rest",
+            sel_all("$x$ rest"),
+            crate::editing::toggle_code("$x$ rest", sel_all("$x$ rest")),
+        );
+        assert_eq!(code_all, "`$x$ rest`");
+
+        let bold_math = apply(
+            "$a * b$",
+            sel_all("$a * b$"),
+            crate::editing::toggle_inline("$a * b$", sel_all("$a * b$"), "**"),
+        );
+        assert_eq!(bold_math, "**$a * b$**");
+
+        let code_math = apply(
+            "$x$",
+            sel_all("$x$"),
+            crate::editing::toggle_code("$x$", sel_all("$x$")),
+        );
+        assert_eq!(code_math, "`$x$`");
+
+        let link_math = apply(
+            "$a[0]$",
+            sel_all("$a[0]$"),
+            crate::editing::insert_link("$a[0]$", sel_all("$a[0]$")),
+        );
+        assert_eq!(link_math, "[$a[0]$](url)");
+
+        // Selecting only part of a math span's interior does not corrupt it.
+        let partial_sel = Selection {
+            anchor: 1,
+            cursor: 2,
+            drag_reveal: None,
+        };
+        let partial_bold = apply(
+            "$x + y$",
+            partial_sel,
+            crate::editing::toggle_inline("$x + y$", partial_sel, "**"),
+        );
+        assert_eq!(partial_bold, "$x + y$");
     }
 }

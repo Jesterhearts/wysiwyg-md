@@ -9,6 +9,7 @@ pub(crate) fn options() -> Options {
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
+        | Options::ENABLE_MATH
 }
 
 pub(crate) fn advance_columns(

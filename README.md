@@ -82,6 +82,21 @@ Relative paths start in the current file's directory.
 - Remote HTTP and HTTPS image URLs appear as clickable placeholders. In `--plain` mode or terminals
   without Kitty graphics, images appear as text placeholders.
 
+## Math equations
+
+Inline math (`$E = mc^2$`) and display math blocks (`$$ ... $$`) render as SVG graphics in terminals
+with Kitty graphics support. The editor probes your terminal's dark or light theme on startup and
+renders equation text to match.
+
+- Inline equations (`$...$`) render on a single text row aligned with surrounding text. Click an
+  equation or move the cursor inside it to reveal and edit the LaTeX source, then move away to
+  render it again.
+- Standalone display math blocks (`$$...$$`, single-line or multi-line) render across multiple rows.
+  Click or move onto the block to edit the LaTeX source while keeping a live preview below it.
+- Invalid LaTeX displays an inline error notice without jumping the viewport while you edit.
+- In `--plain` mode or terminals without Kitty graphics, equations render as colored text with `$`
+  and `$$` delimiters hidden until the cursor enters them.
+
 ## Links and footnotes
 
 - Markdown link delimiters and URLs hide when the cursor is outside the link and reveal when editing

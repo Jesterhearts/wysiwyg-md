@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use super::HtmlDimension;
 use super::Image;
+use super::ImageKind;
 use super::ImageSizeHint;
 use super::Target;
 use super::details::DetailsTag;
@@ -1048,9 +1049,7 @@ fn build_image(
     let src = src?;
     Some(Image {
         range,
-        src,
-        alt,
-        size,
+        kind: ImageKind::File { src, alt, size },
     })
 }
 
@@ -1093,20 +1092,26 @@ mod tests {
         );
         let found = scan_images(html, 10);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].src, "a&b.png");
-        assert_eq!(found[0].alt, "Hello \"World\"");
-        assert_eq!(found[0].size.width, Some(HtmlDimension::Pixels(320)));
-        assert_eq!(found[0].size.height, Some(HtmlDimension::Percent(50)));
+        assert_eq!(found[0].file_src(), "a&b.png");
+        assert_eq!(found[0].file_alt(), "Hello \"World\"");
+        assert_eq!(found[0].file_size().width, Some(HtmlDimension::Pixels(320)));
+        assert_eq!(
+            found[0].file_size().height,
+            Some(HtmlDimension::Percent(50))
+        );
         assert_eq!(
             &html[found[0].range.start - 10..found[0].range.end - 10],
             "<img src=\"a&amp;b.png\" alt='Hello &quot;World&quot;' width=\"320px\" \
              height=\"50%\">"
         );
 
-        assert_eq!(found[1].src, "plain.jpg");
-        assert_eq!(found[1].alt, "");
-        assert_eq!(found[1].size.width, None);
-        assert_eq!(found[1].size.height, Some(HtmlDimension::Pixels(200)));
+        assert_eq!(found[1].file_src(), "plain.jpg");
+        assert_eq!(found[1].file_alt(), "");
+        assert_eq!(found[1].file_size().width, None);
+        assert_eq!(
+            found[1].file_size().height,
+            Some(HtmlDimension::Pixels(200))
+        );
         assert_eq!(
             &html[found[1].range.start - 10..found[1].range.end - 10],
             "<IMG\n  src=plain.jpg\n  height=200\n/>"
@@ -1125,8 +1130,8 @@ mod tests {
         );
         let found = scan_images(html, 0);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].src, "real.png");
-        assert_eq!(found[0].alt, "界");
+        assert_eq!(found[0].file_src(), "real.png");
+        assert_eq!(found[0].file_alt(), "界");
     }
 
     #[test]
@@ -1141,7 +1146,7 @@ mod tests {
         // `<img ...>` tag immediately after it.
         let found = scan_images("<a<img src=\"ok.png\">", 0);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].src, "ok.png");
+        assert_eq!(found[0].file_src(), "ok.png");
         assert_eq!(found[0].range, 2..20);
 
         // An unclosed `<img ...` tag must not swallow the following `<img ...>`
@@ -1150,14 +1155,14 @@ mod tests {
         let unclosed = "<div>\n<img src=\"x.png\"\n<img src=\"y.png\">\n</div>";
         let found = scan_images(unclosed, 0);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].src, "y.png");
+        assert_eq!(found[0].file_src(), "y.png");
         assert_eq!(&unclosed[found[0].range.clone()], "<img src=\"y.png\">");
 
         let quoted_lt = "<img alt=\"a < b\" src=\"quoted.png\">";
         let found = scan_images(quoted_lt, 0);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].src, "quoted.png");
-        assert_eq!(found[0].alt, "a < b");
+        assert_eq!(found[0].file_src(), "quoted.png");
+        assert_eq!(found[0].file_alt(), "a < b");
     }
 
     use std::time::Instant;
@@ -1186,14 +1191,14 @@ mod tests {
         let parsed_big = crate::markdown::parse(&big_html, &mut cache);
         let md_big = parsed_big.formats(&big_html, 0..big_html.len(), 0, None);
         assert_eq!(md_big.images.len(), 1);
-        assert_eq!(md_big.images[0].alt.len(), 20_000);
+        assert_eq!(md_big.images[0].file_alt().len(), 20_000);
 
         let quoted = "> Text <img\n> src=\"pic.png\" alt=\"Q\"> tail";
         let parsed_quoted = crate::markdown::parse(quoted, &mut cache);
         let md_quoted = parsed_quoted.formats(quoted, 0..quoted.len(), 0, None);
         assert_eq!(md_quoted.images.len(), 1);
-        assert_eq!(md_quoted.images[0].src, "pic.png");
-        assert_eq!(md_quoted.images[0].alt, "Q");
+        assert_eq!(md_quoted.images[0].file_src(), "pic.png");
+        assert_eq!(md_quoted.images[0].file_alt(), "Q");
         assert_eq!(
             &quoted[md_quoted.images[0].range.clone()],
             "<img\n> src=\"pic.png\" alt=\"Q\">"
@@ -1208,8 +1213,8 @@ mod tests {
         let md = index.formats(lf, 0..lf.len(), usize::MAX, None);
         assert_eq!(md.images.len(), 1);
         let img = &md.images[0];
-        assert_eq!(img.src, "pic.png");
-        assert_eq!(img.alt, "Quoted");
+        assert_eq!(img.file_src(), "pic.png");
+        assert_eq!(img.file_alt(), "Quoted");
         assert_eq!(
             &lf[img.range.clone()],
             "<img\n> src=\"pic.png\" alt=\"Quoted\">"
@@ -1219,7 +1224,7 @@ mod tests {
         let crlf_index = crate::markdown::parse(crlf, &mut cache);
         let crlf_md = crlf_index.formats(crlf, 0..crlf.len(), usize::MAX, None);
         assert_eq!(crlf_md.images.len(), 1);
-        assert_eq!(crlf_md.images[0].src, "pic.png");
+        assert_eq!(crlf_md.images[0].file_src(), "pic.png");
         assert_eq!(
             &crlf[crlf_md.images[0].range.clone()],
             "<img\r\n> src=\"pic.png\">"
@@ -1281,6 +1286,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             block_doc,
@@ -1314,7 +1320,7 @@ mod tests {
         let index = crate::markdown::parse(doc, &mut cache);
         let md = index.formats(doc, 0..doc.len(), usize::MAX, None);
         assert_eq!(md.images.len(), 1);
-        assert_eq!(md.images[0].src, "real.png");
+        assert_eq!(md.images[0].file_src(), "real.png");
 
         // Incremental edit inserting an unclosed `<script>` in an earlier
         // paragraph must force a full reparse and hide images in later
@@ -1363,7 +1369,7 @@ mod tests {
             .window(0..top_end)
             .formats(&source, 0..top_end, usize::MAX, None);
         assert_eq!(top_md.images.len(), 1);
-        assert_eq!(top_md.images[0].src, "first.png");
+        assert_eq!(top_md.images[0].file_src(), "first.png");
 
         // Both images wrapped by one `<a>` tag share the same Arc<str> URL
         // target.
@@ -1440,7 +1446,7 @@ mod tests {
         let index = crate::markdown::parse(doc, &mut cache);
         let md = index.formats(doc, 0..doc.len(), usize::MAX, None);
         assert_eq!(md.images.len(), 1);
-        assert_eq!(md.images[0].src, "real.png");
+        assert_eq!(md.images[0].file_src(), "real.png");
 
         // Incremental edit inserting `<!--` into an earlier HTML block forces a
         // full reparse and hides the later image.
@@ -1503,8 +1509,8 @@ mod tests {
         assert!(!ei_index.has_cross_block_html);
         let ei_md = ei_index.formats(empty_inline, 0..empty_inline.len(), usize::MAX, None);
         assert_eq!(ei_md.images.len(), 2);
-        assert_eq!(ei_md.images[0].src, "a.png");
-        assert_eq!(ei_md.images[1].src, "b.png");
+        assert_eq!(ei_md.images[0].file_src(), "a.png");
+        assert_eq!(ei_md.images[1].file_src(), "b.png");
 
         let empty_block = "<div>\n<!--><img src=\"a.png\"><!---><img src=\"b.png\">\n</div>";
         let eb_index = crate::markdown::parse(empty_block, &mut cache);
@@ -1535,8 +1541,8 @@ mod tests {
         let named_idx = crate::markdown::parse(named, &mut cache);
         let named_md = named_idx.formats(named, 0..named.len(), usize::MAX, None);
         assert_eq!(named_md.images.len(), 1);
-        assert_eq!(named_md.images[0].src, "café.png");
-        assert_eq!(named_md.images[0].alt, "A\u{00A0}B \u{2014} C");
+        assert_eq!(named_md.images[0].file_src(), "café.png");
+        assert_eq!(named_md.images[0].file_alt(), "A\u{00A0}B \u{2014} C");
         assert_eq!(named_md.links.len(), 1);
         assert_eq!(
             named_md.links[0].target,
@@ -1556,14 +1562,14 @@ mod tests {
         let heading_idx = crate::markdown::parse(heading_doc, &mut cache);
         let heading_md = heading_idx.formats(heading_doc, 0..heading_doc.len(), usize::MAX, None);
         assert_eq!(heading_md.images.len(), 1);
-        assert_eq!(heading_md.images[0].src, "real.png");
+        assert_eq!(heading_md.images[0].file_src(), "real.png");
 
         let table_doc =
             "| ![<a href=\"https://evil.example\">card](logo.png) |\n| --- |\n\n![ok](real.png)";
         let table_idx = crate::markdown::parse(table_doc, &mut cache);
         let table_md = table_idx.formats(table_doc, 0..table_doc.len(), usize::MAX, None);
         assert_eq!(table_md.images.len(), 1);
-        assert_eq!(table_md.images[0].src, "real.png");
+        assert_eq!(table_md.images[0].file_src(), "real.png");
         assert!(
             table_md.links.is_empty(),
             "anchor inside excluded table image description must not leak to later images"
@@ -1629,7 +1635,7 @@ mod tests {
         ] {
             let idx = parse(src, &mut SyntaxCache::default());
             let md = idx.formats(src, 0..src.len(), usize::MAX, None);
-            let srcs: Vec<&str> = md.images.iter().map(|i| i.src.as_str()).collect();
+            let srcs: Vec<&str> = md.images.iter().map(|i| i.file_src()).collect();
             assert_eq!(srcs, vec!["first.png", "second.png"], "src: {src:?}");
             assert_eq!(
                 md.links.len(),
@@ -1650,7 +1656,7 @@ mod tests {
             code_md
                 .images
                 .iter()
-                .map(|i| i.src.as_str())
+                .map(|i| i.file_src())
                 .collect::<Vec<_>>(),
             vec!["real.png"]
         );
@@ -1677,7 +1683,7 @@ mod tests {
             cdata_md
                 .images
                 .iter()
-                .map(|i| i.src.as_str())
+                .map(|i| i.file_src())
                 .collect::<Vec<_>>(),
             vec!["second.png"],
             "images inside a cross-block CDATA section must be ignored"
@@ -1712,7 +1718,7 @@ mod tests {
             updated_md
                 .images
                 .iter()
-                .map(|i| i.src.as_str())
+                .map(|i| i.file_src())
                 .collect::<Vec<_>>(),
             vec!["third.png"]
         );
@@ -1733,7 +1739,7 @@ mod tests {
             let idx = parse(src, &mut syntax);
             let md = idx.formats(src, 0..src.len(), usize::MAX, None);
             assert_eq!(
-                md.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(),
+                md.images.iter().map(|i| i.file_src()).collect::<Vec<_>>(),
                 vec!["ok.png"],
                 "closing delimiter in suppressed element must re-enable ok.png: {src:?}"
             );
@@ -1764,7 +1770,7 @@ mod tests {
             let idx = crate::markdown::parse(doc, &mut syntax);
             let md = idx.formats(doc, 0..doc.len(), usize::MAX, None);
             assert_eq!(
-                md.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(),
+                md.images.iter().map(|i| i.file_src()).collect::<Vec<_>>(),
                 vec!["ok.png"],
                 "closing delimiter in consumed reference definition must re-enable ok.png: {doc:?}"
             );
@@ -1793,7 +1799,7 @@ mod tests {
             irc_md
                 .images
                 .iter()
-                .map(|i| i.src.as_str())
+                .map(|i| i.file_src())
                 .collect::<Vec<_>>(),
             vec!["pic.png"],
             "closing </textarea> inside inline HTML comment event must re-enable later images"
@@ -1812,7 +1818,7 @@ mod tests {
             irto_md
                 .images
                 .iter()
-                .map(|i| i.src.as_str())
+                .map(|i| i.file_src())
                 .collect::<Vec<_>>(),
             vec!["pic.png"]
         );
@@ -1831,7 +1837,7 @@ mod tests {
             None,
         );
         assert_eq!(irwi_md.images.len(), 1);
-        assert_eq!(irwi_md.images[0].src, "b.png");
+        assert_eq!(irwi_md.images[0].file_src(), "b.png");
         assert_eq!(
             &inline_raw_with_img[irwi_md.images[0].range.clone()],
             "<img src=\"b.png\">"
@@ -1846,7 +1852,7 @@ mod tests {
             None,
         );
         assert_eq!(qrwi_md.images.len(), 1);
-        assert_eq!(qrwi_md.images[0].src, "b.png");
+        assert_eq!(qrwi_md.images[0].file_src(), "b.png");
         assert_eq!(
             &quoted_raw_with_img[qrwi_md.images[0].range.clone()],
             "<img src=\"b.png\">"
@@ -1862,7 +1868,7 @@ mod tests {
             ccr_md
                 .images
                 .iter()
-                .map(|i| i.src.as_str())
+                .map(|i| i.file_src())
                 .collect::<Vec<_>>(),
             vec!["ok.png"],
             "closing </textarea> inside a Markdown code event must re-enable later images"

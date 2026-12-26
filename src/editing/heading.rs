@@ -316,7 +316,11 @@ fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
             Event::Rule => non_para_blocks[7] += 1,
             Event::Start(Tag::Link { .. }) => non_para_blocks[8] += 1,
             Event::Start(Tag::Image { .. }) => non_para_blocks[9] += 1,
-            Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) => visible.push_str(&t),
+            Event::Text(t)
+            | Event::Code(t)
+            | Event::InlineHtml(t)
+            | Event::InlineMath(t)
+            | Event::DisplayMath(t) => visible.push_str(&t),
             _ => {}
         }
     }
@@ -671,7 +675,7 @@ fn setext_heading_inlines(
             continue;
         }
         match event {
-            Event::Code(_) => code_spans.push(r),
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => code_spans.push(r),
             Event::HardBreak if r.end > 0 && source.as_bytes().get(r.end - 1) == Some(&b'\n') => {
                 hard_break_nls.push(r.end - 1);
             }
@@ -714,6 +718,18 @@ fn setext_inline_signature(markdown_src: &str) -> (usize, [usize; 10], String) {
                 content.push('\0');
                 content.push('H');
                 content.push_str(&h);
+                content.push('\0');
+            }
+            Event::InlineMath(m) => {
+                content.push('\0');
+                content.push('M');
+                content.push_str(&m);
+                content.push('\0');
+            }
+            Event::DisplayMath(m) => {
+                content.push('\0');
+                content.push('D');
+                content.push_str(&m);
                 content.push('\0');
             }
             _ => {}
@@ -1066,7 +1082,9 @@ fn heading_content_origin(
                 | Tag::Image { .. },
             )
             | Event::Code(_)
-            | Event::InlineHtml(_) => {
+            | Event::InlineHtml(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_) => {
                 let end = if let Event::Start(
                     Tag::Link { link_type, .. } | Tag::Image { link_type, .. },
                 ) = &event

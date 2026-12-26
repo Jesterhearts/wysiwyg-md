@@ -166,6 +166,7 @@ impl Editor {
                 revealed_inline: tab.revealed_inline_image,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: self.kitty_graphics,
+                theme: self.theme,
             };
             let details_ctx = layout::DetailsContext {
                 open: &tab.details_open,
@@ -1225,6 +1226,7 @@ mod tests {
                 revealed_inline: tab.revealed_inline_image,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &window,
@@ -1375,6 +1377,7 @@ mod tests {
                 revealed_inline: tab.revealed_inline_image,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &window,
@@ -1468,6 +1471,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = view.page_with_images(
                 &window,
@@ -1534,6 +1538,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let found_page = crate::layout::layout_with_images(
             text,
@@ -1568,6 +1573,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: false,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let plain = crate::layout::layout_with_images(
             text,
@@ -1760,6 +1766,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &window,
@@ -2194,6 +2201,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &win,
@@ -2229,6 +2237,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = view.page_with_images(
                 &win,
@@ -2269,6 +2278,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             inline_src,

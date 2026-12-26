@@ -792,6 +792,18 @@ fn visible_signature(markdown: &str) -> String {
                 sig.push_str(&t);
                 sig.push('\0');
             }
+            Event::InlineMath(t) => {
+                sig.push('\0');
+                sig.push('M');
+                sig.push_str(&t);
+                sig.push('\0');
+            }
+            Event::DisplayMath(t) => {
+                sig.push('\0');
+                sig.push('D');
+                sig.push_str(&t);
+                sig.push('\0');
+            }
             Event::SoftBreak => sig.push_str("\0S"),
             Event::HardBreak => sig.push_str("\0B"),
             _ => {}
@@ -954,7 +966,10 @@ fn escape_literal_asterisks_mapped(
     for (event, range) in Parser::new_ext(inner, opts).into_offset_iter() {
         if matches!(
             event,
-            Event::Code(_) | Event::Start(Tag::Emphasis | Tag::Strong)
+            Event::Code(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
+                | Event::Start(Tag::Emphasis | Tag::Strong)
         ) {
             for flag in &mut protected[range.start.min(inner.len())..range.end.min(inner.len())] {
                 *flag = true;

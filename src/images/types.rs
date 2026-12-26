@@ -4,6 +4,7 @@ use image::metadata::Orientation;
 
 use super::probe::DecoderWorkBuffers;
 use super::source::FileStamp;
+use crate::terminal::TerminalTheme;
 
 pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub(super) const MAX_IMAGE_DIM: u32 = 16_384;
@@ -81,8 +82,8 @@ pub struct ReadyImage {
     pub rows: u16,
     pub px_w: u32,
     pub px_h: u32,
-    pub caption: String,
-    pub open_target: OpenTarget,
+    pub caption: Option<String>,
+    pub open_target: Option<OpenTarget>,
 }
 
 #[cfg(test)]
@@ -90,8 +91,8 @@ pub struct ReadyImage {
 pub struct LoadingImage {
     pub cols: u16,
     pub rows: u16,
-    pub caption: String,
-    pub open_target: OpenTarget,
+    pub caption: Option<String>,
+    pub open_target: Option<OpenTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,8 +117,8 @@ pub(crate) enum PlannedDisplay {
         key: DecodeKey,
         cols: u16,
         rows: u16,
-        caption: String,
-        open_target: OpenTarget,
+        caption: Option<String>,
+        open_target: Option<OpenTarget>,
     },
     Fallback(FallbackImage),
 }
@@ -141,14 +142,51 @@ pub struct DisplayLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DecodeKey {
+pub(crate) struct FileDecodeSource {
     pub(super) stamp: FileStamp,
     pub(super) probed_dims: (u32, u32),
     pub(super) orientation: Orientation,
     pub(super) decoder_buffers: DecoderWorkBuffers,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MathDecodeSource {
+    pub(super) latex: String,
+    pub(super) display: bool,
+    pub(super) theme: TerminalTheme,
+    pub(super) font_size_milli: u32,
+    pub(super) padding_milli: u32,
+    pub(super) y_offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DecodeSource {
+    File(FileDecodeSource),
+    Math(MathDecodeSource),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DecodeKey {
+    pub(super) source: DecodeSource,
     pub(super) canvas_w: u32,
     pub(super) canvas_h: u32,
     pub(super) draw_w: u32,
     pub(super) draw_h: u32,
     pub(super) center_y: bool,
+}
+
+impl DecodeKey {
+    pub(super) fn file_stamp(&self) -> Option<&FileStamp> {
+        match &self.source {
+            DecodeSource::File(file) => Some(&file.stamp),
+            DecodeSource::Math(_) => None,
+        }
+    }
+
+    pub(crate) fn math_latex(&self) -> Option<&str> {
+        match &self.source {
+            DecodeSource::Math(math) => Some(&math.latex),
+            DecodeSource::File(_) => None,
+        }
+    }
 }

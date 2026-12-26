@@ -35,6 +35,23 @@ impl Editor {
     }
 }
 
+pub(crate) fn contains_blank_line(text: &str) -> bool {
+    let mut lines = text.split('\n');
+    let Some(_) = lines.next() else {
+        return false;
+    };
+    let mut iter = lines.peekable();
+    while let Some(line) = iter.next() {
+        // A whitespace-only line followed by another newline creates a blank
+        // line that splits a Markdown paragraph (and any enclosing `$$` math
+        // block).
+        if iter.peek().is_some() && line.trim_matches([' ', '\t', '\r']).is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn update_stable_preview(
     preview: &mut Option<layout::StableBlockPreview>,
     range: &Range<usize>,
@@ -44,17 +61,47 @@ pub(crate) fn update_stable_preview(
     let Some(active) = preview.as_mut() else {
         return;
     };
-    if inserted.contains(['\r', '\n'])
-        || range.start < active.line_start
+    if range.start < active.line_start
         || range.end > active.line_end
         || (range.start == active.line_start && range.end == active.line_end)
-        || before
-            .byte_slice(range.clone())
-            .chunks()
-            .any(|c| c.contains(['\r', '\n']))
     {
         *preview = None;
         return;
+    }
+    let has_newline = inserted.contains(['\r', '\n'])
+        || before
+            .byte_slice(range.clone())
+            .chunks()
+            .any(|c| c.contains(['\r', '\n']));
+    if has_newline {
+        if !matches!(active.source, layout::StablePreviewSource::Math(_)) {
+            *preview = None;
+            return;
+        }
+        // Keep math previews alive across line-break edits strictly inside the
+        // block, while clearing if a newline is added outside its outer edges
+        // or introduces a blank line that breaks the Markdown paragraph.
+        let touches_outer_edge = (range.start == active.line_start
+            && inserted.starts_with(['\r', '\n']))
+            || (range.end == active.line_end && inserted.ends_with(['\r', '\n']));
+        if touches_outer_edge {
+            *preview = None;
+            return;
+        }
+        let mut updated = String::with_capacity(
+            active.line_end - active.line_start - range.len() + inserted.len(),
+        );
+        for chunk in before.byte_slice(active.line_start..range.start).chunks() {
+            updated.push_str(chunk);
+        }
+        updated.push_str(inserted);
+        for chunk in before.byte_slice(range.end..active.line_end).chunks() {
+            updated.push_str(chunk);
+        }
+        if contains_blank_line(&updated) {
+            *preview = None;
+            return;
+        }
     }
     active.line_end = active.line_end - range.len() + inserted.len();
 }
@@ -151,6 +198,7 @@ mod tests {
             revealed_inline: tab.revealed_inline_image,
             stable_preview: tab.stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &window,
@@ -196,6 +244,7 @@ mod tests {
             revealed_inline: tab.revealed_inline_image,
             stable_preview: tab.stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let collapsed = view.page_with_images(
             &window,
@@ -247,6 +296,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = view.page_with_images(
                 &window,
@@ -298,6 +348,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: tab.stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &window,
@@ -401,6 +452,7 @@ mod tests {
             revealed_inline: editor.tabs[0].revealed_inline_image,
             stable_preview: editor.tabs[0].stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &window,
@@ -546,6 +598,7 @@ mod tests {
             revealed_inline: editor.tabs[0].revealed_inline_image,
             stable_preview: editor.tabs[0].stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &window,
@@ -578,6 +631,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = crate::layout::layout_with_images(
                 source,
@@ -605,6 +659,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: Some(&stable),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = crate::layout::layout_with_images(
                 broken,
@@ -629,6 +684,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: Some(&stable),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = crate::layout::layout_with_images(
                 broken,
@@ -656,6 +712,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: Some(&stable),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = crate::layout::layout_with_images(
                 broken,
@@ -683,6 +740,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: Some(&stable),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = crate::layout::layout_with_images(
                 source,
@@ -941,6 +999,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: Some(&stable),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &win,
@@ -1419,7 +1478,7 @@ mod tests {
         );
         let idx = crate::markdown::parse(doc, &mut cache);
         let md = idx.formats(doc, 0..doc.len(), usize::MAX, None);
-        let srcs: Vec<&str> = md.images.iter().map(|img| img.src.as_str()).collect();
+        let srcs: Vec<&str> = md.images.iter().map(|img| img.file_src()).collect();
         assert_eq!(srcs, vec!["shown.png"]);
     }
 
@@ -1693,6 +1752,7 @@ mod tests {
                 revealed_inline: tab.revealed_inline_image,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = view.page_with_images(
                 &win,
@@ -1946,6 +2006,7 @@ mod tests {
             revealed_inline: tab.revealed_inline_image,
             stable_preview: tab.stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &win,
@@ -2102,7 +2163,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let stable_before = editor.tabs[0].stable_image_preview.clone().unwrap();
-        assert_eq!(stable_before.source_src, "a.png");
+        assert_eq!(
+            stable_before.source,
+            crate::layout::StablePreviewSource::File("a.png".into())
+        );
         assert!(stable_before.rows >= 5);
 
         // Insert 'b' so the path becomes `ab.png` (1-row valid header,
@@ -2139,6 +2203,7 @@ mod tests {
                 revealed_inline: tab.revealed_inline_image,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut loading_page = view.page_with_images(
                 &win,
@@ -2167,8 +2232,8 @@ mod tests {
                 loading_page
                     .active_block_preview
                     .as_ref()
-                    .map(|s| s.source_src.as_str()),
-                Some("a.png"),
+                    .map(|s| &s.source),
+                Some(&crate::layout::StablePreviewSource::File("a.png".into())),
                 "pending replacement must not overwrite the previous working stable preview"
             );
         }
@@ -2196,6 +2261,7 @@ mod tests {
             revealed_inline: tab.revealed_inline_image,
             stable_preview: tab.stable_image_preview.as_ref(),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = view.page_with_images(
             &win,

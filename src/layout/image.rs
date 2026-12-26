@@ -29,6 +29,8 @@ use crate::images::resolve_source;
 use crate::images::sanitize_text;
 use crate::markdown::Formats;
 use crate::markdown::Image;
+use crate::markdown::ImageKind;
+use crate::terminal::TerminalTheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageLabelKind {
@@ -63,6 +65,10 @@ pub enum BlockImageRow {
         selected: bool,
         matched: bool,
     },
+    /// Empty row left behind when a multi-row label-less block (such as a
+    /// deferred display math equation) falls back to a single label row,
+    /// preserving row count and scroll anchors.
+    Blank,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +77,7 @@ pub struct InlineImageSpan {
     pub cols: u16,
     pub ready: Option<(u32, u32, u32)>,
     pub decode_key: Option<usize>,
-    pub caption: String,
+    pub caption: Option<String>,
     pub label: Option<String>,
     pub kind: ImageLabelKind,
     pub offset: usize,
@@ -88,10 +94,16 @@ pub struct ImageHit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StablePreviewSource {
+    File(String),
+    Math(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StableBlockPreview {
     pub line_start: usize,
     pub line_end: usize,
-    pub source_src: String,
+    pub source: StablePreviewSource,
     pub cols: u16,
     pub rows: u16,
     pub image_id: Option<u32>,
@@ -101,6 +113,7 @@ pub struct StableBlockPreview {
     pub cell: CellSize,
     pub kitty_graphics: bool,
     pub base_dir: Option<PathBuf>,
+    pub theme: TerminalTheme,
 }
 
 impl StableBlockPreview {
@@ -110,11 +123,15 @@ impl StableBlockPreview {
         cell: CellSize,
         base_dir: Option<&Path>,
         kitty_graphics: bool,
+        theme: TerminalTheme,
     ) -> bool {
-        self.viewport == (view.width, view.height)
+        let env_matches = self.viewport == (view.width, view.height)
             && self.cell == cell
-            && self.kitty_graphics == kitty_graphics
-            && self.base_dir.as_deref() == base_dir
+            && self.kitty_graphics == kitty_graphics;
+        match &self.source {
+            StablePreviewSource::File(_) => env_matches && self.base_dir.as_deref() == base_dir,
+            StablePreviewSource::Math(_) => env_matches && self.theme == theme,
+        }
     }
 }
 
@@ -125,6 +142,7 @@ pub struct ImageContext<'a> {
     pub revealed_inline: Option<usize>,
     pub stable_preview: Option<&'a StableBlockPreview>,
     pub kitty_graphics: bool,
+    pub theme: TerminalTheme,
 }
 
 pub(super) struct PlannedBlockImage<'a> {
@@ -179,6 +197,37 @@ pub(super) fn plan_images<'a>(
     };
     let mut instance_counter = 0usize;
     let mut last_inline_end = 0usize;
+    let ctx_cell_init = ctx.as_deref().map_or(CellSize::default(), |c| c.cell);
+    let ctx_base_dir_init = ctx.as_deref().and_then(|c| c.base_dir);
+    let ctx_kitty_init = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
+    let ctx_theme_init = ctx.as_deref().map_or(TerminalTheme::Dark, |c| c.theme);
+    // When editing a standalone `$$...$$` block, deleting one trailing `$`
+    // turns `$$expr$` into a literal `$` followed by an accidental inline
+    // `$expr$` starting at the second `$`. Suppress only that exact accidental
+    // inline match so the active block preview stays intact with
+    // `[Incomplete math syntax]`.
+    let active_incomplete_math_second_dollar =
+        ctx.as_deref().and_then(|c| c.stable_preview).and_then(|s| {
+            if !matches!(s.source, StablePreviewSource::Math(_))
+                || !s.matches_display(
+                    view,
+                    ctx_cell_init,
+                    ctx_base_dir_init,
+                    ctx_kitty_init,
+                    ctx_theme_init,
+                )
+                || s.line_start < window.start
+                || s.line_end > window.end
+                || !(s.line_start..=s.line_end).contains(&reveal_cursor)
+            {
+                return None;
+            }
+            let line = &text[s.line_start - window.start..s.line_end - window.start];
+            let ws = line.len() - line.trim_start().len();
+            line[ws..]
+                .starts_with("$$")
+                .then_some(s.line_start + ws + 1)
+        });
     for image in images {
         if image.range.start < window.start || image.range.end > window.end {
             continue;
@@ -189,11 +238,28 @@ pub(super) fn plan_images<'a>(
         {
             continue;
         }
+        let ctx_kitty_graphics = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
+        // Without Kitty graphics, math equations stay readable as styled
+        // Markdown text instead of collapsing into placeholder badges.
+        if matches!(image.kind, ImageKind::Math { .. }) && !ctx_kitty_graphics {
+            continue;
+        }
+        if matches!(image.kind, ImageKind::Math { display: false, .. })
+            && active_incomplete_math_second_dollar == Some(image.range.start)
+        {
+            continue;
+        }
         let is_selected = !selected.is_empty()
             && selected.start < image.range.end
             && image.range.start < selected.end;
         let is_matched = has_match(matches, image.range.clone());
-        if let Some(line_range) = classify_block_image(text, window.start, image) {
+        let block_range = match &image.kind {
+            ImageKind::File { .. } | ImageKind::Math { display: true, .. } => {
+                classify_block_image(text, window.start, image)
+            }
+            ImageKind::Math { display: false, .. } => None,
+        };
+        if let Some(line_range) = block_range {
             let revealed = (line_range.start..=line_range.end).contains(&reveal_cursor)
                 || overlaps_active(active_match, line_range.start, line_range.end);
             let display = plan_image_display(image, ImageMode::Block, view, ctx.as_deref_mut());
@@ -207,7 +273,8 @@ pub(super) fn plan_images<'a>(
             let mut rows = Vec::new();
             let ctx_cell = ctx.as_deref().map_or(CellSize::default(), |c| c.cell);
             let ctx_base_dir = ctx.as_deref().and_then(|c| c.base_dir);
-            let ctx_kitty_graphics = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
+            let ctx_theme = ctx.as_deref().map_or(TerminalTheme::Dark, |c| c.theme);
+            let current_source = stable_source_for(image);
             let stable_match = revealed
                 .then(|| {
                     ctx.as_deref()
@@ -220,6 +287,7 @@ pub(super) fn plan_images<'a>(
                                     ctx_cell,
                                     ctx_base_dir,
                                     ctx_kitty_graphics,
+                                    ctx_theme,
                                 )
                         })
                         .cloned()
@@ -235,7 +303,7 @@ pub(super) fn plan_images<'a>(
                         planned.active_block_preview = Some(StableBlockPreview {
                             line_start: line_range.start,
                             line_end: line_range.end,
-                            source_src: image.src.clone(),
+                            source: current_source,
                             cols: ready.cols,
                             rows: ready.rows,
                             image_id: Some(ready.id),
@@ -245,11 +313,13 @@ pub(super) fn plan_images<'a>(
                             cell: ctx_cell,
                             kitty_graphics: ctx_kitty_graphics,
                             base_dir: ctx_base_dir.map(Path::to_path_buf),
+                            theme: ctx_theme,
                         });
                     }
                     push_ready_block_rows(
                         &mut rows,
                         &ready,
+                        ready.rows,
                         Some(key_idx),
                         instance_counter,
                         image.range.start,
@@ -272,8 +342,11 @@ pub(super) fn plan_images<'a>(
                     let key_idx = planned.decode_keys.len();
                     planned.decode_keys.push(key);
                     instance_counter += 1;
+                    let loading_label = caption
+                        .as_deref()
+                        .map(|c| (format!("Loading {c}..."), c.to_owned()));
                     if revealed
-                        && let Some(stable) = stable_match.filter(|s| s.source_src != image.src)
+                        && let Some(stable) = stable_match.filter(|s| s.source != current_source)
                     {
                         // Keep the previous working preview's geometry (and
                         // cached image slices when available) intact while a
@@ -284,13 +357,14 @@ pub(super) fn plan_images<'a>(
                             ctx.as_deref()
                                 .and_then(|c| c.store.image_data(id).map(|_| id))
                         });
+                        let label_pair = loading_label.as_ref().map(|(text, cap)| {
+                            (text.as_str(), cap.as_str(), ImageLabelKind::Loading)
+                        });
                         push_retained_preview_rows(
                             &mut rows,
                             &stable,
                             keep_id,
-                            &format!("Loading {caption}..."),
-                            &caption,
-                            ImageLabelKind::Loading,
+                            label_pair,
                             Some(key_idx),
                             instance_counter,
                             image.range.start,
@@ -305,7 +379,7 @@ pub(super) fn plan_images<'a>(
                             planned.active_block_preview = Some(StableBlockPreview {
                                 line_start: line_range.start,
                                 line_end: line_range.end,
-                                source_src: image.src.clone(),
+                                source: current_source,
                                 cols,
                                 rows: total_rows,
                                 image_id: None,
@@ -315,15 +389,17 @@ pub(super) fn plan_images<'a>(
                                 cell: ctx_cell,
                                 kitty_graphics: ctx_kitty_graphics,
                                 base_dir: ctx_base_dir.map(Path::to_path_buf),
+                                theme: ctx_theme,
                             });
                         }
+                        let label_pair = loading_label.as_ref().map(|(text, cap)| {
+                            (text.as_str(), cap.as_str(), ImageLabelKind::Loading)
+                        });
                         push_loading_block_rows(
                             &mut rows,
                             cols,
                             total_rows,
-                            &format!("Loading {caption}..."),
-                            &caption,
-                            ImageLabelKind::Loading,
+                            label_pair,
                             Some(key_idx),
                             instance_counter,
                             image.range.start,
@@ -338,11 +414,10 @@ pub(super) fn plan_images<'a>(
                 }
                 PlannedDisplay::Fallback(fb) => {
                     // Only retain the previous preview box height when the
-                    // user has actually edited the image path (`source_src !=
-                    // image.src`). If an unedited image fails its initial
-                    // decode, show the normal error fallback immediately.
+                    // user has actually edited the source. If an unedited item
+                    // fails its initial decode, show the error immediately.
                     if let Some(stable) = stable_match
-                        && stable.source_src != image.src
+                        && stable.source != current_source
                         && matches!(fb.kind, FallbackKind::Missing | FallbackKind::Error)
                     {
                         instance_counter += 1;
@@ -355,9 +430,11 @@ pub(super) fn plan_images<'a>(
                             &mut rows,
                             &stable,
                             keep_id,
-                            &fb.label,
-                            &fb.label,
-                            label_kind_from_fallback(fb.kind),
+                            Some((
+                                fb.label.as_str(),
+                                fb.label.as_str(),
+                                label_kind_from_fallback(fb.kind),
+                            )),
                             None,
                             instance_counter,
                             image.range.start,
@@ -458,13 +535,15 @@ pub(super) fn plan_images<'a>(
     }
 
     // Retain the active preview box height even while syntax becomes
-    // temporarily incomplete (for example, typing an unclosed parenthesis).
+    // temporarily incomplete (for example, typing an unclosed parenthesis or
+    // deleting a closing `$`).
     let ctx_cell = ctx.as_deref().map_or(CellSize::default(), |c| c.cell);
     let ctx_base_dir = ctx.as_deref().and_then(|c| c.base_dir);
     let ctx_kitty_graphics = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
+    let ctx_theme = ctx.as_deref().map_or(TerminalTheme::Dark, |c| c.theme);
     if planned.active_block_preview.is_none()
         && let Some(stable) = ctx.as_deref().and_then(|c| c.stable_preview).cloned()
-        && stable.matches_display(view, ctx_cell, ctx_base_dir, ctx_kitty_graphics)
+        && stable.matches_display(view, ctx_cell, ctx_base_dir, ctx_kitty_graphics, ctx_theme)
         && stable.line_start >= window.start
         && stable.line_end <= window.end
         && (stable.line_start..=stable.line_end).contains(&reveal_cursor)
@@ -485,13 +564,27 @@ pub(super) fn plan_images<'a>(
         // their stable preview height while editing.
         let eligible = (stable.line_start..stable.line_end).all(|i| !formats[i].no_image)
             && !overlaps_any(&(stable.line_start..stable.line_end), tables);
-        let looks_like_image = eligible
-            && (trimmed.starts_with("![")
-                || trimmed
-                    .as_bytes()
-                    .get(..4)
-                    .is_some_and(|b| b.eq_ignore_ascii_case(b"<img")));
-        if looks_like_image {
+        let incomplete_label = match &stable.source {
+            StablePreviewSource::File(_)
+                if eligible
+                    && (trimmed.starts_with("![")
+                        || trimmed
+                            .as_bytes()
+                            .get(..4)
+                            .is_some_and(|b| b.eq_ignore_ascii_case(b"<img"))) =>
+            {
+                Some("[Incomplete image syntax]")
+            }
+            StablePreviewSource::Math(_)
+                if eligible
+                    && trimmed.starts_with("$$")
+                    && !crate::editor::contains_blank_line(line_text) =>
+            {
+                Some("[Incomplete math syntax]")
+            }
+            _ => None,
+        };
+        if let Some(incomplete_label) = incomplete_label {
             instance_counter += 1;
             let mut rows = Vec::new();
             let keep_id = stable.image_id.and_then(|id| {
@@ -502,49 +595,19 @@ pub(super) fn plan_images<'a>(
                 && selected.start < stable.line_end
                 && stable.line_start < selected.end;
             let is_matched = has_match(matches, stable.line_start..stable.line_end);
-            if let Some(id) = keep_id {
-                let kept = ReadyImage {
-                    id,
-                    cols: stable.cols,
-                    rows: stable.rows,
-                    px_w: stable.px_w,
-                    px_h: stable.px_h,
-                    caption: String::new(),
-                    open_target: OpenTarget::Remote(String::new()),
-                };
-                push_ready_block_rows(
-                    &mut rows,
-                    &kept,
-                    None,
-                    instance_counter,
-                    stable.line_start,
-                    stable.line_end,
-                    limit,
-                    is_selected,
-                    is_matched,
-                    true,
-                    true,
-                    Some(("[Incomplete image syntax]".into(), ImageLabelKind::Error)),
-                );
-            } else {
-                push_loading_block_rows(
-                    &mut rows,
-                    stable.cols,
-                    stable.rows,
-                    "[Incomplete image syntax]",
-                    "[Incomplete image syntax]",
-                    ImageLabelKind::Error,
-                    None,
-                    instance_counter,
-                    stable.line_start,
-                    stable.line_end,
-                    limit,
-                    is_selected,
-                    is_matched,
-                    true,
-                    true,
-                );
-            }
+            push_retained_preview_rows(
+                &mut rows,
+                &stable,
+                keep_id,
+                Some((incomplete_label, incomplete_label, ImageLabelKind::Error)),
+                None,
+                instance_counter,
+                stable.line_start,
+                stable.line_end,
+                limit,
+                is_selected,
+                is_matched,
+            );
             planned.active_block_preview = Some(stable.clone());
             planned.blocks.push(PlannedBlockImage {
                 line_range: stable.line_start..stable.line_end,
@@ -593,7 +656,7 @@ fn is_grapheme_start(
     if local_offset == 0 || local_offset >= text.len() {
         return true;
     }
-    // ASCII characters never prepend onto `!` or `<` to merge graphemes.
+    // ASCII characters never prepend onto `!`, `<`, or `$` to merge graphemes.
     if text.as_bytes()[local_offset - 1].is_ascii() {
         return true;
     }
@@ -634,74 +697,103 @@ fn classify_block_image(
     Some(window_start + line_start..window_start + line_end)
 }
 
+fn stable_source_for(image: &Image) -> StablePreviewSource {
+    match &image.kind {
+        ImageKind::File { src, .. } => StablePreviewSource::File(src.clone()),
+        ImageKind::Math { latex, .. } => StablePreviewSource::Math(latex.clone()),
+    }
+}
+
 fn plan_image_display(
     image: &Image,
     mode: ImageMode,
     view: View,
     ctx: Option<&mut ImageContext<'_>>,
 ) -> PlannedDisplay {
-    if let Some(ctx) = ctx {
-        return ctx.store.plan_geometry(
-            &image.src,
-            &image.alt,
-            image.size,
-            mode,
-            ctx.base_dir,
-            (view.width, view.height),
-            ctx.cell,
-            ctx.kitty_graphics,
-        );
-    }
-    let resolved = resolve_source(&image.src, None);
-    let caption = {
-        let alt = sanitize_text(&image.alt);
-        if !alt.is_empty() {
-            alt
-        } else {
-            let src = sanitize_text(&image.src);
-            if src.is_empty() { "image".into() } else { src }
+    match &image.kind {
+        ImageKind::Math { latex, display } => {
+            if let Some(ctx) = ctx {
+                return ctx.store.plan_math_geometry(
+                    latex,
+                    *display,
+                    mode,
+                    (view.width, view.height),
+                    ctx.cell,
+                    ctx.kitty_graphics,
+                    ctx.theme,
+                );
+            }
+            PlannedDisplay::Fallback(crate::images::FallbackImage {
+                label: sanitize_text(latex),
+                kind: FallbackKind::Plain,
+                open_target: None,
+            })
         }
-    };
-    let (prefix, kind, open_target) = match resolved {
-        ResolvedSource::Remote(url) => (
-            if mode == ImageMode::Inline {
-                "remote"
-            } else {
-                "Remote image"
-            },
-            FallbackKind::Remote,
-            Some(OpenTarget::Remote(url)),
-        ),
-        ResolvedSource::Local(path) => (
-            if mode == ImageMode::Inline {
-                "img"
-            } else {
-                "Image"
-            },
-            FallbackKind::Plain,
-            Some(OpenTarget::Local(path)),
-        ),
-        ResolvedSource::Invalid(_) => (
-            if mode == ImageMode::Inline {
-                "err"
-            } else {
-                "Invalid image"
-            },
-            FallbackKind::Error,
-            None,
-        ),
-    };
-    PlannedDisplay::Fallback(crate::images::FallbackImage {
-        label: format!("[{prefix}: {caption}]"),
-        kind,
-        open_target,
-    })
+        ImageKind::File { src, alt, size } => {
+            if let Some(ctx) = ctx {
+                return ctx.store.plan_geometry(
+                    src,
+                    alt,
+                    *size,
+                    mode,
+                    ctx.base_dir,
+                    (view.width, view.height),
+                    ctx.cell,
+                    ctx.kitty_graphics,
+                );
+            }
+            let resolved = resolve_source(src, None);
+            let caption = {
+                let alt = sanitize_text(alt);
+                if !alt.is_empty() {
+                    alt
+                } else {
+                    let src = sanitize_text(src);
+                    if src.is_empty() { "image".into() } else { src }
+                }
+            };
+            let (prefix, kind, open_target) = match resolved {
+                ResolvedSource::Remote(url) => (
+                    if mode == ImageMode::Inline {
+                        "remote"
+                    } else {
+                        "Remote image"
+                    },
+                    FallbackKind::Remote,
+                    Some(OpenTarget::Remote(url)),
+                ),
+                ResolvedSource::Local(path) => (
+                    if mode == ImageMode::Inline {
+                        "img"
+                    } else {
+                        "Image"
+                    },
+                    FallbackKind::Plain,
+                    Some(OpenTarget::Local(path)),
+                ),
+                ResolvedSource::Invalid(_) => (
+                    if mode == ImageMode::Inline {
+                        "err"
+                    } else {
+                        "Invalid image"
+                    },
+                    FallbackKind::Error,
+                    None,
+                ),
+            };
+            PlannedDisplay::Fallback(crate::images::FallbackImage {
+                label: format!("[{prefix}: {caption}]"),
+                kind,
+                open_target,
+            })
+        }
+    }
 }
 
 fn planned_open_target(display: &PlannedDisplay) -> Option<OpenTarget> {
     match display {
-        PlannedDisplay::Ready(r, _) => Some(r.open_target.clone()),
-        PlannedDisplay::Pending { open_target, .. } => Some(open_target.clone()),
+        PlannedDisplay::Ready(r, _) => r.open_target.clone(),
+        PlannedDisplay::Pending { open_target, .. } => open_target.clone(),
         PlannedDisplay::Fallback(f) => f.open_target.clone(),
     }
 }
@@ -720,9 +812,7 @@ fn push_retained_preview_rows<'a>(
     rows: &mut Vec<Row<'a>>,
     stable: &StableBlockPreview,
     keep_id: Option<u32>,
-    label_text: &str,
-    label_caption: &str,
-    label_kind: ImageLabelKind,
+    label: Option<(&str, &str, ImageLabelKind)>,
     label_decode_key: Option<usize>,
     instance: usize,
     image_start: usize,
@@ -731,6 +821,15 @@ fn push_retained_preview_rows<'a>(
     selected: bool,
     matched: bool,
 ) {
+    // Valid block math previews omit a caption row (total height =
+    // `stable.rows`), whereas file images include a caption row (total height =
+    // `stable.rows + 1`). Reserve one row for the status/error label on math so
+    // the preview height never grows when math becomes invalid or incomplete.
+    let slice_rows = if matches!(stable.source, StablePreviewSource::Math(_)) && label.is_some() {
+        stable.rows.saturating_sub(1)
+    } else {
+        stable.rows
+    };
     if let Some(id) = keep_id {
         let kept = ReadyImage {
             id,
@@ -738,12 +837,13 @@ fn push_retained_preview_rows<'a>(
             rows: stable.rows,
             px_w: stable.px_w,
             px_h: stable.px_h,
-            caption: label_caption.to_owned(),
-            open_target: OpenTarget::Remote(String::new()),
+            caption: label.map(|(_, cap, _)| cap.to_owned()),
+            open_target: None,
         };
         push_ready_block_rows(
             rows,
             &kept,
+            slice_rows,
             label_decode_key,
             instance,
             image_start,
@@ -753,16 +853,14 @@ fn push_retained_preview_rows<'a>(
             matched,
             true,
             true,
-            Some((label_text.to_owned(), label_kind)),
+            label.map(|(text, _, kind)| (text.to_owned(), kind)),
         );
     } else {
         push_loading_block_rows(
             rows,
             stable.cols,
-            stable.rows,
-            label_text,
-            label_caption,
-            label_kind,
+            slice_rows,
+            label,
             label_decode_key,
             instance,
             image_start,
@@ -780,6 +878,7 @@ fn push_retained_preview_rows<'a>(
 fn push_ready_block_rows<'a>(
     rows: &mut Vec<Row<'a>>,
     ready: &ReadyImage,
+    visible_slices: u16,
     decode_key: Option<usize>,
     instance: usize,
     image_start: usize,
@@ -792,7 +891,7 @@ fn push_ready_block_rows<'a>(
     caption_override: Option<(String, ImageLabelKind)>,
 ) {
     let cols = ready.cols.min(limit).max(1);
-    for slice_row in 0..ready.rows {
+    for slice_row in 0..visible_slices.min(ready.rows) {
         let mut row = Row::new(None, false, 0, 0);
         row.width = cols;
         row.end = line_end;
@@ -820,21 +919,28 @@ fn push_ready_block_rows<'a>(
         });
         rows.push(row);
     }
-    let (caption_text, kind) =
-        caption_override.unwrap_or_else(|| (ready.caption.clone(), ImageLabelKind::Caption));
-    rows.push(build_label_row(
-        &caption_text,
-        &ready.caption,
-        decode_key,
-        kind,
-        image_start,
-        line_end,
-        cols,
-        limit,
-        selected,
-        matched,
-        preview_only,
-    ));
+    let label = caption_override.or_else(|| {
+        ready
+            .caption
+            .as_ref()
+            .map(|c| (c.clone(), ImageLabelKind::Caption))
+    });
+    if let Some((caption_text, kind)) = label {
+        let base_caption = ready.caption.as_deref().unwrap_or(&caption_text);
+        rows.push(build_label_row(
+            &caption_text,
+            base_caption,
+            decode_key,
+            kind,
+            image_start,
+            line_end,
+            cols,
+            limit,
+            selected,
+            matched,
+            preview_only,
+        ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,9 +948,7 @@ fn push_loading_block_rows<'a>(
     rows: &mut Vec<Row<'a>>,
     cols: u16,
     total_rows: u16,
-    text: &str,
-    caption: &str,
-    label_kind: ImageLabelKind,
+    label: Option<(&str, &str, ImageLabelKind)>,
     decode_key: Option<usize>,
     instance: usize,
     image_start: usize,
@@ -884,19 +988,21 @@ fn push_loading_block_rows<'a>(
         });
         rows.push(row);
     }
-    rows.push(build_label_row(
-        text,
-        caption,
-        decode_key,
-        label_kind,
-        image_start,
-        line_end,
-        cols,
-        limit,
-        selected,
-        matched,
-        preview_only,
-    ));
+    if let Some((text, caption, label_kind)) = label {
+        rows.push(build_label_row(
+            text,
+            caption,
+            decode_key,
+            label_kind,
+            image_start,
+            line_end,
+            cols,
+            limit,
+            selected,
+            matched,
+            preview_only,
+        ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,7 +1061,11 @@ pub(super) fn build_inline_item<'a>(
         ),
         PlannedDisplay::Pending { cols, caption, .. } => {
             let cols = (*cols).min(limit).max(1);
-            let (text, _) = truncate_to_width(&format!("Loading {caption}..."), cols);
+            let loading_text = match caption.as_deref() {
+                Some(c) => format!("Loading {c}..."),
+                None => "...".into(),
+            };
+            let (text, _) = truncate_to_width(&loading_text, cols);
             (
                 cols,
                 None,
@@ -969,7 +1079,7 @@ pub(super) fn build_inline_item<'a>(
             (
                 width.max(1),
                 None,
-                fb.label.clone(),
+                Some(fb.label.clone()),
                 Some(text),
                 label_kind_from_fallback(fb.kind),
             )
@@ -1143,6 +1253,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             &text,
@@ -1172,6 +1283,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page2 = crate::layout::layout_with_images(
             ctx_text,
@@ -1250,6 +1362,7 @@ mod tests {
                 revealed_inline: tab.revealed_inline_image,
                 stable_preview: tab.stable_image_preview.as_ref(),
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let page = view.page_with_images(
                 &window,
@@ -1374,6 +1487,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: false,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             source,
@@ -1405,6 +1519,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let long_page = crate::layout::layout_with_images(
                 &long_line,
@@ -1444,6 +1559,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let page = crate::layout::layout_with_images(
             standalone,
@@ -1469,6 +1585,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let inline_page = crate::layout::layout_with_images(
             inline,
@@ -1530,6 +1647,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &b_window,
@@ -1557,6 +1675,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut page = view.page_with_images(
             &window,
@@ -1636,6 +1755,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = short_view.page_with_images(
                 &orig_win,
@@ -1674,6 +1794,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: Some(&orig_stable),
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut repl_page = short_view.page_with_images(
             &repl_win,
@@ -1756,6 +1877,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = sel_view.page_with_images(
                 &b_win,
@@ -1784,6 +1906,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut sel_page = sel_view.page_with_images(
             &both_win,
@@ -1850,6 +1973,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut init_page = cap_view.page_with_images(
                 &cap_win,
@@ -1873,6 +1997,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut cap_page = cap_view.page_with_images(
             &cap_win,
@@ -1912,6 +2037,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut cap_page2 = cap_view.page_with_images(
             &cap_win,
@@ -1934,5 +2060,623 @@ mod tests {
             second_is_ready,
             "visible image slices must take decode priority over a caption-only row"
         );
+    }
+
+    #[test]
+    fn math_inline_block_editing_stable_preview_plain_mode_and_mouse_interactions() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut store = crate::images::ImageStore::synchronous();
+
+        // 1. Inline `$E = mc^2$` and standalone `$x$` render as 1-row inline
+        //    Kitty images, while standalone `$$...$$` renders as multi-row
+        //    block slices without a caption row, and inline `$$x^2$$`
+        //    surrounded by text stays inline.
+        let src = "See $E = mc^2$ end\n$x$\n$$\n\\frac{a}{b}\n$$\nBefore $$y^2$$ after";
+        let page = {
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut store,
+                base_dir: None,
+                cell: crate::images::CellSize::default(),
+                revealed_inline: None,
+                stable_preview: None,
+                kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
+            };
+            crate::layout::layout_with_images(
+                src,
+                Selection::at(src.len()),
+                Default::default(),
+                60,
+                20,
+                true,
+                &mut cache,
+                Some(&mut ctx),
+            )
+        };
+        assert_eq!(page.rows[0].inline_images.len(), 1);
+        assert!(page.rows[0].inline_images[0].ready.is_some());
+        assert_eq!(page.rows[1].inline_images.len(), 1);
+        assert!(page.rows[1].inline_images[0].ready.is_some());
+        assert!(page.rows[1].block_image.is_none());
+
+        let block_slices: Vec<_> = page
+            .rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.block_image,
+                    Some(crate::layout::BlockImageRow::Slice {
+                        image_id: Some(_),
+                        ..
+                    })
+                )
+            })
+            .collect();
+        assert!(
+            block_slices.len() >= 2,
+            "display fraction should span multiple rows"
+        );
+        assert!(
+            page.rows.iter().all(|r| !matches!(
+                r.block_image,
+                Some(crate::layout::BlockImageRow::Label { .. })
+            )),
+            "ready display math blocks must not add a redundant caption row"
+        );
+        let last_row = page.rows.last().unwrap();
+        assert_eq!(last_row.inline_images.len(), 1);
+        assert!(last_row.inline_images[0].ready.is_some());
+
+        // Kitty placements emit transmit + place for all rendered math items.
+        let placements = crate::render::collect_kitty_placements(&page, 0, 20, 0);
+        assert_eq!(placements.len(), 4);
+        let mut wire = Vec::new();
+        crate::render::emit_kitty_placements(&mut wire, &placements, &mut store).unwrap();
+        let wire_str = String::from_utf8(wire).unwrap();
+        assert!(wire_str.contains("a=t,"));
+        assert_eq!(wire_str.matches("a=p,").count(), 4);
+
+        // 2. Plain mode (`kitty_graphics = false`) keeps math as styled text
+        //    with hidden delimiters instead of placeholder badges.
+        let plain_page = {
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut store,
+                base_dir: None,
+                cell: crate::images::CellSize::default(),
+                revealed_inline: None,
+                stable_preview: None,
+                kitty_graphics: false,
+                theme: crate::terminal::TerminalTheme::Dark,
+            };
+            crate::layout::layout_with_images(
+                src,
+                Selection::at(src.len()),
+                Default::default(),
+                60,
+                20,
+                false,
+                &mut cache,
+                Some(&mut ctx),
+            )
+        };
+        assert!(plain_page.rows.iter().all(|r| r.block_image.is_none()));
+        assert!(plain_page.rows.iter().all(|r| r.inline_images.is_empty()));
+        let row0_text: String = plain_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(row0_text, "See E = mc^2 end");
+
+        // 3. Clicking inline math reveals raw `$...$` source in place; moving
+        //    away collapses it back. Ctrl-click on plain math does not error.
+        let inline_doc = "A $x^2$ B";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("math.md".into(), Document::new(inline_doc.into()))],
+            true,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        editor.tabs[0].selection = Selection::at(inline_doc.len());
+        let now = Instant::now();
+
+        // Ctrl-click on the rendered math at col 2 produces no open error.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::CONTROL,
+            }),
+            40,
+            10,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::CONTROL,
+            }),
+            40,
+            10,
+            now,
+        );
+        assert!(editor.message.is_empty());
+
+        // Plain click reveals `$x^2$`.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now + Duration::from_secs(1),
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(editor.tabs[0].revealed_inline_image, Some(2));
+        {
+            let tab = &editor.tabs[0];
+            let index = tab.document.preview(&mut editor.syntax);
+            let view = crate::layout::View {
+                width: 40,
+                height: 9,
+                kitty: true,
+            };
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut editor.images,
+                base_dir: None,
+                cell: editor.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+                theme: editor.theme,
+            };
+            let revealed_page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            let revealed_text: String = revealed_page.rows[0]
+                .glyphs
+                .iter()
+                .map(|g| g.text)
+                .collect();
+            assert_eq!(revealed_text, "A $x^2$ B");
+        }
+
+        // 4. Editing a block `$$` equation into invalid LaTeX or incomplete
+        //    `$$` syntax retains the previous preview without jumping.
+        let block_doc = "$$\\frac{a}{b}$$\nnext";
+        let mut bed = crate::editor::Editor::new(
+            vec![Tab::new("block.md".into(), Document::new(block_doc.into()))],
+            true,
+        );
+        bed.images = crate::images::ImageStore::synchronous();
+        let before_close = block_doc.find("$$").unwrap() + 2 + "\\frac{a}{b}".len();
+        bed.tabs[0].selection = Selection::at(before_close);
+
+        // Insert an unknown LaTeX macro while keeping `$$...$$` closed:
+        // stable preview stays visible with a `[Math error: ...]` label.
+        bed.send(Event::Paste("\\badcmd".into()), 60, 20, now);
+        assert_eq!(
+            bed.tabs[0].document.source(),
+            "$$\\frac{a}{b}\\badcmd$$\nnext"
+        );
+        {
+            let tab = &bed.tabs[0];
+            let index = tab.document.preview(&mut bed.syntax);
+            let view = crate::layout::View {
+                width: 60,
+                height: 19,
+                kitty: true,
+            };
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut bed.images,
+                base_dir: None,
+                cell: bed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+                theme: bed.theme,
+            };
+            let err_page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            assert!(err_page.rows.iter().any(|r| matches!(
+                r.block_image,
+                Some(crate::layout::BlockImageRow::Slice { stale: true, .. })
+            )));
+            assert!(err_page.rows.iter().any(|r| matches!(
+                &r.block_image,
+                Some(crate::layout::BlockImageRow::Label {
+                    text,
+                    kind: crate::layout::ImageLabelKind::Error,
+                    ..
+                }) if text.starts_with("[Math error:")
+            )));
+        }
+
+        // Pressing Enter before the closing `$$` keeps the retained math
+        // preview intact across line-break edits inside the block.
+        let before_close_dd = bed.tabs[0].document.source().find("$$\n").unwrap();
+        bed.tabs[0].selection = Selection::at(before_close_dd);
+        bed.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            60,
+            20,
+            now,
+        );
+        assert_eq!(
+            bed.tabs[0].document.source(),
+            "$$\\frac{a}{b}\\badcmd\n$$\nnext"
+        );
+        {
+            let tab = &bed.tabs[0];
+            let index = tab.document.preview(&mut bed.syntax);
+            let view = crate::layout::View {
+                width: 60,
+                height: 19,
+                kitty: true,
+            };
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut bed.images,
+                base_dir: None,
+                cell: bed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+                theme: bed.theme,
+            };
+            let multiline_err_page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            assert!(multiline_err_page.rows.iter().any(|r| matches!(
+                r.block_image,
+                Some(crate::layout::BlockImageRow::Slice { stale: true, .. })
+            )));
+            assert!(multiline_err_page.rows.iter().any(|r| matches!(
+                &r.block_image,
+                Some(crate::layout::BlockImageRow::Label {
+                    text,
+                    kind: crate::layout::ImageLabelKind::Error,
+                    ..
+                }) if text.starts_with("[Math error:")
+            )));
+        }
+
+        // Delete both trailing `$` delimiters to break the `$$` block:
+        // incomplete math syntax retains stable preview too.
+        let nl = bed.tabs[0].document.source().find("\nnext").unwrap();
+        bed.tabs[0].selection = Selection::at(nl);
+        for _ in 0..2 {
+            bed.send(
+                Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+                60,
+                20,
+                now,
+            );
+        }
+        assert_eq!(
+            bed.tabs[0].document.source(),
+            "$$\\frac{a}{b}\\badcmd\n\nnext"
+        );
+        // Backspace the trailing newline so the incomplete block stays one
+        // paragraph without a blank line before checking `[Incomplete math
+        // syntax]`.
+        let nl2 = bed.tabs[0].document.source().find("\n\nnext").unwrap() + 1;
+        bed.tabs[0].selection = Selection::at(nl2);
+        bed.send(
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            60,
+            20,
+            now,
+        );
+        assert_eq!(
+            bed.tabs[0].document.source(),
+            "$$\\frac{a}{b}\\badcmd\nnext"
+        );
+        {
+            let tab = &bed.tabs[0];
+            let index = tab.document.preview(&mut bed.syntax);
+            let view = crate::layout::View {
+                width: 60,
+                height: 19,
+                kitty: true,
+            };
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut bed.images,
+                base_dir: None,
+                cell: bed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+                theme: bed.theme,
+            };
+            let inc_page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            assert!(inc_page.rows.iter().any(|r| matches!(
+                &r.block_image,
+                Some(crate::layout::BlockImageRow::Label {
+                    text,
+                    kind: crate::layout::ImageLabelKind::Error,
+                    ..
+                }) if text == "[Incomplete math syntax]"
+            )));
+        }
+    }
+
+    #[test]
+    fn deferred_display_math_renders_text_fallback_and_math_errors_preserve_preview_height() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        // 1. Exhaust the 64-image cache budget with 64 distinct inline
+        //    equations followed by a display math equation. The deferred
+        //    display math equation must show a visible `[Math: ...]` fallback
+        //    label on its first row and blank rows below, never an empty box.
+        let mut doc = String::new();
+        for i in 0..64 {
+            doc.push_str(&format!("$x_{{{i}}}$ "));
+            if i % 8 == 7 {
+                doc.push('\n');
+            }
+        }
+        doc.push_str("$$\\frac{a}{b}$$\nend");
+
+        let mut store = crate::images::ImageStore::synchronous();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: None,
+            cell: crate::images::CellSize {
+                width: 10,
+                height: 20,
+            },
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
+        };
+        let page = crate::layout::layout_with_images(
+            &doc,
+            Selection::at(doc.len()),
+            Default::default(),
+            80,
+            30,
+            true,
+            &mut cache,
+            Some(&mut ctx),
+        );
+        let fallback_labels: Vec<_> = page
+            .rows
+            .iter()
+            .filter_map(|r| match &r.block_image {
+                Some(crate::layout::BlockImageRow::Label { text, kind, .. }) => Some((text, kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fallback_labels,
+            vec![(
+                &String::from("[Math: \\frac{a}{b}]"),
+                &crate::layout::ImageLabelKind::Plain,
+            )],
+            "deferred display math must display a readable fallback label"
+        );
+        assert!(
+            !page.rows.iter().any(|r| matches!(
+                r.block_image,
+                Some(crate::layout::BlockImageRow::Slice { image_id: None, .. })
+            )),
+            "deferred display math must not leave empty placeholder box slices"
+        );
+
+        // 2. Editing a valid display math block near the bottom of the viewport
+        //    into invalid or incomplete LaTeX must keep the exact preview row
+        //    count so `Page::follow` never scrolls the viewport.
+        for expr in ["$$x$$", "$$\\frac{a}{b}$$"] {
+            let mut src = String::from("L1\nL2\nL3\nL4\nL5\n");
+            let math_offset = src.len();
+            src.push_str(expr);
+            src.push_str("\ntail");
+            let mut ed = crate::editor::Editor::new(
+                vec![Tab::new("math_height.md".into(), Document::new(src))],
+                true,
+            );
+            ed.images = crate::images::ImageStore::synchronous();
+            let now = Instant::now();
+            // Position cursor inside the display math block so `Right` lands
+            // right before the closing `$$`.
+            ed.tabs[0].selection = Selection::at(math_offset + expr.len() - 3);
+            let view = crate::layout::View {
+                width: 60,
+                height: 8,
+                kitty: true,
+            };
+            // Render initial revealed valid math to seed
+            // `stable_image_preview`.
+            ed.send(
+                Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+                60,
+                9,
+                now,
+            );
+            let (valid_rows, valid_top) = {
+                let tab = &ed.tabs[0];
+                let index = tab.document.preview(&mut ed.syntax);
+                let window = view.window_with_state(
+                    &tab.document.text,
+                    index,
+                    tab.selection.cursor,
+                    tab.stable_image_preview.as_ref(),
+                    &tab.details_open,
+                );
+                let mut ctx = crate::layout::ImageContext {
+                    store: &mut ed.images,
+                    base_dir: None,
+                    cell: ed.cell,
+                    revealed_inline: tab.revealed_inline_image,
+                    stable_preview: tab.stable_image_preview.as_ref(),
+                    kitty_graphics: true,
+                    theme: ed.theme,
+                };
+                let page = view.page_with_images(
+                    &window,
+                    index,
+                    tab.selection,
+                    Default::default(),
+                    Some(&mut ctx),
+                );
+                let top = page.follow(0, view.height);
+                (page.rows.len(), top)
+            };
+
+            // Edit valid math into invalid LaTeX (`\badcmd`) and check row
+            // count + follow.
+            for ch in "\\badcmd".chars() {
+                ed.send(
+                    Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                    60,
+                    9,
+                    now,
+                );
+            }
+            let (err_rows, err_top) = {
+                let tab = &ed.tabs[0];
+                let index = tab.document.preview(&mut ed.syntax);
+                let window = view.window_with_state(
+                    &tab.document.text,
+                    index,
+                    tab.selection.cursor,
+                    tab.stable_image_preview.as_ref(),
+                    &tab.details_open,
+                );
+                let mut ctx = crate::layout::ImageContext {
+                    store: &mut ed.images,
+                    base_dir: None,
+                    cell: ed.cell,
+                    revealed_inline: tab.revealed_inline_image,
+                    stable_preview: tab.stable_image_preview.as_ref(),
+                    kitty_graphics: true,
+                    theme: ed.theme,
+                };
+                let page = view.page_with_images(
+                    &window,
+                    index,
+                    tab.selection,
+                    Default::default(),
+                    Some(&mut ctx),
+                );
+                assert!(page.rows.iter().any(|r| matches!(
+                    &r.block_image,
+                    Some(crate::layout::BlockImageRow::Label {
+                        text,
+                        kind: crate::layout::ImageLabelKind::Error,
+                        ..
+                    }) if text.starts_with("[Math error:")
+                )));
+                let top = page.follow(valid_top, view.height);
+                (page.rows.len(), top)
+            };
+            assert_eq!(
+                err_rows, valid_rows,
+                "invalid math error label must preserve preview height for {expr}"
+            );
+            assert_eq!(
+                err_top, valid_top,
+                "invalid math error label must not scroll viewport for {expr}"
+            );
+
+            // Delete one closing `$` to make syntax incomplete and verify
+            // height + viewport remain identical.
+            let close_pos = ed.tabs[0].document.source().find("$$\ntail").unwrap() + 2;
+            ed.tabs[0].selection = Selection::at(close_pos);
+            ed.send(
+                Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+                60,
+                9,
+                now,
+            );
+            let (inc_rows, inc_top) = {
+                let tab = &ed.tabs[0];
+                let index = tab.document.preview(&mut ed.syntax);
+                let window = view.window_with_state(
+                    &tab.document.text,
+                    index,
+                    tab.selection.cursor,
+                    tab.stable_image_preview.as_ref(),
+                    &tab.details_open,
+                );
+                let mut ctx = crate::layout::ImageContext {
+                    store: &mut ed.images,
+                    base_dir: None,
+                    cell: ed.cell,
+                    revealed_inline: tab.revealed_inline_image,
+                    stable_preview: tab.stable_image_preview.as_ref(),
+                    kitty_graphics: true,
+                    theme: ed.theme,
+                };
+                let page = view.page_with_images(
+                    &window,
+                    index,
+                    tab.selection,
+                    Default::default(),
+                    Some(&mut ctx),
+                );
+                assert!(page.rows.iter().any(|r| matches!(
+                    &r.block_image,
+                    Some(crate::layout::BlockImageRow::Label {
+                        text,
+                        kind: crate::layout::ImageLabelKind::Error,
+                        ..
+                    }) if text == "[Incomplete math syntax]"
+                )));
+                let top = page.follow(valid_top, view.height);
+                (page.rows.len(), top)
+            };
+            assert_eq!(
+                inc_rows, valid_rows,
+                "incomplete math label must preserve preview height for {expr}"
+            );
+            assert_eq!(
+                inc_top, valid_top,
+                "incomplete math label must not scroll viewport for {expr}"
+            );
+        }
     }
 }

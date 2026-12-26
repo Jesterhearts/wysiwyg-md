@@ -44,11 +44,48 @@ pub struct ImageSizeHint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    File {
+        src: String,
+        alt: String,
+        size: ImageSizeHint,
+    },
+    Math {
+        latex: String,
+        display: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     pub range: Range<usize>,
-    pub src: String,
-    pub alt: String,
-    pub size: ImageSizeHint,
+    pub kind: ImageKind,
+}
+
+impl Image {
+    #[cfg(test)]
+    pub(crate) fn file_src(&self) -> &str {
+        match &self.kind {
+            ImageKind::File { src, .. } => src,
+            ImageKind::Math { .. } => panic!("expected file image, got math"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_alt(&self) -> &str {
+        match &self.kind {
+            ImageKind::File { alt, .. } => alt,
+            ImageKind::Math { .. } => panic!("expected file image, got math"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_size(&self) -> ImageSizeHint {
+        match &self.kind {
+            ImageKind::File { size, .. } => *size,
+            ImageKind::Math { .. } => panic!("expected file image, got math"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -109,7 +146,11 @@ pub fn anchor(
                 start = Some(range.start);
                 title.clear();
             }
-            Event::Text(s) | Event::Code(s) if start.is_some() => title.push_str(&s),
+            Event::Text(s) | Event::Code(s) | Event::InlineMath(s) | Event::DisplayMath(s)
+                if start.is_some() =>
+            {
+                title.push_str(&s);
+            }
             Event::End(TagEnd::Heading(_)) => {
                 let lowercase = title.to_lowercase();
                 let slug: String = lowercase
@@ -224,6 +265,9 @@ impl Callout {
 enum Style {
     Link(usize),
     Image(usize),
+    Math {
+        display: bool,
+    },
     Task(bool),
     Bullet(u8),
     BlockQuote {

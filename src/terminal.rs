@@ -15,11 +15,14 @@ use crate::editor::is_selection_event;
 use crate::images;
 
 mod probe;
+#[cfg(unix)]
+mod raw_input;
 
 #[cfg(test)]
 pub(crate) use probe::CapabilityProbeActor;
 pub use probe::LateProbeFilter;
 pub use probe::detect_kitty_capabilities;
+pub use probe::detect_theme_capabilities;
 #[cfg(test)]
 pub(crate) use probe::is_kitty_graphics_probe_ok;
 
@@ -81,16 +84,25 @@ impl Drop for Capture {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TerminalTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalCapabilities {
     pub sizing: bool,
     pub graphics: bool,
+    pub theme: TerminalTheme,
 }
 
 impl TerminalCapabilities {
     pub const PLAIN: Self = Self {
         sizing: false,
         graphics: false,
+        theme: TerminalTheme::Dark,
     };
 }
 
@@ -98,6 +110,7 @@ pub enum LoopEvent {
     Input(Event),
     ImageUpdate,
     DragScrollTick,
+    ThemeUpdate(TerminalTheme),
 }
 
 #[cfg(test)]
@@ -111,26 +124,39 @@ where
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
 {
-    match poll_next_event(images, defer_images, None, poll_fn, read_fn, Instant::now)? {
+    match poll_next_event(
+        images,
+        defer_images,
+        None,
+        poll_fn,
+        read_fn,
+        || None,
+        Instant::now,
+    )? {
         LoopEvent::Input(event) => Ok(Some(event)),
-        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick => Ok(None),
+        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick | LoopEvent::ThemeUpdate(_) => Ok(None),
     }
 }
 
-pub fn poll_next_event<P, R, N>(
+pub fn poll_next_event<P, R, T, N>(
     images: &mut images::ImageStore,
     defer_images: bool,
     drag_scroll_at: Option<Instant>,
     mut poll_fn: P,
     mut read_fn: R,
+    mut theme_fn: T,
     mut now_fn: N,
 ) -> io::Result<LoopEvent>
 where
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
+    T: FnMut() -> Option<TerminalTheme>,
     N: FnMut() -> Instant,
 {
     loop {
+        if let Some(theme) = theme_fn() {
+            return Ok(LoopEvent::ThemeUpdate(theme));
+        }
         // Always drain already-queued terminal input before applying completed
         // or failed background image updates or drag-scroll ticks so a mouse
         // release or move targets the rendered rows it was issued against and
@@ -168,6 +194,9 @@ where
                     continue;
                 }
             }
+        }
+        if let Some(theme) = theme_fn() {
+            return Ok(LoopEvent::ThemeUpdate(theme));
         }
         match read_fn()? {
             Event::Key(k) if k.kind == KeyEventKind::Release => continue,

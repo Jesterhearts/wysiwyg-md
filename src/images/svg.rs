@@ -105,10 +105,40 @@ pub(super) fn decode_svg_canvas(
     max_alloc: u64,
     max_file_bytes: u64,
 ) -> Result<Vec<u8>, DecodeError> {
-    let draw_w = key.draw_w;
-    let draw_h = key.draw_h;
-    let canvas_w = key.canvas_w;
-    let canvas_h = key.canvas_h;
+    let bytes = read_svg_bytes(file, max_file_bytes).map_err(|err| {
+        let is_limit = err.kind() == io::ErrorKind::Other;
+        DecodeError {
+            message: err.to_string(),
+            is_io: !is_limit,
+            changed: false,
+            allow_open: is_limit,
+        }
+    })?;
+    let y_offset = if key.center_y {
+        key.canvas_h.saturating_sub(key.draw_h) / 2
+    } else {
+        0
+    };
+    render_svg_bytes_to_canvas(
+        &bytes,
+        key.canvas_w,
+        key.canvas_h,
+        key.draw_w,
+        key.draw_h,
+        y_offset,
+        max_alloc,
+    )
+}
+
+pub(super) fn render_svg_bytes_to_canvas(
+    bytes: &[u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    draw_w: u32,
+    draw_h: u32,
+    y_offset: u32,
+    max_alloc: u64,
+) -> Result<Vec<u8>, DecodeError> {
     let pixmap_bytes = u64::from(draw_w)
         .saturating_mul(u64::from(draw_h))
         .saturating_mul(4);
@@ -123,33 +153,36 @@ pub(super) fn decode_svg_canvas(
             allow_open: true,
         });
     }
-    let bytes = read_svg_bytes(file, max_file_bytes).map_err(|err| {
-        let is_limit = err.kind() == io::ErrorKind::Other;
-        DecodeError {
-            message: err.to_string(),
-            is_io: !is_limit,
-            changed: false,
-            allow_open: is_limit,
-        }
-    })?;
     let opts = usvg::Options::default();
     let resolvers = usvg::Resolvers {
         image_href: no_external_images(),
         font: &*SYSTEM_FONTS,
     };
-    let tree = usvg::Tree::from_data(&bytes, &opts, &resolvers).map_err(|err| DecodeError {
+    let tree = usvg::Tree::from_data(bytes, &opts, &resolvers).map_err(|err| DecodeError {
         message: format!("invalid SVG: {err}"),
         is_io: false,
         changed: false,
         allow_open: false,
     })?;
+    let tree_size = tree.size();
+    if !tree_size.width().is_finite()
+        || !tree_size.height().is_finite()
+        || tree_size.width() <= 0.0
+        || tree_size.height() <= 0.0
+    {
+        return Err(DecodeError {
+            message: "invalid SVG dimensions".into(),
+            is_io: false,
+            changed: false,
+            allow_open: false,
+        });
+    }
     let mut pixmap = tiny_skia::Pixmap::new(draw_w, draw_h).ok_or_else(|| DecodeError {
         message: "invalid SVG render size".into(),
         is_io: false,
         changed: false,
         allow_open: false,
     })?;
-    let tree_size = tree.size();
     let sx = draw_w as f32 / tree_size.width();
     let sy = draw_h as f32 / tree_size.height();
     resvg::render(
@@ -163,11 +196,7 @@ pub(super) fn decode_svg_canvas(
     let draw_w = draw_w as usize;
     let draw_h = draw_h as usize;
     let mut canvas = vec![0u8; canvas_w * canvas_h * 4];
-    let y_offset = if key.center_y {
-        canvas_h.saturating_sub(draw_h) / 2
-    } else {
-        0
-    };
+    let y_offset = (y_offset as usize).min(canvas_h.saturating_sub(draw_h));
     let pixels = pixmap.pixels();
     for y in 0..draw_h {
         let dst_row = (y + y_offset) * canvas_w * 4;

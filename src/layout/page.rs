@@ -84,14 +84,30 @@ impl Page<'_> {
         }
         store.end_frame();
 
+        let mut has_label = vec![false; self.decode_keys.len()];
+        for row in &self.rows {
+            if let Some(BlockImageRow::Label {
+                decode_key: Some(k),
+                ..
+            }) = &row.block_image
+            {
+                has_label[*k] = true;
+            }
+        }
+
         let limit = self.limit;
+        let decode_keys = &self.decode_keys;
         for row in &mut self.rows {
+            let mut replacement_block: Option<(BlockImageRow, Option<u16>)> = None;
             match &mut row.block_image {
                 Some(BlockImageRow::Slice {
                     image_id,
                     decode_key: Some(k),
+                    slice_row,
+                    cols,
                     px_w,
                     px_h,
+                    selected,
                     stale,
                     ..
                 }) => {
@@ -110,10 +126,49 @@ impl Page<'_> {
                                 *px_w = *w;
                                 *px_h = *h;
                             }
-                            AdmitOutcome::Loading
-                            | AdmitOutcome::Deferred
-                            | AdmitOutcome::Failed(_) => {
+                            AdmitOutcome::Loading => {
                                 *image_id = None;
+                            }
+                            AdmitOutcome::Deferred | AdmitOutcome::Failed(_) => {
+                                if !has_label[*k] {
+                                    if *slice_row == 0 {
+                                        let caption = decode_keys[*k]
+                                            .math_latex()
+                                            .map(crate::images::sanitize_text)
+                                            .unwrap_or_else(|| "math".into());
+                                        let (raw_text, kind) = match outcome {
+                                            AdmitOutcome::Deferred => (
+                                                format!("[Math: {caption}]"),
+                                                ImageLabelKind::Plain,
+                                            ),
+                                            AdmitOutcome::Failed(reason) => (
+                                                format!("[Math error: {reason}]"),
+                                                ImageLabelKind::Error,
+                                            ),
+                                            _ => unreachable!(),
+                                        };
+                                        let (text, width) = truncate_to_width(&raw_text, limit);
+                                        let matched = row.glyphs.first().is_some_and(|g| g.matched);
+                                        let min_width = *cols;
+                                        let new_width = width.max(min_width).min(limit).max(1);
+                                        replacement_block = Some((
+                                            BlockImageRow::Label {
+                                                text,
+                                                caption,
+                                                min_width,
+                                                decode_key: Some(*k),
+                                                kind,
+                                                selected: *selected,
+                                                matched,
+                                            },
+                                            Some(new_width),
+                                        ));
+                                    } else {
+                                        replacement_block = Some((BlockImageRow::Blank, None));
+                                    }
+                                } else {
+                                    *image_id = None;
+                                }
                             }
                         }
                     }
@@ -157,6 +212,15 @@ impl Page<'_> {
                 }
                 _ => {}
             }
+            if let Some((block, new_width)) = replacement_block {
+                row.block_image = Some(block);
+                if let Some(w) = new_width {
+                    row.width = w;
+                    if let Some((x, _)) = &mut row.break_highlight {
+                        *x = row.width;
+                    }
+                }
+            }
             for inline in &mut row.inline_images {
                 let Some(k) = inline.decode_key else {
                     continue;
@@ -172,24 +236,31 @@ impl Page<'_> {
                     }
                     AdmitOutcome::Loading => {
                         inline.ready = None;
-                        let (t, _) = truncate_to_width(
-                            &format!("Loading {}...", inline.caption),
-                            inline.cols,
-                        );
+                        let text = match inline.caption.as_deref() {
+                            Some(caption) => format!("Loading {caption}..."),
+                            None => "...".into(),
+                        };
+                        let (t, _) = truncate_to_width(&text, inline.cols);
                         inline.label = Some(t);
                         inline.kind = ImageLabelKind::Loading;
                     }
                     AdmitOutcome::Deferred => {
                         inline.ready = None;
-                        let (t, _) =
-                            truncate_to_width(&format!("[img: {}]", inline.caption), inline.cols);
+                        let text = match inline.caption.as_deref() {
+                            Some(caption) => format!("[img: {caption}]"),
+                            None => "[math]".into(),
+                        };
+                        let (t, _) = truncate_to_width(&text, inline.cols);
                         inline.label = Some(t);
                         inline.kind = ImageLabelKind::Plain;
                     }
                     AdmitOutcome::Failed(_) => {
                         inline.ready = None;
-                        let (t, _) =
-                            truncate_to_width(&format!("[err: {}]", inline.caption), inline.cols);
+                        let text = match inline.caption.as_deref() {
+                            Some(caption) => format!("[err: {caption}]"),
+                            None => "[math err]".into(),
+                        };
+                        let (t, _) = truncate_to_width(&text, inline.cols);
                         inline.label = Some(t);
                         inline.kind = ImageLabelKind::Error;
                     }
@@ -705,6 +776,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut page = view.page_with_images(
             &window,
@@ -772,6 +844,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &window,
@@ -807,6 +880,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &window,
@@ -840,6 +914,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &many_window,
@@ -864,6 +939,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &empty_window,
@@ -924,6 +1000,7 @@ mod tests {
                 revealed_inline: None,
                 stable_preview: None,
                 kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
             };
             let mut page = view.page_with_images(
                 &window,
@@ -957,6 +1034,7 @@ mod tests {
             revealed_inline: None,
             stable_preview: None,
             kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
         };
         let mut page = view.page_with_images(
             &window,

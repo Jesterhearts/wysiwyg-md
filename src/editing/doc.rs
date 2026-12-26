@@ -80,6 +80,30 @@ pub(super) fn neighbor_style_signature(
                     sig.push(ch);
                 }
             }
+            Event::InlineMath(t) if r.end <= excluded.start || r.start >= excluded.end => {
+                let flags = u8::from(em > 0)
+                    | (u8::from(strong > 0) << 1)
+                    | (u8::from(strike > 0) << 2)
+                    | (u8::from(link > 0) << 3);
+                let tag = char::from(b'a' + flags);
+                sig.push('\0');
+                sig.push('M');
+                sig.push(tag);
+                sig.push_str(&t);
+                sig.push('\0');
+            }
+            Event::DisplayMath(t) if r.end <= excluded.start || r.start >= excluded.end => {
+                let flags = u8::from(em > 0)
+                    | (u8::from(strong > 0) << 1)
+                    | (u8::from(strike > 0) << 2)
+                    | (u8::from(link > 0) << 3);
+                let tag = char::from(b'a' + flags);
+                sig.push('\0');
+                sig.push('D');
+                sig.push(tag);
+                sig.push_str(&t);
+                sig.push('\0');
+            }
             _ => {}
         }
     }
@@ -753,7 +777,12 @@ impl ParsedDoc {
                     let start = expand_leading_escape(source, range.start);
                     extend_span(&mut current, start..range.end);
                 }
-                Event::InlineHtml(_) | Event::FootnoteReference(_) if range.start < range.end => {
+                Event::InlineHtml(_)
+                | Event::FootnoteReference(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
+                    if range.start < range.end =>
+                {
                     atomic_inlines.push(range.clone());
                     inlines.push(range.clone());
                     let start = expand_leading_escape(source, range.start);
