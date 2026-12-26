@@ -8868,4 +8868,193 @@ fn round_twenty_six_review_regressions_for_surrounding_heading_removal_and_graph
     assert_eq!(editor.tabs[0].active_match(), Some(&(3..5)));
 }
 
+#[test]
+fn round_twenty_seven_review_regressions_for_loose_list_heading_removal_ref_images_and_replace_all_undo()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+
+    // 1. Heading removal inside loose lists and footnotes preserves the
+    //    enclosing container context and escapes exposed block markers.
+    for (initial, cursor, digit, expected, expect_lists, expect_text) in [
+        (
+            "10. Parent\n\n    ## - item",
+            22,
+            '2',
+            "10. Parent\n\n    \\- item",
+            1,
+            "Parent- item",
+        ),
+        (
+            "[^n]: First\n\n    ## - item",
+            23,
+            '2',
+            "[^n]: First\n\n    \\- item",
+            0,
+            "First- item",
+        ),
+        (
+            "[docs]\n\n## [docs]: https://example.com",
+            18,
+            '2',
+            "[docs]\n\n\\[docs]: https://example.com",
+            0,
+            "[docs][docs]: https://example.com",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("llh.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?}");
+        let mut headings = 0usize;
+        let mut lists = 0usize;
+        let mut text = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::Heading { .. }) => headings += 1,
+                MdEvent::Start(Tag::List(_)) => lists += 1,
+                MdEvent::Text(t) => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(headings, 0, "heading remained in {src:?}");
+        assert_eq!(lists, expect_lists, "list count mismatch in {src:?}");
+        assert_eq!(text, expect_text, "text mismatch in {src:?}");
+    }
+
+    // 2. Ctrl-K inside a reference-image label expands full alt selections to
+    //    wrap the whole image (preserving its reference target) and ignores
+    //    partial or collapsed-cursor selections inside the image.
+    for (initial, start, end, expected) in [
+        (
+            "![alt]\n\n[alt]: photo.png",
+            2,
+            5,
+            "[![alt]](url)\n\n[alt]: photo.png",
+        ),
+        (
+            "![alt][]\n\n[alt]: photo.png",
+            2,
+            5,
+            "[![alt][]](url)\n\n[alt]: photo.png",
+        ),
+        (
+            "![alt][pic]\n\n[pic]: photo.png",
+            2,
+            5,
+            "[![alt][pic]](url)\n\n[pic]: photo.png",
+        ),
+        ("![alt](photo.png)", 2, 5, "[![alt](photo.png)](url)"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ri.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?}");
+        let mut saw_link = false;
+        let mut saw_image = false;
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::Link { dest_url, .. }) if &*dest_url == "url" => {
+                    saw_link = true;
+                }
+                MdEvent::Start(Tag::Image { dest_url, .. }) if &*dest_url == "photo.png" => {
+                    saw_image = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_link && saw_image, "expected linked image in {src:?}");
+    }
+
+    let ref_img = "![alt]\n\n[alt]: photo.png";
+    for (start, end) in [(2, 4), (3, 3)] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ri_noop.md".into(), Document::new(ref_img.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            ref_img,
+            "range={start}..{end}"
+        );
+    }
+
+    // 3. Undoing and redoing replace-all preserves expansion state of an
+    //    untouched `<details>` block between matches.
+    let doc = "foo before\n\n<details>\n<summary>Info</summary>\n\nhidden body\n</details>\n\nfoo \
+               after\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ra_det.md".into(), Document::new(doc.into()))],
+        false,
+    );
+    let open_pos = doc.find("<details>").unwrap();
+    editor.tabs[0].details_open.insert(open_pos, true);
+
+    // Replace all `foo` with `foobar` (length delta +3 before `<details>`).
+    press(&mut editor, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    for ch in "foo".chars() {
+        press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    for ch in "foobar".chars() {
+        press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut editor, KeyCode::Char('l'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(
+        editor.tabs[0].details_open.get(&(open_pos + 3)),
+        Some(&true),
+        "details should stay expanded after replace-all"
+    );
+
+    // Undo restores the original offset and keeps `<details>` expanded.
+    press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), doc);
+    assert_eq!(
+        editor.tabs[0].details_open.get(&open_pos),
+        Some(&true),
+        "details should stay expanded after undo"
+    );
+
+    // Redo shifts the offset back and keeps `<details>` expanded.
+    press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].details_open.get(&(open_pos + 3)),
+        Some(&true),
+        "details should stay expanded after redo"
+    );
+}
+
 mod images;

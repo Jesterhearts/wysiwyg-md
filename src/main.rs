@@ -1183,14 +1183,19 @@ fn save(
 const HISTORY_LIMIT: usize = 1000;
 const TYPING_PAUSE: Duration = Duration::from_millis(750);
 
+#[derive(Clone, Debug)]
+struct EditDelta {
+    start: usize,
+    removed_len: usize,
+    inserted_len: usize,
+}
+
 struct Change {
     before: Rope,
     selection: Selection,
     after: Rope,
     after_selection: Selection,
-    edit_start: usize,
-    removed_len: usize,
-    inserted_len: usize,
+    deltas: Vec<EditDelta>,
 }
 
 enum History {
@@ -1306,38 +1311,47 @@ impl Document {
         &mut self,
         direction: History,
     ) -> Option<Selection> {
-        self.restore_with_delta(direction)
-            .map(|(selection, _, _)| selection)
+        self.restore_with_deltas(direction)
+            .map(|(selection, _)| selection)
     }
 
-    fn restore_with_delta(
+    fn restore_with_deltas(
         &mut self,
         direction: History,
-    ) -> Option<(Selection, Range<usize>, usize)> {
+    ) -> Option<(Selection, Vec<EditDelta>)> {
         self.last_typed = None;
-        let (selection, replaced_range, inserted_len) = match direction {
+        let (selection, adjustments) = match direction {
             History::Undo => {
                 let change = self.undo.pop_back()?;
                 self.text = change.before.clone();
                 let selection = change.selection;
-                let replaced = change.edit_start..change.edit_start + change.inserted_len;
-                let inserted = change.removed_len;
+                let mut shift: isize = 0;
+                let mut adjustments = Vec::with_capacity(change.deltas.len());
+                for d in &change.deltas {
+                    let after_start = d.start.saturating_add_signed(shift);
+                    adjustments.push(EditDelta {
+                        start: after_start,
+                        removed_len: d.inserted_len,
+                        inserted_len: d.removed_len,
+                    });
+                    shift += d.inserted_len as isize - d.removed_len as isize;
+                }
+                adjustments.reverse();
                 self.redo.push(change);
-                (selection, replaced, inserted)
+                (selection, adjustments)
             }
             History::Redo => {
                 let change = self.redo.pop()?;
                 self.text = change.after.clone();
                 let selection = change.after_selection;
-                let replaced = change.edit_start..change.edit_start + change.removed_len;
-                let inserted = change.inserted_len;
+                let adjustments = change.deltas.iter().rev().cloned().collect();
                 self.undo.push_back(change);
-                (selection, replaced, inserted)
+                (selection, adjustments)
             }
         };
         self.source.take();
         self.markdown.take();
-        Some((selection, replaced_range, inserted_len))
+        Some((selection, adjustments))
     }
 
     fn replace(
@@ -1348,6 +1362,17 @@ impl Document {
         typed_at: Option<Instant>,
     ) -> usize {
         self.replace_with_selection(selection, range, insert, None, typed_at)
+            .cursor
+    }
+
+    fn replace_with_deltas(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        deltas: Vec<EditDelta>,
+    ) -> usize {
+        self.replace_inner(selection, range, insert, None, None, Some(deltas))
             .cursor
     }
 
@@ -1384,6 +1409,18 @@ impl Document {
         after_selection: Option<Selection>,
         typed_at: Option<Instant>,
     ) -> Selection {
+        self.replace_inner(selection, range, insert, after_selection, typed_at, None)
+    }
+
+    fn replace_inner(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        after_selection: Option<Selection>,
+        typed_at: Option<Instant>,
+        explicit_deltas: Option<Vec<EditDelta>>,
+    ) -> Selection {
         let previous = self.last_typed.take();
         let end = range.start + insert.len();
         if self.text.byte_slice(range.clone()) == insert {
@@ -1391,7 +1428,8 @@ impl Document {
                 .map(|s| self.snap_selection(s))
                 .unwrap_or_else(|| Selection::at(self.snap_cursor(end)));
         }
-        let continuing = after_selection.is_none()
+        let continuing = explicit_deltas.is_none()
+            && after_selection.is_none()
             && range.is_empty()
             && previous
                 .zip(typed_at)
@@ -1412,25 +1450,31 @@ impl Document {
         self.redo.clear();
         if continuing
             && let Some(change) = self.undo.back_mut()
+            && change.deltas.len() == 1
             && change.after_selection == Selection::at(selection.cursor)
-            && range.start == change.edit_start + change.inserted_len
+            && range.start == change.deltas[0].start + change.deltas[0].inserted_len
         {
             change.after = self.text.clone();
             change.after_selection = final_selection;
-            change.inserted_len += insert.len();
+            change.deltas[0].inserted_len += insert.len();
             return final_selection;
         }
         if self.undo.len() == HISTORY_LIMIT {
             self.undo.pop_front();
         }
+        let deltas = explicit_deltas.unwrap_or_else(|| {
+            vec![EditDelta {
+                start: range.start,
+                removed_len: range.len(),
+                inserted_len: insert.len(),
+            }]
+        });
         self.undo.push_back(Change {
             before,
             selection,
             after: self.text.clone(),
             after_selection: final_selection,
-            edit_start: range.start,
-            removed_len: range.len(),
-            inserted_len: insert.len(),
+            deltas,
         });
         final_selection
     }
@@ -2010,8 +2054,18 @@ impl Editor {
             &built,
             &tab.document.text,
         );
+        let deltas: Vec<EditDelta> = matches
+            .iter()
+            .map(|m| EditDelta {
+                start: m.start,
+                removed_len: m.len(),
+                inserted_len: replacement.len(),
+            })
+            .collect();
         let search_from = span.start + built.len();
-        let end = tab.document.replace(tab.selection, span, &built, None);
+        let end = tab
+            .document
+            .replace_with_deltas(tab.selection, span, &built, deltas);
         tab.selection = Selection::at(end);
         tab.last_match = None;
         tab.preferred_caret = None;
@@ -2842,10 +2896,15 @@ impl Editor {
                         } else {
                             History::Redo
                         };
-                        if let Some((restored, replaced_range, inserted_len)) =
-                            tab.document.restore_with_delta(direction)
+                        if let Some((restored, deltas)) =
+                            tab.document.restore_with_deltas(direction)
                         {
-                            tab.adjust_details_after_edit(&replaced_range, inserted_len);
+                            for d in deltas {
+                                tab.adjust_details_after_edit(
+                                    &(d.start..d.start + d.removed_len),
+                                    d.inserted_len,
+                                );
+                            }
                             tab.selection = restored;
                             tab.last_match = None;
                             tab.preferred_caret = None;

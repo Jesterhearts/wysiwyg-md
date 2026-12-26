@@ -1877,6 +1877,9 @@ pub fn insert_link(
             || parsed
                 .links
                 .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
+            || parsed.images.any_overlapping(&start_probe, true, |img| {
+                img.start < start && start < img.end
+            })
             || parsed
                 .code
                 .any_overlapping(&start_probe, true, |c| c.start < start && start < c.end)
@@ -1910,6 +1913,12 @@ pub fn insert_link(
         return noop_edit(&range);
     }
     let mut target = parsed.blocks[0].clone();
+    // If the selection is the full alt label of an enclosing image (such as
+    // `alt` in `![alt]` or `![alt](photo.png)`), expand to wrap the entire
+    // image so its reference key and image markup stay intact.
+    if let Some(img_outer) = parsed.image_for_label(&target) {
+        target = img_outer.clone();
+    }
     // If the selection is the full inner content of a code span, expand to
     // wrap the entire code span rather than injecting link syntax inside ticks.
     if let Some((code_outer, _)) = surrounding_code_span(source, &target, &parsed.code) {
@@ -1918,6 +1927,9 @@ pub fn insert_link(
         return noop_edit(&range);
     }
     if parsed.links.any_overlapping(&target, false, |_| true)
+        || parsed.images.any_overlapping(&target, false, |img| {
+            !(target.start <= img.start && img.end <= target.end)
+        })
         || overlaps_atomic_interior(&target, &parsed.atomic_inlines)
         || crosses_inline_span(&target, &parsed.inlines)
     {
@@ -2109,6 +2121,7 @@ pub fn set_heading(
                 blank_quote_prefix(&source[line_start..prefix_start])
             );
             let esc_candidate = leading_block_escape_pos(content);
+            let before_sum = heading_removal_summary(&source[body_start..]);
 
             let try_plan = |esc_pos: Option<usize>, add_sep: bool| -> Option<EditOp> {
                 if add_sep && !has_following_line {
@@ -2127,7 +2140,13 @@ pub fn set_heading(
                 }
                 replacement.push_str(sep);
                 let edit_range = prefix_start..line_text_end;
-                if !heading_removal_valid(source, body_start, &edit_range, &replacement) {
+                if !heading_removal_valid(
+                    source,
+                    body_start,
+                    &before_sum,
+                    &edit_range,
+                    &replacement,
+                ) {
                     return None;
                 }
                 let new_anchor = adjust_heading_toggle_off(
@@ -2166,36 +2185,11 @@ pub fn set_heading(
             {
                 return op;
             }
-            if closing_len > 0 {
-                let new_anchor = adjust_heading_toggle_off(
-                    selection.anchor,
-                    prefix_start,
-                    content_start,
-                    content_end,
-                    line_text_end,
-                    None,
-                    0,
-                );
-                let new_cursor = adjust_heading_toggle_off(
-                    selection.cursor,
-                    prefix_start,
-                    content_start,
-                    content_end,
-                    line_text_end,
-                    None,
-                    0,
-                );
-                return EditOp {
-                    range: prefix_start..line_text_end,
-                    replacement: content.to_owned(),
-                    selection: Selection {
-                        anchor: new_anchor,
-                        cursor: new_cursor,
-                        drag_reveal: None,
-                    },
-                };
-            }
-            (prefix_start, len, String::new())
+            return EditOp {
+                range: cursor..cursor,
+                replacement: String::new(),
+                selection,
+            };
         }
         Some((indent, _, len)) => (
             content_origin + indent,
@@ -2325,7 +2319,7 @@ fn blank_quote_prefix(prefix: &str) -> String {
 #[derive(PartialEq, Eq)]
 struct HeadingRemovalSummary {
     headings: usize,
-    non_para_blocks: [usize; 8],
+    non_para_blocks: [usize; 10],
     visible: String,
 }
 
@@ -2341,7 +2335,7 @@ fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM;
     let mut headings = 0usize;
-    let mut non_para_blocks = [0usize; 8];
+    let mut non_para_blocks = [0usize; 10];
     let mut visible = String::with_capacity(markdown.len());
     for event in Parser::new_ext(markdown, opts) {
         match event {
@@ -2354,6 +2348,8 @@ fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
             Event::Start(Tag::Table(_)) => non_para_blocks[5] += 1,
             Event::Start(Tag::FootnoteDefinition(_)) => non_para_blocks[6] += 1,
             Event::Rule => non_para_blocks[7] += 1,
+            Event::Start(Tag::Link { .. }) => non_para_blocks[8] += 1,
+            Event::Start(Tag::Image { .. }) => non_para_blocks[9] += 1,
             Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) => visible.push_str(&t),
             _ => {}
         }
@@ -2365,68 +2361,18 @@ fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
     }
 }
 
-fn heading_removal_window(
-    source: &str,
-    body_start: usize,
-    edit_range: &Range<usize>,
-) -> Range<usize> {
-    let mut win_start = source[body_start..edit_range.start]
-        .rfind('\n')
-        .map_or(body_start, |i| body_start + i + 1);
-    let mut back_lines = 0usize;
-    while win_start > body_start {
-        let prev_end = win_start - 1;
-        let prev_start = source[body_start..prev_end]
-            .rfind('\n')
-            .map_or(body_start, |i| body_start + i + 1);
-        let prev_line = source[prev_start..prev_end].trim_end_matches('\r');
-        if prev_line.trim().is_empty() {
-            break;
-        }
-        win_start = prev_start;
-        back_lines += 1;
-        if back_lines >= 128 && prev_line.bytes().take_while(|&b| b == b' ').count() < 4 {
-            break;
-        }
-    }
-
-    let mut win_end = source[edit_range.end..]
-        .find('\n')
-        .map_or(source.len(), |i| edit_range.end + i);
-    let mut fwd_lines = 0usize;
-    while win_end < source.len() && fwd_lines < 64 {
-        let next_start = win_end + 1;
-        if next_start >= source.len() {
-            break;
-        }
-        let next_end = source[next_start..]
-            .find('\n')
-            .map_or(source.len(), |i| next_start + i);
-        let next_line = source[next_start..next_end].trim_end_matches('\r');
-        if next_line.trim().is_empty() {
-            break;
-        }
-        win_end = next_end;
-        fwd_lines += 1;
-    }
-
-    win_start..win_end
-}
-
 fn heading_removal_valid(
     source: &str,
     body_start: usize,
+    before_sum: &HeadingRemovalSummary,
     edit_range: &Range<usize>,
     replacement: &str,
 ) -> bool {
-    let win = heading_removal_window(source, body_start, edit_range);
-    let before = &source[win.clone()];
-    let mut after = String::with_capacity(before.len() + replacement.len());
-    after.push_str(&source[win.start..edit_range.start]);
+    let mut after = String::with_capacity(source.len() - body_start + replacement.len());
+    after.push_str(&source[body_start..edit_range.start]);
     after.push_str(replacement);
-    after.push_str(&source[edit_range.end..win.end]);
+    after.push_str(&source[edit_range.end..]);
 
-    let before_sum = heading_removal_summary(before);
     let after_sum = heading_removal_summary(&after);
     after_sum.headings + 1 == before_sum.headings
         && after_sum.non_para_blocks == before_sum.non_para_blocks
@@ -2543,17 +2489,24 @@ fn set_setext_heading(
                 };
                 if old_level == level {
                     let remove = prev_nl_start..h_end;
-                    let replacement = if heading_removal_valid(source, body_start, &remove, "") {
-                        String::new()
-                    } else {
-                        let nl = &source[prev_nl_start..=prev_nl_end];
-                        let underline_line = &source[prev_nl_end + 1..h_end];
-                        let sep = format!("{nl}{}", blank_quote_prefix(underline_line));
-                        if heading_removal_valid(source, body_start, &remove, &sep) {
-                            sep
+                    let before_sum = heading_removal_summary(&source[body_start..]);
+                    let replacement =
+                        if heading_removal_valid(source, body_start, &before_sum, &remove, "") {
+                            Some(String::new())
                         } else {
-                            String::new()
-                        }
+                            let nl = &source[prev_nl_start..=prev_nl_end];
+                            let underline_line = &source[prev_nl_end + 1..h_end];
+                            let sep = format!("{nl}{}", blank_quote_prefix(underline_line));
+                            heading_removal_valid(source, body_start, &before_sum, &remove, &sep)
+                                .then_some(sep)
+                        };
+                    let Some(replacement) = replacement else {
+                        let cursor = selection.cursor.min(source.len());
+                        return Some(EditOp {
+                            range: cursor..cursor,
+                            replacement: String::new(),
+                            selection,
+                        });
                     };
                     let sep_len = replacement.len();
                     let remove_len = remove.len();
@@ -3277,6 +3230,7 @@ struct ParsedDoc {
     code: SpanIndex,
     links: SpanIndex,
     images: SpanIndex,
+    image_labels: Vec<(Range<usize>, Range<usize>)>,
     inlines: SpanIndex,
     atomic_inlines: SpanIndex,
     ref_links: RefLinkIndex,
@@ -3331,6 +3285,7 @@ impl ParsedDoc {
         let mut code: Vec<Range<usize>> = Vec::new();
         let mut links: Vec<Range<usize>> = Vec::new();
         let mut images: Vec<Range<usize>> = Vec::new();
+        let mut image_labels: Vec<(Range<usize>, Range<usize>)> = Vec::new();
         let mut inlines: Vec<Range<usize>> = Vec::new();
         let mut atomic_inlines: Vec<Range<usize>> = Vec::new();
         let mut ref_links: Vec<RefLink> = Vec::new();
@@ -3507,6 +3462,9 @@ impl ParsedDoc {
                             if end > label_start + 1
                                 && source.as_bytes().get(end - 1) == Some(&b']') =>
                         {
+                            if is_image {
+                                image_labels.push((label_start..end - 1, range.start..end));
+                            }
                             ref_links.push(RefLink {
                                 full: range.start..end,
                                 label: label_start..end - 1,
@@ -3518,6 +3476,9 @@ impl ParsedDoc {
                         LinkType::Collapsed
                             if end > label_start + 3 && source.get(end - 3..end) == Some("][]") =>
                         {
+                            if is_image {
+                                image_labels.push((label_start..end - 3, range.start..end));
+                            }
                             atomic_inlines.push(end - 3..end);
                             ref_links.push(RefLink {
                                 full: range.start..end,
@@ -3536,7 +3497,8 @@ impl ParsedDoc {
                     let start = expand_leading_escape(source, range.start);
                     extend_span(&mut current, start..end);
                 }
-                Event::End(TagEnd::Link | TagEnd::Image) => {
+                Event::End(end_tag @ (TagEnd::Link | TagEnd::Image)) => {
+                    let is_image = matches!(end_tag, TagEnd::Image);
                     if let Some((full, label_start, link_type, child_end)) = link_stack.pop()
                         && matches!(
                             link_type,
@@ -3559,6 +3521,9 @@ impl ParsedDoc {
                         if let Some(close) = close
                             && close < full.end
                         {
+                            if is_image && close > label_start {
+                                image_labels.push((label_start..close, full.clone()));
+                            }
                             // Protect the link/image destination or reference
                             // key tail (`](url)` / `][id]`) from inline edits.
                             atomic_inlines.push(close..full.end);
@@ -3613,11 +3578,22 @@ impl ParsedDoc {
             code: SpanIndex::new(code),
             links: SpanIndex::new(links),
             images: SpanIndex::new(images),
+            image_labels,
             inlines: SpanIndex::new(inlines),
             atomic_inlines: SpanIndex::new(atomic_inlines),
             ref_links: RefLinkIndex::new(ref_links),
             empty_spans: SpanIndex::empty(),
         }
+    }
+
+    fn image_for_label(
+        &self,
+        target: &Range<usize>,
+    ) -> Option<&Range<usize>> {
+        self.image_labels
+            .iter()
+            .find(|(label, _)| label == target)
+            .map(|(_, full)| full)
     }
 
     fn spans_for(
