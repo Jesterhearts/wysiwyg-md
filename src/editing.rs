@@ -1861,16 +1861,42 @@ pub fn set_heading(
         None => {
             let lead_spaces = content_line.bytes().take_while(|&b| b == b' ').count();
             let indent = if lead_spaces <= 3 { lead_spaces } else { 0 };
+            let edit_start = content_origin + indent;
             let sep = if indent == 0 && source[line_start..content_origin].ends_with("]:") {
                 " "
             } else {
                 ""
             };
-            (
-                content_origin + indent,
-                0,
-                format!("{sep}{} ", "#".repeat(level)),
-            )
+            let prefix = format!("{sep}{} ", "#".repeat(level));
+            let body = &source[edit_start..line_text_end];
+            if atx_closing_len(body) > 0 {
+                let mut replacement = String::with_capacity(prefix.len() + body.len() + 1);
+                replacement.push_str(&prefix);
+                replacement.push_str(body);
+                if let Some(esc_pos) = escape_trailing_atx_hashes(&mut replacement, prefix.len()) {
+                    let prefix_len = prefix.len();
+                    let src_hash_pos = edit_start + (esc_pos - prefix_len);
+                    let adjust = |offset: usize| {
+                        if offset < edit_start {
+                            offset
+                        } else if offset <= src_hash_pos {
+                            offset + prefix_len
+                        } else {
+                            offset + prefix_len + 1
+                        }
+                    };
+                    return EditOp {
+                        range: edit_start..line_text_end,
+                        replacement,
+                        selection: Selection {
+                            anchor: adjust(selection.anchor),
+                            cursor: adjust(selection.cursor),
+                            drag_reveal: None,
+                        },
+                    };
+                }
+            }
+            (edit_start, 0, prefix)
         }
     };
     let edit_range = edit_start..edit_start + prefix_len;
@@ -2131,7 +2157,7 @@ fn set_setext_heading(
                         mapped_rel = dst + src.len();
                     }
                     if let Some(esc) = escaped_at
-                        && mapped_rel >= esc
+                        && mapped_rel > esc
                     {
                         mapped_rel += 1;
                     }

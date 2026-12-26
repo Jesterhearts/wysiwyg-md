@@ -8546,4 +8546,95 @@ fn round_twenty_three_review_regressions_for_frontmatter_headings_code_block_cur
     );
 }
 
+#[test]
+fn round_twenty_four_review_regression_for_trailing_literal_hashes_when_adding_headings() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::HeadingLevel;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+    use pulldown_cmark::TagEnd;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    for (
+        initial,
+        cursor,
+        expected_heading,
+        expected_text,
+        expected_after_toggle,
+        expected_cursor,
+    ) in [
+        ("Issue #", 7, "## Issue \\#", "Issue #", "Issue \\#", 11),
+        ("Issue #", 6, "## Issue \\#", "Issue #", "Issue \\#", 9),
+        (
+            "Issue ##  ",
+            10,
+            "## Issue \\##  ",
+            "Issue ##",
+            "Issue \\##  ",
+            14,
+        ),
+        ("#######", 7, "## \\#######", "#######", "\\#######", 11),
+        (
+            "> Issue #",
+            9,
+            "> ## Issue \\#",
+            "Issue #",
+            "> Issue \\#",
+            13,
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("th.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        let after_add = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after_add, expected_heading, "{initial:?} cursor={cursor}");
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(expected_cursor),
+            "{initial:?} cursor={cursor}"
+        );
+        let mut in_h2 = false;
+        let mut text = String::new();
+        for ev in Parser::new(&after_add) {
+            match ev {
+                MdEvent::Start(Tag::Heading {
+                    level: HeadingLevel::H2,
+                    ..
+                }) => in_h2 = true,
+                MdEvent::End(TagEnd::Heading(_)) => in_h2 = false,
+                MdEvent::Text(t) if in_h2 => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            text, expected_text,
+            "rendered heading text in {after_add:?}"
+        );
+
+        // Toggling off preserves the literal trailing hashes instead of
+        // deleting them, and toggling back on does not double-escape.
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            expected_after_toggle,
+            "toggle off {initial:?}"
+        );
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            expected_heading,
+            "re-toggle {initial:?}"
+        );
+    }
+}
+
 mod images;
