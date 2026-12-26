@@ -73,11 +73,12 @@ pub fn toggle_inline(
         };
     }
     let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
-    if (marker == "*" || marker == "**")
-        && parsed
-            .code
-            .iter()
-            .any(|c| c.start < cursor && cursor < c.end)
+    if cursor_in_parsed_delimiter(cursor, source, &parsed)
+        || ((marker == "*" || marker == "**")
+            && parsed
+                .code
+                .iter()
+                .any(|c| c.start < cursor && cursor < c.end))
     {
         return EditOp {
             range: cursor..cursor,
@@ -1002,6 +1003,9 @@ fn toggle_code_single_inner(
     if let Some(op) = split_or_merge_code_span(source, range, trimmed, &parsed.code) {
         return op;
     }
+    if crosses_inline_span(trimmed, &parsed.inlines) {
+        return noop_edit(range);
+    }
 
     let (replacement, fence_len, pad) = wrap_code_span(inner);
     EditOp {
@@ -1225,24 +1229,39 @@ pub fn insert_link(
             },
         };
     }
-    let selected = &source[range.clone()];
+    let body_start = frontmatter_end(source);
+    if range.end <= body_start {
+        return noop_edit(&range);
+    }
+    let clipped = range.start.max(body_start)..range.end;
+    let parsed = ParsedDoc::parse(source, body_start, &clipped);
+    // Links cannot span multiple Markdown blocks (such as paragraphs separated
+    // by a blank line) or wrap fenced/indented code blocks.
+    if parsed.blocks.len() != 1 {
+        return noop_edit(&range);
+    }
+    let target = parsed.blocks[0].clone();
+    if crosses_inline_span(&target, &parsed.inlines) {
+        return noop_edit(&range);
+    }
+    let selected = &source[target.clone()];
     let is_url = selected.starts_with("http://")
         || selected.starts_with("https://")
         || selected.starts_with("mailto:");
     if is_url {
-        let start = range.start;
+        let start = target.start;
         let dest = escape_link_destination(selected);
         return EditOp {
-            range,
+            range: target,
             replacement: format!("[]({dest})"),
             selection: Selection::at(start + 1),
         };
     }
-    let start = range.start;
+    let start = target.start;
     let label = escape_link_label(selected);
     let url_start = start + 1 + label.len() + 2;
     EditOp {
-        range,
+        range: target,
         replacement: format!("[{label}](url)"),
         selection: Selection {
             anchor: url_start,
@@ -1342,11 +1361,14 @@ pub fn set_heading(
         .map_or(source.len(), |i| line_start + i);
     let line = source[line_start..line_end].trim_end_matches('\r');
     let line_text_end = line_start + line.len();
-    let (edit_start, prefix_len, replacement) = match existing_heading_prefix(line) {
+    let container_len = container_prefix_len(line);
+    let content_line = &line[container_len..];
+    let content_origin = line_start + container_len;
+    let (edit_start, prefix_len, replacement) = match existing_heading_prefix(content_line) {
         Some((indent, old_level, len)) if old_level == level => {
-            let prefix_start = line_start + indent;
+            let prefix_start = content_origin + indent;
             let content_start = prefix_start + len;
-            let closing_len = atx_closing_len(&line[indent + len..]);
+            let closing_len = atx_closing_len(&content_line[indent + len..]);
             if closing_len > 0 {
                 let content_end = line_text_end - closing_len;
                 let new_anchor = adjust_heading_toggle_off(
@@ -1375,11 +1397,19 @@ pub fn set_heading(
             }
             (prefix_start, len, String::new())
         }
-        Some((indent, _, len)) => (line_start + indent, len, format!("{} ", "#".repeat(level))),
+        Some((indent, _, len)) => (
+            content_origin + indent,
+            len,
+            format!("{} ", "#".repeat(level)),
+        ),
         None => {
-            let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            let lead_spaces = content_line.bytes().take_while(|&b| b == b' ').count();
             let indent = if lead_spaces <= 3 { lead_spaces } else { 0 };
-            (line_start + indent, 0, format!("{} ", "#".repeat(level)))
+            (
+                content_origin + indent,
+                0,
+                format!("{} ", "#".repeat(level)),
+            )
         }
     };
     let edit_range = edit_start..edit_start + prefix_len;
@@ -1784,6 +1814,8 @@ fn toggle_code_blocks(
         } else if let Some(op) = split_or_merge_code_span(source, b, b, &parsed.code) {
             let op = preserve_ref_link(source, op, &parsed.ref_links);
             edits.push((op.range, op.replacement));
+        } else if crosses_inline_span(b, &parsed.inlines) {
+            edits.push((b.clone(), source[b.clone()].to_owned()));
         } else {
             let (wrapped, _, _) = wrap_code_span(&source[b.clone()]);
             let op = preserve_ref_link(
@@ -2043,6 +2075,54 @@ fn has_enclosed_marker(
     true
 }
 
+fn cursor_in_parsed_delimiter(
+    cursor: usize,
+    source: &str,
+    parsed: &ParsedDoc,
+) -> bool {
+    let strictly_inside = |start: usize, end: usize| start < cursor && cursor < end;
+    for s in &parsed.strong {
+        if s.len() >= 4
+            && (strictly_inside(s.start, s.start + 2) || strictly_inside(s.end - 2, s.end))
+        {
+            return true;
+        }
+    }
+    for c in &parsed.code {
+        let ticks = source[c.clone()].bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 2
+            && c.len() >= 2 * ticks
+            && (strictly_inside(c.start, c.start + ticks) || strictly_inside(c.end - ticks, c.end))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn range_overlaps_parsed_delimiter(
+    outer: &Range<usize>,
+    parsed: &ParsedDoc,
+) -> bool {
+    let overlaps = |a: usize, b: usize| a < outer.end && outer.start < b;
+    for s in &parsed.emphasis {
+        if s.len() >= 2 && (overlaps(s.start, s.start + 1) || overlaps(s.end - 1, s.end)) {
+            return true;
+        }
+    }
+    for s in &parsed.strong {
+        if s.len() >= 4 && (overlaps(s.start, s.start + 2) || overlaps(s.end - 2, s.end)) {
+            return true;
+        }
+    }
+    for c in &parsed.code {
+        if overlaps(c.start, c.end) {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_surrounding_marker(
     source: &str,
     range: &Range<usize>,
@@ -2069,22 +2149,91 @@ fn has_surrounding_marker(
         if !before.ends_with(pat) || !after.starts_with(pat) {
             continue;
         }
-        if marker == "*" {
-            let left_run = before.bytes().rev().take_while(|&b| b == delim).count();
-            let right_run = after.bytes().take_while(|&b| b == delim).count();
-            if left_run % 2 == 0 || right_run % 2 == 0 {
-                continue;
-            }
+        let left_run = before.bytes().rev().take_while(|&b| b == delim).count();
+        let right_run = after.bytes().take_while(|&b| b == delim).count();
+        if marker == "*" && (left_run % 2 == 0 || right_run % 2 == 0) {
+            continue;
         }
         if is_escaped_at(source, range.start - m) {
             continue;
         }
         let outer = range.start - m..range.end + m;
-        if range.is_empty() || has_enclosed_marker(source, &outer, parsed, marker) {
+        if range.is_empty() {
+            if left_run == m && right_run == m && !range_overlaps_parsed_delimiter(&outer, parsed) {
+                return Some(outer);
+            }
+        } else if has_enclosed_marker(source, &outer, parsed, marker) {
             return Some(outer);
         }
     }
     None
+}
+
+fn container_prefix_len(line: &str) -> usize {
+    let mut pos = 0;
+    loop {
+        let rest = &line[pos..];
+        let lead_spaces = rest.bytes().take_while(|&b| b == b' ').count();
+        if lead_spaces > 3 {
+            break;
+        }
+        let after_indent = &rest[lead_spaces..];
+        if let Some(after_gt) = after_indent.strip_prefix('>') {
+            let opt_space = usize::from(after_gt.starts_with(' ') || after_gt.starts_with('\t'));
+            pos += lead_spaces + 1 + opt_space;
+            continue;
+        }
+        // Unordered list marker (`- `, `+ `, `* `) unless followed by a task
+        // checkbox (`[ ] ` / `[x] `).
+        if let Some(first) = after_indent.as_bytes().first()
+            && matches!(first, b'-' | b'+' | b'*')
+            && after_indent
+                .as_bytes()
+                .get(1)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            let after_marker = &after_indent[2..];
+            let is_task = (after_marker.starts_with("[ ]")
+                || after_marker.starts_with("[x]")
+                || after_marker.starts_with("[X]"))
+                && after_marker
+                    .as_bytes()
+                    .get(3)
+                    .is_none_or(|&b| b == b' ' || b == b'\t');
+            if !is_task {
+                pos += lead_spaces + 2;
+                continue;
+            }
+        }
+        // Ordered list marker (`1. ` / `1) `) unless followed by a task
+        // checkbox.
+        let digits = after_indent.bytes().take_while(u8::is_ascii_digit).count();
+        if (1..=9).contains(&digits)
+            && after_indent
+                .as_bytes()
+                .get(digits)
+                .is_some_and(|&b| b == b'.' || b == b')')
+            && after_indent
+                .as_bytes()
+                .get(digits + 1)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            let after_marker = &after_indent[digits + 2..];
+            let is_task = (after_marker.starts_with("[ ]")
+                || after_marker.starts_with("[x]")
+                || after_marker.starts_with("[X]"))
+                && after_marker
+                    .as_bytes()
+                    .get(3)
+                    .is_none_or(|&b| b == b' ' || b == b'\t');
+            if !is_task {
+                pos += lead_spaces + digits + 2;
+                continue;
+            }
+        }
+        break;
+    }
+    pos
 }
 
 fn existing_heading_prefix(line: &str) -> Option<(usize, usize, usize)> {

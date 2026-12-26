@@ -6971,10 +6971,10 @@ fn round_ten_review_regressions_for_partial_emphasis_frontmatter_closing_and_cod
             " and a[0]",
         ),
         (
-            "    `arr[i]`",
-            "[    `arr[i]`](url)",
+            "a\n    `arr[i]`",
+            "[a\n    `arr[i]`](url)",
             vec!["arr[i]"],
-            "    ",
+            "a",
         ),
     ] {
         let mut editor = crate::Editor::new(
@@ -7401,6 +7401,104 @@ fn round_thirteen_review_regressions_for_cursor_ref_links_boundary_crossings_adj
     editor.tabs[0].selection = Selection::at(0);
     press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
     assert_eq!(editor.tabs[0].document.source(), "## ##text");
+}
+
+#[test]
+fn round_fourteen_review_regressions_for_empty_delims_container_headings_multiblock_links_and_code_crossings()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Caret inside existing bold or multi-backtick delimiters does not
+    //    remove half of the delimiter pair.
+    for (initial, cursor, key) in [
+        ("**hello**", 1, 'i'),
+        ("**hello**", 8, 'i'),
+        ("**hello**", 1, 'b'),
+        ("``code``", 1, 'e'),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ed.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            initial,
+            "{initial:?} at {cursor} Ctrl-{key}"
+        );
+    }
+
+    // Freshly inserted empty pairs still toggle off cleanly.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ep.md".into(), Document::new(String::new()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "****");
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "");
+
+    // 2. Container prefixes (blockquotes and list items) are preserved when
+    //    changing or toggling heading levels.
+    for (initial, cursor, digit, expected) in [
+        ("> ## Title", 6, '3', "> ### Title"),
+        ("> ## Title ##", 6, '2', "> Title"),
+        ("> > ## Title", 8, '3', "> > ### Title"),
+        ("> Title", 4, '2', "> ## Title"),
+        ("- ## Title", 6, '3', "- ### Title"),
+        ("- ## Title", 6, '2', "- Title"),
+        ("1. ## Title", 7, '3', "1. ### Title"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ch.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            expected,
+            "{initial:?} Ctrl-{digit}"
+        );
+    }
+
+    // 3. Ctrl-K rejects multi-block and code-block selections instead of
+    //    creating broken link syntax.
+    for initial in [
+        "first\n\nsecond",
+        "- one\n- two",
+        "```rust\nlet x = 1;\n```",
+        "    `arr[i]`",
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ml.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), initial, "{initial:?}");
+    }
+
+    // 4. Ctrl-E does not break inline link boundaries on partial selections.
+    let link = "[docs](url)";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("cl.md".into(), Document::new(link.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 3,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), link);
 }
 
 mod images;
