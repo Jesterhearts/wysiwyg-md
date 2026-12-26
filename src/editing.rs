@@ -246,6 +246,25 @@ pub fn smart_enter(
             selection: Selection::at(line_start + keep.len()),
         });
     }
+    // If a list item opens a fenced code block (e.g. "- ~~~" or "> - ```"),
+    // continue only any enclosing blockquote prefix instead of repeating the
+    // list marker inside the code block.
+    if prefix.is_list && starts_with_fence(&line[prefix.len..]) {
+        if prefix.quote_len == 0 {
+            return None;
+        }
+        let mut quote = line[..prefix.quote_len].to_owned();
+        if !quote.ends_with([' ', '\t']) {
+            quote.push(' ');
+        }
+        let inserted = format!("{newline}{quote}");
+        let next_cursor = cursor + inserted.len();
+        return Some(EditOp {
+            range: cursor..cursor,
+            replacement: inserted,
+            selection: Selection::at(next_cursor),
+        });
+    }
     let inserted = format!("{newline}{}", prefix.continuation);
     let next_cursor = cursor + inserted.len();
     Some(EditOp {
@@ -388,16 +407,24 @@ fn list_indent_step(
         if &prev[..prev_quote_len] != quote {
             break;
         }
-        let Some(prefix) = parse_line_prefix(prev) else {
-            break;
-        };
-        if !prefix.is_list {
-            break;
-        }
         let prev_indent = prev[prev_quote_len..]
             .bytes()
             .take_while(|&b| b == b' ')
             .count();
+        let Some(prefix) = parse_line_prefix(prev) else {
+            // Skip indented continuation lines belonging to an enclosing list
+            // item.
+            if prev_indent > 0 {
+                continue;
+            }
+            break;
+        };
+        if !prefix.is_list {
+            if prev_indent > 0 {
+                continue;
+            }
+            break;
+        }
         let content_col = prev_indent + prefix.marker_width;
         if !outdent {
             if prev_indent <= cur_indent && content_col > cur_indent {
@@ -537,4 +564,14 @@ fn quote_prefix_len(line: &str) -> usize {
         }
     }
     end
+}
+
+fn starts_with_fence(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    let Some(&ch @ (b'`' | b'~')) = bytes.first() else {
+        return false;
+    };
+    let count = bytes.iter().take_while(|&&b| b == ch).count();
+    count >= 3 && (ch != b'`' || !trimmed[count..].contains('`'))
 }

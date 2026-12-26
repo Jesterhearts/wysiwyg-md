@@ -6151,6 +6151,58 @@ fn review_regressions_for_shortcuts_find_replace_headings_lists_and_redo() {
     assert_eq!(reserved, 1);
     let bar = crate::render::FindBar::new(&editor.find.view(), 40, reserved);
     assert_eq!(bar.height(), 1);
+    // 9. Outdent across a continuation line aligns with the enclosing parent.
+    let cont = "- root\n  - parent\n    continued\n    1. child";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("cont.md".into(), Document::new(cont.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(cont.len());
+    press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "- root\n  - parent\n    continued\n  1. child"
+    );
+
+    // 10. Enter on the opening fence line of a quoted code block continues ">
+    //     ", while list-opened fences do not repeat the list marker.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("qf.md".into(), Document::new("> ~~~".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(5);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "> ~~~\n> ");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lf.md".into(), Document::new("- ~~~".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(5);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "- ~~~\n");
+
+    // 11. Save As fallback keys (Alt-S and F12) pass through Find, Replace, and
+    //     Open.
+    for open_key in ['f', 'h', 'o'] {
+        for (code, mods) in [
+            (KeyCode::Char('s'), KeyModifiers::ALT),
+            (KeyCode::F(12), KeyModifiers::NONE),
+        ] {
+            let mut editor = crate::Editor::new(
+                vec![Tab::new("p.md".into(), Document::new("hello".into()))],
+                false,
+            );
+            press(&mut editor, KeyCode::Char(open_key), KeyModifiers::CONTROL);
+            press(&mut editor, code, mods);
+            assert!(editor.save_as.is_open(), "open={open_key} key={code:?}");
+            assert_eq!(
+                editor.save_as.view().mode,
+                crate::save_as::PromptMode::SaveAs
+            );
+            assert!(!editor.find.is_open());
+        }
+    }
 }
 
 mod images;

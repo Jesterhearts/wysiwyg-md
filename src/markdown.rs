@@ -409,14 +409,18 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let trimmed = source
-                    .strip_suffix('\n')
-                    .unwrap_or(source)
-                    .strip_suffix('\r')
-                    .unwrap_or_else(|| source.strip_suffix('\n').unwrap_or(source));
-                result
-                    .fenced_code
-                    .push(range.start..range.start + trimmed.len());
+                // Record the fenced body (after the opening fence line) so the
+                // opening line can still continue enclosing blockquote prefixes
+                // while lines inside the fence suppress smart list edits.
+                if let Some(body_rel) = source.find('\n') {
+                    let body_start = range.start + body_rel + 1;
+                    let without_lf = source.strip_suffix('\n').unwrap_or(source);
+                    let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+                    let body_end = range.start + trimmed.len();
+                    if body_start <= body_end {
+                        result.fenced_code.push(body_start..body_end);
+                    }
+                }
                 result.no_image(range);
                 html_state.advance_suppression_text(source);
                 let body = input

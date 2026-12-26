@@ -178,6 +178,16 @@ impl SavePrompt {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if (alt && !ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))
+            || (!alt && !ctrl && key.code == KeyCode::F(12))
+        {
+            if self.mode == PromptMode::Open {
+                self.close();
+                return SavePromptKey::PassThrough;
+            }
+            self.select_all();
+            return SavePromptKey::Handled(SavePromptOutcome::Stay);
+        }
         if alt {
             return SavePromptKey::Handled(SavePromptOutcome::Stay);
         }

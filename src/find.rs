@@ -444,6 +444,12 @@ impl Find {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if (alt && !ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))
+            || (!alt && !ctrl && key.code == KeyCode::F(12))
+        {
+            self.close();
+            return FindKey::PassThrough;
+        }
         if alt {
             return FindKey::Handled(FindOutcome::Stay);
         }

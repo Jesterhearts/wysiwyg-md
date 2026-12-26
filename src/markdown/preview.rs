@@ -259,7 +259,7 @@ impl Preview {
         index
             .fenced_code
             .get(next)
-            .is_some_and(|r| r.start < local && local <= r.end)
+            .is_some_and(|r| r.start <= local && local <= r.end)
     }
 
     pub fn table_at(
