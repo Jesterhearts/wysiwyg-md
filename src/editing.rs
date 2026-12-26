@@ -76,16 +76,15 @@ pub fn toggle_inline(
         };
     }
     let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
+    let cursor_probe = cursor..cursor;
     if cursor_in_parsed_delimiter(cursor, source, &parsed)
         || parsed
             .atomic_inlines
-            .iter()
-            .any(|a| a.start < cursor && cursor < a.end)
+            .any_overlapping(&cursor_probe, true, |a| a.start < cursor && cursor < a.end)
         || ((marker == "*" || marker == "**")
             && parsed
                 .code
-                .iter()
-                .any(|c| c.start < cursor && cursor < c.end))
+                .any_overlapping(&cursor_probe, true, |c| c.start < cursor && cursor < c.end))
     {
         return EditOp {
             range: cursor..cursor,
@@ -115,7 +114,7 @@ struct BlockSlice<'a> {
     body_start: usize,
     span: &'a Range<usize>,
     in_table: bool,
-    ref_links: &'a [RefLink],
+    ref_links: &'a RefLinkIndex,
 }
 
 fn toggle_inline_single(
@@ -276,28 +275,39 @@ fn escape_leading_block_marker(inner: &str) -> Option<String> {
 
 fn overlaps_atomic_interior(
     range: &Range<usize>,
-    atomics: &[Range<usize>],
+    atomics: &SpanIndex,
 ) -> bool {
-    atomics.iter().any(|a| {
-        a.start < range.end
-            && range.start < a.end
-            && !(range.start <= a.start && a.end <= range.end)
+    atomics.any_overlapping(range, false, |a| {
+        !(range.start <= a.start && a.end <= range.end)
     })
 }
 
-fn underscore_span_to_stars(
+fn underscore_span_star_candidates(
     source: &str,
     span: &Range<usize>,
-) -> Option<String> {
+) -> Vec<String> {
     let raw = &source[span.clone()];
     let left_run = raw.bytes().take_while(|&b| b == b'_').count();
     let right_run = raw.bytes().rev().take_while(|&b| b == b'_').count();
     let run = left_run.min(right_run);
     if run == 0 || raw.len() <= 2 * run {
-        return None;
+        return Vec::new();
     }
+    let inner = &raw[run..raw.len() - run];
+    let mut out = Vec::with_capacity(2);
     let stars = "*".repeat(run);
-    Some(format!("{stars}{}{stars}", &raw[run..raw.len() - run]))
+    out.push(format!("{stars}{inner}{stars}"));
+    // If `inner` already has matching `*` delimiters of the same emphasis
+    // parity (such as `_*second*_` or `__**second**__`), replacing `_` with `*`
+    // would merge them into a different formatting kind. Offer dropping the
+    // redundant outer underscores so the neighbor keeps its original style.
+    let inner_left = inner.bytes().take_while(|&b| b == b'*').count();
+    let inner_right = inner.bytes().rev().take_while(|&b| b == b'*').count();
+    let inner_run = inner_left.min(inner_right);
+    if inner_run > 0 && inner.len() > 2 * inner_run && ((run == 1) == (inner_run % 2 == 1)) {
+        out.push(inner.to_owned());
+    }
+    out
 }
 
 fn unwrap_converting_adjacent_underscores(
@@ -309,9 +319,13 @@ fn unwrap_converting_adjacent_underscores(
 ) -> Option<EditOp> {
     let source = ctx.source;
     let bytes = source.as_bytes();
-    let all_em = parsed.emphasis.iter().chain(parsed.strong.iter());
-    let left = all_em
-        .clone()
+    let left_probe = outer.start..outer.start;
+    let right_probe = outer.end..outer.end;
+    let left_em = parsed.emphasis.overlapping(&left_probe, true);
+    let left_st = parsed.strong.overlapping(&left_probe, true);
+    let left = left_em
+        .into_iter()
+        .chain(left_st)
         .filter(|s| {
             s.end == outer.start
                 && s.start < s.end
@@ -319,8 +333,11 @@ fn unwrap_converting_adjacent_underscores(
                 && bytes[s.end - 1] == b'_'
         })
         .min_by_key(|s| s.start);
-    let right = all_em
-        .clone()
+    let right_em = parsed.emphasis.overlapping(&right_probe, true);
+    let right_st = parsed.strong.overlapping(&right_probe, true);
+    let right = right_em
+        .into_iter()
+        .chain(right_st)
         .filter(|s| {
             s.start == outer.end
                 && s.start < s.end
@@ -331,11 +348,12 @@ fn unwrap_converting_adjacent_underscores(
 
     let inner_is_underscore = left.is_none()
         && right.is_none()
-        && parsed
+        && (parsed
             .emphasis
-            .iter()
-            .chain(parsed.strong.iter())
-            .any(|s| *s == *inner_range)
+            .any_overlapping(inner_range, false, |s| *s == *inner_range)
+            || parsed
+                .strong
+                .any_overlapping(inner_range, false, |s| *s == *inner_range))
         && bytes.get(inner_range.start) == Some(&b'_')
         && inner_range.end > inner_range.start
         && bytes.get(inner_range.end - 1) == Some(&b'_');
@@ -346,48 +364,162 @@ fn unwrap_converting_adjacent_underscores(
 
     let edit_start = left.map_or(outer.start, |s| s.start);
     let edit_end = right.map_or(outer.end, |s| s.end);
-    let mut repl = String::with_capacity(edit_end - edit_start);
-    if let Some(l) = left {
-        repl.push_str(&underscore_span_to_stars(source, l)?);
-    }
-    let inner_offset = repl.len();
-    let inner_text = if inner_is_underscore {
-        underscore_span_to_stars(source, inner_range)?
-    } else {
-        source[inner_range.clone()].to_owned()
+    let left_cands = match left {
+        Some(l) => underscore_span_star_candidates(source, l),
+        None => vec![String::new()],
     };
-    repl.push_str(&inner_text);
-    if let Some(r) = right {
-        repl.push_str(&underscore_span_to_stars(source, r)?);
-    }
+    let inner_cands = if inner_is_underscore {
+        underscore_span_star_candidates(source, inner_range)
+    } else {
+        vec![source[inner_range.clone()].to_owned()]
+    };
+    let right_cands = match right {
+        Some(r) => underscore_span_star_candidates(source, r),
+        None => vec![String::new()],
+    };
 
     let edit_range = edit_start..edit_end;
-    let check = edit_start + inner_offset..edit_start + inner_offset + inner_text.len();
-    if edit_valid_in_context(ctx, &edit_range, &repl, marker, &check, false) {
-        return Some(EditOp {
-            range: edit_range,
-            replacement: repl,
-            selection: Selection {
-                anchor: check.start,
-                cursor: check.end,
-                drag_reveal: None,
-            },
-        });
+    for l_str in &left_cands {
+        for inner_text in &inner_cands {
+            for r_str in &right_cands {
+                let mut repl = String::with_capacity(l_str.len() + inner_text.len() + r_str.len());
+                repl.push_str(l_str);
+                let inner_offset = repl.len();
+                repl.push_str(inner_text);
+                repl.push_str(r_str);
+                let check = edit_start + inner_offset..edit_start + inner_offset + inner_text.len();
+                if edit_valid_in_context(ctx, &edit_range, &repl, marker, &check, false)
+                    && neighbor_styles_preserved(ctx, outer, &edit_range, &repl, &check)
+                {
+                    return Some(EditOp {
+                        range: edit_range,
+                        replacement: repl,
+                        selection: Selection {
+                            anchor: check.start,
+                            cursor: check.end,
+                            drag_reveal: None,
+                        },
+                    });
+                }
+            }
+        }
     }
     None
+}
+
+fn neighbor_style_signature(
+    markdown: &str,
+    excluded: &Range<usize>,
+) -> String {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+    use pulldown_cmark::TagEnd;
+
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut sig = String::with_capacity(markdown.len());
+    let mut em = 0usize;
+    let mut strong = 0usize;
+    let mut strike = 0usize;
+    let mut link = 0usize;
+    for (event, r) in Parser::new_ext(markdown, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Emphasis) => em += 1,
+            Event::End(TagEnd::Emphasis) => em = em.saturating_sub(1),
+            Event::Start(Tag::Strong) => strong += 1,
+            Event::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => strike += 1,
+            Event::End(TagEnd::Strikethrough) => strike = strike.saturating_sub(1),
+            Event::Start(Tag::Link { .. }) => link += 1,
+            Event::End(TagEnd::Link) => link = link.saturating_sub(1),
+            Event::Text(t) => {
+                let flags = u8::from(em > 0)
+                    | (u8::from(strong > 0) << 1)
+                    | (u8::from(strike > 0) << 2)
+                    | (u8::from(link > 0) << 3);
+                let tag = char::from(b'a' + flags);
+                if r.end <= excluded.start || r.start >= excluded.end {
+                    for ch in t.chars() {
+                        sig.push(tag);
+                        sig.push(ch);
+                    }
+                } else if t.len() == r.len() {
+                    for (rel, ch) in t.char_indices() {
+                        let abs = r.start + rel;
+                        if abs < excluded.start || abs >= excluded.end {
+                            sig.push(tag);
+                            sig.push(ch);
+                        }
+                    }
+                }
+            }
+            Event::Code(t) if r.end <= excluded.start || r.start >= excluded.end => {
+                let flags = u8::from(em > 0)
+                    | (u8::from(strong > 0) << 1)
+                    | (u8::from(strike > 0) << 2)
+                    | (u8::from(link > 0) << 3);
+                let tag = char::from(b'a' + flags);
+                for ch in t.chars() {
+                    sig.push(tag);
+                    sig.push(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+    sig
+}
+
+fn neighbor_styles_preserved(
+    block: BlockSlice<'_>,
+    before_excl: &Range<usize>,
+    edit_range: &Range<usize>,
+    replacement: &str,
+    after_excl: &Range<usize>,
+) -> bool {
+    let source = block.source;
+    let (ctx, prefix) = local_block_context(block, edit_range);
+    let mut ref_defs = String::new();
+    for rl in block.ref_links.overlapping(&ctx) {
+        ref_defs.push_str("\n\n[");
+        ref_defs.push_str(&source[rl.key.clone()]);
+        ref_defs.push_str("]: u");
+    }
+    let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
+    before.push_str(prefix);
+    before.push_str(&source[ctx.clone()]);
+    before.push_str(&ref_defs);
+
+    let mut after =
+        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
+    after.push_str(prefix);
+    after.push_str(&source[ctx.start..edit_range.start]);
+    after.push_str(replacement);
+    after.push_str(&source[edit_range.end..ctx.end]);
+    after.push_str(&ref_defs);
+
+    let local_before = before_excl.start.saturating_sub(ctx.start) + prefix.len()
+        ..before_excl.end.saturating_sub(ctx.start) + prefix.len();
+    let local_after = after_excl.start.saturating_sub(ctx.start) + prefix.len()
+        ..after_excl.end.saturating_sub(ctx.start) + prefix.len();
+    neighbor_style_signature(&before, &local_before)
+        == neighbor_style_signature(&after, &local_after)
 }
 
 fn preserve_ref_link(
     source: &str,
     op: EditOp,
-    ref_links: &[RefLink],
+    ref_links: &RefLinkIndex,
 ) -> EditOp {
     if op.range.is_empty() && op.replacement.is_empty() {
         return op;
     }
-    let Some(rl) = ref_links.iter().find(|rl| {
-        !rl.explicit_key && rl.label.start <= op.range.start && op.range.end <= rl.label.end
-    }) else {
+    let Some(rl) = ref_links.find_enclosing_shortcut_label(&op.range) else {
         return op;
     };
     let key = &source[rl.key.clone()];
@@ -402,12 +534,10 @@ fn preserve_ref_link(
 
 fn crosses_inline_span(
     range: &Range<usize>,
-    inlines: &[Range<usize>],
+    inlines: &SpanIndex,
 ) -> bool {
-    inlines.iter().any(|s| {
-        s.start < range.end
-            && range.start < s.end
-            && !(range.start <= s.start && s.end <= range.end)
+    inlines.any_overlapping(range, false, |s| {
+        !(range.start <= s.start && s.end <= range.end)
             && !(s.start < range.start && range.end < s.end)
     })
 }
@@ -426,12 +556,10 @@ fn noop_edit(range: &Range<usize>) -> EditOp {
 
 fn overlaps_code_interior(
     range: &Range<usize>,
-    code_spans: &[Range<usize>],
+    code_spans: &SpanIndex,
 ) -> bool {
-    code_spans.iter().any(|c| {
-        c.start < range.end
-            && range.start < c.end
-            && !(range.start <= c.start && c.end <= range.end)
+    code_spans.any_overlapping(range, false, |c| {
+        !(range.start <= c.start && c.end <= range.end)
     })
 }
 
@@ -463,11 +591,7 @@ fn enclosing_emphasis_span(
 ) -> Option<EnclosingEmphasis> {
     let m = marker.len();
     let spans = parsed.spans_for(marker);
-    let idx = spans.partition_point(|r| r.start <= range.start);
-    let ev = spans[..idx]
-        .iter()
-        .rev()
-        .find(|r| r.end >= range.end && r.len() >= 2 * m)?;
+    let ev = spans.innermost_enclosing(range, 2 * m)?;
     let bytes = source.as_bytes();
     let delim_byte = bytes[ev.start];
     if bytes[ev.end - 1] != delim_byte {
@@ -476,10 +600,11 @@ fn enclosing_emphasis_span(
     let delim = delim_str(delim_byte, m)?;
     let other_marker = if marker == "*" { "**" } else { "*" };
     let other_m = other_marker.len();
+    let companion_target = ev.start + m..ev.end - m;
     let companion = parsed
         .spans_for(other_marker)
-        .iter()
-        .find(|o| o.start == ev.start + m && o.end == ev.end - m && o.len() >= 2 * other_m);
+        .exact_match(&companion_target)
+        .filter(|o| o.len() >= 2 * other_m);
     if let Some(other) = companion
         && bytes[other.start] == bytes[other.end - 1]
         && let Some(keep) = delim_str(bytes[other.start], other_m)
@@ -563,7 +688,7 @@ fn split_enclosing_emphasis(
     // Reject splits that would bisect an inner link, image, code span, or
     // nested inline construct inside `enclosing.inner` (including reference
     // links whose definitions live in another paragraph).
-    let crosses_inner = parsed.inlines.iter().any(|s| {
+    let crosses_inner = parsed.inlines.any_overlapping(&sel, false, |s| {
         s.start >= enclosing.inner.start
             && s.end <= enclosing.inner.end
             && ((s.start < sel.start && sel.start < s.end)
@@ -661,13 +786,7 @@ fn merge_adjacent_emphasis(
     let m = marker.len();
     let spans = parsed.spans_for(marker);
     let mut overlapping: Vec<&Range<usize>> = Vec::new();
-    for s in spans {
-        if s.end < trimmed.start {
-            continue;
-        }
-        if s.start > trimmed.end {
-            break;
-        }
+    for s in spans.overlapping(trimmed, true) {
         if overlapping.last().is_some_and(|prev| s.end <= prev.end) {
             continue;
         }
@@ -696,7 +815,7 @@ fn merge_adjacent_emphasis(
         patches.push((s.start..s.start + m, String::new()));
         patches.push((s.end - m..s.end, String::new()));
     }
-    for rl in &parsed.ref_links {
+    for rl in parsed.ref_links.overlapping(&union) {
         if !rl.explicit_key
             && union.start <= rl.full.start
             && rl.full.end <= union.end
@@ -858,21 +977,17 @@ fn edit_valid_in_context(
     let source = block.source;
     let (ctx, prefix) = local_block_context(block, edit_range);
     let mut ref_defs = String::new();
-    for rl in block.ref_links {
-        if rl.full.start < ctx.end && ctx.start < rl.full.end {
-            ref_defs.push_str("\n\n[");
-            ref_defs.push_str(&source[rl.key.clone()]);
-            ref_defs.push_str("]: u");
-        }
+    for rl in block.ref_links.overlapping(&ctx) {
+        ref_defs.push_str("\n\n[");
+        ref_defs.push_str(&source[rl.key.clone()]);
+        ref_defs.push_str("]: u");
     }
     let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
     before.push_str(&ref_defs);
 
-    let enclosing_rl = block.ref_links.iter().find(|rl| {
-        !rl.explicit_key && rl.label.start <= edit_range.start && edit_range.end <= rl.label.end
-    });
+    let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
     let mut after =
         String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len() + 16);
     after.push_str(prefix);
@@ -1063,12 +1178,9 @@ fn toggle_code_single(
 
 fn is_parsed_code_span(
     range: &Range<usize>,
-    code_spans: &[Range<usize>],
+    code_spans: &SpanIndex,
 ) -> bool {
-    code_spans
-        .binary_search_by_key(&range.start, |c| c.start)
-        .ok()
-        .is_some_and(|i| code_spans[i] == *range)
+    code_spans.exact_match(range).is_some()
 }
 
 fn toggle_code_single_inner(
@@ -1189,10 +1301,7 @@ fn split_or_merge_code_span(
 ) -> Option<EditOp> {
     let code_spans = &parsed.code;
     // Check if `trimmed` is inside a single existing code span.
-    if let Some(code_range) = code_spans
-        .iter()
-        .find(|c| c.start <= trimmed.start && trimmed.end <= c.end)
-    {
+    if let Some(code_range) = code_spans.innermost_enclosing(trimmed, 2) {
         let raw = &source[code_range.clone()];
         let ticks = raw.bytes().take_while(|&b| b == b'`').count();
         if ticks == 0 || raw.len() < 2 * ticks {
@@ -1260,7 +1369,8 @@ fn split_or_merge_code_span(
     // its endpoints. Leave code spans strictly contained inside `trimmed`
     // alone so wrapping `"code with `ticks` inside"` keeps the inner backticks.
     let overlapping: Vec<&Range<usize>> = code_spans
-        .iter()
+        .overlapping(trimmed, true)
+        .into_iter()
         .filter(|c| {
             (c.start < trimmed.start && c.end >= trimmed.start)
                 || (c.start <= trimmed.end && c.end > trimmed.end)
@@ -1368,14 +1478,13 @@ pub fn insert_link(
             return noop_edit(&range);
         }
         let parsed = ParsedDoc::parse(source, body_start, &(start..start));
+        let start_probe = start..start;
         if parsed
             .links
-            .iter()
-            .any(|l| l.start < start && start < l.end)
+            .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
             || parsed
                 .atomic_inlines
-                .iter()
-                .any(|a| a.start < start && start < a.end)
+                .any_overlapping(&start_probe, true, |a| a.start < start && start < a.end)
         {
             return noop_edit(&range);
         }
@@ -1401,10 +1510,7 @@ pub fn insert_link(
         return noop_edit(&range);
     }
     let target = parsed.blocks[0].clone();
-    if parsed
-        .links
-        .iter()
-        .any(|l| l.start < target.end && target.start < l.end)
+    if parsed.links.any_overlapping(&target, false, |_| true)
         || overlaps_atomic_interior(&target, &parsed.atomic_inlines)
         || crosses_inline_span(&target, &parsed.inlines)
     {
@@ -1424,7 +1530,7 @@ pub fn insert_link(
         };
     }
     let start = target.start;
-    let label = escape_link_label(selected);
+    let label = escape_link_label(selected, &parsed.images, target.start);
     let url_start = start + 1 + label.len() + 2;
     EditOp {
         range: target,
@@ -1468,7 +1574,11 @@ fn escape_link_destination(dest: &str) -> String {
     out
 }
 
-fn escape_link_label(label: &str) -> String {
+fn escape_link_label(
+    label: &str,
+    parsed_images: &SpanIndex,
+    label_offset: usize,
+) -> String {
     use pulldown_cmark::Event;
     use pulldown_cmark::LinkType;
     use pulldown_cmark::Options;
@@ -1477,16 +1587,25 @@ fn escape_link_label(label: &str) -> String {
 
     // Prefix with a dummy letter so `label` is always parsed in inline context
     // (never as an indented code block, heading, list, or blockquote). Code
-    // spans, autolinks, and inline HTML take precedence over link brackets in
-    // CommonMark, and backslashes inside them are literal, so leave them alone.
+    // spans, images, autolinks, and inline HTML take precedence over or belong
+    // inside link labels in CommonMark, so preserve their brackets intact.
     let probe = format!("x{label}");
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut protected = vec![false; label.len()];
+    let label_span = label_offset..label_offset + label.len();
+    for img in parsed_images.overlapping(&label_span, false) {
+        if label_span.start <= img.start && img.end <= label_span.end {
+            for flag in &mut protected[img.start - label_offset..img.end - label_offset] {
+                *flag = true;
+            }
+        }
+    }
     for (event, range) in Parser::new_ext(&probe, opts).into_offset_iter() {
         let is_protected = matches!(
             event,
             Event::Code(_)
                 | Event::InlineHtml(_)
+                | Event::Start(Tag::Image { .. })
                 | Event::Start(Tag::Link {
                     link_type: LinkType::Autolink | LinkType::Email,
                     ..
@@ -1494,7 +1613,13 @@ fn escape_link_label(label: &str) -> String {
         );
         if is_protected && range.start >= 1 {
             let start = (range.start - 1).min(label.len());
-            let end = (range.end - 1).min(label.len());
+            let mut end = (range.end - 1).min(label.len());
+            if let Event::Start(Tag::Image { link_type, .. }) = event
+                && matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
+                && label[end..].starts_with("[]")
+            {
+                end += 2;
+            }
             for flag in &mut protected[start..end] {
                 *flag = true;
             }
@@ -1527,9 +1652,8 @@ pub fn set_heading(
         .map_or(source.len(), |i| line_start + i);
     let line = source[line_start..line_end].trim_end_matches('\r');
     let line_text_end = line_start + line.len();
-    let container_len = container_prefix_len(line);
-    let content_line = &line[container_len..];
-    let content_origin = line_start + container_len;
+    let content_origin = heading_content_origin(source, line_start, line_text_end);
+    let content_line = &source[content_origin..line_text_end];
     let (edit_start, prefix_len, replacement) = match existing_heading_prefix(content_line) {
         Some((indent, old_level, len)) if old_level == level => {
             let prefix_start = content_origin + indent;
@@ -1639,6 +1763,268 @@ fn adjust_heading_toggle_off(
     }
 }
 
+fn heading_content_origin(
+    source: &str,
+    line_start: usize,
+    line_text_end: usize,
+) -> usize {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+    use pulldown_cmark::TagEnd;
+
+    let body_start = frontmatter_end(source);
+    let line = &source[line_start..line_text_end];
+    if line_start < body_start {
+        return line_start + container_prefix_len(line);
+    }
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut in_code_block = false;
+    let mut best_container: Option<usize> = None;
+    let mut leaf_start: Option<usize> = None;
+
+    for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
+        let range = raw_range.start + body_start..raw_range.end + body_start;
+        if range.start > line_text_end {
+            break;
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            _ if in_code_block => {}
+            Event::Start(Tag::Heading { .. })
+                if range.start >= line_start && range.start <= line_text_end =>
+            {
+                if existing_heading_prefix(&source[range.start..line_text_end]).is_some() {
+                    return range.start;
+                }
+                leaf_start.get_or_insert(range.start);
+            }
+            Event::Start(Tag::Item | Tag::BlockQuote(_))
+                if range.start >= line_start && range.start <= line_text_end =>
+            {
+                let after = range.start + container_prefix_len(&source[range.start..line_text_end]);
+                best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
+            }
+            Event::Start(
+                Tag::Paragraph | Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. },
+            )
+            | Event::Text(_)
+            | Event::Code(_)
+                if range.start >= line_start && range.start <= line_text_end =>
+            {
+                leaf_start.get_or_insert(range.start);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(after) = best_container {
+        return after;
+    }
+    if let Some(pos) = leaf_start {
+        return pos;
+    }
+    line_start + container_prefix_len(line)
+}
+
+struct SpanIndex {
+    spans: Vec<Range<usize>>,
+    max_end: Vec<usize>,
+}
+
+impl SpanIndex {
+    fn empty() -> Self {
+        Self {
+            spans: Vec::new(),
+            max_end: Vec::new(),
+        }
+    }
+
+    fn new(mut spans: Vec<Range<usize>>) -> Self {
+        spans.sort_by_key(|r| (r.start, r.end));
+        let mut max_end = Vec::with_capacity(spans.len());
+        let mut best = 0;
+        for r in &spans {
+            best = best.max(r.end);
+            max_end.push(best);
+        }
+        Self { spans, max_end }
+    }
+
+    fn as_slice(&self) -> &[Range<usize>] {
+        &self.spans
+    }
+
+    fn exact_match(
+        &self,
+        target: &Range<usize>,
+    ) -> Option<&Range<usize>> {
+        let mut i = self.spans.partition_point(|s| s.start < target.start);
+        while i < self.spans.len() && self.spans[i].start == target.start {
+            if self.spans[i].end == target.end {
+                return Some(&self.spans[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn innermost_enclosing(
+        &self,
+        range: &Range<usize>,
+        min_len: usize,
+    ) -> Option<&Range<usize>> {
+        let mut i = self.spans.partition_point(|s| s.start <= range.start);
+        while i > 0 {
+            i -= 1;
+            if self.max_end[i] < range.end {
+                break;
+            }
+            let s = &self.spans[i];
+            if s.end >= range.end && s.len() >= min_len {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn overlapping(
+        &self,
+        query: &Range<usize>,
+        inclusive: bool,
+    ) -> Vec<&Range<usize>> {
+        let upper = if inclusive {
+            self.spans.partition_point(|s| s.start <= query.end)
+        } else {
+            self.spans.partition_point(|s| s.start < query.end)
+        };
+        let mut out = Vec::new();
+        let mut i = upper;
+        while i > 0 {
+            i -= 1;
+            let reached = if inclusive {
+                self.max_end[i] >= query.start
+            } else {
+                self.max_end[i] > query.start
+            };
+            if !reached {
+                break;
+            }
+            let s = &self.spans[i];
+            let hits = if inclusive {
+                s.end >= query.start
+            } else {
+                s.end > query.start
+            };
+            if hits {
+                out.push(s);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    fn any_overlapping(
+        &self,
+        query: &Range<usize>,
+        inclusive: bool,
+        mut pred: impl FnMut(&Range<usize>) -> bool,
+    ) -> bool {
+        let upper = if inclusive {
+            self.spans.partition_point(|s| s.start <= query.end)
+        } else {
+            self.spans.partition_point(|s| s.start < query.end)
+        };
+        let mut i = upper;
+        while i > 0 {
+            i -= 1;
+            let reached = if inclusive {
+                self.max_end[i] >= query.start
+            } else {
+                self.max_end[i] > query.start
+            };
+            if !reached {
+                break;
+            }
+            let s = &self.spans[i];
+            let hits = if inclusive {
+                s.end >= query.start
+            } else {
+                s.end > query.start
+            };
+            if hits && pred(s) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct RefLinkIndex {
+    links: Vec<RefLink>,
+    max_end: Vec<usize>,
+}
+
+impl RefLinkIndex {
+    fn new(mut links: Vec<RefLink>) -> Self {
+        links.sort_by_key(|rl| (rl.full.start, rl.full.end));
+        let mut max_end = Vec::with_capacity(links.len());
+        let mut best = 0;
+        for rl in &links {
+            best = best.max(rl.full.end);
+            max_end.push(best);
+        }
+        Self { links, max_end }
+    }
+
+    fn overlapping(
+        &self,
+        query: &Range<usize>,
+    ) -> Vec<&RefLink> {
+        let upper = self.links.partition_point(|rl| rl.full.start < query.end);
+        let mut out = Vec::new();
+        let mut i = upper;
+        while i > 0 {
+            i -= 1;
+            if self.max_end[i] <= query.start {
+                break;
+            }
+            let rl = &self.links[i];
+            if rl.full.end > query.start {
+                out.push(rl);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    fn find_enclosing_shortcut_label(
+        &self,
+        range: &Range<usize>,
+    ) -> Option<&RefLink> {
+        let mut i = self
+            .links
+            .partition_point(|rl| rl.full.start <= range.start);
+        while i > 0 {
+            i -= 1;
+            if self.max_end[i] < range.end {
+                break;
+            }
+            let rl = &self.links[i];
+            if !rl.explicit_key && rl.label.start <= range.start && range.end <= rl.label.end {
+                return Some(rl);
+            }
+        }
+        None
+    }
+}
+
 struct RefLink {
     full: Range<usize>,
     label: Range<usize>,
@@ -1650,13 +2036,15 @@ struct RefLink {
 struct ParsedDoc {
     blocks: Vec<Range<usize>>,
     block_contexts: Vec<(Range<usize>, bool)>,
-    emphasis: Vec<Range<usize>>,
-    strong: Vec<Range<usize>>,
-    code: Vec<Range<usize>>,
-    links: Vec<Range<usize>>,
-    inlines: Vec<Range<usize>>,
-    atomic_inlines: Vec<Range<usize>>,
-    ref_links: Vec<RefLink>,
+    emphasis: SpanIndex,
+    strong: SpanIndex,
+    code: SpanIndex,
+    links: SpanIndex,
+    images: SpanIndex,
+    inlines: SpanIndex,
+    atomic_inlines: SpanIndex,
+    ref_links: RefLinkIndex,
+    empty_spans: SpanIndex,
 }
 
 impl ParsedDoc {
@@ -1683,6 +2071,7 @@ impl ParsedDoc {
         let mut strong: Vec<Range<usize>> = Vec::new();
         let mut code: Vec<Range<usize>> = Vec::new();
         let mut links: Vec<Range<usize>> = Vec::new();
+        let mut images: Vec<Range<usize>> = Vec::new();
         let mut inlines: Vec<Range<usize>> = Vec::new();
         let mut atomic_inlines: Vec<Range<usize>> = Vec::new();
         let mut ref_links: Vec<RefLink> = Vec::new();
@@ -1818,7 +2207,9 @@ impl ParsedDoc {
                     {
                         end += 2;
                     }
-                    if !is_image {
+                    if is_image {
+                        images.push(range.start..end);
+                    } else {
                         links.push(range.start..end);
                     }
                     if let Some(parent) = link_stack.last_mut() {
@@ -1931,24 +2322,26 @@ impl ParsedDoc {
         Self {
             blocks,
             block_contexts,
-            emphasis,
-            strong,
-            code,
-            links,
-            inlines,
-            atomic_inlines,
-            ref_links,
+            emphasis: SpanIndex::new(emphasis),
+            strong: SpanIndex::new(strong),
+            code: SpanIndex::new(code),
+            links: SpanIndex::new(links),
+            images: SpanIndex::new(images),
+            inlines: SpanIndex::new(inlines),
+            atomic_inlines: SpanIndex::new(atomic_inlines),
+            ref_links: RefLinkIndex::new(ref_links),
+            empty_spans: SpanIndex::empty(),
         }
     }
 
     fn spans_for(
         &self,
         marker: &str,
-    ) -> &[Range<usize>] {
+    ) -> &SpanIndex {
         match marker {
             "*" => &self.emphasis,
             "**" => &self.strong,
-            _ => &[],
+            _ => &self.empty_spans,
         }
     }
 }
@@ -2070,10 +2463,7 @@ fn toggle_code_blocks(
     let all_code = blocks.iter().all(|b| {
         is_parsed_code_span(b, &parsed.code)
             || surrounding_code_span(source, b, &parsed.code).is_some()
-            || parsed
-                .code
-                .iter()
-                .any(|c| c.start <= b.start && b.end <= c.end)
+            || parsed.code.innermost_enclosing(b, 2).is_some()
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
@@ -2082,10 +2472,7 @@ fn toggle_code_blocks(
             let op = toggle_code_single(source, b, b, parsed);
             edits.push((op.range, op.replacement));
         } else if is_parsed_code_span(b, &parsed.code)
-            || parsed
-                .code
-                .iter()
-                .any(|c| c.start <= b.start && b.end <= c.end)
+            || parsed.code.innermost_enclosing(b, 2).is_some()
         {
             // Already formatted inside an existing code span.
             edits.push((b.clone(), source[b.clone()].to_owned()));
@@ -2218,10 +2605,11 @@ fn unwrap_code_span(selected: &str) -> Option<&str> {
 fn surrounding_code_span(
     source: &str,
     range: &Range<usize>,
-    code_spans: &[Range<usize>],
+    code_spans: &SpanIndex,
 ) -> Option<(Range<usize>, usize)> {
-    let start_idx = code_spans.partition_point(|r| r.end <= range.start);
-    for code_range in &code_spans[start_idx..] {
+    let spans = code_spans.as_slice();
+    let start_idx = spans.partition_point(|r| r.end <= range.start);
+    for code_range in &spans[start_idx..] {
         if code_range.start >= range.start {
             break;
         }
@@ -2340,7 +2728,7 @@ fn has_enclosed_marker(
         let full_end = range.end + extra;
         let inner_start = range.start + m;
         let inner_end = range.end - m;
-        let spans = parsed.spans_for(marker);
+        let spans = parsed.spans_for(marker).as_slice();
         let first = spans.partition_point(|r| r.start < full_start);
         for ev_range in &spans[first..] {
             if ev_range.start >= inner_start {
@@ -2360,24 +2748,19 @@ fn cursor_in_parsed_delimiter(
     source: &str,
     parsed: &ParsedDoc,
 ) -> bool {
+    let probe = cursor..cursor;
     let strictly_inside = |start: usize, end: usize| start < cursor && cursor < end;
-    for s in &parsed.strong {
-        if s.len() >= 4
-            && (strictly_inside(s.start, s.start + 2) || strictly_inside(s.end - 2, s.end))
-        {
-            return true;
-        }
+    if parsed.strong.any_overlapping(&probe, true, |s| {
+        s.len() >= 4 && (strictly_inside(s.start, s.start + 2) || strictly_inside(s.end - 2, s.end))
+    }) {
+        return true;
     }
-    for c in &parsed.code {
+    parsed.code.any_overlapping(&probe, true, |c| {
         let ticks = source[c.clone()].bytes().take_while(|&b| b == b'`').count();
-        if ticks >= 2
+        ticks >= 2
             && c.len() >= 2 * ticks
             && (strictly_inside(c.start, c.start + ticks) || strictly_inside(c.end - ticks, c.end))
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 fn range_overlaps_parsed_delimiter(
@@ -2385,22 +2768,17 @@ fn range_overlaps_parsed_delimiter(
     parsed: &ParsedDoc,
 ) -> bool {
     let overlaps = |a: usize, b: usize| a < outer.end && outer.start < b;
-    for s in &parsed.emphasis {
-        if s.len() >= 2 && (overlaps(s.start, s.start + 1) || overlaps(s.end - 1, s.end)) {
-            return true;
-        }
+    if parsed.emphasis.any_overlapping(outer, false, |s| {
+        s.len() >= 2 && (overlaps(s.start, s.start + 1) || overlaps(s.end - 1, s.end))
+    }) {
+        return true;
     }
-    for s in &parsed.strong {
-        if s.len() >= 4 && (overlaps(s.start, s.start + 2) || overlaps(s.end - 2, s.end)) {
-            return true;
-        }
+    if parsed.strong.any_overlapping(outer, false, |s| {
+        s.len() >= 4 && (overlaps(s.start, s.start + 2) || overlaps(s.end - 2, s.end))
+    }) {
+        return true;
     }
-    for c in &parsed.code {
-        if overlaps(c.start, c.end) {
-            return true;
-        }
-    }
-    false
+    parsed.code.any_overlapping(outer, false, |_| true)
 }
 
 fn has_surrounding_marker(
@@ -2412,8 +2790,7 @@ fn has_surrounding_marker(
     if (marker == "*" || marker == "**")
         && parsed
             .code
-            .iter()
-            .any(|c| c.start < range.start && range.end < c.end)
+            .any_overlapping(range, true, |c| c.start < range.start && range.end < c.end)
     {
         return None;
     }

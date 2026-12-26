@@ -7702,4 +7702,141 @@ fn round_sixteen_review_regressions_for_merged_code_links_and_full_ref_link_tail
     assert_eq!(editor.tabs[0].document.source(), inline_link);
 }
 
+#[test]
+fn round_seventeen_review_regressions_for_nested_list_headings_linked_images_scaling_and_nested_em()
+{
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Nested list headings indented by 4+ spaces preserve container
+    //    prefixes.
+    for (initial, cursor, digit, expected) in [
+        (
+            "10. Parent\n    - ## Child",
+            22,
+            '3',
+            "10. Parent\n    - ### Child",
+        ),
+        (
+            "10. Parent\n    - ## Child",
+            22,
+            '2',
+            "10. Parent\n    - Child",
+        ),
+        (
+            "10. Parent\n    - Child",
+            19,
+            '2',
+            "10. Parent\n    - ## Child",
+        ),
+        (
+            "10. Parent\n    - > ## Deep",
+            24,
+            '3',
+            "10. Parent\n    - > ### Deep",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("nlh.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            expected,
+            "{initial:?} Ctrl-{digit}"
+        );
+    }
+
+    // 2. Ctrl-K preserves inline and reference image markup inside link labels.
+    for (initial, end, expected_src) in [
+        ("![alt](photo.png)", 17, "[![alt](photo.png)](url)"),
+        (
+            "see ![alt](photo.png) and a[0]",
+            30,
+            "[see ![alt](photo.png) and a\\[0\\]](url)",
+        ),
+        (
+            "![alt][pic]\n\n[pic]: photo.png",
+            11,
+            "[![alt][pic]](url)\n\n[pic]: photo.png",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("imgk.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected_src, "{initial:?}");
+        let mut saw_link = false;
+        let mut saw_img = false;
+        for ev in pulldown_cmark::Parser::new(&src) {
+            match ev {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }) => saw_link = true,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) => {
+                    assert_eq!(&*dest_url, "photo.png");
+                    saw_img = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_link && saw_img, "expected linked image in {src:?}");
+    }
+
+    // 3. Multi-block formatting over thousands of items containing existing
+    //    emphasis uses indexed span lookups instead of quadratic scans.
+    let big = "- **already bold** then plain\n".repeat(4000);
+    let op = crate::editing::toggle_inline(
+        &big,
+        Selection {
+            anchor: 0,
+            cursor: big.len(),
+            drag_reveal: None,
+        },
+        "**",
+    );
+    assert!(op.replacement.starts_with("**already bold then plain**"));
+    assert!(op.replacement.ends_with("**already bold then plain**"));
+
+    // 4. Unwrapping italic adjacent to nested underscore-star emphasis keeps
+    //    the neighbor italic instead of turning it bold.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "ne.md".into(),
+            Document::new("*first*_*second*_".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 1,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    let after_ne = editor.tabs[0].document.source().to_owned();
+    assert_eq!(after_ne, "first*second*");
+    let mut saw_strong = false;
+    let mut saw_em = false;
+    for ev in pulldown_cmark::Parser::new(&after_ne) {
+        match ev {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => saw_strong = true,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis) => saw_em = true,
+            _ => {}
+        }
+    }
+    assert!(saw_em && !saw_strong, "unexpected styles in {after_ne:?}");
+}
+
 mod images;
