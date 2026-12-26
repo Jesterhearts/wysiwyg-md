@@ -115,6 +115,21 @@ impl Preview {
         if source.contains("]:") || (self.has_definitions && source.contains("[^")) {
             return false;
         }
+        // If line 0 starts a YAML frontmatter fence that is not already closed
+        // before `start`, an edit introducing `---` or `...` can complete the
+        // frontmatter block and requires a full reparse from byte 0.
+        let closed_fm_before_start = self
+            .original
+            .details
+            .first()
+            .is_some_and(|d| d.open_tag.start == 0 && d.range.end < start);
+        if start > 0
+            && !closed_fm_before_start
+            && starts_with_frontmatter_fence(text)
+            && (source.contains("---") || source.contains("..."))
+        {
+            return false;
+        }
         edit.parsed = parse_fragment(&source, &mut edit.syntax, start == 0);
         if edit.parsed.has_cross_block_html || (self.has_definitions && edit.parsed.unresolved_link)
         {
@@ -548,6 +563,14 @@ fn image_extra_lines(
     let end = translated.end.min(max);
     text.line_of_byte(end)
         .saturating_sub(text.line_of_byte(start))
+}
+
+fn starts_with_frontmatter_fence(text: &Rope) -> bool {
+    if text.line_len() == 0 {
+        return false;
+    }
+    let first = text.line(0).to_string();
+    first.trim_end_matches('\r').trim_end_matches([' ', '\t']) == "---"
 }
 
 fn shifted(

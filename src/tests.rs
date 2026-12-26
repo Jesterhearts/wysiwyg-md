@@ -6585,7 +6585,9 @@ fn round_six_review_regressions_for_list_emphasis_code_spans_and_tab_outdent() {
     );
     press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
     press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
-    assert_eq!(editor.tabs[0].document.source(), "*\\***");
+    assert_eq!(editor.tabs[0].document.source(), "_\\**_");
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "\\**");
 
     let mut editor = crate::Editor::new(
         vec![Tab::new(
@@ -6695,6 +6697,117 @@ fn round_eight_review_regressions_for_frontmatter_footnotes_underscores_escapes_
         preview(collapsed, collapsed.len()),
         "See docs.\n\n[docs]: https://example.org\n"
     );
+}
+
+#[test]
+fn round_nine_review_regressions_for_fences_links_literal_stars_collapsed_refs_and_incremental_fm()
+{
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Ctrl-A + Ctrl-B / Ctrl-E on a fenced-code-only document leaves fences
+    //    untouched.
+    let fenced = "```rust\nlet x = 1;\n```";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("f.md".into(), Document::new(fenced.into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), fenced);
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), fenced);
+
+    // 2. Ctrl-K escapes special characters in selected URLs and labels.
+    let url = "https://example.com/a)b";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("u.md".into(), Document::new(url.into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    let with_label = editor.tabs[0].document.source().replace("[]", "[go]");
+    let md = crate::markdown::parse(&with_label, &mut Default::default()).formats(
+        &with_label,
+        0..with_label.len(),
+        0,
+        None,
+    );
+    assert_eq!(md.links.len(), 1);
+    assert_eq!(md.links[0].target, Target::Url(url.into()));
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lbl.md".into(), Document::new("price]".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    let src = editor.tabs[0].document.source().to_owned();
+    let md =
+        crate::markdown::parse(&src, &mut Default::default()).formats(&src, 0..src.len(), 0, None);
+    assert_eq!(md.links.len(), 1);
+    assert_eq!(md.links[0].target, Target::Url("url".into()));
+
+    // 3. Ctrl-B preserves literal asterisks inside the selection and toggles
+    //    cleanly back off.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "lit.md".into(),
+            Document::new("foo *literal".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    let bolded = editor.tabs[0].document.source().to_owned();
+    let mut text_out = String::new();
+    let mut saw_strong = false;
+    for ev in pulldown_cmark::Parser::new(&bolded) {
+        match ev {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => saw_strong = true,
+            pulldown_cmark::Event::Text(t) => text_out.push_str(&t),
+            _ => {}
+        }
+    }
+    assert!(saw_strong, "expected strong span in {bolded}");
+    assert_eq!(text_out, "foo *literal");
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "foo *literal");
+
+    // 4. Collapsed reference link suffix `[]` stays inside the formatted bold
+    //    span.
+    let cref = "See [docs][]\n\n[docs]: https://example.org";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("cr.md".into(), Document::new(cref.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 12,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "**See [docs][]**\n\n[docs]: https://example.org"
+    );
+
+    // 5. Completing unclosed leading YAML frontmatter after blank lines
+    //    triggers a full reparse.
+    let unclosed = "---\na: 1\n\nb: 2\n\n";
+    let mut doc = Document::new(unclosed.into());
+    let mut syntax = Default::default();
+    assert!(doc.preview(&mut syntax).details_blocks().is_empty());
+    let end = doc.text.byte_len();
+    doc.replace(Selection::at(end), end..end, "---\n", None);
+    let blocks = doc.preview(&mut syntax).details_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].summary, "Frontmatter");
 }
 
 mod images;

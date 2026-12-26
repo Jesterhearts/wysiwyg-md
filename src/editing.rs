@@ -41,6 +41,13 @@ pub fn toggle_inline(
         // Parse the document body once to find editable inline spans and
         // existing emphasis/strong ranges in O(N) total time.
         let parsed = ParsedDoc::parse(source, body_start, &clipped);
+        if parsed.blocks.is_empty() {
+            return EditOp {
+                range: range.start..range.start,
+                replacement: String::new(),
+                selection,
+            };
+        }
         if parsed.blocks.len() >= 2 {
             return toggle_inline_blocks(source, &parsed, marker);
         }
@@ -48,13 +55,6 @@ pub fn toggle_inline(
             && *block != trimmed
         {
             return toggle_inline_single(source, block, block, &parsed, marker);
-        }
-        if range.start < body_start && parsed.blocks.is_empty() {
-            return EditOp {
-                range: range.start..range.start,
-                replacement: String::new(),
-                selection,
-            };
         }
         return toggle_inline_single(source, &clipped, &trimmed, &parsed, marker);
     }
@@ -138,30 +138,134 @@ fn toggle_inline_single(
             },
         };
     }
-    let (replacement, inner_len) = wrap_emphasis(inner, marker);
+    let (replacement, delim_len, inner_len) = wrap_emphasis(source, trimmed, marker);
     EditOp {
         range: trimmed.clone(),
         replacement,
         selection: Selection {
-            anchor: trimmed.start + m,
-            cursor: trimmed.start + m + inner_len,
+            anchor: trimmed.start + delim_len,
+            cursor: trimmed.start + delim_len + inner_len,
             drag_reveal: None,
         },
     }
 }
 
 fn wrap_emphasis(
-    inner: &str,
+    source: &str,
+    range: &Range<usize>,
     marker: &str,
-) -> (String, usize) {
+) -> (String, usize, usize) {
+    let inner = &source[range.clone()];
+    let m = marker.len();
+    let base_body = escape_trailing_backslash(inner);
+    let primary = format!("{marker}{base_body}{marker}");
+    if wraps_emphasis_cleanly(inner, &primary, marker) {
+        return (primary, m, base_body.len());
+    }
+
+    // Try the alternate delimiter (_ / __) when literal asterisks inside
+    // `inner` would pair with * / **, provided it is not intraword.
+    let alt = match marker {
+        "*" => Some("_"),
+        "**" => Some("__"),
+        _ => None,
+    };
+    if let Some(alt_marker) = alt {
+        let before_alnum = source[..range.start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let after_alnum = source[range.end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+        if !before_alnum && !after_alnum {
+            let candidate = format!("{alt_marker}{base_body}{alt_marker}");
+            if wraps_emphasis_cleanly(inner, &candidate, marker) {
+                return (candidate, alt_marker.len(), base_body.len());
+            }
+        }
+    }
+
+    // Fall back to escaping literal marker characters that are outside parsed
+    // emphasis/code spans in `inner`.
+    let escaped = escape_literal_asterisks(&base_body);
+    let replacement = format!("{marker}{escaped}{marker}");
+    (replacement, m, escaped.len())
+}
+
+fn escape_trailing_backslash(inner: &str) -> String {
     let trailing_bs = inner.bytes().rev().take_while(|&b| b == b'\\').count();
     if trailing_bs % 2 == 1 {
-        let replacement = format!("{marker}{inner}\\{marker}");
-        (replacement, inner.len() + 1)
+        format!("{inner}\\")
     } else {
-        let replacement = format!("{marker}{inner}{marker}");
-        (replacement, inner.len())
+        inner.to_owned()
     }
+}
+
+fn wraps_emphasis_cleanly(
+    original: &str,
+    wrapped: &str,
+    marker: &str,
+) -> bool {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut covers_all = false;
+    let mut wrapped_text = String::new();
+    for (event, range) in Parser::new_ext(wrapped, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Emphasis) if marker == "*" && range == (0..wrapped.len()) => {
+                covers_all = true;
+            }
+            Event::Start(Tag::Strong) if marker == "**" && range == (0..wrapped.len()) => {
+                covers_all = true;
+            }
+            Event::Text(t) | Event::Code(t) => wrapped_text.push_str(&t),
+            _ => {}
+        }
+    }
+    if !covers_all {
+        return false;
+    }
+    let mut original_text = String::new();
+    for event in Parser::new_ext(original, opts) {
+        if let Event::Text(t) | Event::Code(t) = event {
+            original_text.push_str(&t);
+        }
+    }
+    wrapped_text == original_text
+}
+
+fn escape_literal_asterisks(inner: &str) -> String {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut protected = vec![false; inner.len()];
+    for (event, range) in Parser::new_ext(inner, opts).into_offset_iter() {
+        if matches!(
+            event,
+            Event::Code(_) | Event::Start(Tag::Emphasis | Tag::Strong)
+        ) {
+            for flag in &mut protected[range.start.min(inner.len())..range.end.min(inner.len())] {
+                *flag = true;
+            }
+        }
+    }
+    let mut out = String::with_capacity(inner.len() + 4);
+    for (i, ch) in inner.char_indices() {
+        if ch == '*' && !protected[i] && !is_escaped_at(inner, i) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn toggle_code(
@@ -193,6 +297,13 @@ pub fn toggle_code(
     // Format each inline block separately when selection spans multiple
     // paragraphs, list items, or footnote definitions.
     let parsed = ParsedDoc::parse(source, body_start, &clipped);
+    if parsed.blocks.is_empty() {
+        return EditOp {
+            range: range.start..range.start,
+            replacement: String::new(),
+            selection,
+        };
+    }
     if parsed.blocks.len() >= 2 {
         return toggle_code_blocks(source, &parsed.blocks);
     }
@@ -200,13 +311,6 @@ pub fn toggle_code(
         && *block != trimmed
     {
         return toggle_code_single(source, block, block, &parsed);
-    }
-    if range.start < body_start && parsed.blocks.is_empty() {
-        return EditOp {
-            range: range.start..range.start,
-            replacement: String::new(),
-            selection,
-        };
     }
     toggle_code_single(source, &clipped, &trimmed, &parsed)
 }
@@ -319,23 +423,71 @@ pub fn insert_link(
         || selected.starts_with("mailto:");
     if is_url {
         let start = range.start;
+        let dest = escape_link_destination(selected);
         return EditOp {
             range,
-            replacement: format!("[]({selected})"),
+            replacement: format!("[]({dest})"),
             selection: Selection::at(start + 1),
         };
     }
     let start = range.start;
-    let url_start = start + 1 + selected.len() + 2;
+    let label = escape_link_label(selected);
+    let url_start = start + 1 + label.len() + 2;
     EditOp {
         range,
-        replacement: format!("[{selected}](url)"),
+        replacement: format!("[{label}](url)"),
         selection: Selection {
             anchor: url_start,
             cursor: url_start + 3,
             drag_reveal: None,
         },
     }
+}
+
+fn escape_link_destination(dest: &str) -> String {
+    let has_ws_or_ctrl = dest.chars().any(|c| c.is_whitespace() || c.is_control());
+    if has_ws_or_ctrl {
+        let mut out = String::with_capacity(dest.len() + 4);
+        out.push('<');
+        for ch in dest.chars() {
+            match ch {
+                '\r' | '\n' => out.push(' '),
+                '\\' | '<' | '>' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('>');
+        return out;
+    }
+    let mut out = String::with_capacity(dest.len() + 2);
+    for ch in dest.chars() {
+        match ch {
+            '\\' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len() + 4);
+    for (i, ch) in label.char_indices() {
+        if matches!(ch, '[' | ']') && !is_escaped_at(label, i) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    let trailing_bs = out.bytes().rev().take_while(|&b| b == b'\\').count();
+    if trailing_bs % 2 == 1 {
+        out.push('\\');
+    }
+    out
 }
 
 pub fn set_heading(
@@ -481,12 +633,27 @@ impl ParsedDoc {
                         extend_span(&mut current, start..range.end);
                     }
                 }
+                Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. })
+                    if range.start < range.end =>
+                {
+                    let mut end = range.end;
+                    if matches!(
+                        link_type,
+                        pulldown_cmark::LinkType::Collapsed
+                            | pulldown_cmark::LinkType::CollapsedUnknown
+                    ) && source[end..].starts_with("[]")
+                    {
+                        end += 2;
+                    }
+                    let start = expand_leading_escape(source, range.start);
+                    extend_span(&mut current, start..end);
+                }
                 Event::Text(_)
                 | Event::InlineHtml(_)
                 | Event::SoftBreak
                 | Event::HardBreak
                 | Event::FootnoteReference(_)
-                | Event::Start(Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+                | Event::Start(Tag::Strikethrough)
                     if range.start < range.end =>
                 {
                     // Include a leading backslash escape prefix so escaped text
@@ -552,7 +719,7 @@ fn toggle_inline_blocks(
         if unwrap_all {
             out.push_str(&chunk[m..chunk.len() - m]);
         } else {
-            let (wrapped, _) = wrap_emphasis(chunk, marker);
+            let (wrapped, _, _) = wrap_emphasis(source, b, marker);
             out.push_str(&wrapped);
         }
         cursor = b.end;
