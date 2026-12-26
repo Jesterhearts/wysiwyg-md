@@ -6,17 +6,23 @@ use pulldown_cmark::BlockQuoteKind;
 use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::Event;
 use pulldown_cmark::LinkType;
-use pulldown_cmark::Options;
 use pulldown_cmark::Parser;
 use pulldown_cmark::Tag;
 use pulldown_cmark::TagEnd;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 
+mod common;
 mod details;
 mod html_image;
 mod preview;
 mod syntax;
+pub(crate) use common::advance_columns;
+pub(crate) use common::collapsed_ref_end;
+pub(crate) use common::find_bracket_label_close;
+pub(crate) use common::leading_horizontal_ws_start;
+pub(crate) use common::options;
+pub(crate) use common::step_quote_marker;
 pub use details::DetailsBlock;
 pub use details::is_details_open;
 pub use preview::Preview;
@@ -61,14 +67,6 @@ pub enum Target {
     Url(Arc<str>),
     Definition(String),
     Reference(String),
-}
-
-fn options() -> Options {
-    Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM
 }
 
 fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
@@ -450,13 +448,11 @@ pub(super) fn parse_fragment(
                 Event::Start(Tag::Link { .. }) | Event::End(TagEnd::Link)
             )
         {
-            let mut end = range.end;
-            if let Event::Start(Tag::Image { link_type, .. }) = &event
-                && matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
-                && text[end..].starts_with("[]")
-            {
-                end += 2;
-            }
+            let end = if let Event::Start(Tag::Image { link_type, .. }) = &event {
+                collapsed_ref_end(text, range.end, *link_type)
+            } else {
+                range.end
+            };
             active.child_end = active.child_end.max(end);
         }
         let (width, style) = match event {
@@ -486,7 +482,7 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
-                let indent_start = leading_horizontal_ws_start(text, range.start);
+                let indent_start = leading_horizontal_ws_start(text, 0, range.start);
                 let without_lf = source.strip_suffix('\n').unwrap_or(source);
                 let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
                 result.suppressed_blocks.push(BlockSpan {
@@ -542,14 +538,7 @@ pub(super) fn parse_fragment(
                 dest_url,
                 ..
             }) => {
-                let mut link_range = range;
-                // pulldown-cmark excludes the trailing `[]` from collapsed
-                // reference link ranges (`[docs][]`).
-                if matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
-                    && text[link_range.end..].starts_with("[]")
-                {
-                    link_range.end += 2;
-                }
+                let link_range = range.start..collapsed_ref_end(text, range.end, link_type);
                 let url = if link_type == LinkType::Email {
                     format!("mailto:{dest_url}")
                 } else {
@@ -602,8 +591,12 @@ pub(super) fn parse_fragment(
             Event::End(TagEnd::Link) => {
                 if let Some(active) = link_stack.pop()
                     && active.needs_label
-                    && let Some(close) =
-                        find_link_label_close(text, &active.range, active.child_end)
+                    && let Some(close) = find_bracket_label_close(
+                        text,
+                        &active.range,
+                        active.range.start + 1,
+                        active.child_end,
+                    )
                     && close > active.range.start + 1
                 {
                     result.links[active.idx].label = Some(active.range.start + 1..close);
@@ -651,14 +644,7 @@ pub(super) fn parse_fragment(
                 // Keep outer image spans authoritative; ignore nested images in
                 // alt text.
                 if image_stack.is_empty() {
-                    let mut img_range = range;
-                    // pulldown-cmark excludes the trailing `[]` from collapsed
-                    // reference image ranges (`![photo][]`).
-                    if matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
-                        && text[img_range.end..].starts_with("[]")
-                    {
-                        img_range.end += 2;
-                    }
+                    let img_range = range.start..collapsed_ref_end(text, range.end, link_type);
                     if let Some(target) = html_state.html_link.clone() {
                         result.link(Link {
                             range: img_range.clone(),
@@ -714,7 +700,7 @@ pub(super) fn parse_fragment(
             }
             _ if !image_stack.is_empty() => continue,
             Event::Start(Tag::HtmlBlock) => {
-                let html_start = leading_horizontal_ws_start(text, range.start);
+                let html_start = leading_horizontal_ws_start(text, 0, range.start);
                 let without_lf = source.strip_suffix('\n').unwrap_or(source);
                 let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
                 result.suppressed_blocks.push(BlockSpan {
@@ -1282,32 +1268,12 @@ fn blockquote(
     }
 }
 
-fn leading_horizontal_ws_start(
-    text: &str,
-    offset: usize,
-) -> usize {
-    let bytes = text.as_bytes();
-    let mut start = offset.min(bytes.len());
-    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
-        start -= 1;
-    }
-    start
-}
-
 fn quote_container_col(
     text: &str,
     quote_start: usize,
 ) -> u16 {
     let line_start = text[..quote_start].rfind('\n').map_or(0, |i| i + 1);
-    let mut col = 0usize;
-    for b in text.as_bytes()[line_start..quote_start].iter().copied() {
-        if b == b'\t' {
-            col = (col / 4 + 1) * 4;
-        } else {
-            col += 1;
-        }
-    }
-    col.min(u16::MAX as usize) as u16
+    advance_columns(0, &text[line_start..quote_start]).min(u16::MAX as usize) as u16
 }
 
 fn nth_quote_marker(
@@ -1315,57 +1281,18 @@ fn nth_quote_marker(
     depth: u8,
     container_col: u16,
 ) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut col = 0usize;
-    let mut seen = 0u8;
-    let mut base_col = usize::from(container_col);
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            if bytes[i] == b'\t' {
-                col = (col / 4 + 1) * 4;
-            } else {
-                col += 1;
-            }
-            i += 1;
+    let min_base = usize::from(container_col);
+    let mut pos = 0;
+    let mut col = 0;
+    let mut base_col = min_base;
+    for seen in 0..=depth {
+        let step = step_quote_marker(line, pos, col, base_col)?;
+        if seen == depth {
+            return Some(step.marker_byte);
         }
-        // CommonMark allows at most 3 columns of indentation past the enclosing
-        // container before a '>' marker; deeper indentation is lazy paragraph
-        // text or indented code rather than a quote marker.
-        if col > base_col + 3 {
-            return None;
-        }
-        if i < bytes.len() && bytes[i] == b'>' {
-            if seen == depth {
-                return Some(i);
-            }
-            seen += 1;
-            i += 1;
-            col += 1;
-            // Consume the single optional space/column after '>' before
-            // checking indentation for any nested quote marker.
-            let min_base = usize::from(container_col);
-            if i < bytes.len() && bytes[i] == b' ' {
-                i += 1;
-                col += 1;
-            } else if i < bytes.len() && bytes[i] == b'\t' {
-                let next_tab = (col / 4 + 1) * 4;
-                if next_tab - col == 1 {
-                    i += 1;
-                    col = next_tab;
-                } else {
-                    // Tab expands to multiple spaces; one space belongs to '>'
-                    // and the rest count toward the next marker's indentation.
-                    base_col = (col + 1).max(min_base);
-                    col = next_tab;
-                    i += 1;
-                    continue;
-                }
-            }
-            base_col = col.max(min_base);
-        } else {
-            return None;
-        }
+        pos = step.next_byte;
+        col = step.next_col;
+        base_col = step.next_base_col.max(min_base);
     }
     None
 }
@@ -1480,30 +1407,6 @@ fn collapsed_link_label(
     } else {
         None
     }
-}
-
-fn find_link_label_close(
-    text: &str,
-    link_range: &Range<usize>,
-    child_end: usize,
-) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.get(link_range.start) != Some(&b'[') {
-        return None;
-    }
-    let start = child_end.clamp(link_range.start + 1, link_range.end);
-    if start < link_range.end && bytes[start] == b']' {
-        return Some(start);
-    }
-    let mut i = start;
-    while i < link_range.end {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b']' => return Some(i),
-            _ => i += 1,
-        }
-    }
-    None
 }
 
 pub(crate) fn frontmatter_end(text: &str) -> usize {

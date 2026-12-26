@@ -11,6 +11,7 @@ use super::doc::overlaps_atomic_interior;
 use super::doc::overlaps_code_interior;
 use super::doc::overlaps_inline_delimiter;
 use super::doc::surrounding_code_span;
+use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
@@ -207,13 +208,12 @@ fn escape_link_label(
         );
         if is_protected && range.start >= 1 {
             let start = (range.start - 1).min(label.len());
-            let mut end = (range.end - 1).min(label.len());
-            if let Event::Start(Tag::Image { link_type, .. }) = event
-                && matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
-                && label[end..].starts_with("[]")
-            {
-                end += 2;
-            }
+            let raw_end = (range.end - 1).min(label.len());
+            let end = if let Event::Start(Tag::Image { link_type, .. }) = event {
+                markdown::collapsed_ref_end(label, raw_end, link_type)
+            } else {
+                raw_end
+            };
             for flag in &mut protected[start..end] {
                 *flag = true;
             }

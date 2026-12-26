@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use super::EditOp;
+use crate::markdown;
 use crate::selection::Selection;
 
 #[derive(Clone, Copy)]
@@ -26,16 +27,11 @@ pub(super) fn neighbor_style_signature(
     excluded: &Range<usize>,
 ) -> String {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
     use pulldown_cmark::TagEnd;
 
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut sig = String::with_capacity(markdown.len());
     let mut em = 0usize;
     let mut strong = 0usize;
@@ -454,19 +450,6 @@ pub(super) fn in_frontmatter(
         && (offset < body_start || (offset == body_start && !source[..body_start].ends_with('\n')))
 }
 
-pub(super) fn leading_ws_start(
-    source: &str,
-    min_start: usize,
-    offset: usize,
-) -> usize {
-    let bytes = source.as_bytes();
-    let mut start = offset.min(bytes.len());
-    while start > min_start && matches!(bytes[start - 1], b' ' | b'\t') {
-        start -= 1;
-    }
-    start
-}
-
 impl ParsedDoc {
     pub(super) fn parse(
         source: &str,
@@ -475,16 +458,11 @@ impl ParsedDoc {
     ) -> Self {
         use pulldown_cmark::Event;
         use pulldown_cmark::LinkType;
-        use pulldown_cmark::Options;
         use pulldown_cmark::Parser;
         use pulldown_cmark::Tag;
         use pulldown_cmark::TagEnd;
 
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
+        let opts = markdown::options();
         let mut blocks: Vec<Range<usize>> = Vec::new();
         let mut block_contexts: Vec<(Range<usize>, bool)> = Vec::new();
         let mut excluded_blocks: Vec<Range<usize>> = Vec::new();
@@ -542,7 +520,8 @@ impl ParsedDoc {
                         &mut block_contexts,
                         in_table_cell,
                     );
-                    let start = leading_ws_start(source, body_start, range.start);
+                    let start =
+                        markdown::leading_horizontal_ws_start(source, body_start, range.start);
                     let trimmed_end =
                         range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
                     excluded_blocks.push(start..trimmed_end);
@@ -559,7 +538,8 @@ impl ParsedDoc {
                         &mut block_contexts,
                         in_table_cell,
                     );
-                    let start = leading_ws_start(source, body_start, range.start);
+                    let start =
+                        markdown::leading_horizontal_ws_start(source, body_start, range.start);
                     let trimmed_end =
                         range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
                     excluded_blocks.push(start..trimmed_end);
@@ -653,12 +633,7 @@ impl ParsedDoc {
                     ref tag @ (Tag::Link { link_type, .. } | Tag::Image { link_type, .. }),
                 ) if range.start < range.end => {
                     let is_image = matches!(tag, Tag::Image { .. });
-                    let mut end = range.end;
-                    if matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
-                        && source[end..].starts_with("[]")
-                    {
-                        end += 2;
-                    }
+                    let end = markdown::collapsed_ref_end(source, range.end, link_type);
                     if is_image {
                         images.push(range.start..end);
                     } else {
@@ -718,20 +693,12 @@ impl ParsedDoc {
                         )
                     {
                         let bytes = source.as_bytes();
-                        let mut i = child_end.clamp(label_start, full.end);
-                        let mut close = None;
-                        while i < full.end {
-                            match bytes[i] {
-                                b'\\' => i += 2,
-                                b']' => {
-                                    close = Some(i);
-                                    break;
-                                }
-                                _ => i += 1,
-                            }
-                        }
-                        if let Some(close) = close
-                            && close < full.end
+                        if let Some(close) = markdown::find_bracket_label_close(
+                            source,
+                            &full,
+                            label_start,
+                            child_end,
+                        ) && close < full.end
                         {
                             if is_image && close > label_start {
                                 image_labels.push((label_start..close, full.clone()));
@@ -1000,21 +967,6 @@ pub(super) fn adjust_offset(
     }
 }
 
-pub(super) fn advance_columns(
-    start_col: usize,
-    text: &str,
-) -> usize {
-    let mut col = start_col;
-    for b in text.bytes() {
-        if b == b'\t' {
-            col = (col / 4 + 1) * 4;
-        } else {
-            col += 1;
-        }
-    }
-    col
-}
-
 pub(super) fn list_marker_width(
     marker_start_col: usize,
     marker_len: usize,
@@ -1022,7 +974,7 @@ pub(super) fn list_marker_width(
 ) -> (usize, usize) {
     let ws_bytes = after_marker.len() - after_marker.trim_start_matches([' ', '\t']).len();
     let after_marker_col = marker_start_col + marker_len;
-    let content_col = advance_columns(after_marker_col, &after_marker[..ws_bytes]);
+    let content_col = markdown::advance_columns(after_marker_col, &after_marker[..ws_bytes]);
     let pad_cols = content_col - after_marker_col;
     // CommonMark Spec 5.2: an empty item or >= 5 spaces of padding after the
     // marker uses a 1-column content offset after the marker.

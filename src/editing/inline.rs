@@ -19,6 +19,7 @@ use super::doc::preserve_ref_link;
 use super::doc::range_overlaps_parsed_delimiter;
 use super::doc::surrounding_code_span;
 use super::doc::trim_range;
+use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
@@ -745,14 +746,9 @@ fn merge_adjacent_emphasis(
 
 fn visible_signature(markdown: &str) -> String {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
 
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut sig = String::with_capacity(markdown.len());
     for event in Parser::new_ext(markdown, opts) {
         match event {
@@ -786,7 +782,6 @@ fn edit_valid_in_context(
     expect_formatted: bool,
 ) -> bool {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
 
@@ -836,11 +831,7 @@ fn edit_valid_in_context(
     }
     let local_check =
         check_range.start - ctx.start + prefix.len()..check_range.end - ctx.start + prefix.len();
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut has_covering = false;
     for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
         let matches_kind = matches!(
@@ -933,11 +924,10 @@ fn escape_literal_asterisks_mapped(
     sel: Range<usize>,
 ) -> (String, Range<usize>) {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
 
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let opts = markdown::options();
     let mut protected = vec![false; inner.len()];
     for (event, range) in Parser::new_ext(inner, opts).into_offset_iter() {
         if matches!(

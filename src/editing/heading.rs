@@ -2,9 +2,10 @@ use std::ops::Range;
 
 use super::EditOp;
 use super::doc::adjust_offset;
-use super::doc::advance_columns;
 use super::doc::list_marker_width;
 use super::doc::task_marker_len;
+use crate::markdown;
+use crate::markdown::advance_columns;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
@@ -268,15 +269,10 @@ struct HeadingRemovalSummary {
 
 fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
 
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut headings = 0usize;
     let mut non_para_blocks = [0usize; 10];
     let mut visible = String::with_capacity(markdown.len());
@@ -357,7 +353,6 @@ fn set_setext_heading(
 ) -> Option<EditOp> {
     use pulldown_cmark::Event;
     use pulldown_cmark::HeadingLevel;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
     use pulldown_cmark::TagEnd;
@@ -366,11 +361,7 @@ fn set_setext_heading(
     if line_start < body_start {
         return None;
     }
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut in_code_block = false;
     let mut containers: Vec<ActiveContainer> = Vec::new();
     for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
@@ -708,31 +699,8 @@ fn consume_quote_marker(
     rest: &str,
     start_col: usize,
 ) -> Option<(usize, usize)> {
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    let mut col = start_col;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        if bytes[i] == b'\t' {
-            col = (col / 4 + 1) * 4;
-        } else {
-            col += 1;
-        }
-        i += 1;
-    }
-    if col > start_col + 3 || bytes.get(i) != Some(&b'>') {
-        return None;
-    }
-    i += 1;
-    col += 1;
-    if bytes.get(i) == Some(&b' ') {
-        i += 1;
-        col += 1;
-    } else if bytes.get(i) == Some(&b'\t') {
-        let next_tab = (col / 4 + 1) * 4;
-        i += 1;
-        col = next_tab;
-    }
-    Some((i, col))
+    markdown::step_quote_marker(rest, 0, start_col, start_col)
+        .map(|step| (step.next_byte, step.next_col))
 }
 
 fn apply_active_containers(
@@ -849,8 +817,6 @@ fn heading_content_origin(
 ) -> Option<usize> {
     use pulldown_cmark::CodeBlockKind;
     use pulldown_cmark::Event;
-    use pulldown_cmark::LinkType;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
     use pulldown_cmark::TagEnd;
@@ -860,11 +826,7 @@ fn heading_content_origin(
     if line_start < body_start {
         return None;
     }
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut in_code_block = false;
     let mut best_container: Option<usize> = None;
     let mut containers: Vec<ActiveContainer> = Vec::new();
@@ -934,14 +896,14 @@ fn heading_content_origin(
             )
             | Event::Code(_)
             | Event::InlineHtml(_) => {
-                let mut end = range.end;
-                if let Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) =
-                    &event
-                    && matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
-                    && source[end..].starts_with("[]")
+                let end = if let Event::Start(
+                    Tag::Link { link_type, .. } | Tag::Image { link_type, .. },
+                ) = &event
                 {
-                    end += 2;
-                }
+                    markdown::collapsed_ref_end(source, range.end, *link_type)
+                } else {
+                    range.end
+                };
                 let crosses_start = range.start < line_start && end > line_start;
                 let crosses_end = range.start < line_text_end && end > line_text_end;
                 if crosses_start || crosses_end {

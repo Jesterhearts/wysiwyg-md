@@ -4,11 +4,12 @@ use crop::Rope;
 
 use super::EditDelta;
 use super::EditOp;
-use super::doc::advance_columns;
 use super::doc::list_marker_width;
 use super::doc::task_marker_len;
+use crate::markdown;
 use crate::markdown::BlockContext;
 use crate::markdown::Preview;
+use crate::markdown::advance_columns;
 use crate::selection::Selection;
 
 pub fn smart_enter(
@@ -621,54 +622,20 @@ fn quote_prefix_len(
     line: &str,
     quote_cols: &[usize],
 ) -> usize {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut col = 0usize;
-    let mut base_col = 0usize;
-    let mut depth = 0usize;
-    let mut end = 0;
-    while i < bytes.len() {
-        let mut ws_col = col;
-        let mut j = i;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-            if bytes[j] == b'\t' {
-                ws_col = (ws_col / 4 + 1) * 4;
-            } else {
-                ws_col += 1;
-            }
-            j += 1;
-        }
-        let allowed_base = base_col.max(quote_cols.get(depth).copied().unwrap_or(0));
-        if ws_col > allowed_base + 3 {
-            break;
-        }
-        if j < bytes.len() && bytes[j] == b'>' {
-            i = j + 1;
-            col = ws_col + 1;
-            if i < bytes.len() && bytes[i] == b' ' {
-                i += 1;
-                col += 1;
-                base_col = col;
-            } else if i < bytes.len() && bytes[i] == b'\t' {
-                let next_tab = (col / 4 + 1) * 4;
-                i += 1;
-                if next_tab - col == 1 {
-                    col = next_tab;
-                    base_col = col;
-                } else {
-                    // Tab expands to multiple spaces; one space belongs to '>'
-                    // and the rest count toward the next marker's indentation.
-                    base_col = col + 1;
-                    col = next_tab;
-                }
-            } else {
-                base_col = col;
-            }
-            end = i;
-            depth += 1;
-        } else {
-            break;
-        }
+    let mut pos = 0;
+    let mut col = 0;
+    let mut base_col = 0;
+    let mut depth = 0;
+    while let Some(step) = markdown::step_quote_marker(
+        line,
+        pos,
+        col,
+        base_col.max(quote_cols.get(depth).copied().unwrap_or(0)),
+    ) {
+        pos = step.next_byte;
+        col = step.next_col;
+        base_col = step.next_base_col;
+        depth += 1;
     }
-    end
+    pos
 }

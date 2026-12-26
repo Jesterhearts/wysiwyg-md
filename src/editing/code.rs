@@ -16,6 +16,7 @@ use super::doc::preserve_ref_link;
 use super::doc::surrounding_code_span;
 use super::doc::trim_range;
 use super::inline::toggle_inline;
+use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
@@ -171,7 +172,6 @@ fn code_wrap_valid_in_context(
     code_range: &Range<usize>,
 ) -> bool {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
 
@@ -185,11 +185,7 @@ fn code_wrap_valid_in_context(
 
     let local_code =
         code_range.start - ctx.start + prefix.len()..code_range.end - ctx.start + prefix.len();
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut saw_code = false;
     for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
         if matches!(event, Event::Start(Tag::CodeBlock(_))) {
@@ -341,16 +337,11 @@ fn escape_markdown_literal(
 fn block_skeleton(markdown: &str) -> Vec<u8> {
     use pulldown_cmark::Event;
     use pulldown_cmark::HeadingLevel;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
     use pulldown_cmark::TagEnd;
 
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut out = Vec::new();
     for event in Parser::new_ext(markdown, opts) {
         let code = match event {
@@ -411,7 +402,6 @@ fn code_unwrap_valid_in_context(
     expected_literal: &str,
 ) -> bool {
     use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
     use pulldown_cmark::Tag;
 
@@ -449,11 +439,7 @@ fn code_unwrap_valid_in_context(
     let local_after_edit = local_edit_start..local_edit_start + replacement.len();
     let local_check = local_edit_start + mid_rel.start..local_edit_start + mid_rel.end;
 
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
+    let opts = markdown::options();
     let mut rendered = String::with_capacity(expected_literal.len());
     for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
         let overlaps = r.start < local_check.end && r.end > local_check.start;
