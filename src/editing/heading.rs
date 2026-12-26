@@ -34,7 +34,7 @@ pub fn set_heading(
     if let Some(op) = set_setext_heading(source, selection, level, line_start, line_text_end) {
         return op;
     }
-    let Some(content_origin) = heading_content_origin(source, line_start, line_text_end) else {
+    let Some(h_ctx) = heading_content_origin(source, line_start, line_text_end) else {
         return EditOp {
             range: cursor..cursor,
             replacement: String::new(),
@@ -42,6 +42,7 @@ pub fn set_heading(
             deltas: None,
         };
     };
+    let content_origin = h_ctx.origin;
     let content_line = &source[content_origin..line_text_end];
     let (edit_start, prefix_len, replacement) = match existing_heading_prefix(content_line) {
         Some((indent, old_level, len)) if old_level == level => {
@@ -148,34 +149,60 @@ pub fn set_heading(
                 ""
             };
             let prefix = format!("{sep}{} ", "#".repeat(level));
-            let body = &source[edit_start..line_text_end];
-            if atx_closing_len(body) > 0 {
-                let mut replacement = String::with_capacity(prefix.len() + body.len() + 1);
+            let body_end = h_ctx
+                .curr_hard_break_bs
+                .filter(|&bs| bs >= edit_start)
+                .unwrap_or(line_text_end);
+            let body = &source[edit_start..body_end];
+            let has_trailing_hashes = atx_closing_len(body) > 0;
+            let prev_bs = h_ctx.prev_hard_break_bs;
+            let has_curr_bs = body_end < line_text_end;
+            if has_trailing_hashes || prev_bs.is_some() || has_curr_bs {
+                let range_start = prev_bs.unwrap_or(edit_start);
+                let between = prev_bs.map_or("", |bs| &source[bs + 1..edit_start]);
+                let mut replacement =
+                    String::with_capacity(between.len() + prefix.len() + body.len() + 1);
+                replacement.push_str(between);
                 replacement.push_str(&prefix);
+                let content_dst = replacement.len();
                 replacement.push_str(body);
-                if let Some(esc_pos) = escape_trailing_atx_hashes(&mut replacement, prefix.len()) {
-                    let prefix_len = prefix.len();
-                    let src_hash_pos = edit_start + (esc_pos - prefix_len);
-                    let adjust = |offset: usize| {
-                        if offset < edit_start {
-                            offset
-                        } else if offset <= src_hash_pos {
-                            offset + prefix_len
-                        } else {
-                            offset + prefix_len + 1
+                let esc_pos = if has_trailing_hashes {
+                    escape_trailing_atx_hashes(&mut replacement, content_dst)
+                } else {
+                    None
+                };
+                let repl_len = replacement.len();
+                let adjust = |offset: usize| {
+                    if offset < range_start {
+                        offset
+                    } else if prev_bs == Some(offset) {
+                        range_start
+                    } else if offset < edit_start {
+                        offset - usize::from(prev_bs.is_some())
+                    } else if offset <= body_end {
+                        let mut rel = content_dst + (offset - edit_start);
+                        if let Some(esc) = esc_pos
+                            && rel > esc
+                        {
+                            rel += 1;
                         }
-                    };
-                    return EditOp {
-                        range: edit_start..line_text_end,
-                        replacement,
-                        selection: Selection {
-                            anchor: adjust(selection.anchor),
-                            cursor: adjust(selection.cursor),
-                            drag_reveal: None,
-                        },
-                        deltas: None,
-                    };
-                }
+                        range_start + rel
+                    } else if offset <= line_text_end {
+                        range_start + repl_len
+                    } else {
+                        offset - (line_text_end - range_start) + repl_len
+                    }
+                };
+                return EditOp {
+                    range: range_start..line_text_end,
+                    replacement,
+                    selection: Selection {
+                        anchor: adjust(selection.anchor),
+                        cursor: adjust(selection.cursor),
+                        drag_reveal: None,
+                    },
+                    deltas: None,
+                };
             }
             (edit_start, 0, prefix)
         }
@@ -928,11 +955,17 @@ fn single_footnote_prefix_len(rest: &str) -> Option<usize> {
     Some(len)
 }
 
+struct HeadingLineContext {
+    origin: usize,
+    prev_hard_break_bs: Option<usize>,
+    curr_hard_break_bs: Option<usize>,
+}
+
 fn heading_content_origin(
     source: &str,
     line_start: usize,
     line_text_end: usize,
-) -> Option<usize> {
+) -> Option<HeadingLineContext> {
     use pulldown_cmark::CodeBlockKind;
     use pulldown_cmark::Event;
     use pulldown_cmark::Parser;
@@ -949,6 +982,8 @@ fn heading_content_origin(
     let mut best_container: Option<usize> = None;
     let mut containers: Vec<ActiveContainer> = Vec::new();
     let mut active_containers: Option<Vec<ActiveContainer>> = None;
+    let mut prev_hard_break_bs: Option<usize> = None;
+    let mut curr_hard_break_bs: Option<usize> = None;
 
     for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
         let range = raw_range.start + body_start..raw_range.end + body_start;
@@ -972,7 +1007,25 @@ fn heading_content_origin(
                 if range.start >= line_start && range.start <= line_text_end =>
             {
                 if existing_heading_prefix(&source[range.start..line_text_end]).is_some() {
-                    return Some(range.start);
+                    return Some(HeadingLineContext {
+                        origin: range.start,
+                        prev_hard_break_bs: None,
+                        curr_hard_break_bs: None,
+                    });
+                }
+            }
+            Event::HardBreak => {
+                let is_bs = source.as_bytes().get(range.start) == Some(&b'\\');
+                if is_bs && range.end == line_start {
+                    prev_hard_break_bs = Some(range.start);
+                } else if is_bs && range.start >= line_start && range.start < line_text_end {
+                    curr_hard_break_bs = Some(range.start);
+                }
+                if range.start >= line_start
+                    && range.start <= line_text_end
+                    && active_containers.is_none()
+                {
+                    active_containers = Some(containers.clone());
                 }
             }
             Event::Start(Tag::Item) => {
@@ -1045,12 +1098,18 @@ fn heading_content_origin(
         }
     }
 
-    if let Some(after) = best_container {
-        return Some(after);
-    }
-    let active = active_containers.as_deref().unwrap_or(&containers);
-    let (consumed, _) = apply_active_containers(line, line_start, active);
-    Some(line_start + consumed)
+    let origin = if let Some(after) = best_container {
+        after
+    } else {
+        let active = active_containers.as_deref().unwrap_or(&containers);
+        let (consumed, _) = apply_active_containers(line, line_start, active);
+        line_start + consumed
+    };
+    Some(HeadingLineContext {
+        origin,
+        prev_hard_break_bs,
+        curr_hard_break_bs,
+    })
 }
 
 fn list_item_marker_width_at(

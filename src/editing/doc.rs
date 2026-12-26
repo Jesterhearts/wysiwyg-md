@@ -11,6 +11,7 @@ pub(super) struct BlockSlice<'a> {
     pub(super) span: &'a Range<usize>,
     pub(super) in_table: bool,
     pub(super) ref_links: &'a RefLinkIndex,
+    pub(super) all_ref_defs: &'a str,
 }
 
 pub(super) fn overlaps_atomic_interior(
@@ -94,16 +95,11 @@ pub(super) fn neighbor_styles_preserved(
 ) -> bool {
     let source = block.source;
     let (ctx, prefix) = local_block_context(block, edit_range);
-    let mut ref_defs = String::new();
-    for rl in block.ref_links.overlapping(&ctx) {
-        ref_defs.push_str("\n\n[");
-        ref_defs.push_str(&source[rl.key.clone()]);
-        ref_defs.push_str("]: u");
-    }
+    let ref_defs = block.all_ref_defs;
     let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
-    before.push_str(&ref_defs);
+    before.push_str(ref_defs);
 
     let mut after =
         String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
@@ -111,7 +107,7 @@ pub(super) fn neighbor_styles_preserved(
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
     after.push_str(&source[edit_range.end..ctx.end]);
-    after.push_str(&ref_defs);
+    after.push_str(ref_defs);
 
     let local_before = before_excl.start.saturating_sub(ctx.start) + prefix.len()
         ..before_excl.end.saturating_sub(ctx.start) + prefix.len();
@@ -119,6 +115,27 @@ pub(super) fn neighbor_styles_preserved(
         ..after_excl.end.saturating_sub(ctx.start) + prefix.len();
     neighbor_style_signature(&before, &local_before)
         == neighbor_style_signature(&after, &local_after)
+}
+
+pub(super) fn enclosing_open_bracket(
+    ctx: BlockSlice<'_>,
+    pos: usize,
+) -> Option<usize> {
+    let start = ctx.span.start.min(pos);
+    let slice = &ctx.source[start..pos];
+    let mut depth = 0usize;
+    for (rel, ch) in slice.char_indices().rev() {
+        let abs = start + rel;
+        if ch == ']' && !is_escaped_at(ctx.source, abs) {
+            depth += 1;
+        } else if ch == '[' && !is_escaped_at(ctx.source, abs) {
+            if depth == 0 {
+                return Some(abs);
+            }
+            depth -= 1;
+        }
+    }
+    None
 }
 
 pub(super) fn preserve_ref_link(
@@ -438,6 +455,7 @@ pub(super) struct ParsedDoc {
     pub(super) inlines: SpanIndex,
     pub(super) atomic_inlines: SpanIndex,
     pub(super) ref_links: RefLinkIndex,
+    pub(super) all_ref_defs: String,
     pub(super) empty_spans: SpanIndex,
 }
 
@@ -501,7 +519,14 @@ impl ParsedDoc {
             }
         };
 
-        for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
+        let parser = Parser::new_ext(&source[body_start..], opts);
+        let mut all_ref_defs = String::new();
+        for (label, _) in parser.reference_definitions().iter() {
+            all_ref_defs.push_str("\n\n[");
+            all_ref_defs.push_str(label.as_ref());
+            all_ref_defs.push_str("]: u");
+        }
+        for (event, raw_range) in parser.into_offset_iter() {
             let range = raw_range.start + body_start..raw_range.end + body_start;
             if let Some(active) = link_stack.last_mut()
                 && !matches!(
@@ -763,6 +788,7 @@ impl ParsedDoc {
             inlines: SpanIndex::new(inlines),
             atomic_inlines: SpanIndex::new(atomic_inlines),
             ref_links: RefLinkIndex::new(ref_links),
+            all_ref_defs,
             empty_spans: SpanIndex::empty(),
         }
     }

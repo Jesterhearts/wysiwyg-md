@@ -6,6 +6,7 @@ use super::doc::BlockSlice;
 use super::doc::ParsedDoc;
 use super::doc::crosses_inline_span;
 use super::doc::cursor_in_parsed_delimiter;
+use super::doc::enclosing_open_bracket;
 use super::doc::in_frontmatter;
 use super::doc::is_escaped_at;
 use super::doc::local_block_context;
@@ -71,6 +72,7 @@ pub fn toggle_inline(
             span,
             in_table,
             ref_links: &parsed.ref_links,
+            all_ref_defs: &parsed.all_ref_defs,
         };
         if let Some(block) = parsed.blocks.first()
             && *block != trimmed
@@ -251,6 +253,31 @@ fn unwrap_emphasis(
         unwrap_converting_adjacent_underscores(ctx, outer, inner_range, parsed, marker)
     {
         return op;
+    }
+
+    // Removing emphasis inside literal brackets (such as `[**foo**]` when
+    // `[foo]: target.md` exists) can turn literal text into a reference link.
+    // Escape the enclosing `[` so literal brackets stay intact.
+    if !ctx.all_ref_defs.is_empty()
+        && let Some(open) = enclosing_open_bracket(ctx, outer.start)
+    {
+        let edit_range = open..outer.end;
+        let prefix_inner = &source[open + 1..outer.start];
+        let replacement = format!("\\[{prefix_inner}{inner}");
+        let check_start = open + 2 + prefix_inner.len();
+        let check = check_start..check_start + inner.len();
+        if edit_valid_in_context(ctx, &edit_range, &replacement, marker, &check, false) {
+            return EditOp {
+                range: edit_range,
+                replacement,
+                selection: Selection {
+                    anchor: check.start,
+                    cursor: check.end,
+                    drag_reveal: None,
+                },
+                deltas: None,
+            };
+        }
     }
 
     // Removing emphasis at the start of a block (such as `**# title**` or
@@ -787,16 +814,11 @@ fn edit_valid_in_context(
 
     let source = block.source;
     let (ctx, prefix) = local_block_context(block, edit_range);
-    let mut ref_defs = String::new();
-    for rl in block.ref_links.overlapping(&ctx) {
-        ref_defs.push_str("\n\n[");
-        ref_defs.push_str(&source[rl.key.clone()]);
-        ref_defs.push_str("]: u");
-    }
+    let ref_defs = block.all_ref_defs;
     let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
-    before.push_str(&ref_defs);
+    before.push_str(ref_defs);
 
     let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
     let mut after =
@@ -813,7 +835,7 @@ fn edit_valid_in_context(
     } else {
         after.push_str(&source[edit_range.end..ctx.end]);
     }
-    after.push_str(&ref_defs);
+    after.push_str(ref_defs);
 
     if visible_signature(&before) != visible_signature(&after) {
         return false;
@@ -982,6 +1004,7 @@ fn toggle_inline_blocks(
             span: block_ctx,
             in_table: *in_table,
             ref_links: &parsed.ref_links,
+            all_ref_defs: &parsed.all_ref_defs,
         };
         if all_formatted {
             let op = toggle_inline_single(ctx, b, b, parsed, marker);

@@ -9302,4 +9302,120 @@ fn round_twenty_nine_review_regressions_for_setext_code_backslash_and_replace_gr
     assert_eq!(editor.tabs[0].selection, Selection::at(3));
 }
 
+#[test]
+fn round_thirty_review_regressions_for_all_ref_defs_and_hard_break_headings() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+
+    // 1. Removing emphasis or code inside literal brackets `[**foo**]` /
+    //    `[`foo`]` when `[foo]: target.md` exists escapes `[` so literal
+    //    brackets stay visible and do not turn into a link.
+    for (initial, start, end, key, expected) in [
+        (
+            "[**foo**]\n\n[foo]: target.md",
+            3,
+            6,
+            'b',
+            "\\[foo]\n\n[foo]: target.md",
+        ),
+        (
+            "[`foo`]\n\n[foo]: target.md",
+            2,
+            5,
+            'e',
+            "\\[foo]\n\n[foo]: target.md",
+        ),
+        (
+            "[a **foo** b]\n\n[a foo b]: target.md",
+            5,
+            8,
+            'b',
+            "\\[a foo b]\n\n[a foo b]: target.md",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ard.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?} Ctrl-{key}");
+        let mut saw_link = false;
+        let mut text = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::Link { .. }) => saw_link = true,
+                MdEvent::Text(t) => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert!(!saw_link, "unexpected link created in {src:?}");
+        assert!(
+            text.starts_with('[') && text.ends_with(']'),
+            "lost brackets in {text:?}"
+        );
+    }
+
+    // 2. Adding a heading on either line of a backslash hard-break paragraph
+    //    strips the orphaned hard-break backslash instead of turning it into a
+    //    literal backslash, while preserving escaped double backslashes.
+    for (initial, cursor, expected, expect_text) in [
+        ("first\\\nsecond", 2, "# first\nsecond", "firstsecond"),
+        ("first\\\nsecond", 9, "first\n# second", "firstsecond"),
+        (
+            "first\\\nsecond\\\nthird",
+            10,
+            "first\n# second\nthird",
+            "firstsecondthird",
+        ),
+        (
+            "> first\\\n> second",
+            12,
+            "> first\n> # second",
+            "firstsecond",
+        ),
+        (
+            "first\\\\\nsecond",
+            10,
+            "first\\\\\n# second",
+            "first\\second",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("hb.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?} cursor={cursor}");
+        let mut text = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            if let MdEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, expect_text, "rendered text mismatch in {src:?}");
+    }
+}
+
 mod images;

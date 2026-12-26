@@ -6,6 +6,7 @@ use super::doc::BlockSlice;
 use super::doc::ParsedDoc;
 use super::doc::SpanIndex;
 use super::doc::crosses_inline_span;
+use super::doc::enclosing_open_bracket;
 use super::doc::is_escaped_at;
 use super::doc::local_block_context;
 use super::doc::needs_leading_backslash_escape;
@@ -69,6 +70,7 @@ pub fn toggle_code(
         span,
         in_table,
         ref_links: &parsed.ref_links,
+        all_ref_defs: &parsed.all_ref_defs,
     };
     if let Some(block) = parsed.blocks.first()
         && *block != trimmed
@@ -177,11 +179,14 @@ fn code_wrap_valid_in_context(
 
     let source = block.source;
     let (ctx, prefix) = local_block_context(block, edit_range);
-    let mut after = String::with_capacity(prefix.len() + ctx.len() + replacement.len());
+    let ref_defs = block.all_ref_defs;
+    let mut after =
+        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
     after.push_str(prefix);
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
     after.push_str(&source[edit_range.end..ctx.end]);
+    after.push_str(ref_defs);
 
     let local_code =
         code_range.start - ctx.start + prefix.len()..code_range.end - ctx.start + prefix.len();
@@ -378,6 +383,10 @@ fn block_skeleton(markdown: &str) -> Vec<u8> {
             Event::End(TagEnd::TableCell) => 39,
             Event::Rule => 40,
             Event::TaskListMarker(_) => 41,
+            Event::Start(Tag::Link { .. }) => 42,
+            Event::End(TagEnd::Link) => 43,
+            Event::Start(Tag::Image { .. }) => 44,
+            Event::End(TagEnd::Image) => 45,
             _ => continue,
         };
         out.push(code);
@@ -411,16 +420,11 @@ fn code_unwrap_valid_in_context(
 
     let source = block.source;
     let (ctx, prefix) = local_block_context(block, edit_range);
-    let mut ref_defs = String::new();
-    for rl in block.ref_links.overlapping(&ctx) {
-        ref_defs.push_str("\n\n[");
-        ref_defs.push_str(&source[rl.key.clone()]);
-        ref_defs.push_str("]: u");
-    }
+    let ref_defs = block.all_ref_defs;
     let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
-    before.push_str(&ref_defs);
+    before.push_str(ref_defs);
 
     let mut after =
         String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
@@ -428,7 +432,7 @@ fn code_unwrap_valid_in_context(
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
     after.push_str(&source[edit_range.end..ctx.end]);
-    after.push_str(&ref_defs);
+    after.push_str(ref_defs);
 
     if block_skeleton(&before) != block_skeleton(&after) {
         return false;
@@ -514,6 +518,37 @@ fn unwrap_code_span_in_context(
                 },
                 deltas: None,
             };
+        }
+    }
+    // Removing inline code inside literal brackets (such as `[`foo`]` when
+    // `[foo]: target.md` exists) can turn literal text into a reference link.
+    // Retry escaping the enclosing `[` so literal brackets stay intact.
+    if !ctx.all_ref_defs.is_empty()
+        && let Some(open) = enclosing_open_bracket(ctx, outer.start)
+    {
+        let edit_range = open..outer.end;
+        let prefix_inner = &ctx.source[open + 1..outer.start];
+        let retry = [
+            raw.to_owned(),
+            escape_markdown_literal(raw, ctx.in_table, false),
+            escape_markdown_literal(raw, ctx.in_table, true),
+        ];
+        for cand in retry {
+            let replacement = format!("\\[{prefix_inner}{cand}");
+            let mid_start = 2 + prefix_inner.len();
+            let mid_rel = mid_start..mid_start + cand.len();
+            if code_unwrap_valid_in_context(ctx, &edit_range, &replacement, &mid_rel, &expected) {
+                return EditOp {
+                    range: edit_range,
+                    replacement,
+                    selection: Selection {
+                        anchor: open + mid_rel.start,
+                        cursor: open + mid_rel.end,
+                        drag_reveal: None,
+                    },
+                    deltas: None,
+                };
+            }
         }
     }
     noop_edit(orig_range)
@@ -735,6 +770,7 @@ fn toggle_code_blocks(
             span: block_ctx,
             in_table: *in_table,
             ref_links: &parsed.ref_links,
+            all_ref_defs: &parsed.all_ref_defs,
         };
         if all_code {
             let op = toggle_code_single(ctx, b, b, parsed);
