@@ -7127,4 +7127,164 @@ fn round_eleven_review_regressions_for_multiblock_code_html_links_and_emphasis_c
     assert_eq!(editor.tabs[0].document.source(), "a*b");
 }
 
+#[test]
+fn round_twelve_review_regressions_for_code_markers_ref_links_list_scaling_and_atx_closing() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Literal marker runs inside code spans or plain text are never deleted
+    //    as empty emphasis spans.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("c1.md".into(), Document::new("`****`".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 1,
+        cursor: 5,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**`****`**");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("c2.md".into(), Document::new("`a **** b`".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 3,
+        cursor: 7,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`a **** b`");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("c3.md".into(), Document::new("`****`".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(3);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`****`");
+
+    // 2. Literal backticks inside a multi-backtick code span are not unwrapped
+    //    as a separate code span.
+    let nested = "``a `hi` b``";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("nc.md".into(), Document::new(nested.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 4,
+        cursor: 8,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    let after_code = editor.tabs[0].document.source().to_owned();
+    assert_eq!(after_code, "`a` \\`hi\\` `b`");
+    let mut visible = String::new();
+    let mut codes = Vec::new();
+    for ev in pulldown_cmark::Parser::new(&after_code) {
+        match ev {
+            pulldown_cmark::Event::Code(c) => {
+                visible.push_str(&c);
+                codes.push(c.into_string());
+            }
+            pulldown_cmark::Event::Text(t) => visible.push_str(&t),
+            _ => {}
+        }
+    }
+    assert_eq!(visible, "a `hi` b");
+    assert_eq!(codes, vec!["a", "b"]);
+
+    // 3. Formatting the label of a shortcut or collapsed reference link
+    //    converts it to a full reference link so resolution stays intact.
+    for (initial, key, expected) in [
+        (
+            "[docs]\n\n[docs]: https://example.com",
+            'b',
+            "[**docs**][docs]\n\n[docs]: https://example.com",
+        ),
+        (
+            "[docs][]\n\n[docs]: https://example.com",
+            'b',
+            "[**docs**][docs]\n\n[docs]: https://example.com",
+        ),
+        (
+            "[docs]\n\n[docs]: https://example.com",
+            'e',
+            "[`docs`][docs]\n\n[docs]: https://example.com",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("rl.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected);
+        let md = crate::markdown::parse(&src, &mut Default::default()).formats(
+            &src,
+            0..src.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(
+            md.links[0].target,
+            Target::Url("https://example.com".into())
+        );
+    }
+
+    // 4. Formatting an 800-item list scales linearly without reparsing the full
+    //    list for each item.
+    let mut big_list = String::new();
+    for i in 0..800 {
+        big_list.push_str(&format!("- item {i}\n"));
+    }
+    let op = crate::editing::toggle_inline(
+        &big_list,
+        Selection {
+            anchor: 0,
+            cursor: big_list.len(),
+            drag_reveal: None,
+        },
+        "**",
+    );
+    assert!(op.replacement.starts_with("**item 0**"));
+    assert!(op.replacement.ends_with("**item 799**"));
+
+    // 5. Toggling an ATX heading off removes valid closing hashes while
+    //    preserving literal `#` characters that are not closing delimiters.
+    for (initial, cursor, expected, expected_cursor) in [
+        ("## Title ##", 5, "Title", 2),
+        ("## Title ##  ", 11, "Title", 5),
+        ("## ###", 4, "", 0),
+        ("## C#", 5, "C#", 2),
+        ("## Title \\#", 11, "Title \\#", 8),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("atx.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(expected_cursor),
+            "{initial:?}"
+        );
+    }
+}
+
 mod images;
