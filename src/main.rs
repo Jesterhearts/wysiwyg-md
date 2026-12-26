@@ -1607,7 +1607,15 @@ impl Editor {
         self.apply_pending_open_error();
     }
 
+    #[cfg(test)]
     fn status(&self) -> String {
+        self.status_for(None)
+    }
+
+    fn status_for(
+        &self,
+        link: Option<&markdown::Target>,
+    ) -> String {
         if let Some(key) = self.confirm {
             if key == 'w' {
                 " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
@@ -1624,11 +1632,22 @@ impl Editor {
                 String::new()
             };
             let tab = &self.tabs[self.active];
-            format!(
-                " {indicator}{}{}  |  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A Select all",
-                tab.display_path(),
-                if tab.document.dirty() { " *" } else { "" }
-            )
+            let dirty = if tab.document.dirty() { " *" } else { "" };
+            if let Some(target) = link {
+                let preview = match target {
+                    markdown::Target::Url(url) => format!("-> {url}"),
+                    markdown::Target::Definition(name) | markdown::Target::Reference(name) => {
+                        format!("-> [^{name}]")
+                    }
+                };
+                format!(" {indicator}{}{dirty}  |  {preview}", tab.display_path())
+            } else {
+                format!(
+                    " {indicator}{}{dirty}  |  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A \
+                     Select all",
+                    tab.display_path()
+                )
+            }
         } else {
             self.message.clone()
         }
@@ -2984,7 +3003,8 @@ fn edit(
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else {
-                    let status = editor.status();
+                    let link = page.link_at_cursor(editor.tabs[editor.active].selection.cursor);
+                    let status = editor.status_for(link);
                     render::draw(
                         terminal,
                         page,

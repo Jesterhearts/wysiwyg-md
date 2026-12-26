@@ -45,6 +45,7 @@ pub struct Image {
 #[derive(Clone)]
 pub struct Link {
     pub range: Range<usize>,
+    pub label: Option<Range<usize>>,
     pub target: Target,
 }
 
@@ -446,8 +447,10 @@ pub fn parse(
                 } else {
                     dest_url.into_string()
                 };
+                let label = link_label_range(source, range.start, link_type);
                 result.link(Link {
                     range,
+                    label,
                     target: Target::Url(url.into()),
                 });
                 continue;
@@ -461,6 +464,7 @@ pub fn parse(
             Event::FootnoteReference(name) => {
                 result.link(Link {
                     range,
+                    label: None,
                     target: Target::Definition(name.into_string()),
                 });
                 continue;
@@ -469,6 +473,7 @@ pub fn parse(
                 if let Some(end) = source.find("]:") {
                     result.link(Link {
                         range: range.start..range.start + end + 2,
+                        label: None,
                         target: Target::Reference(name.into_string()),
                     });
                 }
@@ -500,6 +505,7 @@ pub fn parse(
                     if let Some(target) = html_state.html_link.clone() {
                         result.link(Link {
                             range: img_range.clone(),
+                            label: None,
                             target,
                         });
                     }
@@ -584,6 +590,7 @@ pub fn parse(
                             if let Some(target) = link_target {
                                 result.link(Link {
                                     range: mapped.clone(),
+                                    label: None,
                                     target,
                                 });
                             }
@@ -609,6 +616,7 @@ pub fn parse(
                         if let Some(target) = link_target {
                             result.link(Link {
                                 range: image.range.clone(),
+                                label: None,
                                 target,
                             });
                         }
@@ -743,9 +751,30 @@ impl Index {
             }
             let (width, style) = match span.style {
                 Style::Link(i) => {
-                    links.push(self.links[i].clone());
+                    let link = &self.links[i];
+                    links.push(link.clone());
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.modifiers |= Modifier::UNDERLINED;
+                    }
+                    if let Some(label) = &link.label {
+                        let open = range.start..label.start;
+                        let close = label.end..range.end;
+                        let cursor_inside = range.start < cursor && cursor < range.end;
+                        let match_in_syntax = active_match.is_some_and(|m| {
+                            overlaps(m, open.clone()) || overlaps(m, close.clone())
+                        });
+                        if !cursor_inside && !match_in_syntax {
+                            hide(
+                                &mut result,
+                                local(open.start)..local(open.end),
+                                Visibility::HiddenOpening,
+                            );
+                            hide(
+                                &mut result,
+                                local(close.start)..local(close.end),
+                                Visibility::HiddenClosing,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1142,6 +1171,88 @@ fn horizontal_rule(
     if marker + 1 < local_end {
         hide(formats, marker + 1..local_end, Visibility::HiddenClosing);
     }
+}
+
+fn link_label_range(
+    source: &str,
+    range_start: usize,
+    link_type: LinkType,
+) -> Option<Range<usize>> {
+    match link_type {
+        LinkType::Autolink | LinkType::Email => {
+            if source.starts_with('<') && source.ends_with('>') && source.len() > 2 {
+                Some(range_start + 1..range_start + source.len() - 1)
+            } else {
+                None
+            }
+        }
+        LinkType::Inline
+        | LinkType::Reference
+        | LinkType::ReferenceUnknown
+        | LinkType::Collapsed
+        | LinkType::CollapsedUnknown
+        | LinkType::Shortcut
+        | LinkType::ShortcutUnknown => {
+            let bytes = source.as_bytes();
+            if bytes.first() != Some(&b'[') {
+                return None;
+            }
+            let close = find_matching_bracket(bytes)?;
+            if close <= 1 {
+                return None;
+            }
+            Some(range_start + 1..range_start + close)
+        }
+        _ => None,
+    }
+}
+
+fn find_matching_bracket(bytes: &[u8]) -> Option<usize> {
+    let mut i = 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'`' => {
+                let tick_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let tick_len = i - tick_start;
+                let mut found = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let run_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - run_start == tick_len {
+                            found = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !found {
+                    i = tick_start + tick_len;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn hide(

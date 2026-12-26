@@ -436,9 +436,11 @@ impl Index {
             let range = shifted(span.range.clone(), shift);
             match span.style {
                 Style::Link(i) => {
+                    let link = &self.links[i];
                     result.link(Link {
                         range,
-                        target: self.links[i].target.clone(),
+                        label: link.label.clone().map(|r| shifted(r, shift)),
+                        target: link.target.clone(),
                     });
                 }
                 Style::Image(i) => {

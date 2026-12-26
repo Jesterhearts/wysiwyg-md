@@ -79,7 +79,7 @@ fn large_note_jumps_keep_global_offsets_and_markdown_context() {
     let page = view.page(&window, &index, selection, Default::default());
     assert!(page.rows.len() < 30);
     let (row, x) = page.caret;
-    assert_eq!(page.rows[row].hit(x), cursor);
+    assert_eq!(page.rows[row].hit(x), cursor + 1);
     let last = &page.rows[row - 1];
     assert!(last.glyphs.iter().all(|g| g.selected));
     assert_eq!(
@@ -87,7 +87,7 @@ fn large_note_jumps_keep_global_offsets_and_markdown_context() {
         "10000. item"
     );
     assert_eq!(
-        page.link(0, (row, cursor)),
+        page.link(0, (row, cursor + 1)),
         Some(&Target::Url("target.md".into()))
     );
     let window = view.window(&rope, &index, 0);
@@ -251,6 +251,7 @@ fn ctrl_click_keeps_press_modifiers_and_drag_cancels_navigation() {
     let text = "[go](file.md)";
     let page = layout(text, 0, 30, 3, false);
     let hit = page.hit(1, 0, 0, 3);
+    let hit_offset = hit.unwrap().1;
     for drag in [false, true] {
         let mut selection = Selection::default();
         let mut clicks = Clicks::default();
@@ -261,7 +262,7 @@ fn ctrl_click_keeps_press_modifiers_and_drag_cancels_navigation() {
             modifiers: KeyModifiers::CONTROL,
         };
         selection.mouse(mouse, hit, text, &mut clicks, Instant::now());
-        assert_eq!(clicks.released(mouse, 1), None);
+        assert_eq!(clicks.released(mouse, hit_offset), None);
         if drag {
             mouse.kind = Drag(Left);
             mouse.column = 2;
@@ -278,7 +279,7 @@ fn ctrl_click_keeps_press_modifiers_and_drag_cancels_navigation() {
         mouse.modifiers = KeyModifiers::NONE;
         selection.mouse(mouse, hit, text, &mut clicks, Instant::now());
         assert_eq!(
-            clicks.released(mouse, 1),
+            clicks.released(mouse, hit_offset),
             (!drag).then_some(KeyModifiers::CONTROL)
         );
     }
@@ -3975,7 +3976,7 @@ fn shift_click_escape_sequences_and_link_editing() {
             now,
         );
     }
-    assert_eq!(editor.tabs[0].selection, Selection::at(2));
+    assert_eq!(editor.tabs[0].selection, Selection::at(3));
 }
 
 #[test]
@@ -4356,7 +4357,7 @@ fn details_blocks_collapse_expand_nest_and_support_click_keyboard_and_find() {
     // twisty; second (<details open>) is expanded with default "Details" label
     // and dim closing marker; fenced code <details> stays raw.
     let initial = render_lines(&mut editor, 60, 12);
-    assert_eq!(initial[0], "intro [jump](#secret)");
+    assert_eq!(initial[0], "intro jump");
     assert_eq!(initial[1], "\u{25B8} Functionality");
     assert_eq!(initial[2], "\u{25BE} Details");
     assert_eq!(initial[3], "Default open body");
@@ -5412,6 +5413,40 @@ fn blockquotes_callouts_rules_and_nested_bullets_render_and_reveal() {
         .map(|g| g.text)
         .collect();
     assert_eq!(raw_rule, "---");
+}
+
+#[test]
+fn links_hide_syntax_until_edited_and_preview_target_in_status_bar() {
+    let text = "See [docs](https://example.org), [**bold**][r], <https://a.test>, [](keep), and \
+                [a `]` b](x.md).\n\n[r]: ref.md\n";
+    // Cursor at end hides link syntax except empty-label links.
+    assert_eq!(
+        preview(text, text.len()),
+        "See docs, bold, https://a.test, [](keep), and a ] b.\n\n[r]: ref.md\n"
+    );
+
+    // Cursor inside the inline link reveals its raw syntax while staying
+    // underlined.
+    let inside = text.find("docs").unwrap();
+    let page = layout(text, inside, 120, 10, false);
+    let line0: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+    assert!(line0.starts_with("See [docs](https://example.org), bold,"));
+    assert_eq!(
+        page.link_at_cursor(inside),
+        Some(&Target::Url("https://example.org".into()))
+    );
+
+    let editor = crate::Editor::new(
+        vec![Tab::new("note.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let status = editor.status_for(page.link_at_cursor(inside));
+    assert!(
+        status.contains("-> https://example.org"),
+        "status: {status}"
+    );
+    let default_status = editor.status_for(page.link_at_cursor(0));
+    assert!(!default_status.contains("-> "), "status: {default_status}");
 }
 
 mod images;

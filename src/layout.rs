@@ -1696,6 +1696,16 @@ impl Page<'_> {
             .find(|task| !task.revealed && task.range.start == cursor)
     }
 
+    pub fn link_at_cursor(
+        &self,
+        cursor: usize,
+    ) -> Option<&Target> {
+        self.links
+            .iter()
+            .find(|link| link.range.contains(&cursor))
+            .map(|link| &link.target)
+    }
+
     pub fn link(
         &self,
         column: u16,
