@@ -5881,4 +5881,117 @@ fn smart_enter_and_tab_continue_exit_and_indent_lists_and_quotes() {
     assert_eq!(editor.tabs[0].document.source(), "```\n- item\n");
 }
 
+#[test]
+fn in_editor_new_tab_open_file_tab_completion_and_save_as() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("alpha.md");
+    let second = dir.path().join("alpine.md");
+    let existing = dir.path().join("taken.md");
+    std::fs::write(&first, "first body").unwrap();
+    std::fs::write(&second, "second body").unwrap();
+    std::fs::write(&existing, "existing body").unwrap();
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(first.clone(), Document::new("first body".into()))],
+        false,
+    );
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 80, 10, now);
+    };
+
+    // Ctrl-T creates a clean untitled tab.
+    press(&mut editor, KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs.len(), 2);
+    assert_eq!(editor.active, 1);
+    assert_eq!(editor.tabs[1].label(), "untitled.md");
+    assert!(!editor.tabs[1].document.dirty());
+
+    // Ctrl-O opens the Open prompt; typing a prefix and pressing Tab completes
+    // the longest common prefix and then cycles candidates.
+    press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(editor.save_as.is_open());
+    let prefix = format!("{}/al", dir.path().display());
+    for c in prefix.chars() {
+        press(&mut editor, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(
+        editor.save_as.view().path,
+        format!("{}/alp", dir.path().display())
+    );
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.save_as.view().path, first.display().to_string());
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.save_as.view().path, second.display().to_string());
+
+    // Submitting replaces the empty untitled tab with second.md.
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs.len(), 2);
+    assert_eq!(editor.tabs[1].path.as_deref(), Some(second.as_path()));
+    assert_eq!(editor.tabs[1].document.source(), "second body");
+
+    // Opening an already-open file switches to its existing tab.
+    press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    for c in first.display().to_string().chars() {
+        press(&mut editor, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs.len(), 2);
+    assert_eq!(editor.active, 0);
+
+    // Ctrl-Shift-S opens Save As for a named tab and warns if target exists on
+    // disk.
+    press(
+        &mut editor,
+        KeyCode::Char('S'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(editor.save_as.is_open());
+    assert_eq!(editor.save_as.view().path, first.display().to_string());
+    for c in existing.display().to_string().chars() {
+        press(&mut editor, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(editor.status().contains("File already exists on disk"));
+
+    // Confirm overwrite with Ctrl-O updates the file and retargets the tab.
+    press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(editor.status().contains("Saved"));
+    assert_eq!(editor.tabs[0].path.as_deref(), Some(existing.as_path()));
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "first body");
+}
+
+#[test]
+fn find_expands_collapsed_yaml_frontmatter_without_html_tags() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let text = "---\ntitle: Secret\n---\n\nBody\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fm.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let now = Instant::now();
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        40,
+        10,
+        now,
+    );
+    for c in "Secret".chars() {
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+            40,
+            10,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].details_open.get(&0), Some(&true));
+}
+
 mod images;

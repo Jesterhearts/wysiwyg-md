@@ -22,6 +22,7 @@ use crate::layout::BreakHighlight;
 use crate::layout::DetailsRow;
 use crate::layout::Page;
 use crate::layout::printable;
+use crate::save_as::PromptMode;
 use crate::save_as::SavePromptView;
 use crate::tabs::Tab;
 
@@ -298,11 +299,22 @@ impl SaveBar {
         width: u16,
     ) -> Self {
         let total_width = usize::from(width);
-        let full_prefix = " Save as: ";
+        let (full_prefix, short_prefix, hints) = match view.mode {
+            PromptMode::SaveAs => (
+                " Save as: ",
+                "Save: ",
+                "  |  Enter Save  Tab Complete  Esc Cancel",
+            ),
+            PromptMode::Open => (
+                " Open: ",
+                "Open: ",
+                "  |  Enter Open  Tab Complete  Esc Cancel",
+            ),
+        };
         let prefix = if total_width >= full_prefix.width() + 5 {
             full_prefix
         } else if total_width >= 8 {
-            "Save: "
+            short_prefix
         } else if total_width >= 3 {
             "> "
         } else {
@@ -314,7 +326,7 @@ impl SaveBar {
             view.cursor,
             view.selected.clone(),
             |_, _| String::new(),
-            "  |  Enter Save  Esc Cancel",
+            hints,
             width,
         );
         Self { line, cursor_x }

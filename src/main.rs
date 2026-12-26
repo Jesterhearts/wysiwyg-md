@@ -1245,7 +1245,12 @@ impl Document {
         if let Some(preview) = self.markdown.get() {
             return preview.details_blocks();
         }
-        if self.text.chunks().any(|c| c.contains('<')) {
+        let has_frontmatter = self
+            .text
+            .chunks()
+            .next()
+            .is_some_and(|c| c.starts_with("---"));
+        if has_frontmatter || self.text.chunks().any(|c| c.contains('<')) {
             return self.preview(syntax).details_blocks();
         }
         Vec::new()
@@ -1256,8 +1261,26 @@ impl Document {
         path: &Path,
         confirmed: Option<&str>,
     ) -> io::Result<SaveOutcome> {
+        self.save_with_baseline(path, true, confirmed)
+    }
+
+    fn save_as(
+        &mut self,
+        path: &Path,
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
+        self.save_with_baseline(path, false, confirmed)
+    }
+
+    fn save_with_baseline(
+        &mut self,
+        path: &Path,
+        use_saved: bool,
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
         self.last_typed = None;
-        let outcome = save(path, &self.text, self.saved.as_ref(), confirmed)?;
+        let baseline = use_saved.then_some(self.saved.as_ref()).flatten();
+        let outcome = save(path, &self.text, baseline, confirmed)?;
         if outcome == SaveOutcome::Saved {
             self.saved = Some(self.text.clone());
             self.clean = self.text.clone();
@@ -1719,9 +1742,12 @@ impl Editor {
         confirmed: Option<&str>,
     ) {
         let active = self.active;
-        let is_unnamed = self.tabs[active].path.is_none();
-        if is_unnamed {
-            let target_key = startup_path_key(&path);
+        let target_key = startup_path_key(&path);
+        let is_new_target = self.tabs[active]
+            .path
+            .as_deref()
+            .is_none_or(|current| startup_path_key(current) != target_key);
+        if is_new_target {
             let duplicate = self.tabs.iter().enumerate().any(|(i, tab)| {
                 i != active
                     && tab
@@ -1734,9 +1760,14 @@ impl Editor {
                 return;
             }
         }
-        match self.tabs[active].document.save(&path, confirmed) {
+        let outcome = if is_new_target {
+            self.tabs[active].document.save_as(&path, confirmed)
+        } else {
+            self.tabs[active].document.save(&path, confirmed)
+        };
+        match outcome {
             Ok(SaveOutcome::Saved) => {
-                if is_unnamed {
+                if is_new_target {
                     self.tabs[active].path = Some(path.clone());
                     self.tabs[active].stable_image_preview = None;
                     self.save_as.reset();
@@ -1746,7 +1777,7 @@ impl Editor {
             Ok(SaveOutcome::Conflict(disk)) => {
                 self.message = if confirmed.is_some() {
                     " File changed again on disk. Ctrl-O to overwrite, Esc to cancel.".into()
-                } else if is_unnamed {
+                } else if is_new_target {
                     " File already exists on disk. Ctrl-O to overwrite, Esc to cancel.".into()
                 } else {
                     " File changed on disk. Ctrl-O to overwrite, Esc to cancel.".into()
@@ -1755,6 +1786,46 @@ impl Editor {
             }
             Err(e) => self.message = format!(" Save failed: {e}"),
         }
+    }
+
+    fn open_file_tab(
+        &mut self,
+        path: PathBuf,
+    ) {
+        let target_key = startup_path_key(&path);
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.path
+                .as_deref()
+                .is_some_and(|existing| startup_path_key(existing) == target_key)
+        }) {
+            self.active = index;
+            self.first_visible = None;
+            self.message = format!(" Switched to {}", path.display());
+            return;
+        }
+        let document = match fs::read_to_string(&path) {
+            Ok(text) => Document::new(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
+            Err(e) => {
+                self.message = format!(" Open failed: {e}");
+                return;
+            }
+        };
+        let tab = Tab::new(path.clone(), document);
+        if self.tabs[self.active].is_empty_untitled() {
+            self.tabs[self.active] = tab;
+        } else {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.first_visible = None;
+        }
+        self.message = format!(" Opened {}", path.display());
+    }
+
+    fn new_untitled_tab(&mut self) {
+        self.tabs.push(Tab::untitled(Document::untitled()));
+        self.active = self.tabs.len() - 1;
+        self.first_visible = None;
     }
 
     fn footer_height(
@@ -2129,6 +2200,9 @@ impl Editor {
                             save_as::SavePromptOutcome::Closed => {}
                             save_as::SavePromptOutcome::Submit(path) => {
                                 self.save_active_to(path, None);
+                            }
+                            save_as::SavePromptOutcome::SubmitOpen(path) => {
+                                self.open_file_tab(path);
                             }
                             save_as::SavePromptOutcome::Copy => {
                                 if let Some(selected) =
@@ -2721,10 +2795,21 @@ impl Editor {
                             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
                         }
                     }
-                    KeyCode::Char('o') if pending.is_none() => {}
-                    KeyCode::Char('o') => {
-                        let conflict = pending.expect("checked above");
-                        self.save_active_to(conflict.path, Some(&conflict.disk));
+                    KeyCode::Char('o' | 'O') => {
+                        if let Some(conflict) = pending {
+                            self.save_active_to(conflict.path, Some(&conflict.disk));
+                        } else {
+                            let dir = self.tabs[active]
+                                .path
+                                .as_deref()
+                                .and_then(Path::parent)
+                                .map(Path::to_path_buf);
+                            self.save_as.open_file(dir.as_deref());
+                            self.follow = false;
+                        }
+                    }
+                    KeyCode::Char('t' | 'T') => {
+                        self.new_untitled_tab();
                     }
                     KeyCode::Char('r' | 'R') => {
                         self.reload_active(quitting == Some('r'), was_scrolled);
@@ -2754,6 +2839,11 @@ impl Editor {
                         let tab = &self.tabs[active];
                         let op = editing::set_heading(tab.document.source(), tab.selection, level);
                         self.apply_edit(op);
+                    }
+                    KeyCode::Char('s' | 'S') if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                        let current = self.tabs[active].path.clone();
+                        self.save_as.open_save_as(current.as_deref());
+                        self.follow = false;
                     }
                     KeyCode::Char('s') => {
                         if let Some(path) = self.tabs[active].path.clone() {

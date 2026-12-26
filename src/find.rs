@@ -444,7 +444,7 @@ impl Find {
                 self.close();
                 FindKey::Handled(FindOutcome::Closed)
             }
-            KeyCode::Char('q' | 'w' | 's' | 'r' | 'R') if ctrl => {
+            KeyCode::Char('q' | 'w' | 's' | 'S' | 'r' | 'R' | 'o' | 'O') if ctrl => {
                 self.close();
                 FindKey::PassThrough
             }

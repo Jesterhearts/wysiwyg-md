@@ -19,6 +19,7 @@ use crate::markdown::Target;
 
 pub struct Tab {
     pub path: Option<PathBuf>,
+    unnamed_label: &'static str,
     pub document: Document,
     pub selection: Selection,
     pub last_match: Option<MatchReveal>,
@@ -36,15 +37,27 @@ impl Tab {
         path: PathBuf,
         document: Document,
     ) -> Self {
-        Self::with_path(Some(path), document)
+        Self::with_path(Some(path), "[stdin]", document)
     }
 
     pub fn from_stdin(document: Document) -> Self {
-        Self::with_path(None, document)
+        Self::with_path(None, "[stdin]", document)
+    }
+
+    pub fn untitled(document: Document) -> Self {
+        Self::with_path(None, "untitled.md", document)
+    }
+
+    pub fn is_empty_untitled(&self) -> bool {
+        self.path.is_none()
+            && self.unnamed_label == "untitled.md"
+            && self.document.text.is_empty()
+            && !self.document.dirty()
     }
 
     fn with_path(
         path: Option<PathBuf>,
+        unnamed_label: &'static str,
         document: Document,
     ) -> Self {
         let newline = if document.source().contains("\r\n") {
@@ -54,6 +67,7 @@ impl Tab {
         };
         Self {
             path,
+            unnamed_label,
             document,
             newline,
             selection: Selection::default(),
@@ -73,14 +87,14 @@ impl Tab {
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy(),
-            None => Cow::Borrowed("[stdin]"),
+            None => Cow::Borrowed(self.unnamed_label),
         }
     }
 
     pub fn display_path(&self) -> Cow<'_, str> {
         match &self.path {
             Some(path) => Cow::Owned(path.display().to_string()),
-            None => Cow::Borrowed("[stdin]"),
+            None => Cow::Borrowed(self.unnamed_label),
         }
     }
 

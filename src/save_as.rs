@@ -1,4 +1,6 @@
+use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::path::PathBuf;
 
 use crossterm::event::KeyCode;
@@ -11,11 +13,19 @@ use crate::selection::word_jump;
 const DEFAULT_PATH: &str = "untitled.md";
 const MAX_PATH_BYTES: usize = 4096;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptMode {
+    #[default]
+    SaveAs,
+    Open,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SavePromptOutcome {
     Stay,
     Closed,
     Submit(PathBuf),
+    SubmitOpen(PathBuf),
     Copy,
     Cut,
     Paste,
@@ -28,6 +38,7 @@ pub enum SavePromptKey {
 }
 
 pub struct SavePromptView<'a> {
+    pub mode: PromptMode,
     pub path: &'a str,
     pub cursor: usize,
     pub selected: Range<usize>,
@@ -36,9 +47,12 @@ pub struct SavePromptView<'a> {
 #[derive(Default)]
 pub struct SavePrompt {
     open: bool,
+    mode: PromptMode,
     path: String,
     anchor: usize,
     cursor: usize,
+    completions: Vec<String>,
+    completion_index: usize,
 }
 
 impl SavePrompt {
@@ -48,6 +62,7 @@ impl SavePrompt {
 
     pub fn view(&self) -> SavePromptView<'_> {
         SavePromptView {
+            mode: self.mode,
             path: &self.path,
             cursor: self.cursor,
             selected: self.selected_range(),
@@ -61,21 +76,99 @@ impl SavePrompt {
 
     pub fn open(&mut self) {
         self.open = true;
+        self.mode = PromptMode::SaveAs;
+        self.clear_completions();
         if self.path.is_empty() {
             self.path = DEFAULT_PATH.into();
         }
         self.select_all();
     }
 
+    pub fn open_save_as(
+        &mut self,
+        current: Option<&Path>,
+    ) {
+        self.open = true;
+        self.mode = PromptMode::SaveAs;
+        self.clear_completions();
+        if let Some(path) = current {
+            self.path = path.display().to_string();
+        } else if self.path.is_empty() {
+            self.path = DEFAULT_PATH.into();
+        }
+        self.select_all();
+    }
+
+    pub fn open_file(
+        &mut self,
+        dir: Option<&Path>,
+    ) {
+        self.open = true;
+        self.mode = PromptMode::Open;
+        self.clear_completions();
+        self.path = match dir {
+            Some(p) if !p.as_os_str().is_empty() && p != Path::new(".") => {
+                let mut s = p.display().to_string();
+                if !s.ends_with(std::path::MAIN_SEPARATOR) && !s.ends_with('/') {
+                    s.push('/');
+                }
+                s
+            }
+            _ => String::new(),
+        };
+        self.cursor = self.path.len();
+        self.anchor = self.cursor;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
+        self.clear_completions();
     }
 
     pub fn reset(&mut self) {
         self.open = false;
+        self.mode = PromptMode::SaveAs;
         self.path.clear();
         self.anchor = 0;
         self.cursor = 0;
+        self.clear_completions();
+    }
+
+    fn clear_completions(&mut self) {
+        self.completions.clear();
+        self.completion_index = 0;
+    }
+
+    fn complete_tab(&mut self) {
+        if !self.completions.is_empty() {
+            self.completion_index = (self.completion_index + 1) % self.completions.len();
+            self.path = self.completions[self.completion_index].clone();
+            self.cursor = self.path.len();
+            self.anchor = self.cursor;
+            return;
+        }
+        let candidates = path_candidates(&self.path);
+        if candidates.is_empty() {
+            return;
+        }
+        if candidates.len() == 1 {
+            self.path = candidates[0].clone();
+            self.cursor = self.path.len();
+            self.anchor = self.cursor;
+            return;
+        }
+        let lcp = longest_common_prefix(&candidates);
+        if lcp.len() > self.path.len() {
+            self.path = lcp;
+            self.cursor = self.path.len();
+            self.anchor = self.cursor;
+            return;
+        }
+        self.completions = candidates;
+        self.completion_index = 0;
+        self.path = self.completions[0].clone();
+        self.cursor = self.path.len();
+        self.anchor = self.cursor;
     }
 
     pub fn handle_key(
@@ -89,7 +182,9 @@ impl SavePrompt {
                 self.close();
                 SavePromptKey::Handled(SavePromptOutcome::Closed)
             }
-            KeyCode::Char('q' | 'w' | 'n' | 'N' | 'p' | 'P' | 'f' | 'F' | 'r' | 'R')
+            KeyCode::Char(
+                'q' | 'w' | 'n' | 'N' | 'p' | 'P' | 'f' | 'F' | 'r' | 'R' | 't' | 'T',
+            )
             | KeyCode::Tab
             | KeyCode::BackTab
                 if ctrl =>
@@ -97,10 +192,18 @@ impl SavePrompt {
                 self.close();
                 SavePromptKey::PassThrough
             }
+            KeyCode::Char('o' | 'O') if ctrl && self.mode == PromptMode::SaveAs => {
+                self.close();
+                SavePromptKey::PassThrough
+            }
+            KeyCode::Char('s' | 'S') if ctrl && self.mode == PromptMode::Open => {
+                self.close();
+                SavePromptKey::PassThrough
+            }
             KeyCode::Char('c' | 'C') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Copy),
             KeyCode::Char('x' | 'X') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Cut),
             KeyCode::Char('v' | 'V') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Paste),
-            KeyCode::Char('s' | 'S' | 'a' | 'A') if ctrl => {
+            KeyCode::Char('s' | 'S' | 'o' | 'O' | 'a' | 'A') if ctrl => {
                 self.select_all();
                 SavePromptKey::Handled(SavePromptOutcome::Stay)
             }
@@ -108,6 +211,11 @@ impl SavePrompt {
                 self.path.clear();
                 self.anchor = 0;
                 self.cursor = 0;
+                self.clear_completions();
+                SavePromptKey::Handled(SavePromptOutcome::Stay)
+            }
+            KeyCode::Tab if !ctrl => {
+                self.complete_tab();
                 SavePromptKey::Handled(SavePromptOutcome::Stay)
             }
             KeyCode::Enter if !ctrl => {
@@ -115,8 +223,13 @@ impl SavePrompt {
                     return SavePromptKey::Handled(SavePromptOutcome::Stay);
                 }
                 let target = PathBuf::from(&self.path);
+                let mode = self.mode;
                 self.close();
-                SavePromptKey::Handled(SavePromptOutcome::Submit(target))
+                let outcome = match mode {
+                    PromptMode::SaveAs => SavePromptOutcome::Submit(target),
+                    PromptMode::Open => SavePromptOutcome::SubmitOpen(target),
+                };
+                SavePromptKey::Handled(outcome)
             }
             KeyCode::Left if ctrl => {
                 self.move_to(word_jump(&self.path, self.cursor, false), shift);
@@ -245,6 +358,7 @@ impl SavePrompt {
         range: Range<usize>,
         insert: &str,
     ) {
+        self.clear_completions();
         let budget = MAX_PATH_BYTES.saturating_sub(self.path.len() - range.len());
         let insert = truncate_graphemes(insert, budget);
         self.path.replace_range(range.clone(), insert);
@@ -252,6 +366,58 @@ impl SavePrompt {
         self.cursor = snap_cursor(&self.path, end);
         self.anchor = self.cursor;
     }
+}
+
+fn path_candidates(input: &str) -> Vec<String> {
+    let (dir_prefix, file_prefix) = match input.rfind(['/', '\\']) {
+        Some(idx) => (&input[..=idx], &input[idx + 1..]),
+        None => ("", input),
+    };
+    let dir = if dir_prefix.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(dir_prefix)
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let show_hidden = file_prefix.starts_with('.');
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !name.starts_with(file_prefix) {
+            continue;
+        }
+        let mut candidate = format!("{dir_prefix}{name}");
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            candidate.push('/');
+        }
+        matches.push(candidate);
+    }
+    matches.sort();
+    matches
+}
+
+fn longest_common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let mut end = first.len();
+    for item in &items[1..] {
+        end = first
+            .char_indices()
+            .zip(item.chars())
+            .take_while(|&((_, a), b)| a == b)
+            .last()
+            .map_or(0, |((idx, ch), _)| idx + ch.len_utf8())
+            .min(end);
+    }
+    first[..end].to_owned()
 }
 
 fn truncate_graphemes(
