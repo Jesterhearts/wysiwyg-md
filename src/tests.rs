@@ -7005,4 +7005,126 @@ fn round_ten_review_regressions_for_partial_emphasis_frontmatter_closing_and_cod
     }
 }
 
+#[test]
+fn round_eleven_review_regressions_for_multiblock_code_html_links_and_emphasis_context() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Multi-block Ctrl-E preserves existing code-span boundaries.
+    let multi_code = "`hello world`\n\nsecond";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("mc.md".into(), Document::new(multi_code.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 7,
+        cursor: multi_code.len(),
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "`hello world`\n\n`second`"
+    );
+
+    let straddle_code = "`hello` world\n\nsecond";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "sc.md".into(),
+            Document::new(straddle_code.into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 4,
+        cursor: straddle_code.len(),
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "`hello world`\n\n`second`"
+    );
+
+    let both_code = "`hello world`\n\n`foo bar`";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("bc.md".into(), Document::new(both_code.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 7,
+        cursor: 19,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "`hello` world\n\nfoo `bar`"
+    );
+
+    // 2. Link labels containing inline HTML brackets keep the full label
+    //    visible.
+    let html_link = "[<span title=\"]\">hello</span>](url)\n";
+    assert_eq!(
+        preview(html_link, html_link.len()),
+        "<span title=\"]\">hello</span>\n"
+    );
+    let comment_link = "[<!-- ] -->hi](url)\n";
+    assert_eq!(preview(comment_link, comment_link.len()), "<!-- ] -->hi\n");
+
+    // 3. Emphasis wrapping validates in the surrounding paragraph context.
+    for key in ['b', 'i'] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new(
+                "ctx.md".into(),
+                Document::new("foo(bar)baz".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 8,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "foo(bar)baz");
+    }
+
+    // With surrounding spaces, `(bar)` wraps cleanly.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "ctx2.md".into(),
+            Document::new("foo (bar) baz".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 4,
+        cursor: 9,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "foo **(bar)** baz");
+
+    // Adjacent literal asterisk falls back to `_` and round-trips cleanly.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("adj.md".into(), Document::new("a*b".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 3,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "a*_b_");
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "a*b");
+}
+
 mod images;

@@ -164,8 +164,15 @@ fn toggle_inline_single(
         if let Some(op) = merge_adjacent_emphasis(source, body_start, trimmed, parsed, marker) {
             return op;
         }
+        if crosses_inline_span(trimmed, &parsed.inlines) {
+            return noop_edit(range);
+        }
     }
-    let (replacement, delim_len, inner_len) = wrap_emphasis(source, trimmed, marker);
+    let Some((replacement, delim_len, inner_len)) =
+        wrap_emphasis(source, body_start, trimmed, marker)
+    else {
+        return noop_edit(range);
+    };
     EditOp {
         range: trimmed.clone(),
         replacement,
@@ -175,6 +182,16 @@ fn toggle_inline_single(
             drag_reveal: None,
         },
     }
+}
+
+fn crosses_inline_span(
+    range: &Range<usize>,
+    inlines: &[Range<usize>],
+) -> bool {
+    inlines.iter().any(|s| {
+        (s.start < range.start && range.start < s.end && range.end > s.end)
+            || (s.start < range.end && range.end < s.end && range.start < s.start)
+    })
 }
 
 fn noop_edit(range: &Range<usize>) -> EditOp {
@@ -480,34 +497,26 @@ fn merge_adjacent_emphasis(
     let mapped_start = sel_start.unwrap_or(0);
     let mapped_end = sel_end.unwrap_or(merged.len()).max(mapped_start);
 
-    let (replacement, delim_len, inner_len) = wrap_emphasis_text(source, &union, &merged, marker);
+    let Some((replacement, delim_len, inner_len)) =
+        wrap_emphasis_text(source, body_start, &union, &merged, marker)
+    else {
+        return Some(noop_edit(trimmed));
+    };
     let new_anchor = union.start + delim_len + mapped_start.min(inner_len);
     let new_cursor = if mapped_end == merged.len() {
         union.start + delim_len + inner_len
     } else {
         union.start + delim_len + mapped_end.min(inner_len)
     };
-    let check_range = union.start..union.start + replacement.len();
-    if edit_valid_in_context(
-        source,
-        body_start,
-        &union,
-        &replacement,
-        marker,
-        &check_range,
-        true,
-    ) {
-        return Some(EditOp {
-            range: union,
-            replacement,
-            selection: Selection {
-                anchor: new_anchor,
-                cursor: new_cursor,
-                drag_reveal: None,
-            },
-        });
-    }
-    Some(noop_edit(trimmed))
+    Some(EditOp {
+        range: union,
+        replacement,
+        selection: Selection {
+            anchor: new_anchor,
+            cursor: new_cursor,
+            drag_reveal: None,
+        },
+    })
 }
 
 fn paragraph_bounds(
@@ -624,54 +633,58 @@ fn edit_valid_in_context(
 
 fn wrap_emphasis(
     source: &str,
+    body_start: usize,
     range: &Range<usize>,
     marker: &str,
-) -> (String, usize, usize) {
-    wrap_emphasis_text(source, range, &source[range.clone()], marker)
+) -> Option<(String, usize, usize)> {
+    wrap_emphasis_text(source, body_start, range, &source[range.clone()], marker)
 }
 
 fn wrap_emphasis_text(
     source: &str,
+    body_start: usize,
     range: &Range<usize>,
     inner: &str,
     marker: &str,
-) -> (String, usize, usize) {
+) -> Option<(String, usize, usize)> {
     let m = marker.len();
     let base_body = escape_trailing_backslash(inner);
     let primary = format!("{marker}{base_body}{marker}");
-    if wraps_emphasis_cleanly(inner, &primary, marker) {
-        return (primary, m, base_body.len());
+    if marker != "*" && marker != "**" {
+        return Some((primary, m, base_body.len()));
     }
 
-    // Try the alternate delimiter (_ / __) when literal asterisks inside
-    // `inner` would pair with * / **, provided it is not intraword.
+    let valid = |candidate: &str| {
+        let check = range.start..range.start + candidate.len();
+        edit_valid_in_context(source, body_start, range, candidate, marker, &check, true)
+    };
+
+    if valid(&primary) {
+        return Some((primary, m, base_body.len()));
+    }
+
+    // Try the alternate delimiter (_ / __) when `*` / `**` conflicts with
+    // surrounding or inner delimiters (such as literal asterisks).
     let alt = match marker {
         "*" => Some("_"),
         "**" => Some("__"),
         _ => None,
     };
     if let Some(alt_marker) = alt {
-        let before_alnum = source[..range.start]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let after_alnum = source[range.end..]
-            .chars()
-            .next()
-            .is_some_and(char::is_alphanumeric);
-        if !before_alnum && !after_alnum {
-            let candidate = format!("{alt_marker}{base_body}{alt_marker}");
-            if wraps_emphasis_cleanly(inner, &candidate, marker) {
-                return (candidate, alt_marker.len(), base_body.len());
-            }
+        let candidate = format!("{alt_marker}{base_body}{alt_marker}");
+        if valid(&candidate) {
+            return Some((candidate, alt_marker.len(), base_body.len()));
         }
     }
 
-    // Fall back to escaping literal marker characters that are outside parsed
-    // emphasis/code spans in `inner`.
+    // Fall back to escaping literal asterisks that are outside parsed
+    // emphasis/code spans in `inner`, validating in paragraph context.
     let escaped = escape_literal_asterisks(&base_body);
     let replacement = format!("{marker}{escaped}{marker}");
-    (replacement, m, escaped.len())
+    if valid(&replacement) {
+        return Some((replacement, m, escaped.len()));
+    }
+    None
 }
 
 fn escape_trailing_backslash(inner: &str) -> String {
@@ -681,43 +694,6 @@ fn escape_trailing_backslash(inner: &str) -> String {
     } else {
         inner.to_owned()
     }
-}
-
-fn wraps_emphasis_cleanly(
-    original: &str,
-    wrapped: &str,
-    marker: &str,
-) -> bool {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Options;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let mut covers_all = false;
-    let mut wrapped_text = String::new();
-    for (event, range) in Parser::new_ext(wrapped, opts).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Emphasis) if marker == "*" && range == (0..wrapped.len()) => {
-                covers_all = true;
-            }
-            Event::Start(Tag::Strong) if marker == "**" && range == (0..wrapped.len()) => {
-                covers_all = true;
-            }
-            Event::Text(t) | Event::Code(t) => wrapped_text.push_str(&t),
-            _ => {}
-        }
-    }
-    if !covers_all {
-        return false;
-    }
-    let mut original_text = String::new();
-    for event in Parser::new_ext(original, opts) {
-        if let Event::Text(t) | Event::Code(t) = event {
-            original_text.push_str(&t);
-        }
-    }
-    wrapped_text == original_text
 }
 
 fn escape_literal_asterisks(inner: &str) -> String {
@@ -785,7 +761,7 @@ pub fn toggle_code(
         };
     }
     if parsed.blocks.len() >= 2 {
-        return toggle_code_blocks(source, &parsed.blocks);
+        return toggle_code_blocks(source, &parsed);
     }
     if let Some(block) = parsed.blocks.first()
         && *block != trimmed
@@ -911,18 +887,24 @@ fn split_or_merge_code_span(
                 },
             });
         }
-        let left = &source[content_start..sel_start];
+        let left_raw = &source[content_start..sel_start];
         let mid = &source[sel_start..sel_end];
-        let right = &source[sel_end..content_end];
+        let right_raw = &source[sel_end..content_end];
+        let left_core = left_raw.trim_end();
+        let left_ws = &left_raw[left_core.len()..];
+        let right_core = right_raw.trim_start();
+        let right_ws = &right_raw[..right_raw.len() - right_core.len()];
         let mut out = String::with_capacity(raw.len() + 4);
-        if !left.is_empty() {
-            let (w, _, _) = wrap_code_span(left);
+        if !left_core.is_empty() {
+            let (w, _, _) = wrap_code_span(left_core);
             out.push_str(&w);
         }
+        out.push_str(left_ws);
         let mid_start = code_range.start + out.len();
         out.push_str(mid);
-        if !right.is_empty() {
-            let (w, _, _) = wrap_code_span(right);
+        out.push_str(right_ws);
+        if !right_core.is_empty() {
+            let (w, _, _) = wrap_code_span(right_core);
             out.push_str(&w);
         }
         return Some(EditOp {
@@ -1399,11 +1381,13 @@ fn toggle_inline_blocks(
             && let Some(op) = merge_adjacent_emphasis(source, body_start, b, parsed, marker)
         {
             edits.push((op.range, op.replacement));
-        } else if overlaps_code_interior(b, &parsed.code) {
+        } else if overlaps_code_interior(b, &parsed.code) || crosses_inline_span(b, &parsed.inlines)
+        {
             edits.push((b.clone(), source[b.clone()].to_owned()));
-        } else {
-            let (wrapped, _, _) = wrap_emphasis(source, b, marker);
+        } else if let Some((wrapped, _, _)) = wrap_emphasis(source, body_start, b, marker) {
             edits.push((b.clone(), wrapped));
+        } else {
+            edits.push((b.clone(), source[b.clone()].to_owned()));
         }
     }
 
@@ -1447,26 +1431,63 @@ fn toggle_inline_blocks(
 
 fn toggle_code_blocks(
     source: &str,
-    blocks: &[Range<usize>],
+    parsed: &ParsedDoc,
 ) -> EditOp {
-    let first = blocks.first().expect("non-empty blocks");
-    let last = blocks.last().expect("non-empty blocks");
-    let span = first.start..last.end;
-    let unwrap_all = blocks
+    let blocks = &parsed.blocks;
+    let all_code = blocks.iter().all(|b| {
+        unwrap_code_span(&source[b.clone()]).is_some()
+            || surrounding_code_span(source, b, &parsed.code).is_some()
+            || parsed
+                .code
+                .iter()
+                .any(|c| c.start <= b.start && b.end <= c.end)
+    });
+
+    let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if all_code {
+            let op = toggle_code_single(source, b, b, parsed);
+            edits.push((op.range, op.replacement));
+        } else if unwrap_code_span(&source[b.clone()]).is_some()
+            || parsed
+                .code
+                .iter()
+                .any(|c| c.start <= b.start && b.end <= c.end)
+        {
+            // Already formatted inside an existing code span.
+            edits.push((b.clone(), source[b.clone()].to_owned()));
+        } else if let Some(op) = split_or_merge_code_span(source, b, b, &parsed.code) {
+            edits.push((op.range, op.replacement));
+        } else {
+            let (wrapped, _, _) = wrap_code_span(&source[b.clone()]);
+            edits.push((b.clone(), wrapped));
+        }
+    }
+
+    let first_block = blocks.first().expect("non-empty blocks");
+    let last_block = blocks.last().expect("non-empty blocks");
+    let span_start = edits
         .iter()
-        .all(|b| unwrap_code_span(&source[b.clone()]).is_some());
+        .map(|(r, _)| r.start)
+        .min()
+        .unwrap_or(first_block.start)
+        .min(first_block.start);
+    let span_end = edits
+        .iter()
+        .map(|(r, _)| r.end)
+        .max()
+        .unwrap_or(last_block.end)
+        .max(last_block.end);
+    let span = span_start..span_end;
     let mut out = String::with_capacity(span.len() + blocks.len() * 4);
     let mut cursor = span.start;
-    for b in blocks {
-        out.push_str(&source[cursor..b.start]);
-        let chunk = &source[b.clone()];
-        if unwrap_all {
-            out.push_str(unwrap_code_span(chunk).expect("verified code span"));
-        } else {
-            let (wrapped, _, _) = wrap_code_span(chunk);
-            out.push_str(&wrapped);
+    for (r, repl) in edits {
+        if r.start < cursor {
+            continue;
         }
-        cursor = b.end;
+        out.push_str(&source[cursor..r.start]);
+        out.push_str(&repl);
+        cursor = r.end;
     }
     out.push_str(&source[cursor..span.end]);
     let next_end = span.start + out.len();

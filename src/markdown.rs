@@ -372,6 +372,7 @@ pub(super) fn parse_fragment(
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
     let mut image_stack: Vec<usize> = Vec::new();
+    let mut link_stack: Vec<ActiveLink> = Vec::new();
     let mut heading_depth = 0usize;
     let mut table_depth = 0usize;
     let mut quote_depth = 0u8;
@@ -441,6 +442,21 @@ pub(super) fn parse_fragment(
         // fast local reparsing.
         if matches!(event, Event::End(_)) && depth.get() == 0 && html_state.has_open_state() {
             has_cross_block_html = true;
+        }
+        if let Some(active) = link_stack.last_mut()
+            && !matches!(
+                event,
+                Event::Start(Tag::Link { .. }) | Event::End(TagEnd::Link)
+            )
+        {
+            let mut end = range.end;
+            if let Event::Start(Tag::Image { link_type, .. }) = &event
+                && matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
+                && text[end..].starts_with("[]")
+            {
+                end += 2;
+            }
+            active.child_end = active.child_end.max(end);
         }
         let (width, style) = match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
@@ -538,16 +554,59 @@ pub(super) fn parse_fragment(
                 } else {
                     dest_url.into_string()
                 };
-                let label =
-                    link_label_range(&text[link_range.clone()], link_range.start, link_type);
+                let (label, needs_label) = match link_type {
+                    LinkType::Autolink | LinkType::Email => (
+                        fixed_link_label(
+                            &text[link_range.clone()],
+                            link_range.start,
+                            b'<',
+                            b'>',
+                            1,
+                        ),
+                        false,
+                    ),
+                    LinkType::Shortcut | LinkType::ShortcutUnknown => (
+                        fixed_link_label(
+                            &text[link_range.clone()],
+                            link_range.start,
+                            b'[',
+                            b']',
+                            1,
+                        ),
+                        false,
+                    ),
+                    LinkType::Collapsed | LinkType::CollapsedUnknown => (
+                        collapsed_link_label(&text[link_range.clone()], link_range.start),
+                        false,
+                    ),
+                    LinkType::Inline | LinkType::Reference | LinkType::ReferenceUnknown => {
+                        (None, true)
+                    }
+                    _ => (None, false),
+                };
+                let idx = result.links.len();
                 result.link(Link {
-                    range: link_range,
+                    range: link_range.clone(),
                     label,
                     target: Target::Url(url.into()),
+                });
+                link_stack.push(ActiveLink {
+                    idx,
+                    range: link_range.clone(),
+                    child_end: link_range.start.saturating_add(1),
+                    needs_label,
                 });
                 continue;
             }
             Event::End(TagEnd::Link) => {
+                if let Some(active) = link_stack.pop()
+                    && active.needs_label
+                    && let Some(close) =
+                        find_link_label_close(text, &active.range, active.child_end)
+                    && close > active.range.start + 1
+                {
+                    result.links[active.idx].label = Some(active.range.start + 1..close);
+                }
                 if image_stack.is_empty() && html_state.suppresses_images() {
                     html_state.reconcile_closing_only(source);
                 }
@@ -1368,82 +1427,56 @@ fn horizontal_rule(
     }
 }
 
-fn link_label_range(
+struct ActiveLink {
+    idx: usize,
+    range: Range<usize>,
+    child_end: usize,
+    needs_label: bool,
+}
+
+fn fixed_link_label(
     source: &str,
     range_start: usize,
-    link_type: LinkType,
+    open: u8,
+    close: u8,
+    tail_len: usize,
 ) -> Option<Range<usize>> {
-    match link_type {
-        LinkType::Autolink | LinkType::Email => {
-            if source.starts_with('<') && source.ends_with('>') && source.len() > 2 {
-                Some(range_start + 1..range_start + source.len() - 1)
-            } else {
-                None
-            }
-        }
-        LinkType::Inline
-        | LinkType::Reference
-        | LinkType::ReferenceUnknown
-        | LinkType::Collapsed
-        | LinkType::CollapsedUnknown
-        | LinkType::Shortcut
-        | LinkType::ShortcutUnknown => {
-            let bytes = source.as_bytes();
-            if bytes.first() != Some(&b'[') {
-                return None;
-            }
-            let close = find_matching_bracket(bytes)?;
-            if close <= 1 {
-                return None;
-            }
-            Some(range_start + 1..range_start + close)
-        }
-        _ => None,
+    let bytes = source.as_bytes();
+    if bytes.len() <= 1 + tail_len || bytes[0] != open || bytes[bytes.len() - 1] != close {
+        return None;
+    }
+    Some(range_start + 1..range_start + bytes.len() - tail_len)
+}
+
+fn collapsed_link_label(
+    source: &str,
+    range_start: usize,
+) -> Option<Range<usize>> {
+    if source.starts_with('[') && source.ends_with("][]") && source.len() > 4 {
+        Some(range_start + 1..range_start + source.len() - 3)
+    } else {
+        None
     }
 }
 
-fn find_matching_bracket(bytes: &[u8]) -> Option<usize> {
-    let mut i = 1;
-    let mut depth = 1usize;
-    while i < bytes.len() {
+fn find_link_label_close(
+    text: &str,
+    link_range: &Range<usize>,
+    child_end: usize,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(link_range.start) != Some(&b'[') {
+        return None;
+    }
+    let start = child_end.clamp(link_range.start + 1, link_range.end);
+    if start < link_range.end && bytes[start] == b']' {
+        return Some(start);
+    }
+    let mut i = start;
+    while i < link_range.end {
         match bytes[i] {
             b'\\' => i += 2,
-            b'`' => {
-                let tick_start = i;
-                while i < bytes.len() && bytes[i] == b'`' {
-                    i += 1;
-                }
-                let tick_len = i - tick_start;
-                let mut found = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        let run_start = i;
-                        while i < bytes.len() && bytes[i] == b'`' {
-                            i += 1;
-                        }
-                        if i - run_start == tick_len {
-                            found = true;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                if !found {
-                    i = tick_start + tick_len;
-                }
-            }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-                i += 1;
-            }
+            b']' => return Some(i),
             _ => i += 1,
         }
     }
