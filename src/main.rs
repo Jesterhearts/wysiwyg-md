@@ -3023,7 +3023,7 @@ impl Editor {
                     let smart = match k.code {
                         KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
                             editing::smart_enter(
-                                tab.document.source(),
+                                &tab.document.text,
                                 tab.selection,
                                 tab.newline,
                                 block_ctx,
@@ -3031,25 +3031,17 @@ impl Editor {
                         }
                         KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
                             editing::indent_list(
-                                tab.document.source(),
+                                &tab.document.text,
                                 tab.selection,
                                 false,
                                 block_ctx,
                             )
                         }
-                        KeyCode::BackTab => editing::indent_list(
-                            tab.document.source(),
-                            tab.selection,
-                            true,
-                            block_ctx,
-                        ),
+                        KeyCode::BackTab => {
+                            editing::indent_list(&tab.document.text, tab.selection, true, block_ctx)
+                        }
                         KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            editing::indent_list(
-                                tab.document.source(),
-                                tab.selection,
-                                true,
-                                block_ctx,
-                            )
+                            editing::indent_list(&tab.document.text, tab.selection, true, block_ctx)
                         }
                         _ => None,
                     };

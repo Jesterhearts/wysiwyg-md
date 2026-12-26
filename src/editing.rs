@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use crop::Rope;
+
 use crate::markdown::BlockContext;
 use crate::selection::Selection;
 
@@ -18,6 +20,19 @@ pub fn toggle_inline(
     let range = selection.range();
     let m = marker.len();
     if !range.is_empty() {
+        let trimmed = trim_range(source, &range);
+        if trimmed.is_empty() {
+            return EditOp {
+                range: range.start..range.start,
+                replacement: String::new(),
+                selection,
+            };
+        }
+        // CommonMark emphasis cannot cross blank-line paragraph boundaries, so
+        // format or unwrap each non-empty paragraph block separately.
+        if let Some(op) = toggle_inline_across_paragraphs(source, &trimmed, marker) {
+            return op;
+        }
         let selected = &source[range.clone()];
         if has_enclosed_marker(selected, marker) {
             let inner = &selected[m..selected.len() - m];
@@ -41,16 +56,6 @@ pub fn toggle_inline(
                     cursor: range.end - m,
                     drag_reveal: None,
                 },
-            };
-        }
-        // Keep leading and trailing whitespace outside emphasis delimiters so
-        // selections like "hello\n" or " hello " produce valid CommonMark.
-        let trimmed = trim_range(source, &range);
-        if trimmed.is_empty() {
-            return EditOp {
-                range: range.start..range.start,
-                replacement: String::new(),
-                selection,
             };
         }
         let inner = &source[trimmed.clone()];
@@ -223,13 +228,18 @@ pub fn set_heading(
         .find('\n')
         .map_or(source.len(), |i| line_start + i);
     let line = source[line_start..line_end].trim_end_matches('\r');
-    let existing = existing_heading_prefix(line);
-    let (prefix_len, replacement) = match existing {
-        Some((old_level, len)) if old_level == level => (len, String::new()),
-        Some((_, len)) => (len, format!("{} ", "#".repeat(level))),
-        None => (0, format!("{} ", "#".repeat(level))),
+    let (edit_start, prefix_len, replacement) = match existing_heading_prefix(line) {
+        Some((indent, old_level, len)) if old_level == level => {
+            (line_start + indent, len, String::new())
+        }
+        Some((indent, _, len)) => (line_start + indent, len, format!("{} ", "#".repeat(level))),
+        None => {
+            let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            let indent = if lead_spaces <= 3 { lead_spaces } else { 0 };
+            (line_start + indent, 0, format!("{} ", "#".repeat(level)))
+        }
     };
-    let edit_range = line_start..line_start + prefix_len;
+    let edit_range = edit_start..edit_start + prefix_len;
     let new_anchor = adjust_offset(selection.anchor, &edit_range, replacement.len());
     let new_cursor = adjust_offset(selection.cursor, &edit_range, replacement.len());
     EditOp {
@@ -241,6 +251,71 @@ pub fn set_heading(
             drag_reveal: None,
         },
     }
+}
+
+fn toggle_inline_across_paragraphs(
+    source: &str,
+    range: &Range<usize>,
+    marker: &str,
+) -> Option<EditOp> {
+    let slice = &source[range.clone()];
+    let mut paragraphs: Vec<Range<usize>> = Vec::new();
+    let mut para_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for raw_line in slice.split_inclusive('\n') {
+        let is_blank = raw_line.trim().is_empty();
+        if is_blank {
+            if let Some(start) = para_start.take() {
+                let end = offset;
+                let trimmed = trim_range(slice, &(start..end));
+                if !trimmed.is_empty() {
+                    paragraphs.push(trimmed);
+                }
+            }
+        } else if para_start.is_none() {
+            para_start = Some(offset);
+        }
+        offset += raw_line.len();
+    }
+    if let Some(start) = para_start {
+        let trimmed = trim_range(slice, &(start..slice.len()));
+        if !trimmed.is_empty() {
+            paragraphs.push(trimmed);
+        }
+    }
+    if paragraphs.len() < 2 {
+        return None;
+    }
+
+    let m = marker.len();
+    let unwrap_all = paragraphs
+        .iter()
+        .all(|p| has_enclosed_marker(&slice[p.clone()], marker));
+    let mut out = String::with_capacity(slice.len() + paragraphs.len() * 2 * m);
+    let mut cursor = 0usize;
+    for p in &paragraphs {
+        out.push_str(&slice[cursor..p.start]);
+        let chunk = &slice[p.clone()];
+        if unwrap_all {
+            out.push_str(&chunk[m..chunk.len() - m]);
+        } else {
+            out.push_str(marker);
+            out.push_str(chunk);
+            out.push_str(marker);
+        }
+        cursor = p.end;
+    }
+    out.push_str(&slice[cursor..]);
+    let next_end = range.start + out.len();
+    Some(EditOp {
+        range: range.clone(),
+        replacement: out,
+        selection: Selection {
+            anchor: range.start,
+            cursor: next_end,
+            drag_reveal: None,
+        },
+    })
 }
 
 fn trim_range(
@@ -343,15 +418,44 @@ fn has_enclosed_marker(
     if selected.len() < 2 * m || !selected.starts_with(marker) || !selected.ends_with(marker) {
         return false;
     }
-    // Avoid stripping one star from a fully selected **bold** span when
-    // toggling *italic*.
-    if marker == "*" {
+    if marker == "*" || marker == "**" {
         let left_stars = selected.bytes().take_while(|&b| b == b'*').count();
         let right_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
         if left_stars == selected.len() {
-            return left_stars == 2;
+            return left_stars == 2 * m;
         }
-        return left_stars % 2 == 1 && right_stars % 2 == 1;
+        if marker == "*" && (left_stars % 2 == 0 || right_stars % 2 == 0) {
+            return false;
+        }
+        // Verify that the opening delimiter matches the closing delimiter at
+        // the end of `selected` rather than closing earlier (as in
+        // "**first** and **second**").
+        let mut saw_target = false;
+        for (event, range) in pulldown_cmark::Parser::new(selected).into_offset_iter() {
+            let is_target = matches!(
+                (marker, event),
+                (
+                    "*",
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis)
+                ) | (
+                    "**",
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong)
+                )
+            );
+            if is_target {
+                let covers_whole = range.start == 0 && range.end == selected.len();
+                let covers_inside_triple = marker == "**"
+                    && left_stars >= 3
+                    && right_stars >= 3
+                    && range.start == 1
+                    && range.end + 1 == selected.len();
+                if covers_whole || covers_inside_triple {
+                    saw_target = true;
+                    break;
+                }
+            }
+        }
+        return saw_target;
     }
     true
 }
@@ -375,12 +479,17 @@ fn has_surrounding_marker(
     true
 }
 
-fn existing_heading_prefix(line: &str) -> Option<(usize, usize)> {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+fn existing_heading_prefix(line: &str) -> Option<(usize, usize, usize)> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
     }
-    let after = &line[hashes..];
+    let after = &rest[hashes..];
     let ws = after
         .bytes()
         .take_while(|&b| b == b' ' || b == b'\t')
@@ -388,7 +497,7 @@ fn existing_heading_prefix(line: &str) -> Option<(usize, usize)> {
     if ws == 0 {
         return None;
     }
-    Some((hashes, hashes + ws))
+    Some((indent, hashes, hashes + ws))
 }
 
 fn adjust_offset(
@@ -406,7 +515,7 @@ fn adjust_offset(
 }
 
 pub fn smart_enter(
-    source: &str,
+    text: &Rope,
     selection: Selection,
     newline: &str,
     context: BlockContext,
@@ -414,12 +523,15 @@ pub fn smart_enter(
     if context == BlockContext::Suppressed || !selection.range().is_empty() {
         return None;
     }
-    let cursor = selection.cursor.min(source.len());
-    let line_start = source[..cursor].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = source[line_start..]
-        .find('\n')
-        .map_or(source.len(), |i| line_start + i);
-    let line = source[line_start..line_end].trim_end_matches('\r');
+    let cursor = selection.cursor.min(text.byte_len());
+    let line_idx = text.line_of_byte(cursor);
+    let line_start = text.byte_of_line(line_idx);
+    let raw_line = if line_idx < text.line_len() {
+        text.line(line_idx).to_string()
+    } else {
+        String::new()
+    };
+    let line = raw_line.trim_end_matches('\r');
     let line_content_end = line_start + line.len();
     let prefix = parse_line_prefix(line)?;
     let prefix_end = line_start + prefix.len;
@@ -467,7 +579,7 @@ pub fn smart_enter(
 }
 
 pub fn indent_list(
-    source: &str,
+    text: &Rope,
     selection: Selection,
     outdent: bool,
     context: BlockContext,
@@ -476,20 +588,24 @@ pub fn indent_list(
         return None;
     }
     let range = selection.range();
-    let first_line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
-    let effective_end = if !range.is_empty()
-        && range.end > range.start
-        && source.as_bytes()[range.end - 1] == b'\n'
-    {
-        range.end - 1
+    let len = text.byte_len();
+    let start = range.start.min(len);
+    let end = range.end.min(len);
+    let first_line_idx = text.line_of_byte(start);
+    let first_line_start = text.byte_of_line(first_line_idx);
+    let effective_end = if end > start && text.byte_slice(end - 1..end) == "\n" {
+        end - 1
     } else {
-        range.end
+        end
     };
-    let last_line_end = source[effective_end..]
-        .find('\n')
-        .map_or(source.len(), |i| effective_end + i);
+    let last_line_idx = text.line_of_byte(effective_end);
+    let last_line_end = if last_line_idx < text.line_len() {
+        text.byte_of_line(last_line_idx) + text.line(last_line_idx).byte_len()
+    } else {
+        len
+    };
 
-    let block = &source[first_line_start..last_line_end];
+    let block = text.byte_slice(first_line_start..last_line_end).to_string();
     let first_line = block
         .split('\n')
         .next()
@@ -507,7 +623,7 @@ pub fn indent_list(
         return None;
     }
 
-    let step = list_indent_step(source, first_line_start, first_line, outdent);
+    let step = list_indent_step(text, first_line_idx, first_line, outdent);
     let spaces = " ".repeat(step);
 
     let mut out = String::with_capacity(block.len() + step * 2);
@@ -577,8 +693,8 @@ pub fn indent_list(
 }
 
 fn list_indent_step(
-    source: &str,
-    first_line_start: usize,
+    text: &Rope,
+    first_line_idx: usize,
     first_line: &str,
     outdent: bool,
 ) -> usize {
@@ -586,11 +702,12 @@ fn list_indent_step(
     let quote = &first_line[..quote_len];
     let cur_indent = leading_indent_cols(first_line, quote_len);
 
-    // Look upward for the enclosing list item at the same quote nesting so
-    // ordered items and padded markers (e.g. "1. ", "-   ") nest cleanly under
-    // CommonMark rules.
+    // Look upward line-by-line for the enclosing list item at the same quote
+    // nesting so ordered items and padded markers nest cleanly without
+    // materializing the whole document.
     let mut min_nonlist_indent = usize::MAX;
-    for raw in source[..first_line_start].rsplit('\n') {
+    for line_idx in (0..first_line_idx).rev() {
+        let raw = text.line(line_idx).to_string();
         let prev = raw.trim_end_matches('\r');
         if prev.trim().is_empty() {
             continue;

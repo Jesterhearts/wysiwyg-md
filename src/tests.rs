@@ -6355,4 +6355,102 @@ fn full_review_regressions_for_emphasis_code_lists_graphemes_and_list_quotes() {
     assert_eq!(page.rows[1].glyphs[2].foreground, Color::Blue);
 }
 
+#[test]
+fn round_four_review_regressions_for_paragraphs_rope_headings_html_and_lazy_quotes() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Cross-paragraph emphasis formats each paragraph separately and unwraps
+    //    back.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "para.md".into(),
+            Document::new("first\n\nsecond\n".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "**first**\n\n**second**\n"
+    );
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "first\n\nsecond\n");
+
+    // 2. Ordinary Enter and Tab in a large note do not materialize
+    //    Document::source.
+    let side = "A **paragraph** with some text.\n\n".repeat(2000);
+    let large = format!("{side}plain line\n\n{side}");
+    let mut editor =
+        crate::Editor::new(vec![Tab::new("big.md".into(), Document::new(large))], false);
+    let pos = side.len() + 5;
+    editor.tabs[0].selection = Selection::at(pos);
+    // Warm incremental preview, then trigger one edit to clear
+    // Document::source.
+    press(&mut editor, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(editor.tabs[0].document.source.get().is_none());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(editor.tabs[0].document.source.get().is_none());
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(editor.tabs[0].document.source.get().is_none());
+
+    // 3. Indented headings (up to 3 spaces) change level cleanly without
+    //    duplicating '#'.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ih.md".into(), Document::new("  # Title".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(5);
+    press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "  ## Title");
+    press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "  Title");
+
+    // 4. Indented code block suppresses Tab list-indentation even at column 0.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ic.md".into(), Document::new("    - code".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(0);
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "\t    - code");
+
+    // 5. Raw HTML blocks and YAML frontmatter suppress smart list continuation.
+    let html = "<pre>\n- code\n</pre>";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("h.md".into(), Document::new(html.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(html.find("\n</pre>").unwrap());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "<pre>\n- code\n\n</pre>");
+
+    let fm = "---\ntext: |\n  - code\n---\nbody";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fm.md".into(), Document::new(fm.into()))],
+        false,
+    );
+    editor.tabs[0].details_open.insert(0, true);
+    editor.tabs[0].selection = Selection::at(fm.find("\n---").unwrap());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "---\ntext: |\n  - code\n\n---\nbody"
+    );
+
+    // 6. Lazy quote continuation with 4+ spaces preserves literal '>'.
+    let lazy = "> paragraph\n    > literal\n";
+    let page = layout(lazy, lazy.len(), 40, 10, false);
+    let row0: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+    let row1: String = page.rows[1].glyphs.iter().map(|g| g.text).collect();
+    assert_eq!(row0, "\u{2502} paragraph");
+    assert_eq!(row1, "    > literal");
+}
+
 mod images;

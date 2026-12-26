@@ -226,7 +226,11 @@ enum Style {
     Image(usize),
     Task(bool),
     Bullet(u8),
-    BlockQuote { depth: u8, callout: Option<Callout> },
+    BlockQuote {
+        depth: u8,
+        container_col: u16,
+        callout: Option<Callout>,
+    },
     Rule,
     Heading(usize),
     Number(u64),
@@ -412,6 +416,13 @@ pub(super) fn parse_fragment(
         }
         let (width, style) = match event {
             Event::Start(Tag::MetadataBlock(_)) => {
+                let without_lf = source.strip_suffix('\n').unwrap_or(source);
+                let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+                result.suppressed_blocks.push(BlockSpan {
+                    start: range.start,
+                    body_start: Some(range.start),
+                    end: range.start + trimmed.len(),
+                });
                 result.no_image(range.clone());
                 let body = input.by_ref().take_while(|(event, _)| {
                     !matches!(event, Event::End(TagEnd::MetadataBlock(_)))
@@ -448,11 +459,12 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                let indent_start = leading_horizontal_ws_start(text, range.start);
                 let without_lf = source.strip_suffix('\n').unwrap_or(source);
                 let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
                 result.suppressed_blocks.push(BlockSpan {
-                    start: range.start,
-                    body_start: Some(range.start),
+                    start: indent_start,
+                    body_start: Some(indent_start),
                     end: range.start + trimmed.len(),
                 });
                 result.no_image(range);
@@ -618,6 +630,14 @@ pub(super) fn parse_fragment(
             }
             _ if !image_stack.is_empty() => continue,
             Event::Start(Tag::HtmlBlock) => {
+                let html_start = leading_horizontal_ws_start(text, range.start);
+                let without_lf = source.strip_suffix('\n').unwrap_or(source);
+                let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+                result.suppressed_blocks.push(BlockSpan {
+                    start: html_start,
+                    body_start: Some(html_start),
+                    end: range.start + trimmed.len(),
+                });
                 let collect = heading_depth == 0 && table_depth == 0;
                 let mut normalized = String::new();
                 let mut segments: Vec<(usize, Range<usize>)> = Vec::new();
@@ -696,10 +716,16 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::BlockQuote(kind)) => {
+                let container_col = if lists.is_empty() {
+                    0
+                } else {
+                    quote_container_col(text, range.start)
+                };
                 result.push(
                     range,
                     Style::BlockQuote {
                         depth: quote_depth,
+                        container_col,
                         callout: kind.map(Callout::from_kind),
                     },
                 );
@@ -889,12 +915,17 @@ impl Index {
                     }
                     continue;
                 }
-                Style::BlockQuote { depth, callout } => {
+                Style::BlockQuote {
+                    depth,
+                    container_col,
+                    callout,
+                } => {
                     blockquote(
                         text,
                         base,
                         range,
                         depth,
+                        container_col,
                         callout,
                         cursor,
                         active_match,
@@ -1086,6 +1117,7 @@ fn blockquote(
     base: usize,
     range: &Range<usize>,
     depth: u8,
+    container_col: u16,
     callout: Option<Callout>,
     cursor: usize,
     active_match: Option<&Range<usize>>,
@@ -1112,9 +1144,9 @@ fn blockquote(
             let rel = range.start - (base + line_start);
             (raw_line.as_bytes().get(rel) == Some(&b'>'))
                 .then_some(rel)
-                .or_else(|| nth_quote_marker(raw_line, depth))
+                .or_else(|| nth_quote_marker(raw_line, depth, container_col))
         } else {
-            nth_quote_marker(raw_line, depth)
+            nth_quote_marker(raw_line, depth, container_col)
         };
         if let Some(bar_rel) = bar_rel {
             let bar_local = line_start + bar_rel;
@@ -1150,16 +1182,58 @@ fn blockquote(
     }
 }
 
+fn leading_horizontal_ws_start(
+    text: &str,
+    offset: usize,
+) -> usize {
+    let bytes = text.as_bytes();
+    let mut start = offset.min(bytes.len());
+    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+        start -= 1;
+    }
+    start
+}
+
+fn quote_container_col(
+    text: &str,
+    quote_start: usize,
+) -> u16 {
+    let line_start = text[..quote_start].rfind('\n').map_or(0, |i| i + 1);
+    let mut col = 0usize;
+    for b in text.as_bytes()[line_start..quote_start].iter().copied() {
+        if b == b'\t' {
+            col = (col / 4 + 1) * 4;
+        } else {
+            col += 1;
+        }
+    }
+    col.min(u16::MAX as usize) as u16
+}
+
 fn nth_quote_marker(
     line: &str,
     depth: u8,
+    container_col: u16,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut col = 0usize;
     let mut seen = 0u8;
+    let mut base_col = usize::from(container_col);
     while i < bytes.len() {
         while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            if bytes[i] == b'\t' {
+                col = (col / 4 + 1) * 4;
+            } else {
+                col += 1;
+            }
             i += 1;
+        }
+        // CommonMark allows at most 3 columns of indentation past the enclosing
+        // container before a '>' marker; deeper indentation is lazy paragraph
+        // text or indented code rather than a quote marker.
+        if col > base_col + 3 {
+            return None;
         }
         if i < bytes.len() && bytes[i] == b'>' {
             if seen == depth {
@@ -1167,6 +1241,27 @@ fn nth_quote_marker(
             }
             seen += 1;
             i += 1;
+            col += 1;
+            // Consume the single optional space/column after '>' before
+            // checking indentation for any nested quote marker.
+            if i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+                col += 1;
+            } else if i < bytes.len() && bytes[i] == b'\t' {
+                let next_tab = (col / 4 + 1) * 4;
+                if next_tab - col == 1 {
+                    i += 1;
+                    col = next_tab;
+                } else {
+                    // Tab expands to multiple spaces; one space belongs to '>'
+                    // and the rest count toward the next marker's indentation.
+                    base_col = col + 1;
+                    col = next_tab;
+                    i += 1;
+                    continue;
+                }
+            }
+            base_col = col;
         } else {
             return None;
         }
