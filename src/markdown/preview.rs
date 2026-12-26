@@ -299,6 +299,44 @@ impl Preview {
         }
     }
 
+    pub fn has_list_item_in(
+        &self,
+        range: Range<usize>,
+    ) -> bool {
+        let Some(edit) = &self.edit else {
+            return index_has_list_item_in(&self.original, range.start, range.end);
+        };
+        if range.start < edit.original.start
+            && index_has_list_item_in(
+                &self.original,
+                range.start,
+                range.end.min(edit.original.start.saturating_sub(1)),
+            )
+        {
+            return true;
+        }
+        let edit_limit = if edit.guard_len > 0 {
+            edit.end
+        } else {
+            usize::MAX
+        };
+        if range.end >= edit.original.start && range.start < edit_limit {
+            let local_start = range.start.saturating_sub(edit.original.start);
+            let local_end = range.end.min(edit_limit) - edit.original.start;
+            if index_has_list_item_in(&edit.parsed, local_start, local_end) {
+                return true;
+            }
+        }
+        if edit.guard_len > 0 && range.end >= edit.end {
+            let orig_start = edit.original.end + range.start.saturating_sub(edit.end);
+            let orig_end = edit.original.end + (range.end - edit.end);
+            if index_has_list_item_in(&self.original, orig_start, orig_end) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn table_at(
         &self,
         offset: usize,
@@ -576,6 +614,23 @@ fn image_extra_lines(
     let end = translated.end.min(max);
     text.line_of_byte(end)
         .saturating_sub(text.line_of_byte(start))
+}
+
+fn index_has_list_item_in(
+    index: &Index,
+    start: usize,
+    end: usize,
+) -> bool {
+    let i = index.spans.partition_point(|s| s.range.start < start);
+    for span in &index.spans[i..] {
+        if span.range.start > end {
+            break;
+        }
+        if matches!(span.style, Style::Bullet(_) | Style::Number(_)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn starts_with_frontmatter_header(text: &Rope) -> bool {

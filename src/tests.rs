@@ -8125,4 +8125,76 @@ fn round_twenty_review_regressions_for_unrelated_neighbor_styles_and_multiline_i
     assert_eq!(editor.tabs[0].document.source(), "`first\n2. second\t`");
 }
 
+#[test]
+fn round_twenty_one_review_regressions_for_numbered_paragraph_setext_headings_and_cursor_backslashes()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Non-list numbered or empty marker lines following a paragraph do not
+    //    delete literal text or insert list continuations on Enter.
+    for (initial, expected) in [
+        ("paragraph\n2. ", "paragraph\n2. \n"),
+        ("paragraph\n2. text", "paragraph\n2. text\n"),
+        ("paragraph\n- ", "paragraph\n- \n"),
+        ("> paragraph\n> 2. ", "> paragraph\n> 2. \n> "),
+        ("1. first\n2. ", "1. first\n"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("np.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(initial.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+    }
+
+    // 2. Changing or toggling a setext heading removes its underline cleanly.
+    for (initial, cursor, digit, expected) in [
+        ("Title\n-----", 2, '1', "# Title"),
+        ("Title\n-----", 2, '2', "Title"),
+        ("Title\n=====", 2, '2', "## Title"),
+        ("Title\n=====", 2, '1', "Title"),
+        ("Title\n-----\nnext", 2, '1', "# Title\nnext"),
+        ("> Title\n> -----", 4, '1', "> # Title"),
+        ("> Title\n> -----", 4, '2', "> Title"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("sx.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            expected,
+            "{initial:?} Ctrl-{digit}"
+        );
+    }
+
+    // 3. Inserting empty inline markers immediately after a literal backslash
+    //    doubles the backslash so typed text gets the requested formatting.
+    for (key, expected) in [
+        ('b', "foo\\\\**bar**"),
+        ('i', "foo\\\\*bar*"),
+        ('e', "foo\\\\`bar`"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("cbs.md".into(), Document::new("foo\\".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(4);
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        for ch in "bar".chars() {
+            press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(editor.tabs[0].document.source(), expected, "Ctrl-{key}");
+    }
+}
+
 mod images;

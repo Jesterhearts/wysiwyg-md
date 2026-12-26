@@ -99,10 +99,12 @@ pub fn toggle_inline(
             selection: Selection::at(cursor - m),
         }
     } else {
+        let lead_bs = usize::from(needs_leading_backslash_escape(source, cursor));
+        let lead = if lead_bs > 0 { "\\" } else { "" };
         EditOp {
             range: cursor..cursor,
-            replacement: format!("{marker}{marker}"),
-            selection: Selection::at(cursor + m),
+            replacement: format!("{lead}{marker}{marker}"),
+            selection: Selection::at(cursor + lead_bs + m),
         }
     };
     preserve_ref_link(source, op, &parsed.ref_links)
@@ -1792,6 +1794,9 @@ pub fn set_heading(
         .map_or(source.len(), |i| line_start + i);
     let line = source[line_start..line_end].trim_end_matches('\r');
     let line_text_end = line_start + line.len();
+    if let Some(op) = set_setext_heading(source, selection, level, line_start, line_text_end) {
+        return op;
+    }
     let content_origin = heading_content_origin(source, line_start, line_text_end);
     let content_line = &source[content_origin..line_text_end];
     let (edit_start, prefix_len, replacement) = match existing_heading_prefix(content_line) {
@@ -1901,6 +1906,116 @@ fn adjust_heading_toggle_off(
     } else {
         offset - removed
     }
+}
+
+fn set_setext_heading(
+    source: &str,
+    selection: Selection,
+    level: usize,
+    line_start: usize,
+    line_text_end: usize,
+) -> Option<EditOp> {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::HeadingLevel;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+    use pulldown_cmark::TagEnd;
+
+    let body_start = frontmatter_end(source);
+    if line_start < body_start {
+        return None;
+    }
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut in_code_block = false;
+    for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
+        let range = raw_range.start + body_start..raw_range.end + body_start;
+        if range.start > line_text_end {
+            break;
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            _ if in_code_block => {}
+            Event::Start(Tag::Heading { level: h_level, .. }) => {
+                let trimmed = source[range.clone()].trim_end_matches(['\r', '\n']);
+                let h_end = range.start + trimmed.len();
+                if line_start > h_end || line_text_end < range.start {
+                    continue;
+                }
+                let first_nl = source[range.start..h_end]
+                    .find('\n')
+                    .map_or(h_end, |i| range.start + i);
+                let first_line = source[range.start..first_nl].trim_end_matches('\r');
+                if existing_heading_prefix(first_line).is_some() {
+                    return None;
+                }
+                // Setext heading: find the underline line (`===` or `---`) and
+                // the newline immediately before it.
+                let last_nl = source[range.start..h_end].rfind('\n')?;
+                let prev_nl_end = range.start + last_nl;
+                let prev_nl_start =
+                    if prev_nl_end > range.start && source.as_bytes()[prev_nl_end - 1] == b'\r' {
+                        prev_nl_end - 1
+                    } else {
+                        prev_nl_end
+                    };
+                let old_level = match h_level {
+                    HeadingLevel::H1 => 1,
+                    HeadingLevel::H2 => 2,
+                    HeadingLevel::H3 => 3,
+                    HeadingLevel::H4 => 4,
+                    HeadingLevel::H5 => 5,
+                    HeadingLevel::H6 => 6,
+                };
+                if old_level == level {
+                    let remove = prev_nl_start..h_end;
+                    let new_anchor = adjust_offset(selection.anchor, &remove, 0);
+                    let new_cursor = adjust_offset(selection.cursor, &remove, 0);
+                    return Some(EditOp {
+                        range: remove,
+                        replacement: String::new(),
+                        selection: Selection {
+                            anchor: new_anchor,
+                            cursor: new_cursor,
+                            drag_reveal: None,
+                        },
+                    });
+                }
+                let prefix = format!("{} ", "#".repeat(level));
+                let body = &source[range.start..prev_nl_start];
+                let replacement = format!("{prefix}{body}");
+                let repl_len = replacement.len();
+                let prefix_len = prefix.len();
+                let adjust = |offset: usize| {
+                    if offset < range.start {
+                        offset
+                    } else if offset <= prev_nl_start {
+                        offset + prefix_len
+                    } else if offset <= h_end {
+                        range.start + repl_len
+                    } else {
+                        offset - (h_end - range.start) + repl_len
+                    }
+                };
+                return Some(EditOp {
+                    range: range.start..h_end,
+                    replacement,
+                    selection: Selection {
+                        anchor: adjust(selection.anchor),
+                        cursor: adjust(selection.cursor),
+                        drag_reveal: None,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn heading_content_origin(
@@ -3162,6 +3277,7 @@ pub fn smart_enter(
     selection: Selection,
     newline: &str,
     context: BlockContext,
+    has_list_item: bool,
 ) -> Option<EditOp> {
     if context == BlockContext::Suppressed || !selection.range().is_empty() {
         return None;
@@ -3177,6 +3293,29 @@ pub fn smart_enter(
     let line = raw_line.trim_end_matches('\r');
     let line_content_end = line_start + line.len();
     let prefix = parse_line_prefix(line)?;
+    if prefix.is_list && !has_list_item {
+        // CommonMark does not parse lines such as `2. ` or empty `- ` directly
+        // after a paragraph as list items. Fall back to plain blockquote
+        // continuation if inside a quote, otherwise let normal Enter run.
+        if prefix.quote_len == 0 {
+            return None;
+        }
+        let quote_end = line_start + prefix.quote_len;
+        if cursor < quote_end {
+            return None;
+        }
+        let mut quote = line[..prefix.quote_len].to_owned();
+        if !quote.ends_with([' ', '\t']) {
+            quote.push(' ');
+        }
+        let inserted = format!("{newline}{quote}");
+        let next_cursor = cursor + inserted.len();
+        return Some(EditOp {
+            range: cursor..cursor,
+            replacement: inserted,
+            selection: Selection::at(next_cursor),
+        });
+    }
     let prefix_end = line_start + prefix.len;
     if cursor < prefix_end {
         return None;
@@ -3221,6 +3360,7 @@ pub fn indent_list(
     selection: Selection,
     outdent: bool,
     context: BlockContext,
+    has_parsed_list_item: bool,
 ) -> Option<EditOp> {
     if context == BlockContext::Suppressed {
         return None;
@@ -3257,7 +3397,7 @@ pub fn indent_list(
             break;
         }
     }
-    if !outdent && !has_list_line {
+    if !outdent && (!has_list_line || !has_parsed_list_item) {
         return None;
     }
 
