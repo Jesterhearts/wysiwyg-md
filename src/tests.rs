@@ -7287,4 +7287,120 @@ fn round_twelve_review_regressions_for_code_markers_ref_links_list_scaling_and_a
     }
 }
 
+#[test]
+fn round_thirteen_review_regressions_for_cursor_ref_links_boundary_crossings_adjacent_em_and_empty_atx()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Collapsed cursor formatting inside a shortcut/collapsed reference link
+    //    preserves its reference target.
+    for (initial, key, expected) in [
+        (
+            "[docs]\n\n[docs]: target.md",
+            'b',
+            "[do****cs][docs]\n\n[docs]: target.md",
+        ),
+        (
+            "[docs][]\n\n[docs]: target.md",
+            'b',
+            "[do****cs][docs]\n\n[docs]: target.md",
+        ),
+        (
+            "[docs]\n\n[docs]: target.md",
+            'e',
+            "[do``cs][docs]\n\n[docs]: target.md",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("cr.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(3);
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected);
+        let md = crate::markdown::parse(&src, &mut Default::default()).formats(
+            &src,
+            0..src.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(md.links[0].target, Target::Url("target.md".into()));
+    }
+
+    // 2. Partial selections sharing an opening or closing inline boundary do
+    //    not break the inline construct.
+    let ref_doc = "[docs]\n\n[docs]: target.md";
+    for (start, end) in [(0, 3), (3, 6)] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("bd.md".into(), Document::new(ref_doc.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), ref_doc);
+    }
+
+    // 3. Unwrapping bold adjacent to underscore emphasis preserves neighboring
+    //    formatting and visible text instead of leaving literal underscores.
+    for (initial, start, end, expected) in [
+        ("**foo**_bar_", 2, 5, "foo*bar*"),
+        ("**foo**_bar_", 0, 7, "foo*bar*"),
+        ("_bar_**foo**", 7, 10, "*bar*foo"),
+        ("_a_**foo**_b_", 5, 8, "*a*foo*b*"),
+        ("**foo**__bar__", 2, 5, "foo**bar**"),
+        ("**foo**___bar___", 2, 5, "foo***bar***"),
+        ("x**foo**_bar_", 3, 6, "xfoo*bar*"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ae.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+    }
+
+    // 4. Empty ATX headings without trailing whitespace toggle off cleanly
+    //    while `##text` is still treated as ordinary text.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("eh.md".into(), Document::new("##".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(2);
+    press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("eh2.md".into(), Document::new("##".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(2);
+    press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "### ");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("eh3.md".into(), Document::new("##text".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(0);
+    press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "## ##text");
+}
+
 mod images;

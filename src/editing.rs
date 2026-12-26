@@ -85,18 +85,20 @@ pub fn toggle_inline(
             selection,
         };
     }
-    if has_surrounding_marker(source, &(cursor..cursor), &parsed, marker).is_some() {
-        return EditOp {
+    let op = if has_surrounding_marker(source, &(cursor..cursor), &parsed, marker).is_some() {
+        EditOp {
             range: cursor - m..cursor + m,
             replacement: String::new(),
             selection: Selection::at(cursor - m),
-        };
-    }
-    EditOp {
-        range: cursor..cursor,
-        replacement: format!("{marker}{marker}"),
-        selection: Selection::at(cursor + m),
-    }
+        }
+    } else {
+        EditOp {
+            range: cursor..cursor,
+            replacement: format!("{marker}{marker}"),
+            selection: Selection::at(cursor + m),
+        }
+    };
+    preserve_ref_link(source, op, &parsed.ref_links)
 }
 
 #[derive(Clone, Copy)]
@@ -140,53 +142,19 @@ fn toggle_inline_single_inner(
             return noop_edit(range);
         }
     }
-    let selected = &source[range.clone()];
     if has_enclosed_marker(source, range, parsed, marker) {
-        let inner = &selected[m..selected.len() - m];
-        return EditOp {
-            range: range.clone(),
-            replacement: inner.to_owned(),
-            selection: Selection {
-                anchor: range.start,
-                cursor: range.start + inner.len(),
-                drag_reveal: None,
-            },
-        };
+        let inner_range = range.start + m..range.end - m;
+        return unwrap_emphasis(ctx, range, range, &inner_range, parsed, marker);
     }
     if let Some(outer) = has_surrounding_marker(source, range, parsed, marker) {
-        return EditOp {
-            range: outer.clone(),
-            replacement: selected.to_owned(),
-            selection: Selection {
-                anchor: outer.start,
-                cursor: outer.start + selected.len(),
-                drag_reveal: None,
-            },
-        };
+        return unwrap_emphasis(ctx, range, &outer, range, parsed, marker);
     }
-    let inner = &source[trimmed.clone()];
     if has_enclosed_marker(source, trimmed, parsed, marker) {
-        let unwrapped = &inner[m..inner.len() - m];
-        return EditOp {
-            range: trimmed.clone(),
-            replacement: unwrapped.to_owned(),
-            selection: Selection {
-                anchor: trimmed.start,
-                cursor: trimmed.start + unwrapped.len(),
-                drag_reveal: None,
-            },
-        };
+        let inner_range = trimmed.start + m..trimmed.end - m;
+        return unwrap_emphasis(ctx, range, trimmed, &inner_range, parsed, marker);
     }
     if let Some(outer) = has_surrounding_marker(source, trimmed, parsed, marker) {
-        return EditOp {
-            range: outer.clone(),
-            replacement: inner.to_owned(),
-            selection: Selection {
-                anchor: outer.start,
-                cursor: outer.start + inner.len(),
-                drag_reveal: None,
-            },
-        };
+        return unwrap_emphasis(ctx, range, &outer, trimmed, parsed, marker);
     }
     if marker == "*" || marker == "**" {
         if let Some(enclosing) = enclosing_emphasis_span(source, trimmed, parsed, marker) {
@@ -211,6 +179,141 @@ fn toggle_inline_single_inner(
             drag_reveal: None,
         },
     }
+}
+
+fn unwrap_emphasis(
+    ctx: BlockSlice<'_>,
+    orig_range: &Range<usize>,
+    outer: &Range<usize>,
+    inner_range: &Range<usize>,
+    parsed: &ParsedDoc,
+    marker: &str,
+) -> EditOp {
+    let source = ctx.source;
+    let inner = &source[inner_range.clone()];
+    if marker != "*" && marker != "**" {
+        return EditOp {
+            range: outer.clone(),
+            replacement: inner.to_owned(),
+            selection: Selection {
+                anchor: outer.start,
+                cursor: outer.start + inner.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+
+    let check = outer.start..outer.start + inner.len();
+    if edit_valid_in_context(ctx, outer, inner, marker, &check, false) {
+        return EditOp {
+            range: outer.clone(),
+            replacement: inner.to_owned(),
+            selection: Selection {
+                anchor: outer.start,
+                cursor: outer.start + inner.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+
+    if let Some(op) =
+        unwrap_converting_adjacent_underscores(ctx, outer, inner_range, parsed, marker)
+    {
+        return op;
+    }
+    noop_edit(orig_range)
+}
+
+fn underscore_span_to_stars(
+    source: &str,
+    span: &Range<usize>,
+) -> Option<String> {
+    let raw = &source[span.clone()];
+    let left_run = raw.bytes().take_while(|&b| b == b'_').count();
+    let right_run = raw.bytes().rev().take_while(|&b| b == b'_').count();
+    let run = left_run.min(right_run);
+    if run == 0 || raw.len() <= 2 * run {
+        return None;
+    }
+    let stars = "*".repeat(run);
+    Some(format!("{stars}{}{stars}", &raw[run..raw.len() - run]))
+}
+
+fn unwrap_converting_adjacent_underscores(
+    ctx: BlockSlice<'_>,
+    outer: &Range<usize>,
+    inner_range: &Range<usize>,
+    parsed: &ParsedDoc,
+    marker: &str,
+) -> Option<EditOp> {
+    let source = ctx.source;
+    let bytes = source.as_bytes();
+    let all_em = parsed.emphasis.iter().chain(parsed.strong.iter());
+    let left = all_em
+        .clone()
+        .filter(|s| {
+            s.end == outer.start
+                && s.start < s.end
+                && bytes[s.start] == b'_'
+                && bytes[s.end - 1] == b'_'
+        })
+        .min_by_key(|s| s.start);
+    let right = all_em
+        .clone()
+        .filter(|s| {
+            s.start == outer.end
+                && s.start < s.end
+                && bytes[s.start] == b'_'
+                && bytes[s.end - 1] == b'_'
+        })
+        .max_by_key(|s| s.end);
+
+    let inner_is_underscore = left.is_none()
+        && right.is_none()
+        && parsed
+            .emphasis
+            .iter()
+            .chain(parsed.strong.iter())
+            .any(|s| *s == *inner_range)
+        && bytes.get(inner_range.start) == Some(&b'_')
+        && inner_range.end > inner_range.start
+        && bytes.get(inner_range.end - 1) == Some(&b'_');
+
+    if left.is_none() && right.is_none() && !inner_is_underscore {
+        return None;
+    }
+
+    let edit_start = left.map_or(outer.start, |s| s.start);
+    let edit_end = right.map_or(outer.end, |s| s.end);
+    let mut repl = String::with_capacity(edit_end - edit_start);
+    if let Some(l) = left {
+        repl.push_str(&underscore_span_to_stars(source, l)?);
+    }
+    let inner_offset = repl.len();
+    let inner_text = if inner_is_underscore {
+        underscore_span_to_stars(source, inner_range)?
+    } else {
+        source[inner_range.clone()].to_owned()
+    };
+    repl.push_str(&inner_text);
+    if let Some(r) = right {
+        repl.push_str(&underscore_span_to_stars(source, r)?);
+    }
+
+    let edit_range = edit_start..edit_end;
+    let check = edit_start + inner_offset..edit_start + inner_offset + inner_text.len();
+    if edit_valid_in_context(ctx, &edit_range, &repl, marker, &check, false) {
+        return Some(EditOp {
+            range: edit_range,
+            replacement: repl,
+            selection: Selection {
+                anchor: check.start,
+                cursor: check.end,
+                drag_reveal: None,
+            },
+        });
+    }
+    None
 }
 
 fn preserve_ref_link(
@@ -242,8 +345,10 @@ fn crosses_inline_span(
     inlines: &[Range<usize>],
 ) -> bool {
     inlines.iter().any(|s| {
-        (s.start < range.start && range.start < s.end && range.end > s.end)
-            || (s.start < range.end && range.end < s.end && range.start < s.start)
+        s.start < range.end
+            && range.start < s.end
+            && !(range.start <= s.start && s.end <= range.end)
+            && !(s.start < range.start && range.end < s.end)
     })
 }
 
@@ -492,11 +597,7 @@ fn merge_adjacent_emphasis(
     let union_end = trimmed.end.max(overlapping[overlapping.len() - 1].end);
     let union = union_start..union_end;
 
-    let crosses_inline = parsed.inlines.iter().any(|s| {
-        (s.start < union.start && union.start < s.end && union.end > s.end)
-            || (s.start < union.end && union.end < s.end && union.start < s.start)
-    });
-    if crosses_inline {
+    if crosses_inline_span(&union, &parsed.inlines) {
         return Some(noop_edit(trimmed));
     }
 
@@ -1997,6 +2098,9 @@ fn existing_heading_prefix(line: &str) -> Option<(usize, usize, usize)> {
         return None;
     }
     let after = &rest[hashes..];
+    if after.is_empty() {
+        return Some((indent, hashes, hashes));
+    }
     let ws = after
         .bytes()
         .take_while(|&b| b == b' ' || b == b'\t')
