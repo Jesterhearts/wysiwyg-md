@@ -181,15 +181,15 @@ fn toggle_inline_single_inner(
             return noop_edit(range);
         }
     }
-    let Some((replacement, delim_len, inner_len)) = wrap_emphasis(ctx, trimmed, marker) else {
+    let Some((replacement, delim_len, inner_sel)) = wrap_emphasis(ctx, trimmed, marker) else {
         return noop_edit(range);
     };
     EditOp {
         range: trimmed.clone(),
         replacement,
         selection: Selection {
-            anchor: trimmed.start + delim_len,
-            cursor: trimmed.start + delim_len + inner_len,
+            anchor: trimmed.start + delim_len + inner_sel.start,
+            cursor: trimmed.start + delim_len + inner_sel.end,
             drag_reveal: None,
         },
     }
@@ -846,10 +846,10 @@ fn merge_adjacent_emphasis(
         };
     for (sk, repl) in &patches {
         if sk.start > pos {
-            if pos < trimmed.start && trimmed.start < sk.start {
+            if sel_start.is_none() && pos <= trimmed.start && trimmed.start < sk.start {
                 sel_start = Some(merged.len() + (trimmed.start - pos));
             }
-            if pos < trimmed.end && trimmed.end < sk.start {
+            if sel_end.is_none() && pos <= trimmed.end && trimmed.end < sk.start {
                 sel_end = Some(merged.len() + (trimmed.end - pos));
             }
             merged.push_str(&source[pos..sk.start]);
@@ -871,23 +871,17 @@ fn merge_adjacent_emphasis(
     let mapped_start = sel_start.unwrap_or(0);
     let mapped_end = sel_end.unwrap_or(merged.len()).max(mapped_start);
 
-    let Some((replacement, delim_len, inner_len)) =
-        wrap_emphasis_text(ctx, &union, &merged, marker)
+    let Some((replacement, delim_len, inner_sel)) =
+        wrap_emphasis_text(ctx, &union, &merged, mapped_start..mapped_end, marker)
     else {
         return Some(noop_edit(trimmed));
-    };
-    let new_anchor = union.start + delim_len + mapped_start.min(inner_len);
-    let new_cursor = if mapped_end == merged.len() {
-        union.start + delim_len + inner_len
-    } else {
-        union.start + delim_len + mapped_end.min(inner_len)
     };
     Some(EditOp {
         range: union,
         replacement,
         selection: Selection {
-            anchor: new_anchor,
-            cursor: new_cursor,
+            anchor: union_start + delim_len + inner_sel.start,
+            cursor: union_start + delim_len + inner_sel.end,
             drag_reveal: None,
         },
     })
@@ -1032,23 +1026,30 @@ fn wrap_emphasis(
     ctx: BlockSlice<'_>,
     range: &Range<usize>,
     marker: &str,
-) -> Option<(String, usize, usize)> {
-    wrap_emphasis_text(ctx, range, &ctx.source[range.clone()], marker)
+) -> Option<(String, usize, Range<usize>)> {
+    let inner = &ctx.source[range.clone()];
+    wrap_emphasis_text(ctx, range, inner, 0..inner.len(), marker)
 }
 
 fn wrap_emphasis_text(
     ctx: BlockSlice<'_>,
     range: &Range<usize>,
     inner: &str,
+    sel: Range<usize>,
     marker: &str,
-) -> Option<(String, usize, usize)> {
+) -> Option<(String, usize, Range<usize>)> {
     let m = marker.len();
     let lead_bs = usize::from(needs_leading_backslash_escape(ctx.source, range.start));
     let lead = if lead_bs > 0 { "\\" } else { "" };
     let base_body = escape_trailing_backslash(inner);
+    let base_sel = sel.start.min(base_body.len())..if sel.end == inner.len() {
+        base_body.len()
+    } else {
+        sel.end.min(base_body.len())
+    };
     let primary = format!("{lead}{marker}{base_body}{marker}");
     if marker != "*" && marker != "**" {
-        return Some((primary, lead_bs + m, base_body.len()));
+        return Some((primary, lead_bs + m, base_sel));
     }
 
     let valid = |candidate: &str| {
@@ -1057,7 +1058,7 @@ fn wrap_emphasis_text(
     };
 
     if valid(&primary) {
-        return Some((primary, lead_bs + m, base_body.len()));
+        return Some((primary, lead_bs + m, base_sel));
     }
 
     // Try the alternate delimiter (_ / __) when `*` / `**` conflicts with
@@ -1070,16 +1071,17 @@ fn wrap_emphasis_text(
     if let Some(alt_marker) = alt {
         let candidate = format!("{lead}{alt_marker}{base_body}{alt_marker}");
         if valid(&candidate) {
-            return Some((candidate, lead_bs + alt_marker.len(), base_body.len()));
+            return Some((candidate, lead_bs + alt_marker.len(), base_sel));
         }
     }
 
     // Fall back to escaping literal asterisks that are outside parsed
-    // emphasis/code spans in `inner`, validating in paragraph context.
-    let escaped = escape_literal_asterisks(&base_body);
+    // emphasis/code spans in `inner`, remapping selection offsets cleanly
+    // through any inserted escape backslashes.
+    let (escaped, escaped_sel) = escape_literal_asterisks_mapped(&base_body, base_sel);
     let replacement = format!("{lead}{marker}{escaped}{marker}");
     if valid(&replacement) {
-        return Some((replacement, lead_bs + m, escaped.len()));
+        return Some((replacement, lead_bs + m, escaped_sel));
     }
     None
 }
@@ -1093,7 +1095,10 @@ fn escape_trailing_backslash(inner: &str) -> String {
     }
 }
 
-fn escape_literal_asterisks(inner: &str) -> String {
+fn escape_literal_asterisks_mapped(
+    inner: &str,
+    sel: Range<usize>,
+) -> (String, Range<usize>) {
     use pulldown_cmark::Event;
     use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
@@ -1112,13 +1117,23 @@ fn escape_literal_asterisks(inner: &str) -> String {
         }
     }
     let mut out = String::with_capacity(inner.len() + 4);
+    let mut new_start = None;
+    let mut new_end = None;
     for (i, ch) in inner.char_indices() {
+        if new_start.is_none() && i >= sel.start {
+            new_start = Some(out.len());
+        }
+        if new_end.is_none() && i >= sel.end {
+            new_end = Some(out.len());
+        }
         if ch == '*' && !protected[i] && !is_escaped_at(inner, i) {
             out.push('\\');
         }
         out.push(ch);
     }
-    out
+    let mapped_start = new_start.unwrap_or(out.len());
+    let mapped_end = new_end.unwrap_or(out.len()).max(mapped_start);
+    (out, mapped_start..mapped_end)
 }
 
 pub fn toggle_code(
@@ -1480,10 +1495,10 @@ fn split_or_merge_code_span(
     let mut sel_end = None;
     for c in &overlapping {
         if c.start > pos {
-            if pos < trimmed.start && trimmed.start < c.start {
+            if sel_start.is_none() && pos <= trimmed.start && trimmed.start < c.start {
                 sel_start = Some(merged.len() + (trimmed.start - pos));
             }
-            if pos < trimmed.end && trimmed.end < c.start {
+            if sel_end.is_none() && pos <= trimmed.end && trimmed.end < c.start {
                 sel_end = Some(merged.len() + (trimmed.end - pos));
             }
             merged.push_str(&source[pos..c.start]);
@@ -1900,7 +1915,8 @@ fn heading_content_origin(
         | Options::ENABLE_GFM;
     let mut in_code_block = false;
     let mut best_container: Option<usize> = None;
-    let mut leaf_start: Option<usize> = None;
+    let mut container_cols: Vec<usize> = Vec::new();
+    let mut active_list_col: Option<usize> = None;
 
     for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
         let range = raw_range.start + body_start..raw_range.end + body_start;
@@ -1917,34 +1933,110 @@ fn heading_content_origin(
                 if existing_heading_prefix(&source[range.start..line_text_end]).is_some() {
                     return range.start;
                 }
-                leaf_start.get_or_insert(range.start);
             }
-            Event::Start(Tag::Item | Tag::BlockQuote(_))
-                if range.start >= line_start && range.start <= line_text_end =>
-            {
-                let after = range.start + container_prefix_len(&source[range.start..line_text_end]);
-                best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
+            Event::Start(Tag::Item) => {
+                if range.start >= line_start && range.start <= line_text_end {
+                    let after =
+                        range.start + container_prefix_len(&source[range.start..line_text_end]);
+                    best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
+                }
+                // Record the list item's content column so continuation lines
+                // inside this item preserve only the container's required
+                // indentation (and not extra 4+ space continuation indents).
+                let item_line_start = source[body_start..range.start]
+                    .rfind('\n')
+                    .map_or(body_start, |i| body_start + i + 1);
+                let item_line_end = source[range.start..]
+                    .find('\n')
+                    .map_or(source.len(), |i| range.start + i);
+                let item_col = advance_columns(0, &source[item_line_start..range.start]);
+                let rest = source[range.start..item_line_end].trim_end_matches('\r');
+                let width = list_item_marker_width_at(item_col, rest).unwrap_or(2);
+                container_cols.push(item_col + width);
             }
-            Event::Start(
-                Tag::Paragraph | Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. },
-            )
-            | Event::Text(_)
-            | Event::Code(_)
-                if range.start >= line_start && range.start <= line_text_end =>
-            {
-                leaf_start.get_or_insert(range.start);
+            Event::Start(Tag::BlockQuote(_)) => {
+                if range.start >= line_start && range.start <= line_text_end {
+                    let after =
+                        range.start + container_prefix_len(&source[range.start..line_text_end]);
+                    best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
+                }
+                container_cols.push(0);
             }
-            _ => {}
+            Event::End(TagEnd::Item | TagEnd::BlockQuote(_)) => {
+                if range.end >= line_start && active_list_col.is_none() {
+                    active_list_col = container_cols.last().copied();
+                }
+                container_cols.pop();
+            }
+            _ => {
+                if range.start >= line_start
+                    && range.start <= line_text_end
+                    && active_list_col.is_none()
+                {
+                    active_list_col = container_cols.last().copied();
+                }
+            }
         }
     }
 
     if let Some(after) = best_container {
         return after;
     }
-    if let Some(pos) = leaf_start {
-        return pos;
+    let after_prefix = line_start + container_prefix_len(line);
+    let required_col = active_list_col
+        .or_else(|| container_cols.last().copied())
+        .unwrap_or(0);
+    if required_col == 0 {
+        return after_prefix;
     }
-    line_start + container_prefix_len(line)
+    // Advance across leading whitespace up to `required_col` columns so nested
+    // list continuation lines stay inside the list while excess 4+ space
+    // continuation indents do not prevent an ATX heading from parsing.
+    let mut pos = after_prefix;
+    let mut col = advance_columns(0, &source[line_start..after_prefix]);
+    while pos < line_text_end && col < required_col {
+        match source.as_bytes()[pos] {
+            b' ' => {
+                pos += 1;
+                col += 1;
+            }
+            b'\t' => {
+                let next_col = (col / 4 + 1) * 4;
+                if next_col > required_col {
+                    break;
+                }
+                pos += 1;
+                col = next_col;
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
+fn list_item_marker_width_at(
+    marker_start_col: usize,
+    rest: &str,
+) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if let Some(&b'-' | &b'*' | &b'+') = bytes.first()
+        && bytes.get(1).is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        let (_, width) = list_marker_width(marker_start_col, 1, &rest[1..]);
+        return Some(width);
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && bytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
+        && bytes
+            .get(digits + 1)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        let marker_len = digits + 1;
+        let (_, width) = list_marker_width(marker_start_col, marker_len, &rest[marker_len..]);
+        return Some(width);
+    }
+    None
 }
 
 struct SpanIndex {
@@ -3079,21 +3171,16 @@ pub fn smart_enter(
         return None;
     }
     if line[prefix.len..].trim().is_empty() {
-        let keep = if prefix.is_list {
-            &line[..prefix.quote_len]
-        } else {
-            ""
-        };
         return Some(EditOp {
             range: line_start..line_content_end,
-            replacement: keep.to_owned(),
-            selection: Selection::at(line_start + keep.len()),
+            replacement: prefix.empty_keep.clone(),
+            selection: Selection::at(line_start + prefix.empty_keep.len()),
         });
     }
-    // On an actual parsed fenced-code opener (e.g. "> ~~~", "- ~~~", "- >
-    // ~~~"), continue only an enclosing top-level blockquote prefix instead of
-    // repeating any list marker into the code block.
-    if context == BlockContext::FencedCodeOpening && prefix.is_list {
+    // On an actual parsed fenced-code opener inside a list (e.g. "- ~~~",
+    // "> - ~~~"), continue only an enclosing top-level blockquote prefix
+    // instead of repeating a list marker into the code block.
+    if context == BlockContext::FencedCodeOpening && prefix.innermost_is_list {
         if prefix.quote_len == 0 {
             return None;
         }
@@ -3422,44 +3509,70 @@ struct LinePrefix {
     quote_len: usize,
     marker_width: usize,
     is_list: bool,
+    innermost_is_list: bool,
+    empty_keep: String,
     continuation: String,
 }
 
-fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
-    let quote_len = quote_prefix_len(line);
-    let quote = &line[..quote_len];
-    let rest = &line[quote_len..];
+enum PrefixSegment<'a> {
+    Quote {
+        raw: &'a str,
+    },
+    List {
+        indent: &'a str,
+        outer_spaces: usize,
+        next_marker: String,
+    },
+}
 
+fn parse_list_marker_at(
+    line: &str,
+    pos: usize,
+    allow_any_indent: bool,
+) -> Option<(usize, usize, usize, String, bool, bool)> {
+    let rest = &line[pos..];
     let indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let indent = &rest[..indent_len];
+    if !allow_any_indent {
+        let base_col = advance_columns(0, &line[..pos]);
+        let indent_cols = advance_columns(base_col, &rest[..indent_len]) - base_col;
+        if indent_cols > 3 {
+            return None;
+        }
+    }
     let after_indent = &rest[indent_len..];
-    let marker_start_col = advance_columns(0, &line[..quote_len + indent_len]);
+    let marker_pos = pos + indent_len;
+    let marker_start_col = advance_columns(0, &line[..marker_pos]);
+    let bytes = after_indent.as_bytes();
 
     // Unordered list or task list: "- ", "* ", "+ ", "- [ ] ", "- [x] ".
-    let bytes = after_indent.as_bytes();
     if let Some(&marker @ (b'-' | b'*' | b'+')) = bytes.first()
         && let Some(&ws @ (b' ' | b'\t')) = bytes.get(1)
     {
         let marker_char = marker as char;
         let ws_char = ws as char;
         let (ws_bytes, marker_width) = list_marker_width(marker_start_col, 1, &after_indent[1..]);
+        let after_marker_col = marker_start_col + 1;
+        let pad_cols =
+            advance_columns(after_marker_col, &after_indent[1..1 + ws_bytes]) - after_marker_col;
         let after_bullet = &after_indent[1 + ws_bytes..];
         if let Some(task_len) = task_marker_len(after_bullet) {
-            return Some(LinePrefix {
-                len: quote_len + indent_len + 1 + ws_bytes + task_len,
-                quote_len,
+            return Some((
+                indent_len,
+                1 + ws_bytes + task_len,
                 marker_width,
-                is_list: true,
-                continuation: format!("{quote}{indent}{marker_char}{ws_char}[ ] "),
-            });
+                format!("{marker_char}{ws_char}[ ] "),
+                true,
+                false,
+            ));
         }
-        return Some(LinePrefix {
-            len: quote_len + indent_len + 2,
-            quote_len,
+        return Some((
+            indent_len,
+            1 + ws_bytes,
             marker_width,
-            is_list: true,
-            continuation: format!("{quote}{indent}{marker_char}{ws_char}"),
-        });
+            format!("{marker_char}{ws_char}"),
+            false,
+            pad_cols >= 5,
+        ));
     }
 
     // Ordered list or ordered task list: "1. ", "1) ", "1. [ ] ", "1. [x] ".
@@ -3475,41 +3588,163 @@ fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
         let marker_len = digits + 1;
         let (ws_bytes, marker_width) =
             list_marker_width(marker_start_col, marker_len, &after_indent[marker_len..]);
+        let after_marker_col = marker_start_col + marker_len;
+        let pad_cols = advance_columns(
+            after_marker_col,
+            &after_indent[marker_len..marker_len + ws_bytes],
+        ) - after_marker_col;
         let after_num = &after_indent[marker_len + ws_bytes..];
         if let Some(task_len) = task_marker_len(after_num) {
-            return Some(LinePrefix {
-                len: quote_len + indent_len + marker_len + ws_bytes + task_len,
-                quote_len,
+            return Some((
+                indent_len,
+                marker_len + ws_bytes + task_len,
                 marker_width,
-                is_list: true,
-                continuation: format!("{quote}{indent}{next_num}{delim_char}{ws_char}[ ] "),
-            });
+                format!("{next_num}{delim_char}{ws_char}[ ] "),
+                true,
+                false,
+            ));
         }
-        return Some(LinePrefix {
-            len: quote_len + indent_len + marker_len + 1,
-            quote_len,
+        return Some((
+            indent_len,
+            marker_len + ws_bytes,
             marker_width,
-            is_list: true,
-            continuation: format!("{quote}{indent}{next_num}{delim_char}{ws_char}"),
-        });
-    }
-
-    // Plain blockquote line (not a list).
-    if quote_len > 0 {
-        let mut continuation = quote.to_owned();
-        if !continuation.ends_with([' ', '\t']) {
-            continuation.push(' ');
-        }
-        return Some(LinePrefix {
-            len: quote_len,
-            quote_len,
-            marker_width: 0,
-            is_list: false,
-            continuation,
-        });
+            format!("{next_num}{delim_char}{ws_char}"),
+            false,
+            pad_cols >= 5,
+        ));
     }
 
     None
+}
+
+fn parse_line_prefix(line: &str) -> Option<LinePrefix> {
+    let quote_len = quote_prefix_len(line);
+    let mut segments: Vec<PrefixSegment<'_>> = Vec::new();
+    let mut pos = 0;
+    let mut first_list_marker_width = 0usize;
+    let mut has_list = false;
+    let mut last_seg_start = 0usize;
+
+    if quote_len > 0 {
+        segments.push(PrefixSegment::Quote {
+            raw: &line[..quote_len],
+        });
+        pos = quote_len;
+    }
+
+    loop {
+        if pos > quote_len {
+            let nested_quote = quote_prefix_len(&line[pos..]);
+            if nested_quote > 0 {
+                last_seg_start = pos;
+                segments.push(PrefixSegment::Quote {
+                    raw: &line[pos..pos + nested_quote],
+                });
+                pos += nested_quote;
+                continue;
+            }
+        }
+        let allow_any_indent = !has_list;
+        if let Some((indent_len, full_marker_bytes, marker_width, next_marker, is_task, is_code)) =
+            parse_list_marker_at(line, pos, allow_any_indent)
+        {
+            if !has_list {
+                first_list_marker_width = marker_width;
+                has_list = true;
+            }
+            last_seg_start = pos;
+            let indent = &line[pos..pos + indent_len];
+            let marker_pos = pos + indent_len;
+            let next_pos = marker_pos + full_marker_bytes;
+            let has_nested = !is_task
+                && !is_code
+                && (quote_prefix_len(&line[next_pos..]) > 0
+                    || parse_list_marker_at(line, next_pos, false).is_some());
+            if has_nested {
+                let start_col = advance_columns(0, &line[..marker_pos]);
+                let end_col = advance_columns(start_col, &line[marker_pos..next_pos]);
+                segments.push(PrefixSegment::List {
+                    indent,
+                    outer_spaces: end_col - start_col,
+                    next_marker,
+                });
+                pos = next_pos;
+                continue;
+            }
+            // For the innermost non-task list marker, consume just the marker
+            // plus its single separating whitespace byte (preserving existing
+            // cursor/empty-line semantics).
+            let consumed = if is_task {
+                full_marker_bytes
+            } else {
+                let after_indent = &line[marker_pos..];
+                let marker_len = if matches!(after_indent.as_bytes()[0], b'-' | b'*' | b'+') {
+                    1
+                } else {
+                    after_indent.bytes().take_while(u8::is_ascii_digit).count() + 1
+                };
+                marker_len + 1
+            };
+            segments.push(PrefixSegment::List {
+                indent,
+                outer_spaces: marker_width,
+                next_marker,
+            });
+            pos = marker_pos + consumed;
+            break;
+        }
+        break;
+    }
+
+    if segments.is_empty() {
+        return None;
+    }
+
+    let innermost_is_list = matches!(segments.last(), Some(PrefixSegment::List { .. }));
+    let empty_keep = if !has_list || segments.len() == 1 {
+        String::new()
+    } else if segments.len() == 2 && quote_len > 0 && innermost_is_list {
+        line[..quote_len].to_owned()
+    } else {
+        line[..last_seg_start].to_owned()
+    };
+
+    let mut continuation = String::with_capacity(pos + 4);
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        match seg {
+            PrefixSegment::Quote { raw } => {
+                continuation.push_str(raw);
+                if is_last && !continuation.ends_with([' ', '\t']) {
+                    continuation.push(' ');
+                }
+            }
+            PrefixSegment::List {
+                indent,
+                outer_spaces,
+                next_marker,
+            } => {
+                continuation.push_str(indent);
+                if is_last {
+                    continuation.push_str(next_marker);
+                } else {
+                    for _ in 0..*outer_spaces {
+                        continuation.push(' ');
+                    }
+                }
+            }
+        }
+    }
+
+    Some(LinePrefix {
+        len: pos,
+        quote_len,
+        marker_width: first_list_marker_width,
+        is_list: has_list,
+        innermost_is_list,
+        empty_keep,
+        continuation,
+    })
 }
 
 fn quote_prefix_len(line: &str) -> usize {

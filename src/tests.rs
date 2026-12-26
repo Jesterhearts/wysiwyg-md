@@ -6220,7 +6220,7 @@ fn review_regressions_for_shortcuts_find_replace_headings_lists_and_redo() {
     );
     editor.tabs[0].selection = Selection::at(7);
     press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(editor.tabs[0].document.source(), "- > ~~~\n");
+    assert_eq!(editor.tabs[0].document.source(), "- > ~~~\n  > ");
 
     let sep = "10. old\n\n paragraph\n\n- new";
     let mut editor = crate::Editor::new(
@@ -7972,6 +7972,112 @@ fn round_eighteen_review_regressions_for_code_fence_backslashes_code_links_prefi
         prompt.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(prompt.view().path, format!("{expected_dir}note.md"));
     }
+}
+
+#[test]
+fn round_nineteen_review_regressions_for_utf8_escape_sel_merge_prefix_nested_enter_and_lazy_heading()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Escaping literal asterisks during merged emphasis remaps selection
+    //    endpoints onto valid UTF-8 boundaries without panicking.
+    let cjk = "a*b**\u{754c}*\u{754c}**";
+    let second_cjk_start = cjk.rfind('\u{754c}').unwrap();
+    let second_cjk_end = second_cjk_start + '\u{754c}'.len_utf8();
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("utf8.md".into(), Document::new(cjk.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: second_cjk_start,
+        cursor: second_cjk_end,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    let src = editor.tabs[0].document.source().to_owned();
+    let sel = editor.tabs[0].selection.range();
+    assert!(src.is_char_boundary(sel.start));
+    assert!(src.is_char_boundary(sel.end));
+
+    // 2. Merging a leading plain-text prefix with an existing bold or code span
+    //    keeps the full merged text selected and toggles cleanly back off.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "mp1.md".into(),
+            Document::new("hello **world**".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**hello world**");
+    assert_eq!(editor.tabs[0].selection.range(), 2..13);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "hello world");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "mp2.md".into(),
+            Document::new("hello `world`".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 10,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`hello world`");
+    assert_eq!(editor.tabs[0].selection.range(), 1..10);
+
+    // 3. Smart Enter continues the innermost container when multiple containers
+    //    start on the same line, indenting enclosing list markers cleanly.
+    for (initial, expected) in [
+        ("- - first", "- - first\n  - "),
+        ("- > quote", "- > quote\n  > "),
+        ("1. - first", "1. - first\n   - "),
+        ("10. - [x] done", "10. - [x] done\n    - [ ] "),
+        ("> - - first", "> - - first\n>   - "),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("ne.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(initial.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+    }
+
+    // 4. Adding a heading on a 4-space indented paragraph continuation line
+    //    creates a real ATX heading instead of leaving it as paragraph text.
+    let lazy = "paragraph\n    line";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lh.md".into(), Document::new(lazy.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(lazy.len());
+    press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+    let after_lh = editor.tabs[0].document.source().to_owned();
+    let mut saw_heading = false;
+    for ev in pulldown_cmark::Parser::new(&after_lh) {
+        if matches!(
+            ev,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading {
+                level: pulldown_cmark::HeadingLevel::H1,
+                ..
+            })
+        ) {
+            saw_heading = true;
+        }
+    }
+    assert!(saw_heading, "expected H1 heading in {after_lh:?}");
 }
 
 mod images;
