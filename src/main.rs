@@ -2020,7 +2020,9 @@ impl Editor {
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
-        let outcome = self.find.after_replace(&tab.document.text, search_from);
+        let outcome = self
+            .find
+            .after_replace(&tab.document.text, search_from, end);
         apply_find(
             outcome,
             &mut self.tabs,
@@ -2083,7 +2085,9 @@ impl Editor {
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
-        let outcome = self.find.after_replace(&tab.document.text, search_from);
+        let outcome = self
+            .find
+            .after_replace(&tab.document.text, search_from, end);
         apply_find(
             outcome,
             &mut self.tabs,

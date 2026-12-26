@@ -416,11 +416,12 @@ impl Find {
         &mut self,
         text: &Rope,
         from: usize,
+        origin_caret: usize,
     ) -> FindOutcome {
         self.matches = search(text, &self.query.text, self.case_sensitive);
         if self.matches.is_empty() {
             self.current = None;
-            self.origin = Selection::at(from.min(text.byte_len()));
+            self.origin = Selection::at(origin_caret.min(text.byte_len()));
             self.origin_reveal = None;
             return FindOutcome::Stay;
         }

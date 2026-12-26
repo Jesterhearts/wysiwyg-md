@@ -501,32 +501,54 @@ fn set_setext_heading(
                 replacement.push_str(&prefix);
                 let mut parts: Vec<(Range<usize>, usize)> = Vec::new();
                 if body.contains('\n') {
+                    let (code_spans, hard_break_nls) =
+                        setext_heading_inlines(source, body_start, &(range.start..h_end));
+                    let in_code = |offset: usize| {
+                        code_spans
+                            .iter()
+                            .any(|c| c.start < offset && offset < c.end)
+                    };
                     let lines: Vec<&str> = body.split('\n').collect();
                     let last_idx = lines.len().saturating_sub(1);
                     let mut seg_start = range.start;
                     for (idx, raw_line) in lines.into_iter().enumerate() {
                         let clean = raw_line.trim_end_matches('\r');
+                        let nl_pos = seg_start + raw_line.len();
+                        let start_in_code = in_code(seg_start);
+                        let end_in_code = idx < last_idx && in_code(nl_pos);
                         let (lead_skip, mut content) = if idx == 0 {
-                            (0, clean.trim_end_matches([' ', '\t']))
+                            let c = if end_in_code {
+                                clean
+                            } else {
+                                clean.trim_end_matches([' ', '\t'])
+                            };
+                            (0, c)
                         } else {
                             let (stripped, _) =
                                 apply_active_containers(clean, seg_start, &containers);
                             let after_prefix = &clean[stripped..];
-                            let lead_ws = after_prefix.len()
-                                - after_prefix.trim_start_matches([' ', '\t']).len();
-                            (
-                                stripped + lead_ws,
-                                after_prefix[lead_ws..].trim_end_matches([' ', '\t']),
-                            )
+                            let lead_ws = if start_in_code {
+                                0
+                            } else {
+                                after_prefix.len()
+                                    - after_prefix.trim_start_matches([' ', '\t']).len()
+                            };
+                            let slice = &after_prefix[lead_ws..];
+                            let c = if end_in_code {
+                                slice
+                            } else {
+                                slice.trim_end_matches([' ', '\t'])
+                            };
+                            (stripped + lead_ws, c)
                         };
-                        if idx < last_idx {
-                            let trailing_bs =
-                                content.bytes().rev().take_while(|&b| b == b'\\').count();
-                            if trailing_bs % 2 == 1 {
-                                content = &content[..content.len() - 1];
-                            }
+                        if idx < last_idx
+                            && !end_in_code
+                            && hard_break_nls.contains(&nl_pos)
+                            && content.ends_with('\\')
+                        {
+                            content = &content[..content.len() - 1];
                         }
-                        if !content.is_empty() {
+                        if !content.is_empty() || end_in_code {
                             if !parts.is_empty() {
                                 replacement.push(' ');
                             }
@@ -543,6 +565,17 @@ fn set_setext_heading(
                     parts.push((range.start..prev_nl_start, dst_start));
                 }
                 let escaped_at = escape_trailing_atx_hashes(&mut replacement, prefix.len());
+                if body.contains('\n')
+                    && !setext_conversion_preserves_content(
+                        source,
+                        body_start,
+                        &(range.start..h_end),
+                        &replacement,
+                    )
+                {
+                    let cursor = selection.cursor.min(source.len());
+                    return Some(EditOp::single(cursor..cursor, String::new(), selection));
+                }
                 let repl_len = replacement.len();
                 let adjust = |offset: usize| {
                     if offset < range.start {
@@ -588,6 +621,91 @@ fn set_setext_heading(
         }
     }
     None
+}
+
+fn setext_heading_inlines(
+    source: &str,
+    body_start: usize,
+    heading_range: &Range<usize>,
+) -> (Vec<Range<usize>>, Vec<usize>) {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Parser;
+
+    let mut code_spans = Vec::new();
+    let mut hard_break_nls = Vec::new();
+    for (event, raw_range) in
+        Parser::new_ext(&source[body_start..], markdown::options()).into_offset_iter()
+    {
+        let r = raw_range.start + body_start..raw_range.end + body_start;
+        if r.start > heading_range.end {
+            break;
+        }
+        if r.end < heading_range.start {
+            continue;
+        }
+        match event {
+            Event::Code(_) => code_spans.push(r),
+            Event::HardBreak if r.end > 0 && source.as_bytes().get(r.end - 1) == Some(&b'\n') => {
+                hard_break_nls.push(r.end - 1);
+            }
+            _ => {}
+        }
+    }
+    (code_spans, hard_break_nls)
+}
+
+fn setext_inline_signature(markdown_src: &str) -> (usize, [usize; 10], String) {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let mut headings = 0usize;
+    let mut blocks = [0usize; 10];
+    let mut content = String::with_capacity(markdown_src.len());
+    for event in Parser::new_ext(markdown_src, markdown::options()) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => headings += 1,
+            Event::Start(Tag::List(_)) => blocks[0] += 1,
+            Event::Start(Tag::Item) => blocks[1] += 1,
+            Event::Start(Tag::BlockQuote(_)) => blocks[2] += 1,
+            Event::Start(Tag::CodeBlock(_)) => blocks[3] += 1,
+            Event::Start(Tag::HtmlBlock) => blocks[4] += 1,
+            Event::Start(Tag::Table(_)) => blocks[5] += 1,
+            Event::Start(Tag::FootnoteDefinition(_)) => blocks[6] += 1,
+            Event::Rule => blocks[7] += 1,
+            Event::Start(Tag::Link { .. }) => blocks[8] += 1,
+            Event::Start(Tag::Image { .. }) => blocks[9] += 1,
+            Event::Text(t) => content.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => content.push(' '),
+            Event::Code(c) => {
+                content.push('\0');
+                content.push('C');
+                content.push_str(&c);
+                content.push('\0');
+            }
+            Event::InlineHtml(h) => {
+                content.push('\0');
+                content.push('H');
+                content.push_str(&h);
+                content.push('\0');
+            }
+            _ => {}
+        }
+    }
+    (headings, blocks, content)
+}
+
+fn setext_conversion_preserves_content(
+    source: &str,
+    body_start: usize,
+    edit_range: &Range<usize>,
+    replacement: &str,
+) -> bool {
+    let mut after = String::with_capacity(source.len() - body_start + replacement.len());
+    after.push_str(&source[body_start..edit_range.start]);
+    after.push_str(replacement);
+    after.push_str(&source[edit_range.end..]);
+    setext_inline_signature(&source[body_start..]) == setext_inline_signature(&after)
 }
 
 fn escape_trailing_atx_hashes(

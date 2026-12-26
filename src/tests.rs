@@ -9229,4 +9229,77 @@ fn round_twenty_eight_review_regressions_for_multiline_headings_link_delims_esca
     );
 }
 
+#[test]
+fn round_twenty_nine_review_regressions_for_setext_code_backslash_and_replace_grapheme_origin() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::HeadingLevel;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Converting a multiline Setext heading containing a backslash before a
+    //    newline inside a code span preserves the literal backslash, while
+    //    still collapsing real hard breaks outside code spans.
+    let code_setext = "`a\\\nb`\n===\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("scb.md".into(), Document::new(code_setext.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(2);
+    press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+    let after = editor.tabs[0].document.source().to_owned();
+    assert_eq!(after, "### `a\\ b`\n");
+    let mut codes = Vec::new();
+    let mut saw_h3 = false;
+    for ev in Parser::new(&after) {
+        match ev {
+            MdEvent::Start(Tag::Heading {
+                level: HeadingLevel::H3,
+                ..
+            }) => saw_h3 = true,
+            MdEvent::Code(c) => codes.push(c.into_string()),
+            _ => {}
+        }
+    }
+    assert!(saw_h3);
+    assert_eq!(codes, vec!["a\\ b"]);
+
+    let hb_setext = "Long\\\ncontinued\n===\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("shb.md".into(), Document::new(hb_setext.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(2);
+    press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "### Long continued\n");
+
+    // 2. Replacing a character before a combining mark stores the grapheme-
+    //    snapped caret as the Find origin so unmatched search + Esc leaves a
+    //    collapsed caret instead of selecting the accented grapheme.
+    let accented = "a\u{0301}";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("ro.md".into(), Document::new(accented.into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::NONE);
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::NONE);
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "b\u{0301}");
+    assert_eq!(editor.tabs[0].selection, Selection::at(3));
+
+    // Switch back to Find, type unmatched `z`, and close with Esc.
+    press(&mut editor, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('z'), KeyModifiers::NONE);
+    press(&mut editor, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].selection, Selection::at(3));
+}
+
 mod images;
