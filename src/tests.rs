@@ -7609,4 +7609,97 @@ fn round_fifteen_review_regressions_for_nested_links_ref_keys_footnotes_clamped_
     }
 }
 
+#[test]
+fn round_sixteen_review_regressions_for_merged_code_links_and_full_ref_link_tails() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Merging an existing code span does not cross into an adjacent link.
+    let code_link = "`abc` [docs](target.md)";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("clm.md".into(), Document::new(code_link.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 9,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), code_link);
+
+    // Multi-block selection ending inside a link after an existing code span
+    // keeps the link intact while formatting the first block.
+    let multi_cl = "first\n\n`abc` [docs](target.md)";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("mcl.md".into(), Document::new(multi_cl.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 16,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    let src = editor.tabs[0].document.source().to_owned();
+    assert_eq!(src, "`first`\n\n`abc` [docs](target.md)");
+    let md =
+        crate::markdown::parse(&src, &mut Default::default()).formats(&src, 0..src.len(), 0, None);
+    assert_eq!(md.links.len(), 1);
+    assert_eq!(md.links[0].target, Target::Url("target.md".into()));
+
+    // 2. Full reference link keys and inline link destinations are protected
+    //    from formatting while labels remain formattable.
+    let full_ref = "[docs][id]\n\n[id]: target.md";
+    for key in ['b', 'i', 'e'] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("fr.md".into(), Document::new(full_ref.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 7,
+            cursor: 9,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), full_ref, "Ctrl-{key}");
+    }
+
+    // Formatting the label of a full reference link still works and preserves
+    // link resolution.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("frl.md".into(), Document::new(full_ref.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 1,
+        cursor: 5,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "[**docs**][id]\n\n[id]: target.md"
+    );
+
+    // Inline link destination `(target.md)` is also protected from formatting.
+    let inline_link = "[docs](target.md)";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("il.md".into(), Document::new(inline_link.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 7,
+        cursor: 13,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), inline_link);
+}
+
 mod images;
