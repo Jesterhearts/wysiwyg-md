@@ -15,14 +15,16 @@ use super::Conflict;
 use super::Editor;
 use super::drag::page_scroll_bounds;
 use super::find_ops::active_highlights;
-use super::find_ops::apply_find;
 use super::find_ops::set_details_open;
+use super::nav_ops::location_at;
 use super::update_stable_preview;
 use crate::document::History;
 use crate::editing;
 use crate::find;
 use crate::images;
 use crate::layout;
+use crate::navigation::Direction;
+use crate::navigation::adjust_offset;
 use crate::render;
 use crate::save_as;
 use crate::selection;
@@ -200,7 +202,17 @@ impl Editor {
         if !matches!(input, Event::Mouse(m) if is_selection_event(m.kind)) {
             self.clicks = Clicks::default();
             if !matches!(input, Event::Mouse(_)) {
-                self.tabs[active].selection.drag_reveal = None;
+                if let Some(drag_origin) = self.tabs[active].selection.drag_reveal.take() {
+                    let tab = &self.tabs[active];
+                    if tab
+                        .document
+                        .line_distance(drag_origin, tab.selection.cursor)
+                        > 0
+                    {
+                        let origin = location_at(tab, drag_origin);
+                        self.record_jump_from(origin);
+                    }
+                }
                 self.drag_scroll.reset();
             }
         }
@@ -235,6 +247,7 @@ impl Editor {
                 if k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::Home | KeyCode::End) =>
             {
+                let origin = self.current_location();
                 let tab = &mut self.tabs[active];
                 let offset = if k.code == KeyCode::Home {
                     0
@@ -246,6 +259,7 @@ impl Editor {
                 tab.last_match = None;
                 tab.preferred_caret = None;
                 tab.revealed_inline_image = None;
+                self.record_jump_from(origin);
             }
             Event::Key(k)
                 if !k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::F(3) =>
@@ -256,6 +270,7 @@ impl Editor {
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) =>
             {
+                let origin = self.current_location();
                 let tab = &mut self.tabs[active];
                 let (row, x) = page.page_jump(k.code == KeyCode::PageDown, height);
                 let offset = page.rows[row].hit(x);
@@ -263,6 +278,7 @@ impl Editor {
                     .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
                 tab.last_match = None;
                 tab.preferred_caret = Some(page.caret_hint(row, x, tab.selection.cursor));
+                self.record_jump_from(origin);
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -274,7 +290,7 @@ impl Editor {
                 if k.modifiers.contains(KeyModifiers::ALT)
                     && !k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.dispatch_alt_key(k);
+                self.dispatch_alt_key(k, was_scrolled);
             }
             Event::Key(k)
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
@@ -386,6 +402,10 @@ impl Editor {
         let active = self.active;
         match input {
             Event::Key(k) => {
+                let is_step = matches!(
+                    k.code,
+                    KeyCode::Enter | KeyCode::Down | KeyCode::Up | KeyCode::F(3)
+                ) && !k.modifiers.contains(KeyModifiers::CONTROL);
                 if let find::FindKey::Handled(outcome) =
                     self.find.handle_key(*k, &self.tabs[active].document.text)
                 {
@@ -402,16 +422,7 @@ impl Editor {
                                 && let Some((_, outcome)) =
                                     self.find.cut_selected(&self.tabs[active].document.text)
                             {
-                                apply_find(
-                                    outcome,
-                                    &mut self.tabs,
-                                    &mut self.active,
-                                    &mut self.first_visible,
-                                    &mut self.find,
-                                    &mut self.syntax,
-                                    &mut self.follow,
-                                    &mut self.scrolled,
-                                );
+                                self.apply_find_outcome(outcome, false);
                                 self.message = " Cut".into();
                             } else {
                                 self.follow = false;
@@ -430,16 +441,7 @@ impl Editor {
                             Ok(value) if !value.is_empty() => {
                                 let outcome =
                                     self.find.paste(&value, &self.tabs[active].document.text);
-                                apply_find(
-                                    outcome,
-                                    &mut self.tabs,
-                                    &mut self.active,
-                                    &mut self.first_visible,
-                                    &mut self.find,
-                                    &mut self.syntax,
-                                    &mut self.follow,
-                                    &mut self.scrolled,
-                                );
+                                self.apply_find_outcome(outcome, false);
                             }
                             Ok(_) => self.follow = false,
                             Err(e) => {
@@ -447,32 +449,17 @@ impl Editor {
                                 self.follow = false;
                             }
                         },
-                        other => apply_find(
-                            other,
-                            &mut self.tabs,
-                            &mut self.active,
-                            &mut self.first_visible,
-                            &mut self.find,
-                            &mut self.syntax,
-                            &mut self.follow,
-                            &mut self.scrolled,
-                        ),
+                        other => self.apply_find_outcome(other, is_step),
                     }
                     return true;
+                }
+                if !self.find.is_open() {
+                    self.history.pin_current();
                 }
             }
             Event::Paste(value) => {
                 let outcome = self.find.paste(value, &self.tabs[active].document.text);
-                apply_find(
-                    outcome,
-                    &mut self.tabs,
-                    &mut self.active,
-                    &mut self.first_visible,
-                    &mut self.find,
-                    &mut self.syntax,
-                    &mut self.follow,
-                    &mut self.scrolled,
-                );
+                self.apply_find_outcome(outcome, false);
                 return true;
             }
             Event::Mouse(m)
@@ -492,6 +479,7 @@ impl Editor {
                 if m.row >= bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) =>
             {
                 self.find.close();
+                self.history.pin_current();
             }
             _ => {}
         }
@@ -515,8 +503,12 @@ impl Editor {
                     self.tabs[active].selection.drag_reveal = None;
                     self.drag_scroll.reset();
                     if let Some(index) = bar.hit(m.column) {
+                        let origin = (index != active).then(|| self.current_location());
                         self.first_visible = Some(bar.first);
                         self.active = index;
+                        if let Some(origin) = origin {
+                            self.record_jump_from(origin);
+                        }
                         if self.find.is_open() {
                             let tab = &self.tabs[self.active];
                             let outcome = self.find.switch_tab(
@@ -524,16 +516,7 @@ impl Editor {
                                 tab.selection,
                                 tab.active_match().cloned(),
                             );
-                            apply_find(
-                                outcome,
-                                &mut self.tabs,
-                                &mut self.active,
-                                &mut self.first_visible,
-                                &mut self.find,
-                                &mut self.syntax,
-                                &mut self.follow,
-                                &mut self.scrolled,
-                            );
+                            self.apply_find_outcome(outcome, false);
                         }
                     }
                     return;
@@ -638,9 +621,23 @@ impl Editor {
                     }
                     tab.preferred_caret = (!page.rows[index].preview_only)
                         .then(|| page.caret_hint(index, m.column, tab.selection.cursor));
-                    if let Some(hit) = hit
-                        && let Some(modifiers) = self.clicks.released(m, hit.1)
-                    {
+                    let completed_origin = tab
+                        .selection
+                        .drag_reveal
+                        .is_none()
+                        .then(|| before_sel.drag_reveal.unwrap_or(before_sel.cursor))
+                        .filter(|&origin_offset| {
+                            tab.document
+                                .line_distance(origin_offset, tab.selection.cursor)
+                                > 0
+                        })
+                        .map(|origin_offset| location_at(tab, origin_offset));
+                    let click_release = hit
+                        .and_then(|h| self.clicks.released(m, h.1).map(|modifiers| (h, modifiers)));
+                    if let Some(origin) = completed_origin {
+                        self.record_jump_from(origin);
+                    }
+                    if let Some((hit, modifiers)) = click_release {
                         self.dispatch_click_release(
                             m,
                             page,
@@ -651,9 +648,18 @@ impl Editor {
                         );
                     }
                 } else if tab.selection != before_sel && tab.selection.drag_reveal.is_none() {
+                    let origin_offset = before_sel.drag_reveal.unwrap_or(before_sel.cursor);
+                    let completed_origin = (tab
+                        .document
+                        .line_distance(origin_offset, tab.selection.cursor)
+                        > 0)
+                    .then(|| location_at(tab, origin_offset));
                     tab.last_match = None;
                     tab.preferred_caret = None;
                     self.drag_scroll.reset();
+                    if let Some(origin) = completed_origin {
+                        self.record_jump_from(origin);
+                    }
                 } else {
                     if m.kind == MouseEventKind::Down(MouseButton::Left) {
                         self.drag_scroll.reset();
@@ -750,6 +756,7 @@ impl Editor {
         k: KeyEvent,
     ) {
         let forward = !k.modifiers.contains(KeyModifiers::SHIFT);
+        let origin = self.current_location();
         let tab = &mut self.tabs[self.active];
         if let Some((range, index, total)) = self.find.step_closed(
             &tab.document.text,
@@ -771,6 +778,7 @@ impl Editor {
             });
             tab.preferred_caret = None;
             tab.revealed_inline_image = None;
+            self.record_jump_from(origin);
             self.message = format!(" Match {index}/{total}");
         } else if self.find.has_query() {
             self.message = " No matches".into();
@@ -814,12 +822,24 @@ impl Editor {
                 Err(e) => self.message = format!(" Paste failed: {e}"),
             },
             KeyCode::Char('n') | KeyCode::Tab => {
-                self.first_visible = None;
-                self.active = (active + 1) % count;
+                if count > 1 {
+                    let origin = self.current_location();
+                    self.first_visible = None;
+                    self.active = (active + 1) % count;
+                    self.record_jump_from(origin);
+                } else {
+                    self.first_visible = None;
+                }
             }
             KeyCode::Char('p') | KeyCode::BackTab => {
-                self.first_visible = None;
-                self.active = (active + count - 1) % count;
+                if count > 1 {
+                    let origin = self.current_location();
+                    self.first_visible = None;
+                    self.active = (active + count - 1) % count;
+                    self.record_jump_from(origin);
+                } else {
+                    self.first_visible = None;
+                }
             }
             KeyCode::Char('w') => {
                 if dirty && quitting != Some('w') {
@@ -827,9 +847,12 @@ impl Editor {
                 } else if count == 1 {
                     return true;
                 } else {
+                    let closed_id = self.tabs[active].id;
                     self.tabs.remove(active);
                     self.first_visible = None;
                     self.active = active.min(self.tabs.len() - 1);
+                    let next_active = self.current_location();
+                    self.history.remove_tab(closed_id, next_active);
                 }
             }
             KeyCode::Char('f' | 'F') => {
@@ -840,16 +863,7 @@ impl Editor {
                     tab.selection,
                     tab.active_match().cloned(),
                 );
-                apply_find(
-                    outcome,
-                    &mut self.tabs,
-                    &mut self.active,
-                    &mut self.first_visible,
-                    &mut self.find,
-                    &mut self.syntax,
-                    &mut self.follow,
-                    &mut self.scrolled,
-                );
+                self.apply_find_outcome(outcome, false);
             }
             KeyCode::Char('h' | 'H') => {
                 self.scrolled = was_scrolled;
@@ -859,18 +873,10 @@ impl Editor {
                     tab.selection,
                     tab.active_match().cloned(),
                 );
-                apply_find(
-                    outcome,
-                    &mut self.tabs,
-                    &mut self.active,
-                    &mut self.first_visible,
-                    &mut self.find,
-                    &mut self.syntax,
-                    &mut self.follow,
-                    &mut self.scrolled,
-                );
+                self.apply_find_outcome(outcome, false);
             }
             KeyCode::Char('a' | 'A') => {
+                let origin = self.current_location();
                 let tab = &mut self.tabs[active];
                 tab.selection = Selection {
                     cursor: tab.document.text.byte_len(),
@@ -879,6 +885,7 @@ impl Editor {
                 tab.last_match = None;
                 tab.preferred_caret = None;
                 tab.revealed_inline_image = None;
+                self.record_jump_from(origin);
             }
             KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
                 let tab = &mut self.tabs[active];
@@ -888,11 +895,14 @@ impl Editor {
                     History::Redo
                 };
                 if let Some((restored, deltas)) = tab.document.restore_with_deltas(direction) {
+                    let tab_id = tab.id;
+                    let mut adjusted_origin = tab.selection.cursor;
                     for d in deltas {
-                        tab.adjust_details_after_edit(
-                            &(d.start..d.start + d.removed_len),
-                            d.inserted_len,
-                        );
+                        let range = d.start..d.start + d.removed_len;
+                        tab.adjust_details_after_edit(&range, d.inserted_len);
+                        self.history
+                            .adjust_after_edit(tab_id, &range, d.inserted_len);
+                        adjusted_origin = adjust_offset(adjusted_origin, &range, d.inserted_len);
                     }
                     tab.selection = restored;
                     tab.last_match = None;
@@ -903,6 +913,13 @@ impl Editor {
                     let cursor = restored.cursor;
                     let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
                     tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
+                    let line_moved = tab.document.line_distance(adjusted_origin, cursor);
+                    let origin = location_at(tab, adjusted_origin);
+                    if line_moved > 0 {
+                        self.record_jump_from(origin);
+                    } else {
+                        self.record_edit();
+                    }
                 }
             }
             KeyCode::Char('o' | 'O') => {
@@ -971,9 +988,16 @@ impl Editor {
     fn dispatch_alt_key(
         &mut self,
         k: KeyEvent,
+        was_scrolled: bool,
     ) {
         let active = self.active;
         match k.code {
+            KeyCode::Left if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.navigate_history(Direction::Back, was_scrolled);
+            }
+            KeyCode::Right if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.navigate_history(Direction::Forward, was_scrolled);
+            }
             KeyCode::Char('i' | 'I') => {
                 let tab = &self.tabs[active];
                 let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
@@ -1045,6 +1069,7 @@ impl Editor {
                         tab.selection = Selection::at(block_end);
                         tab.last_match = None;
                         tab.preferred_caret = None;
+                        self.record_motion();
                         return;
                     }
                 }
@@ -1054,6 +1079,7 @@ impl Editor {
                         tab.selection = Selection::at(block_start);
                         tab.last_match = None;
                         tab.preferred_caret = None;
+                        self.record_motion();
                         return;
                     }
                 }
@@ -1117,8 +1143,11 @@ impl Editor {
                     k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
                 );
                 tab.last_match = None;
+                self.record_motion();
             }
             Action::Replace(range, value) => {
+                let tab_id = tab.id;
+                let changed = tab.document.text.byte_slice(range.clone()) != value.as_str();
                 tab.preferred_caret = None;
                 tab.last_match = None;
                 if tab
@@ -1134,8 +1163,16 @@ impl Editor {
                     &value,
                     &tab.document.text,
                 );
-                tab.selection =
-                    Selection::at(tab.document.replace(tab.selection, range, &value, typed_at));
+                tab.selection = Selection::at(tab.document.replace(
+                    tab.selection,
+                    range.clone(),
+                    &value,
+                    typed_at,
+                ));
+                if changed {
+                    self.history.adjust_after_edit(tab_id, &range, value.len());
+                    self.record_edit();
+                }
             }
         }
     }

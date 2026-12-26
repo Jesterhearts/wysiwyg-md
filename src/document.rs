@@ -387,6 +387,34 @@ impl Document {
         self.snap_boundary(end, true)
     }
 
+    pub fn floor_char_boundary(
+        &self,
+        offset: usize,
+    ) -> usize {
+        let mut clamped = offset.min(self.text.byte_len());
+        while clamped > 0 && !self.text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        clamped
+    }
+
+    pub fn snap_clamped_cursor(
+        &self,
+        offset: usize,
+    ) -> usize {
+        self.snap_cursor(self.floor_char_boundary(offset))
+    }
+
+    pub fn line_distance(
+        &self,
+        a: usize,
+        b: usize,
+    ) -> usize {
+        let line_a = self.text.line_of_byte(self.floor_char_boundary(a));
+        let line_b = self.text.line_of_byte(self.floor_char_boundary(b));
+        line_a.abs_diff(line_b)
+    }
+
     pub fn snap_boundary(
         &self,
         offset: usize,

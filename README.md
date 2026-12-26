@@ -101,7 +101,8 @@ Relative paths start in the current file's directory.
   to scroll), double-click to select a word, triple-click to select a paragraph, and use the scroll
   wheel to scroll.
 - **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
-  Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Hold
+  Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Press
+  Alt-Left and Alt-Right to move back and forward through cursor and file navigation history. Hold
   Shift to extend the selection. Press Ctrl-A to select the whole file, or Esc to clear the
   selection.
 - **Copy, cut, and paste**: Press Ctrl-C to copy, Ctrl-X to cut (including hidden Markdown markers),

@@ -7,6 +7,7 @@ mod find;
 mod images;
 mod layout;
 mod markdown;
+mod navigation;
 mod render;
 mod save_as;
 mod selection;
@@ -59,10 +60,11 @@ fn main() -> io::Result<()> {
         println!(
             "{USAGE}\nOpen each file in a tab, or read piped stdin. Use - to read stdin \
              explicitly.\nDefault file: untitled.md\nCtrl-T opens a new tab. Ctrl-O opens a file. \
-             Ctrl-N and Ctrl-P switch tabs. Ctrl-W closes a tab.\nCtrl-C copies. Ctrl-X cuts. \
-             Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I \
-             italicizes. Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. \
-             Ctrl-Y redoes. Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits."
+             Ctrl-N and Ctrl-P switch tabs. Ctrl-W closes a tab.\nAlt-Left and Alt-Right move \
+             back and forward in navigation history.\nCtrl-C copies. Ctrl-X cuts. Ctrl-V pastes. \
+             Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I italicizes. \
+             Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. Ctrl-Y redoes. \
+             Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits."
         );
         return Ok(());
     };

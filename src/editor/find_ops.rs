@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::Editor;
+use super::nav_ops::tab_location;
 use super::update_stable_preview;
 use crate::editing::EditDelta;
 use crate::find;
 use crate::markdown;
+use crate::navigation::NavigationHistory;
 use crate::selection::Selection;
 use crate::tabs::Tab;
 
@@ -37,6 +39,7 @@ pub fn set_details_open(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn apply_find(
     outcome: find::FindOutcome,
     tabs: &mut [Tab],
@@ -47,11 +50,50 @@ pub fn apply_find(
     follow: &mut bool,
     scrolled: &mut bool,
 ) {
+    apply_find_with_history(
+        outcome,
+        tabs,
+        active,
+        first_visible,
+        find,
+        syntax,
+        follow,
+        scrolled,
+        None,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_find_with_history(
+    outcome: find::FindOutcome,
+    tabs: &mut [Tab],
+    active: &mut usize,
+    first_visible: &mut Option<usize>,
+    find: &mut find::Find,
+    syntax: &mut markdown::SyntaxCache,
+    follow: &mut bool,
+    scrolled: &mut bool,
+    mut history: Option<&mut NavigationHistory>,
+    step: bool,
+) {
     match outcome {
         find::FindOutcome::Stay => *follow = false,
-        find::FindOutcome::Closed => *follow = !*scrolled,
+        find::FindOutcome::Closed => {
+            *follow = !*scrolled;
+            if let Some(history) = history {
+                history.pin_current();
+            }
+        }
         find::FindOutcome::Jump(range) => {
             let tab = &mut tabs[*active];
+            let origin = tab_location(tab);
+            let origin_dist = history
+                .as_deref()
+                .and_then(|h| h.current_offset_in(origin.tab_id))
+                .map_or(usize::MAX, |cur| {
+                    tab.document.line_distance(cur, origin.offset)
+                });
             let blocks = tab.document.details_blocks_if_present(syntax);
             tab.expand_details_for(&blocks, &range);
             let snapped = tab.document.snap_range(range.clone());
@@ -66,6 +108,14 @@ pub fn apply_find(
             });
             tab.preferred_caret = None;
             tab.revealed_inline_image = None;
+            if let Some(history) = history {
+                let destination = tab_location(tab);
+                if step {
+                    history.record_jump(origin, destination, |_, _| origin_dist);
+                } else {
+                    history.record_find_preview(origin, destination, |_, _| origin_dist);
+                }
+            }
             *follow = true;
             *scrolled = false;
         }
@@ -83,6 +133,9 @@ pub fn apply_find(
             });
             tab.preferred_caret = None;
             tab.revealed_inline_image = None;
+            if let Some(history) = history {
+                history.restore_find_roam(tab_location(tab));
+            }
             *follow = true;
             *scrolled = false;
         }
@@ -95,19 +148,30 @@ pub fn apply_find(
         }
         find::FindOutcome::NextTab | find::FindOutcome::PrevTab => {
             let count = tabs.len();
+            let origin = tab_location(&tabs[*active]);
+            let origin_dist = history
+                .as_deref()
+                .and_then(|h| h.current_offset_in(origin.tab_id))
+                .map_or(usize::MAX, |cur| {
+                    tabs[*active].document.line_distance(cur, origin.offset)
+                });
             *first_visible = None;
             *active = if outcome == find::FindOutcome::NextTab {
                 (*active + 1) % count
             } else {
                 (*active + count - 1) % count
             };
+            if let Some(history) = history.as_deref_mut() {
+                let destination = tab_location(&tabs[*active]);
+                history.record_jump(origin, destination, |_, _| origin_dist);
+            }
             let tab = &tabs[*active];
             let switched = find.switch_tab(
                 &tab.document.text,
                 tab.selection,
                 tab.active_match().cloned(),
             );
-            apply_find(
+            apply_find_with_history(
                 switched,
                 tabs,
                 active,
@@ -116,12 +180,33 @@ pub fn apply_find(
                 syntax,
                 follow,
                 scrolled,
+                history,
+                false,
             );
         }
     }
 }
 
 impl Editor {
+    pub(super) fn apply_find_outcome(
+        &mut self,
+        outcome: find::FindOutcome,
+        step: bool,
+    ) {
+        apply_find_with_history(
+            outcome,
+            &mut self.tabs,
+            &mut self.active,
+            &mut self.first_visible,
+            &mut self.find,
+            &mut self.syntax,
+            &mut self.follow,
+            &mut self.scrolled,
+            Some(&mut self.history),
+            step,
+        );
+    }
+
     pub(super) fn replace_one_match(
         &mut self,
         range: Range<usize>,
@@ -131,6 +216,8 @@ impl Editor {
         if range.end > tab.document.text.byte_len() {
             return;
         }
+        let tab_id = tab.id;
+        let changed = tab.document.text.byte_slice(range.clone()) != replacement;
         tab.adjust_details_after_edit(&range, replacement.len());
         update_stable_preview(
             &mut tab.stable_image_preview,
@@ -141,24 +228,20 @@ impl Editor {
         let search_from = range.start + replacement.len();
         let end = tab
             .document
-            .replace(tab.selection, range, replacement, None);
+            .replace(tab.selection, range.clone(), replacement, None);
         tab.selection = Selection::at(end);
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
-        let outcome = self
-            .find
-            .after_replace(&tab.document.text, search_from, end);
-        apply_find(
-            outcome,
-            &mut self.tabs,
-            &mut self.active,
-            &mut self.first_visible,
-            &mut self.find,
-            &mut self.syntax,
-            &mut self.follow,
-            &mut self.scrolled,
-        );
+        if changed {
+            self.history
+                .adjust_after_edit(tab_id, &range, replacement.len());
+            self.record_edit();
+        }
+        let outcome =
+            self.find
+                .after_replace(&self.tabs[self.active].document.text, search_from, end);
+        self.apply_find_outcome(outcome, true);
     }
 
     pub(super) fn replace_all_matches(
@@ -174,6 +257,12 @@ impl Editor {
         if last.end > tab.document.text.byte_len() {
             return;
         }
+        let tab_id = tab.id;
+        let changed_matches: Vec<Range<usize>> = matches
+            .iter()
+            .filter(|m| tab.document.text.byte_slice((*m).clone()) != replacement)
+            .cloned()
+            .collect();
         let span = first.start..last.end;
         let mut built = String::with_capacity(span.len());
         let mut cursor = span.start;
@@ -195,7 +284,7 @@ impl Editor {
             &built,
             &tab.document.text,
         );
-        let deltas: Vec<EditDelta> = matches
+        let deltas: Vec<EditDelta> = changed_matches
             .iter()
             .map(|m| EditDelta {
                 start: m.start,
@@ -211,19 +300,16 @@ impl Editor {
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
-        let outcome = self
-            .find
-            .after_replace(&tab.document.text, search_from, end);
-        apply_find(
-            outcome,
-            &mut self.tabs,
-            &mut self.active,
-            &mut self.first_visible,
-            &mut self.find,
-            &mut self.syntax,
-            &mut self.follow,
-            &mut self.scrolled,
-        );
+        if !changed_matches.is_empty() {
+            for m in changed_matches.iter().rev() {
+                self.history.adjust_after_edit(tab_id, m, replacement.len());
+            }
+            self.record_edit();
+        }
+        let outcome =
+            self.find
+                .after_replace(&self.tabs[self.active].document.text, search_from, end);
+        self.apply_find_outcome(outcome, true);
         self.message = format!(
             " Replaced {} match{}",
             matches.len(),

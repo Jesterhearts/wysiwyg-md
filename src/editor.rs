@@ -19,11 +19,11 @@ use crate::clipboard;
 use crate::document::Document;
 use crate::document::SaveOutcome;
 use crate::editing;
-use crate::editing::EditDelta;
 use crate::find;
 use crate::images;
 use crate::layout;
 use crate::markdown;
+use crate::navigation::NavigationHistory;
 use crate::render;
 use crate::save_as;
 use crate::selection::Clicks;
@@ -42,6 +42,7 @@ mod dispatch;
 mod drag;
 mod find_ops;
 mod image_sync;
+mod nav_ops;
 
 #[cfg(test)]
 pub use dispatch::Action;
@@ -72,6 +73,7 @@ pub struct Editor {
     pub message: String,
     pub find: find::Find,
     pub save_as: save_as::SavePrompt,
+    pub history: NavigationHistory,
     pub syntax: markdown::SyntaxCache,
     pub images: images::ImageStore,
     pub clipboard: clipboard::Clipboard,
@@ -99,6 +101,11 @@ impl Editor {
         tabs: Vec<Tab>,
         caps: TerminalCapabilities,
     ) -> Self {
+        let history = tabs
+            .first()
+            .map(nav_ops::tab_location)
+            .map(NavigationHistory::with_initial)
+            .unwrap_or_default();
         Self {
             tabs,
             active: 0,
@@ -112,6 +119,7 @@ impl Editor {
             message: String::new(),
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
+            history,
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
             #[cfg(test)]
@@ -206,12 +214,16 @@ impl Editor {
                 let cursor = tab.document.snap_cursor(safe_cursor);
                 tab.selection = Selection::at(cursor);
                 tab.top.offset = top_offset;
+                let tab_id = tab.id;
+                let max_offset = tab.document.text.byte_len();
+                let new_cursor = tab.selection.cursor;
                 tab.last_match = None;
                 tab.preferred_caret = None;
                 tab.revealed_inline_image = None;
                 tab.revealed_details = None;
                 tab.details_open.clear();
                 tab.stable_image_preview = None;
+                self.history.clamp_tab(tab_id, max_offset, new_cursor);
                 self.images.refresh();
                 self.follow = !was_scrolled;
                 self.scrolled = was_scrolled;
@@ -257,8 +269,10 @@ impl Editor {
         match outcome {
             Ok(SaveOutcome::Saved) => {
                 if is_new_target {
+                    let tab_id = self.tabs[active].id;
                     self.tabs[active].path = Some(path.clone());
                     self.tabs[active].stable_image_preview = None;
+                    self.history.update_tab_path(tab_id, &path);
                     self.save_as.reset();
                 }
                 self.message = format!(" Saved {}", path.display());
@@ -287,8 +301,14 @@ impl Editor {
                 .as_deref()
                 .is_some_and(|existing| startup_path_key(existing) == target_key)
         }) {
-            self.active = index;
-            self.first_visible = None;
+            if index != self.active {
+                let origin = self.current_location();
+                self.active = index;
+                self.first_visible = None;
+                self.record_jump_from(origin);
+            } else {
+                self.first_visible = None;
+            }
             self.message = format!(" Switched to {}", path.display());
             return;
         }
@@ -301,20 +321,30 @@ impl Editor {
             }
         };
         let tab = Tab::new(path.clone(), document);
+        let new_id = tab.id;
         if self.tabs[self.active].is_empty_untitled() {
+            let replaced_id = self.tabs[self.active].id;
             self.tabs[self.active] = tab;
+            self.rebind_path_in_history(new_id, &path);
+            let next_active = self.current_location();
+            self.history.replace_removed_tab(replaced_id, next_active);
         } else {
+            let origin = self.current_location();
             self.tabs.push(tab);
             self.active = self.tabs.len() - 1;
             self.first_visible = None;
+            self.rebind_path_in_history(new_id, &path);
+            self.record_jump_from(origin);
         }
         self.message = format!(" Opened {}", path.display());
     }
 
     pub(crate) fn new_untitled_tab(&mut self) {
+        let origin = self.current_location();
         self.tabs.push(Tab::untitled(Document::untitled()));
         self.active = self.tabs.len() - 1;
         self.first_visible = None;
+        self.record_jump_from(origin);
     }
 
     pub fn footer_height(
@@ -362,6 +392,7 @@ impl Editor {
             return;
         }
         let tab = &mut self.tabs[self.active];
+        let tab_id = tab.id;
         tab.adjust_details_after_edit(&range, 0);
         update_stable_preview(
             &mut tab.stable_image_preview,
@@ -369,10 +400,12 @@ impl Editor {
             "",
             &tab.document.text,
         );
-        tab.selection = Selection::at(tab.document.replace(tab.selection, range, "", None));
+        tab.selection = Selection::at(tab.document.replace(tab.selection, range.clone(), "", None));
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
+        self.history.adjust_after_edit(tab_id, &range, 0);
+        self.record_edit();
         self.message = " Cut".into();
     }
 
@@ -381,11 +414,13 @@ impl Editor {
         value: &str,
     ) {
         let tab = &mut self.tabs[self.active];
+        let tab_id = tab.id;
         let normalized = value
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .replace('\n', tab.newline);
         let range = tab.selection.range();
+        let changed = tab.document.text.byte_slice(range.clone()) != normalized.as_str();
         tab.adjust_details_after_edit(&range, normalized.len());
         update_stable_preview(
             &mut tab.stable_image_preview,
@@ -396,11 +431,16 @@ impl Editor {
         tab.selection =
             Selection::at(
                 tab.document
-                    .replace(tab.selection, range, &normalized, None),
+                    .replace(tab.selection, range.clone(), &normalized, None),
             );
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
+        if changed {
+            self.history
+                .adjust_after_edit(tab_id, &range, normalized.len());
+            self.record_edit();
+        }
     }
 
     pub(crate) fn apply_edit(
@@ -408,17 +448,17 @@ impl Editor {
         op: editing::EditOp,
     ) {
         let tab = &mut self.tabs[self.active];
-        let deltas = op.deltas.unwrap_or_else(|| {
-            if op.range.is_empty() && op.replacement.is_empty() {
-                Vec::new()
-            } else {
-                vec![EditDelta {
-                    start: op.range.start,
-                    removed_len: op.range.len(),
-                    inserted_len: op.replacement.len(),
-                }]
+        let tab_id = tab.id;
+        let changed = tab.document.text.byte_slice(op.range.clone()) != op.replacement.as_str();
+        let deltas = if !changed {
+            Vec::new()
+        } else {
+            let old = tab.document.text.byte_slice(op.range.clone()).to_string();
+            match op.deltas {
+                Some(raw) => editing::refine_deltas(op.range.start, &old, &op.replacement, raw),
+                None => editing::minimal_deltas(op.range.start, &old, &op.replacement),
             }
-        });
+        };
         for d in deltas.iter().rev() {
             tab.adjust_details_after_edit(&(d.start..d.start + d.removed_len), d.inserted_len);
         }
@@ -433,11 +473,21 @@ impl Editor {
             op.range,
             &op.replacement,
             Some(op.selection),
-            deltas,
+            deltas.clone(),
         );
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
+        if changed {
+            for d in deltas.iter().rev() {
+                self.history.adjust_after_edit(
+                    tab_id,
+                    &(d.start..d.start + d.removed_len),
+                    d.inserted_len,
+                );
+            }
+            self.record_edit();
+        }
     }
 
     pub(crate) fn toggle_task(
@@ -445,11 +495,13 @@ impl Editor {
         task: &markdown::Task,
     ) {
         let tab = &mut self.tabs[self.active];
+        let tab_id = tab.id;
         let check_range = task.range.start + 1..task.range.start + 2;
         if check_range.end > tab.document.text.byte_len() {
             return;
         }
         let replacement = if task.checked { " " } else { "x" };
+        let changed = tab.document.text.byte_slice(check_range.clone()) != replacement;
         tab.adjust_details_after_edit(&check_range, replacement.len());
         update_stable_preview(
             &mut tab.stable_image_preview,
@@ -459,7 +511,7 @@ impl Editor {
         );
         tab.selection = tab.document.replace_with_selection(
             tab.selection,
-            check_range,
+            check_range.clone(),
             replacement,
             Some(Selection::at(task.range.start)),
             None,
@@ -467,6 +519,11 @@ impl Editor {
         tab.last_match = None;
         tab.preferred_caret = None;
         tab.revealed_inline_image = None;
+        if changed {
+            self.history
+                .adjust_after_edit(tab_id, &check_range, replacement.len());
+            self.record_edit();
+        }
     }
 
     pub(crate) fn follow_link(
@@ -487,6 +544,8 @@ impl Editor {
             }
             return;
         }
+        let origin = self.current_location();
+        let origin_dist = self.origin_line_distance_to_current(&origin);
         self.first_visible = None;
         if let Err(e) = tabs::follow(&mut self.tabs, &mut self.active, target, new_tab) {
             self.message = format!(" Cannot follow link: {e}");
@@ -495,6 +554,20 @@ impl Editor {
             let cursor = tab.selection.cursor;
             let blocks = tab.document.preview(&mut self.syntax).details_blocks();
             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
+            let dest_id = tab.id;
+            let dest_path = tab.path.clone();
+            if let Some(ref path) = dest_path
+                && dest_id != origin.tab_id
+            {
+                self.rebind_path_in_history(dest_id, path);
+            }
+            let origin_still_open = self.tabs.iter().any(|t| t.id == origin.tab_id);
+            if !origin_still_open && origin.path.is_none() {
+                let next_active = self.current_location();
+                self.history.replace_removed_tab(origin.tab_id, next_active);
+            } else {
+                self.record_jump_with_origin_distance(origin, origin_dist);
+            }
         }
     }
 

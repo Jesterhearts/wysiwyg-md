@@ -5,6 +5,8 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use percent_encoding::percent_decode_str;
 
@@ -17,7 +19,24 @@ use crate::markdown;
 use crate::markdown::Target;
 use crate::selection::Selection;
 
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabId(u64);
+
+impl TabId {
+    fn next() -> Self {
+        Self(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 pub struct Tab {
+    pub id: TabId,
     pub path: Option<PathBuf>,
     unnamed_label: &'static str,
     pub document: Document,
@@ -66,6 +85,7 @@ impl Tab {
             "\n"
         };
         Self {
+            id: TabId::next(),
             path,
             unnamed_label,
             document,
@@ -148,11 +168,11 @@ impl Tab {
         }
     }
 
-    fn jump(
+    pub fn jump(
         &mut self,
         offset: usize,
     ) {
-        self.selection = Selection::at(self.document.snap_cursor(offset));
+        self.selection = Selection::at(self.document.snap_clamped_cursor(offset));
         self.last_match = None;
         self.preferred_caret = None;
         self.revealed_inline_image = None;
