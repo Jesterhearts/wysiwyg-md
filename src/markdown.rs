@@ -47,6 +47,13 @@ pub struct Link {
     pub target: Target,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub range: Range<usize>,
+    pub checked: bool,
+    pub revealed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Url(Arc<str>),
@@ -55,7 +62,10 @@ pub enum Target {
 }
 
 fn options() -> Options {
-    Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES
+    Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
 }
 
 fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
@@ -123,6 +133,7 @@ pub enum Visibility {
 pub struct Format {
     pub visibility: Visibility,
     pub list_number: Option<u64>,
+    pub replacement: Option<&'static str>,
     pub heading: Option<usize>,
     pub modifiers: Modifier,
     pub foreground: Color,
@@ -154,6 +165,7 @@ impl std::ops::Index<usize> for Formats {
 pub struct Markdown {
     pub formats: Formats,
     pub links: Vec<Link>,
+    pub tasks: Vec<Task>,
     pub images: Vec<Image>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
@@ -163,6 +175,7 @@ pub struct Markdown {
 enum Style {
     Link(usize),
     Image(usize),
+    Task(bool),
     Heading(usize),
     Number(u64),
     Inline(usize, Modifier),
@@ -572,6 +585,12 @@ pub fn parse(
                 }
                 continue;
             }
+            Event::TaskListMarker(checked) => {
+                if range.len() == 3 && source.starts_with('[') && source.ends_with(']') {
+                    result.push(range, Style::Task(checked));
+                }
+                continue;
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 heading_depth += 1;
                 result.no_image(range.clone());
@@ -631,6 +650,7 @@ impl Index {
         let mut result = vec![Format::default(); window.len() + 1];
         let mut revealed = 0;
         let mut links = Vec::new();
+        let mut tasks = Vec::new();
         let mut images = Vec::new();
         let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
         let first = self.spans.partition_point(|s| s.furthest_end <= base);
@@ -656,6 +676,27 @@ impl Index {
                 }
                 Style::Image(i) => {
                     images.push(self.images[i].clone());
+                    continue;
+                }
+                Style::Task(checked) => {
+                    if range.start >= base && range.end <= window.end {
+                        let start = range.start - base;
+                        let end = range.end - base;
+                        let is_revealed = (range.start + 1..range.end).contains(&cursor)
+                            || active_match.is_some_and(|m| overlaps(m, range.clone()));
+                        tasks.push(Task {
+                            range: range.clone(),
+                            checked,
+                            revealed: is_revealed,
+                        });
+                        if !is_revealed {
+                            result[start].replacement =
+                                Some(if checked { "\u{2611}" } else { "\u{2610}" });
+                            result[start].foreground =
+                                if checked { Color::Green } else { Color::Cyan };
+                            hide(&mut result, start + 1..end, Visibility::HiddenClosing);
+                        }
+                    }
                     continue;
                 }
                 Style::Heading(level) => {
@@ -741,6 +782,7 @@ impl Index {
                 bytes: result,
             },
             links,
+            tasks,
             images,
             tables,
             details,

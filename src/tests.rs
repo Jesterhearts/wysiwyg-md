@@ -5234,4 +5234,97 @@ fn drag_scroll_crosses_scaled_heading_and_cancels_on_key() {
     assert_eq!(editor.drag_scroll_deadline(), None);
 }
 
+#[test]
+fn task_lists_render_checkboxes_and_toggle_on_click_and_space() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let text = "- [ ] Todo\n- [x] Done\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("tasks.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let view = crate::layout::View {
+        width: 40,
+        height: 6,
+        kitty: false,
+    };
+    let rendered_line = |editor: &mut crate::Editor, row_idx: usize| -> String {
+        let tab = &mut editor.tabs[0];
+        let index = tab.document.preview(&mut editor.syntax);
+        let window = view.window(&tab.document.text, index, tab.selection.cursor);
+        let page = view.page(&window, index, tab.selection, Default::default());
+        page.rows[row_idx]
+            .glyphs
+            .iter()
+            .map(|g| g.text)
+            .collect::<String>()
+    };
+    assert_eq!(rendered_line(&mut editor, 0), "- \u{2610} Todo");
+    assert_eq!(rendered_line(&mut editor, 1), "- \u{2611} Done");
+
+    // Click column 2 on row 0 (the checkbox) to toggle it on.
+    let now = Instant::now();
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            7,
+            now,
+        );
+    }
+    assert_eq!(editor.tabs[0].document.source(), "- [x] Todo\n- [x] Done\n");
+    assert_eq!(rendered_line(&mut editor, 0), "- \u{2611} Todo");
+
+    // Pressing Space while cursor sits on the checkbox toggles it back off.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+        40,
+        7,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "- [ ] Todo\n- [x] Done\n");
+    assert_eq!(rendered_line(&mut editor, 0), "- \u{2610} Todo");
+
+    // Ctrl-Z undoes the toggle.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+        40,
+        7,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), "- [x] Todo\n- [x] Done\n");
+
+    // Shift-click on the checkbox reveals the raw syntax for editing.
+    let later = now + Duration::from_secs(1);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            40,
+            7,
+            later,
+        );
+    }
+    assert_eq!(rendered_line(&mut editor, 0), "- [x] Todo");
+}
+
 mod images;

@@ -1770,6 +1770,31 @@ impl Editor {
         tab.revealed_inline_image = None;
     }
 
+    fn toggle_task(
+        &mut self,
+        task: &markdown::Task,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        let check_range = task.range.start + 1..task.range.start + 2;
+        if check_range.end > tab.document.text.byte_len() {
+            return;
+        }
+        let replacement = if task.checked { " " } else { "x" };
+        tab.adjust_details_after_edit(&check_range, replacement.len());
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &check_range,
+            replacement,
+            &tab.document.text,
+        );
+        tab.document
+            .replace(tab.selection, check_range, replacement, None);
+        tab.selection = Selection::at(task.range.start);
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+    }
+
     fn follow_link(
         &mut self,
         target: markdown::Target,
@@ -2230,6 +2255,18 @@ impl Editor {
                                     tab.selection = Selection::at(page.rows[hit.0].hit(0));
                                     self.clicks.followed();
                                 }
+                            } else if on_row == Some(hit.0)
+                                && let Some(task) = page.task_at(m.column, hit).cloned()
+                            {
+                                if modifiers.is_empty() {
+                                    self.toggle_task(&task);
+                                    self.clicks.followed();
+                                } else if modifiers == KeyModifiers::SHIFT {
+                                    tab.selection = Selection::at(task.range.start + 1);
+                                    tab.last_match = None;
+                                    tab.preferred_caret = None;
+                                    self.clicks.followed();
+                                }
                             } else if modifiers == KeyModifiers::CONTROL {
                                 if let Some(target) = page.link(m.column, hit).cloned() {
                                     self.follow_link(target, true);
@@ -2456,6 +2493,17 @@ impl Editor {
                 }
             }
             Event::Key(k) => {
+                if self.tabs[active].selection.range().is_empty()
+                    && !k.modifiers.contains(KeyModifiers::SHIFT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char(' ')
+                    && let Some(task) = page
+                        .task_at_cursor(self.tabs[active].selection.cursor)
+                        .cloned()
+                {
+                    self.toggle_task(&task);
+                    return false;
+                }
                 let tab = &mut self.tabs[active];
                 if tab.selection.range().is_empty()
                     && !k.modifiers.contains(KeyModifiers::SHIFT)

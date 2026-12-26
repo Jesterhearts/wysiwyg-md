@@ -16,6 +16,7 @@ use crate::markdown::Index;
 use crate::markdown::Link;
 use crate::markdown::Preview;
 use crate::markdown::Target;
+use crate::markdown::Task;
 use crate::markdown::Visibility;
 
 mod details;
@@ -148,6 +149,7 @@ pub struct Page<'a> {
     pub source: &'a str,
     pub start: usize,
     links: Vec<Link>,
+    tasks: Vec<Task>,
     image_hits: Vec<ImageHit>,
     decode_keys: Vec<DecodeKey>,
     active_preview_key: Option<usize>,
@@ -907,6 +909,7 @@ fn rows<'a>(
     let markdown = index.formats(text, window.clone(), reveal_cursor, highlights.active);
     let formats = markdown.formats;
     let links = markdown.links;
+    let tasks = markdown.tasks;
     // Keep the last column free for the insertion point at end of line.
     let limit = view.width.saturating_sub(1).max(1);
     let planned_details = plan_details(
@@ -1107,7 +1110,9 @@ fn rows<'a>(
         });
         // Each generated digit wraps like ordinary text but hits the same
         // source marker.
-        let original = number.is_none().then_some(raw);
+        let original = number
+            .is_none()
+            .then_some(format.replacement.unwrap_or(raw));
         let matched = has_match(window_matches, i..end_offset);
         for (position, symbol) in original.into_iter().chain(digits).enumerate() {
             let mut symbol = printable(symbol);
@@ -1116,7 +1121,7 @@ fn rows<'a>(
                 symbol = "?";
                 cells = line.scale;
             }
-            let break_kind = if number.is_none() {
+            let break_kind = if number.is_none() && format.replacement.is_none() {
                 break_kind(raw, symbol)
             } else {
                 BreakKind::None
@@ -1180,6 +1185,7 @@ fn rows<'a>(
         active_preview_rows,
         revealed_details_headers,
         links,
+        tasks,
         image_hits,
         decode_keys,
         active_preview_key,
@@ -1622,6 +1628,40 @@ impl Page<'_> {
         {
             self.caret = (index, self.rows[index].width);
         }
+    }
+
+    pub fn task_at(
+        &self,
+        column: u16,
+        (row_index, offset): (usize, usize),
+    ) -> Option<&Task> {
+        let row = self.rows.get(row_index)?;
+        if column >= row.width
+            || row.preview_only
+            || row.block_image.is_some()
+            || row.details_row.is_some()
+        {
+            return None;
+        }
+        if !row
+            .glyphs
+            .iter()
+            .any(|g| g.offset == offset && (g.x..g.x + g.text.width() as u16).contains(&column))
+        {
+            return None;
+        }
+        self.tasks
+            .iter()
+            .find(|task| !task.revealed && task.range.start == offset)
+    }
+
+    pub fn task_at_cursor(
+        &self,
+        cursor: usize,
+    ) -> Option<&Task> {
+        self.tasks
+            .iter()
+            .find(|task| !task.revealed && task.range.start == cursor)
     }
 
     pub fn link(
