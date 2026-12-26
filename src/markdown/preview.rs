@@ -115,9 +115,9 @@ impl Preview {
         if source.contains("]:") || (self.has_definitions && source.contains("[^")) {
             return false;
         }
-        // If line 0 starts a YAML frontmatter fence that is not already closed
-        // before `start`, an edit introducing `---` or `...` can complete the
-        // frontmatter block and requires a full reparse from byte 0.
+        // If line 0 starts a YAML frontmatter header that is not already
+        // closed before `start`, an edit introducing `---` or `...` can
+        // complete the frontmatter block and requires a full reparse.
         let closed_fm_before_start = self
             .original
             .details
@@ -125,12 +125,25 @@ impl Preview {
             .is_some_and(|d| d.open_tag.start == 0 && d.range.end < start);
         if start > 0
             && !closed_fm_before_start
-            && starts_with_frontmatter_fence(text)
+            && starts_with_frontmatter_header(text)
             && (source.contains("---") || source.contains("..."))
         {
             return false;
         }
         edit.parsed = parse_fragment(&source, &mut edit.syntax, start == 0);
+        // When parsing from byte 0 with a trailing guard, breaking an existing
+        // closing fence or creating a new opening header can cause leading
+        // frontmatter to extend to a later `---`/`...` beyond `source`.
+        if start == 0 && edit.guard_len > 0 && starts_with_frontmatter_header(text) {
+            let closed_inside_source = edit
+                .parsed
+                .details
+                .first()
+                .is_some_and(|d| d.open_tag.start == 0 && d.range.end < edit.end);
+            if !closed_inside_source {
+                return false;
+            }
+        }
         if edit.parsed.has_cross_block_html || (self.has_definitions && edit.parsed.unresolved_link)
         {
             return false;
@@ -565,12 +578,16 @@ fn image_extra_lines(
         .saturating_sub(text.line_of_byte(start))
 }
 
-fn starts_with_frontmatter_fence(text: &Rope) -> bool {
-    if text.line_len() == 0 {
+fn starts_with_frontmatter_header(text: &Rope) -> bool {
+    if text.line_len() < 2 {
         return false;
     }
     let first = text.line(0).to_string();
-    first.trim_end_matches('\r').trim_end_matches([' ', '\t']) == "---"
+    if first.trim_end_matches(['\r', '\n', ' ', '\t']) != "---" {
+        return false;
+    }
+    let second = text.line(1).to_string();
+    !second.trim_end_matches(['\r', '\n', ' ', '\t']).is_empty()
 }
 
 fn shifted(
@@ -775,5 +792,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn frontmatter_boundary_edits_reparse_or_stay_consistent() {
+        // Breaking the closing fence when a later `---` exists forces a full
+        // reparse instead of accepting the unchanged `para1` guard.
+        let text = "---\ntitle: hi\n---\n\npara1\n\npara2\n\n---\n\nafter\n";
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let before = Rope::from(text);
+        let mut rope = before.clone();
+        rope.insert(15, "x");
+        assert!(!preview.update(&before, &rope, 15..15, 1));
+
+        // Completing a leading opening fence (`--` -> `---`) when a later `---`
+        // exists also forces a full reparse.
+        let text = "--\ntitle: hi\n\npara1\n\n---\n";
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let before = Rope::from(text);
+        let mut rope = before.clone();
+        rope.insert(2, "-");
+        assert!(!preview.update(&before, &rope, 2..2, 1));
+
+        // Deleting a blank line right after `---` when a later `---` exists
+        // also forces a full reparse.
+        let text = "---\n\ntitle: hi\n\npara1\n\n---\n";
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let before = Rope::from(text);
+        let mut rope = before.clone();
+        rope.delete(4..5);
+        assert!(!preview.update(&before, &rope, 4..5, 0));
+
+        // Ordinary edits inside valid closed frontmatter still stay local.
+        let text = "---\ntitle: hi\n---\n\npara1\n\npara2\n";
+        let mut preview = Preview::new(text, &mut SyntaxCache::default());
+        let before = Rope::from(text);
+        let mut rope = before.clone();
+        rope.insert(13, "!");
+        assert!(preview.update(&before, &rope, 13..13, 1));
+        compare(&preview, &rope, 14);
     }
 }

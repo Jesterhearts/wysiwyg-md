@@ -6810,4 +6810,199 @@ fn round_nine_review_regressions_for_fences_links_literal_stars_collapsed_refs_a
     assert_eq!(blocks[0].summary, "Frontmatter");
 }
 
+#[test]
+fn round_ten_review_regressions_for_partial_emphasis_frontmatter_closing_and_code_link_labels() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Partial selection inside an existing emphasis/strong span splits
+    //    cleanly and round-trips back on a second toggle without literal
+    //    delimiters.
+    for (initial, start, end, key, after_first, after_second) in [
+        ("**hello**", 5, 7, 'b', "**hel**lo", "**hello**"),
+        ("**hello**", 2, 4, 'b', "he**llo**", "**hello**"),
+        ("**hello**", 3, 6, 'b', "**h**ell**o**", "**hello**"),
+        (
+            "**hello world**",
+            8,
+            13,
+            'b',
+            "**hello** world",
+            "**hello** **world**",
+        ),
+        (
+            "**hello world**",
+            2,
+            7,
+            'b',
+            "hello **world**",
+            "**hello** **world**",
+        ),
+        ("__hello__", 5, 7, 'b', "**hel**lo", "**hello**"),
+        ("*hello*", 4, 6, 'i', "*hel*lo", "*hello*"),
+        ("***hello***", 6, 8, 'b', "***hel**lo*", "***hello***"),
+        ("***hello***", 6, 8, 'i', "***hel*lo**", "***hello***"),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("part.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            after_first,
+            "first toggle for {initial:?} [{start}..{end}] Ctrl-{key}"
+        );
+        press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            after_second,
+            "second toggle for {initial:?} [{start}..{end}] Ctrl-{key}"
+        );
+    }
+
+    // Partial overlap extending outside an existing strong span merges cleanly.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "ov.md".into(),
+            Document::new("**hello** world".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 15,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**hello world**");
+
+    // Unsplittable punctuation-flanking or code-span interior selections do
+    // not corrupt visible text.
+    for (initial, start, end) in [
+        ("**foo(bar)**", 6, 9),
+        ("**`hello`**", 6, 8),
+        ("`hello`", 4, 6),
+        ("**[hello][ref]**\n\n[ref]: https://example.com", 6, 8),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("noop.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: start,
+            cursor: end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), initial);
+    }
+
+    // Partial code-span toggle splits and round-trips cleanly.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("code.md".into(), Document::new("`hello`".into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 4,
+        cursor: 6,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`hel`lo");
+    press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "`hello`");
+
+    // Multi-block selection starting inside an existing bold span keeps that
+    // block bold instead of nesting literal asterisks.
+    let multi = "**hello world**\n\nsecond";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("mb.md".into(), Document::new(multi.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 8,
+        cursor: multi.len(),
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "**hello world**\n\n**second**"
+    );
+
+    // 2. Editing a frontmatter closing fence when a later `---` exists forces a
+    //    full reparse so the cached preview matches a fresh parse.
+    let fm_with_rule = "---\ntitle: hi\n---\n\npara1\n\npara2\n\n---\n\nafter\n";
+    let mut doc = Document::new(fm_with_rule.into());
+    let mut syntax = Default::default();
+    let before_blocks = doc.preview(&mut syntax).details_blocks();
+    assert_eq!(before_blocks.len(), 1);
+    assert_eq!(before_blocks[0].range, 0..17);
+
+    // Break the first closing fence (`---` -> `-x--`), extending frontmatter to
+    // the later `---`.
+    doc.replace(Selection::at(15), 15..15, "x", None);
+    let after_blocks = doc.preview(&mut syntax).details_blocks();
+    let fresh = crate::markdown::parse(doc.source(), &mut Default::default());
+    assert_eq!(after_blocks.len(), 1);
+    assert_eq!(after_blocks[0].range, fresh.details[0].range);
+    assert!(after_blocks[0].range.end > 30);
+
+    // 3. Ctrl-K preserves brackets inside parsed code spans while escaping
+    //    brackets in plain text around them.
+    for (selected, expected_src, expected_code, expected_text) in [
+        ("`arr[i]`", "[`arr[i]`](url)", vec!["arr[i]"], ""),
+        ("`a[`", "[`a[`](url)", vec!["a["], ""),
+        (
+            "`arr[i]` and a[0]",
+            "[`arr[i]` and a\\[0\\]](url)",
+            vec!["arr[i]"],
+            " and a[0]",
+        ),
+        (
+            "    `arr[i]`",
+            "[    `arr[i]`](url)",
+            vec!["arr[i]"],
+            "    ",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("lk.md".into(), Document::new(selected.into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected_src);
+        let mut codes = Vec::new();
+        let mut texts = String::new();
+        let mut saw_link = false;
+        for ev in pulldown_cmark::Parser::new(&src) {
+            match ev {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
+                    assert_eq!(&*dest_url, "url");
+                    saw_link = true;
+                }
+                pulldown_cmark::Event::Code(c) => codes.push(c.into_string()),
+                pulldown_cmark::Event::Text(t) => texts.push_str(&t),
+                _ => {}
+            }
+        }
+        assert!(saw_link, "expected parsed link in {src}");
+        assert_eq!(codes, expected_code);
+        assert_eq!(texts, expected_text);
+    }
+}
+
 mod images;

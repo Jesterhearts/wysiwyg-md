@@ -49,14 +49,14 @@ pub fn toggle_inline(
             };
         }
         if parsed.blocks.len() >= 2 {
-            return toggle_inline_blocks(source, &parsed, marker);
+            return toggle_inline_blocks(source, body_start, &parsed, marker);
         }
         if let Some(block) = parsed.blocks.first()
             && *block != trimmed
         {
-            return toggle_inline_single(source, block, block, &parsed, marker);
+            return toggle_inline_single(source, body_start, block, block, &parsed, marker);
         }
-        return toggle_inline_single(source, &clipped, &trimmed, &parsed, marker);
+        return toggle_inline_single(source, body_start, &clipped, &trimmed, &parsed, marker);
     }
 
     let cursor = range.start;
@@ -84,6 +84,7 @@ pub fn toggle_inline(
 
 fn toggle_inline_single(
     source: &str,
+    body_start: usize,
     range: &Range<usize>,
     trimmed: &Range<usize>,
     parsed: &ParsedDoc,
@@ -138,6 +139,32 @@ fn toggle_inline_single(
             },
         };
     }
+    if marker == "*" || marker == "**" {
+        // Avoid injecting literal emphasis delimiters inside a parsed code
+        // span. If the selection matches the code span's full inner content,
+        // expand to wrap the entire code span instead.
+        if let Some((code_outer, _)) = surrounding_code_span(source, trimmed, &parsed.code) {
+            return toggle_inline_single(
+                source,
+                body_start,
+                &code_outer,
+                &code_outer,
+                parsed,
+                marker,
+            );
+        }
+        if overlaps_code_interior(trimmed, &parsed.code) {
+            return noop_edit(range);
+        }
+        if let Some(enclosing) = enclosing_emphasis_span(source, trimmed, parsed, marker) {
+            return split_enclosing_emphasis(
+                source, body_start, range, trimmed, &enclosing, parsed, marker,
+            );
+        }
+        if let Some(op) = merge_adjacent_emphasis(source, body_start, trimmed, parsed, marker) {
+            return op;
+        }
+    }
     let (replacement, delim_len, inner_len) = wrap_emphasis(source, trimmed, marker);
     EditOp {
         range: trimmed.clone(),
@@ -150,12 +177,465 @@ fn toggle_inline_single(
     }
 }
 
+fn noop_edit(range: &Range<usize>) -> EditOp {
+    EditOp {
+        range: range.start..range.start,
+        replacement: String::new(),
+        selection: Selection {
+            anchor: range.start,
+            cursor: range.end,
+            drag_reveal: None,
+        },
+    }
+}
+
+fn overlaps_code_interior(
+    range: &Range<usize>,
+    code_spans: &[Range<usize>],
+) -> bool {
+    code_spans.iter().any(|c| {
+        c.start < range.end
+            && range.start < c.end
+            && !(range.start <= c.start && c.end <= range.end)
+    })
+}
+
+struct EnclosingEmphasis {
+    outer: Range<usize>,
+    inner: Range<usize>,
+    delim: &'static str,
+    keep_outer: Option<&'static str>,
+}
+
+fn delim_str(
+    byte: u8,
+    len: usize,
+) -> Option<&'static str> {
+    match (byte, len) {
+        (b'*', 1) => Some("*"),
+        (b'*', 2) => Some("**"),
+        (b'_', 1) => Some("_"),
+        (b'_', 2) => Some("__"),
+        _ => None,
+    }
+}
+
+fn enclosing_emphasis_span(
+    source: &str,
+    range: &Range<usize>,
+    parsed: &ParsedDoc,
+    marker: &str,
+) -> Option<EnclosingEmphasis> {
+    let m = marker.len();
+    let spans = parsed.spans_for(marker);
+    let idx = spans.partition_point(|r| r.start <= range.start);
+    let ev = spans[..idx]
+        .iter()
+        .rev()
+        .find(|r| r.end >= range.end && r.len() >= 2 * m)?;
+    let bytes = source.as_bytes();
+    let delim_byte = bytes[ev.start];
+    if bytes[ev.end - 1] != delim_byte {
+        return None;
+    }
+    let delim = delim_str(delim_byte, m)?;
+    let other_marker = if marker == "*" { "**" } else { "*" };
+    let other_m = other_marker.len();
+    let companion = parsed
+        .spans_for(other_marker)
+        .iter()
+        .find(|o| o.start == ev.start + m && o.end == ev.end - m && o.len() >= 2 * other_m);
+    if let Some(other) = companion
+        && bytes[other.start] == bytes[other.end - 1]
+        && let Some(keep) = delim_str(bytes[other.start], other_m)
+    {
+        return Some(EnclosingEmphasis {
+            outer: ev.clone(),
+            inner: other.start + other_m..other.end - other_m,
+            delim,
+            keep_outer: Some(keep),
+        });
+    }
+    Some(EnclosingEmphasis {
+        outer: ev.clone(),
+        inner: ev.start + m..ev.end - m,
+        delim,
+        keep_outer: None,
+    })
+}
+
+fn split_enclosing_emphasis(
+    source: &str,
+    body_start: usize,
+    orig_range: &Range<usize>,
+    trimmed: &Range<usize>,
+    enclosing: &EnclosingEmphasis,
+    parsed: &ParsedDoc,
+    marker: &str,
+) -> EditOp {
+    let clamped_start = trimmed.start.max(enclosing.inner.start);
+    let clamped_end = trimmed.end.min(enclosing.inner.end);
+    if clamped_start >= clamped_end {
+        return noop_edit(orig_range);
+    }
+    let sel = trim_range(source, &(clamped_start..clamped_end));
+    if sel.is_empty() {
+        return noop_edit(orig_range);
+    }
+    if sel == enclosing.inner {
+        let content = &source[enclosing.inner.clone()];
+        let (replacement, offset) = match enclosing.keep_outer {
+            Some(k) => (format!("{k}{content}{k}"), k.len()),
+            None => (content.to_owned(), 0),
+        };
+        return EditOp {
+            range: enclosing.outer.clone(),
+            replacement,
+            selection: Selection {
+                anchor: enclosing.outer.start + offset,
+                cursor: enclosing.outer.start + offset + content.len(),
+                drag_reveal: None,
+            },
+        };
+    }
+
+    // Reject splits that would bisect an inner link, image, code span, or
+    // nested inline construct inside `enclosing.inner` (including reference
+    // links whose definitions live in another paragraph).
+    let crosses_inner = parsed.inlines.iter().any(|s| {
+        s.start >= enclosing.inner.start
+            && s.end <= enclosing.inner.end
+            && ((s.start < sel.start && sel.start < s.end)
+                || (s.start < sel.end && sel.end < s.end))
+    });
+    if crosses_inner {
+        return noop_edit(orig_range);
+    }
+
+    let left_raw = &source[enclosing.inner.start..sel.start];
+    let mid = &source[sel.clone()];
+    let right_raw = &source[sel.end..enclosing.inner.end];
+    let left_core = left_raw.trim_end();
+    let left_ws = &left_raw[left_core.len()..];
+    let right_core = right_raw.trim_start();
+    let right_ws = &right_raw[..right_raw.len() - right_core.len()];
+
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(enclosing.delim);
+    if enclosing.delim != marker {
+        candidates.push(marker);
+    }
+
+    let mut keep_candidates = Vec::with_capacity(2);
+    match enclosing.keep_outer {
+        Some(k) => {
+            keep_candidates.push(Some(k));
+            let fallback = match k {
+                "_" => Some("*"),
+                "__" => Some("**"),
+                _ => None,
+            };
+            if let Some(fb) = fallback {
+                keep_candidates.push(Some(fb));
+            }
+        }
+        None => keep_candidates.push(None),
+    }
+
+    for keep in keep_candidates {
+        for &use_delim in &candidates {
+            let mut body = String::with_capacity(enclosing.inner.len() + 4 * use_delim.len());
+            if !left_core.is_empty() {
+                let esc = escape_trailing_backslash(left_core);
+                body.push_str(use_delim);
+                body.push_str(&esc);
+                body.push_str(use_delim);
+            }
+            body.push_str(left_ws);
+            let mid_in_body = body.len();
+            body.push_str(mid);
+            body.push_str(right_ws);
+            if !right_core.is_empty() {
+                let esc = escape_trailing_backslash(right_core);
+                body.push_str(use_delim);
+                body.push_str(&esc);
+                body.push_str(use_delim);
+            }
+            let (replacement, mid_offset) = match keep {
+                Some(k) => (format!("{k}{body}{k}"), k.len() + mid_in_body),
+                None => (body, mid_in_body),
+            };
+            let mid_after =
+                enclosing.outer.start + mid_offset..enclosing.outer.start + mid_offset + mid.len();
+            if edit_valid_in_context(
+                source,
+                body_start,
+                &enclosing.outer,
+                &replacement,
+                marker,
+                &mid_after,
+                false,
+            ) {
+                return EditOp {
+                    range: enclosing.outer.clone(),
+                    replacement,
+                    selection: Selection {
+                        anchor: mid_after.start,
+                        cursor: mid_after.end,
+                        drag_reveal: None,
+                    },
+                };
+            }
+        }
+    }
+    noop_edit(orig_range)
+}
+
+fn merge_adjacent_emphasis(
+    source: &str,
+    body_start: usize,
+    trimmed: &Range<usize>,
+    parsed: &ParsedDoc,
+    marker: &str,
+) -> Option<EditOp> {
+    let m = marker.len();
+    let spans = parsed.spans_for(marker);
+    let mut overlapping: Vec<&Range<usize>> = Vec::new();
+    for s in spans {
+        if s.end < trimmed.start {
+            continue;
+        }
+        if s.start > trimmed.end {
+            break;
+        }
+        if overlapping.last().is_some_and(|prev| s.end <= prev.end) {
+            continue;
+        }
+        if s.len() >= 2 * m {
+            overlapping.push(s);
+        }
+    }
+    if overlapping.is_empty() {
+        return None;
+    }
+
+    let union_start = trimmed.start.min(overlapping[0].start);
+    let union_end = trimmed.end.max(overlapping[overlapping.len() - 1].end);
+    let union = union_start..union_end;
+
+    let crosses_inline = parsed.inlines.iter().any(|s| {
+        (s.start < union.start && union.start < s.end && union.end > s.end)
+            || (s.start < union.end && union.end < s.end && union.start < s.start)
+    });
+    if crosses_inline {
+        return Some(noop_edit(trimmed));
+    }
+
+    // Build the combined inner text while stripping the opening/closing
+    // delimiters of every overlapping same-kind span, and map the original
+    // selection endpoints into the merged inner string.
+    let mut skip: Vec<Range<usize>> = Vec::with_capacity(overlapping.len() * 2);
+    for s in &overlapping {
+        skip.push(s.start..s.start + m);
+        skip.push(s.end - m..s.end);
+    }
+    skip.sort_by_key(|r| r.start);
+
+    let mut merged = String::with_capacity(union.len());
+    let mut pos = union.start;
+    let mut sel_start = None;
+    let mut sel_end = None;
+    let record_sel =
+        |at: usize, out_len: usize, sel_start: &mut Option<usize>, sel_end: &mut Option<usize>| {
+            if sel_start.is_none() && at >= trimmed.start {
+                *sel_start = Some(out_len);
+            }
+            if sel_end.is_none() && at >= trimmed.end {
+                *sel_end = Some(out_len);
+            }
+        };
+    for sk in &skip {
+        if sk.start > pos {
+            if pos < trimmed.start && trimmed.start < sk.start {
+                sel_start = Some(merged.len() + (trimmed.start - pos));
+            }
+            if pos < trimmed.end && trimmed.end < sk.start {
+                sel_end = Some(merged.len() + (trimmed.end - pos));
+            }
+            merged.push_str(&source[pos..sk.start]);
+        }
+        record_sel(sk.start, merged.len(), &mut sel_start, &mut sel_end);
+        pos = pos.max(sk.end);
+        record_sel(pos, merged.len(), &mut sel_start, &mut sel_end);
+    }
+    if pos < union.end {
+        if pos <= trimmed.start && trimmed.start <= union.end && sel_start.is_none() {
+            sel_start = Some(merged.len() + (trimmed.start - pos));
+        }
+        if pos <= trimmed.end && trimmed.end <= union.end && sel_end.is_none() {
+            sel_end = Some(merged.len() + (trimmed.end - pos));
+        }
+        merged.push_str(&source[pos..union.end]);
+    }
+    let mapped_start = sel_start.unwrap_or(0);
+    let mapped_end = sel_end.unwrap_or(merged.len()).max(mapped_start);
+
+    let (replacement, delim_len, inner_len) = wrap_emphasis_text(source, &union, &merged, marker);
+    let new_anchor = union.start + delim_len + mapped_start.min(inner_len);
+    let new_cursor = if mapped_end == merged.len() {
+        union.start + delim_len + inner_len
+    } else {
+        union.start + delim_len + mapped_end.min(inner_len)
+    };
+    let check_range = union.start..union.start + replacement.len();
+    if edit_valid_in_context(
+        source,
+        body_start,
+        &union,
+        &replacement,
+        marker,
+        &check_range,
+        true,
+    ) {
+        return Some(EditOp {
+            range: union,
+            replacement,
+            selection: Selection {
+                anchor: new_anchor,
+                cursor: new_cursor,
+                drag_reveal: None,
+            },
+        });
+    }
+    Some(noop_edit(trimmed))
+}
+
+fn paragraph_bounds(
+    source: &str,
+    body_start: usize,
+    range: &Range<usize>,
+) -> Range<usize> {
+    let mut start = source[body_start..range.start]
+        .rfind('\n')
+        .map_or(body_start, |i| body_start + i + 1);
+    while start > body_start {
+        let prev_end = start - 1;
+        let prev_start = source[body_start..prev_end]
+            .rfind('\n')
+            .map_or(body_start, |i| body_start + i + 1);
+        if source[prev_start..prev_end].trim().is_empty() {
+            break;
+        }
+        start = prev_start;
+    }
+    let mut end = source[range.end..]
+        .find('\n')
+        .map_or(source.len(), |i| range.end + i);
+    while end < source.len() {
+        let next_start = end + 1;
+        let next_end = source[next_start..]
+            .find('\n')
+            .map_or(source.len(), |i| next_start + i);
+        if source[next_start..next_end].trim().is_empty() {
+            break;
+        }
+        end = next_end;
+    }
+    start..end
+}
+
+fn visible_signature(markdown: &str) -> String {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut sig = String::with_capacity(markdown.len());
+    for event in Parser::new_ext(markdown, opts) {
+        match event {
+            Event::Text(t) => sig.push_str(&t),
+            Event::Code(t) => {
+                sig.push('\0');
+                sig.push('C');
+                sig.push_str(&t);
+                sig.push('\0');
+            }
+            Event::InlineHtml(t) => {
+                sig.push('\0');
+                sig.push('H');
+                sig.push_str(&t);
+                sig.push('\0');
+            }
+            Event::SoftBreak => sig.push_str("\0S"),
+            Event::HardBreak => sig.push_str("\0B"),
+            _ => {}
+        }
+    }
+    sig
+}
+
+fn edit_valid_in_context(
+    source: &str,
+    body_start: usize,
+    edit_range: &Range<usize>,
+    replacement: &str,
+    marker: &str,
+    check_range: &Range<usize>,
+    expect_formatted: bool,
+) -> bool {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let ctx = paragraph_bounds(source, body_start, edit_range);
+    let before = &source[ctx.clone()];
+    let mut after = String::with_capacity(before.len() + replacement.len());
+    after.push_str(&source[ctx.start..edit_range.start]);
+    after.push_str(replacement);
+    after.push_str(&source[edit_range.end..ctx.end]);
+
+    if visible_signature(before) != visible_signature(&after) {
+        return false;
+    }
+    let local_check = check_range.start - ctx.start..check_range.end - ctx.start;
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut has_covering = false;
+    for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
+        let matches_kind = matches!(
+            (&event, marker),
+            (Event::Start(Tag::Emphasis), "*") | (Event::Start(Tag::Strong), "**")
+        );
+        if matches_kind && r.start <= local_check.start && r.end >= local_check.end {
+            has_covering = true;
+            break;
+        }
+    }
+    has_covering == expect_formatted
+}
+
 fn wrap_emphasis(
     source: &str,
     range: &Range<usize>,
     marker: &str,
 ) -> (String, usize, usize) {
-    let inner = &source[range.clone()];
+    wrap_emphasis_text(source, range, &source[range.clone()], marker)
+}
+
+fn wrap_emphasis_text(
+    source: &str,
+    range: &Range<usize>,
+    inner: &str,
+    marker: &str,
+) -> (String, usize, usize) {
     let m = marker.len();
     let base_body = escape_trailing_backslash(inner);
     let primary = format!("{marker}{base_body}{marker}");
@@ -373,6 +853,10 @@ fn toggle_code_single(
         };
     }
 
+    if let Some(op) = split_or_merge_code_span(source, range, trimmed, &parsed.code) {
+        return op;
+    }
+
     let (replacement, fence_len, pad) = wrap_code_span(inner);
     EditOp {
         range: trimmed.clone(),
@@ -383,6 +867,152 @@ fn toggle_code_single(
             drag_reveal: None,
         },
     }
+}
+
+fn split_or_merge_code_span(
+    source: &str,
+    orig_range: &Range<usize>,
+    trimmed: &Range<usize>,
+    code_spans: &[Range<usize>],
+) -> Option<EditOp> {
+    // Check if `trimmed` is inside a single existing code span.
+    if let Some(code_range) = code_spans
+        .iter()
+        .find(|c| c.start <= trimmed.start && trimmed.end <= c.end)
+    {
+        let raw = &source[code_range.clone()];
+        let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+        if ticks == 0 || raw.len() < 2 * ticks {
+            return Some(noop_edit(orig_range));
+        }
+        let inner_start = code_range.start + ticks;
+        let inner_end = code_range.end - ticks;
+        let has_pad = inner_end >= inner_start + 2
+            && source.as_bytes()[inner_start] == b' '
+            && source.as_bytes()[inner_end - 1] == b' '
+            && source[inner_start..inner_end].bytes().any(|b| b != b' ');
+        let pad = usize::from(has_pad);
+        let content_start = inner_start + pad;
+        let content_end = inner_end - pad;
+        let sel_start = trimmed.start.max(content_start);
+        let sel_end = trimmed.end.min(content_end);
+        if sel_start >= sel_end {
+            return Some(noop_edit(orig_range));
+        }
+        if sel_start == content_start && sel_end == content_end {
+            let content = &source[content_start..content_end];
+            return Some(EditOp {
+                range: code_range.clone(),
+                replacement: content.to_owned(),
+                selection: Selection {
+                    anchor: code_range.start,
+                    cursor: code_range.start + content.len(),
+                    drag_reveal: None,
+                },
+            });
+        }
+        let left = &source[content_start..sel_start];
+        let mid = &source[sel_start..sel_end];
+        let right = &source[sel_end..content_end];
+        let mut out = String::with_capacity(raw.len() + 4);
+        if !left.is_empty() {
+            let (w, _, _) = wrap_code_span(left);
+            out.push_str(&w);
+        }
+        let mid_start = code_range.start + out.len();
+        out.push_str(mid);
+        if !right.is_empty() {
+            let (w, _, _) = wrap_code_span(right);
+            out.push_str(&w);
+        }
+        return Some(EditOp {
+            range: code_range.clone(),
+            replacement: out,
+            selection: Selection {
+                anchor: mid_start,
+                cursor: mid_start + mid.len(),
+                drag_reveal: None,
+            },
+        });
+    }
+
+    // Check if `trimmed` touches or partially straddles existing code spans at
+    // its endpoints. Leave code spans strictly contained inside `trimmed`
+    // alone so wrapping `"code with `ticks` inside"` keeps the inner backticks.
+    let overlapping: Vec<&Range<usize>> = code_spans
+        .iter()
+        .filter(|c| {
+            (c.start < trimmed.start && c.end >= trimmed.start)
+                || (c.start <= trimmed.end && c.end > trimmed.end)
+        })
+        .collect();
+    if overlapping.is_empty() {
+        return None;
+    }
+    let union_start = trimmed.start.min(overlapping[0].start);
+    let union_end = trimmed.end.max(overlapping[overlapping.len() - 1].end);
+    let mut merged = String::with_capacity(union_end - union_start);
+    let mut pos = union_start;
+    let mut sel_start = None;
+    let mut sel_end = None;
+    for c in &overlapping {
+        if c.start > pos {
+            if pos < trimmed.start && trimmed.start < c.start {
+                sel_start = Some(merged.len() + (trimmed.start - pos));
+            }
+            if pos < trimmed.end && trimmed.end < c.start {
+                sel_end = Some(merged.len() + (trimmed.end - pos));
+            }
+            merged.push_str(&source[pos..c.start]);
+        }
+        let raw = &source[c.start..c.end];
+        let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+        let inner_start = c.start + ticks;
+        let inner_end = c.end.saturating_sub(ticks);
+        let has_pad = ticks > 0
+            && inner_end >= inner_start + 2
+            && source.as_bytes()[inner_start] == b' '
+            && source.as_bytes()[inner_end - 1] == b' '
+            && source[inner_start..inner_end].bytes().any(|b| b != b' ');
+        let pad = usize::from(has_pad);
+        let (content_start, content_end) = if ticks > 0 && inner_start + pad <= inner_end - pad {
+            (inner_start + pad, inner_end - pad)
+        } else {
+            (c.start, c.end)
+        };
+        let unwrapped = &source[content_start..content_end];
+        if sel_start.is_none() && trimmed.start <= c.end {
+            let clamped = trimmed.start.clamp(content_start, content_end);
+            sel_start = Some(merged.len() + (clamped - content_start));
+        }
+        if sel_end.is_none() && trimmed.end <= c.end {
+            let clamped = trimmed.end.clamp(content_start, content_end);
+            sel_end = Some(merged.len() + (clamped - content_start));
+        }
+        merged.push_str(unwrapped);
+        pos = c.end;
+    }
+    if pos < union_end {
+        if sel_start.is_none() && trimmed.start >= pos {
+            sel_start = Some(merged.len() + (trimmed.start - pos));
+        }
+        if sel_end.is_none() && trimmed.end >= pos {
+            sel_end = Some(merged.len() + (trimmed.end - pos));
+        }
+        merged.push_str(&source[pos..union_end]);
+    }
+    let (replacement, fence_len, pad) = wrap_code_span(&merged);
+    let mapped_start = sel_start.unwrap_or(0);
+    let mapped_end = sel_end.unwrap_or(merged.len()).max(mapped_start);
+    Some(EditOp {
+        range: union_start..union_end,
+        replacement,
+        selection: Selection {
+            anchor: union_start + fence_len + pad + mapped_start,
+            cursor: union_start + fence_len + pad + mapped_end,
+            drag_reveal: None,
+        },
+    })
 }
 
 fn wrap_code_span(text: &str) -> (String, usize, usize) {
@@ -476,9 +1106,40 @@ fn escape_link_destination(dest: &str) -> String {
 }
 
 fn escape_link_label(label: &str) -> String {
+    use pulldown_cmark::Event;
+    use pulldown_cmark::LinkType;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    // Prefix with a dummy letter so `label` is always parsed in inline context
+    // (never as an indented code block, heading, list, or blockquote). Code
+    // spans, autolinks, and inline HTML take precedence over link brackets in
+    // CommonMark, and backslashes inside them are literal, so leave them alone.
+    let probe = format!("x{label}");
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut protected = vec![false; label.len()];
+    for (event, range) in Parser::new_ext(&probe, opts).into_offset_iter() {
+        let is_protected = matches!(
+            event,
+            Event::Code(_)
+                | Event::InlineHtml(_)
+                | Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink | LinkType::Email,
+                    ..
+                })
+        );
+        if is_protected && range.start >= 1 {
+            let start = (range.start - 1).min(label.len());
+            let end = (range.end - 1).min(label.len());
+            for flag in &mut protected[start..end] {
+                *flag = true;
+            }
+        }
+    }
     let mut out = String::with_capacity(label.len() + 4);
     for (i, ch) in label.char_indices() {
-        if matches!(ch, '[' | ']') && !is_escaped_at(label, i) {
+        if matches!(ch, '[' | ']') && !protected[i] && !is_escaped_at(label, i) {
             out.push('\\');
         }
         out.push(ch);
@@ -532,6 +1193,7 @@ struct ParsedDoc {
     emphasis: Vec<Range<usize>>,
     strong: Vec<Range<usize>>,
     code: Vec<Range<usize>>,
+    inlines: Vec<Range<usize>>,
 }
 
 impl ParsedDoc {
@@ -555,6 +1217,7 @@ impl ParsedDoc {
         let mut emphasis: Vec<Range<usize>> = Vec::new();
         let mut strong: Vec<Range<usize>> = Vec::new();
         let mut code: Vec<Range<usize>> = Vec::new();
+        let mut inlines: Vec<Range<usize>> = Vec::new();
         let mut current: Option<Range<usize>> = None;
         let mut in_code_block = false;
 
@@ -615,6 +1278,7 @@ impl ParsedDoc {
                 Event::Start(Tag::Emphasis) => {
                     if range.start < range.end {
                         emphasis.push(range.clone());
+                        inlines.push(range.clone());
                         let start = expand_leading_escape(source, range.start);
                         extend_span(&mut current, start..range.end);
                     }
@@ -622,6 +1286,7 @@ impl ParsedDoc {
                 Event::Start(Tag::Strong) => {
                     if range.start < range.end {
                         strong.push(range.clone());
+                        inlines.push(range.clone());
                         let start = expand_leading_escape(source, range.start);
                         extend_span(&mut current, start..range.end);
                     }
@@ -629,6 +1294,7 @@ impl ParsedDoc {
                 Event::Code(_) => {
                     if range.start < range.end {
                         code.push(range.clone());
+                        inlines.push(range.clone());
                         let start = expand_leading_escape(source, range.start);
                         extend_span(&mut current, start..range.end);
                     }
@@ -645,15 +1311,20 @@ impl ParsedDoc {
                     {
                         end += 2;
                     }
+                    inlines.push(range.start..end);
                     let start = expand_leading_escape(source, range.start);
                     extend_span(&mut current, start..end);
+                }
+                Event::Start(Tag::Strikethrough) if range.start < range.end => {
+                    inlines.push(range.clone());
+                    let start = expand_leading_escape(source, range.start);
+                    extend_span(&mut current, start..range.end);
                 }
                 Event::Text(_)
                 | Event::InlineHtml(_)
                 | Event::SoftBreak
                 | Event::HardBreak
                 | Event::FootnoteReference(_)
-                | Event::Start(Tag::Strikethrough)
                     if range.start < range.end =>
                 {
                     // Include a leading backslash escape prefix so escaped text
@@ -670,6 +1341,7 @@ impl ParsedDoc {
             emphasis,
             strong,
             code,
+            inlines,
         }
     }
 
@@ -700,29 +1372,65 @@ fn extend_span(
 
 fn toggle_inline_blocks(
     source: &str,
+    body_start: usize,
     parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
     let blocks = &parsed.blocks;
-    let first = blocks.first().expect("non-empty blocks");
-    let last = blocks.last().expect("non-empty blocks");
-    let span = first.start..last.end;
     let m = marker.len();
-    let unwrap_all = blocks
-        .iter()
-        .all(|b| has_enclosed_marker(source, b, parsed, marker));
-    let mut out = String::with_capacity(span.len() + blocks.len() * 2 * m);
-    let mut cursor = span.start;
+    let all_formatted = blocks.iter().all(|b| {
+        has_enclosed_marker(source, b, parsed, marker)
+            || has_surrounding_marker(source, b, parsed, marker).is_some()
+            || ((marker == "*" || marker == "**")
+                && enclosing_emphasis_span(source, b, parsed, marker).is_some())
+    });
+
+    let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
     for b in blocks {
-        out.push_str(&source[cursor..b.start]);
-        let chunk = &source[b.clone()];
-        if unwrap_all {
-            out.push_str(&chunk[m..chunk.len() - m]);
+        if all_formatted {
+            let op = toggle_inline_single(source, body_start, b, b, parsed, marker);
+            edits.push((op.range, op.replacement));
+        } else if (marker == "*" || marker == "**")
+            && enclosing_emphasis_span(source, b, parsed, marker).is_some()
+        {
+            // Already formatted inside an enclosing span of the same kind.
+            edits.push((b.clone(), source[b.clone()].to_owned()));
+        } else if (marker == "*" || marker == "**")
+            && let Some(op) = merge_adjacent_emphasis(source, body_start, b, parsed, marker)
+        {
+            edits.push((op.range, op.replacement));
+        } else if overlaps_code_interior(b, &parsed.code) {
+            edits.push((b.clone(), source[b.clone()].to_owned()));
         } else {
             let (wrapped, _, _) = wrap_emphasis(source, b, marker);
-            out.push_str(&wrapped);
+            edits.push((b.clone(), wrapped));
         }
-        cursor = b.end;
+    }
+
+    let first_block = blocks.first().expect("non-empty blocks");
+    let last_block = blocks.last().expect("non-empty blocks");
+    let span_start = edits
+        .iter()
+        .map(|(r, _)| r.start)
+        .min()
+        .unwrap_or(first_block.start)
+        .min(first_block.start);
+    let span_end = edits
+        .iter()
+        .map(|(r, _)| r.end)
+        .max()
+        .unwrap_or(last_block.end)
+        .max(last_block.end);
+    let span = span_start..span_end;
+    let mut out = String::with_capacity(span.len() + blocks.len() * 2 * m);
+    let mut cursor = span.start;
+    for (r, repl) in edits {
+        if r.start < cursor {
+            continue;
+        }
+        out.push_str(&source[cursor..r.start]);
+        out.push_str(&repl);
+        cursor = r.end;
     }
     out.push_str(&source[cursor..span.end]);
     let next_end = span.start + out.len();
