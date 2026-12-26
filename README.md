@@ -19,10 +19,13 @@ Yet another TUI Markdown editor. What makes this one any different?
 - Pipe text into standard input, such as `cat notes.md | md-edit`, or use `-` to open standard input
   alongside files. Use `--` before a filename that starts with `-`. Standard input opens in a
   `[stdin]` tab that can be closed without a prompt until edited.
-- Click a tab in the top bar to switch files, or press Ctrl-N and Ctrl-P. An asterisk marks tabs
-  with unsaved edits. When tabs overflow the screen, click `<` or `>` to scroll the tab bar.
-- Press Ctrl-S to save. On a `[stdin]` tab, the editor prompts for a filename. If the target file
-  already exists or changed on disk, press Ctrl-O to overwrite it or Esc to cancel.
+- Click a tab in the top bar to switch files, or press Ctrl-N and Ctrl-P. Press Ctrl-T to open a new
+  untitled tab, or Ctrl-O to open a file from disk (press Tab in the Open or Save As prompt to
+  complete paths). An asterisk marks tabs with unsaved edits. When tabs overflow the screen, click
+  `<` or `>` to scroll the tab bar.
+- Press Ctrl-S to save, or Ctrl-Shift-S to save under a new filename. On an unnamed tab, Ctrl-S
+  prompts for a filename. If the target file already exists or changed on disk, press Ctrl-O to
+  overwrite it or Esc to cancel.
 - Press Ctrl-R to reload the current file from disk and refresh all images. If the tab has unsaved
   edits, press Ctrl-R again to discard them.
 - Press Ctrl-W to close the current tab, or Ctrl-Q to quit. If there are unsaved edits, press the
@@ -32,13 +35,25 @@ Yet another TUI Markdown editor. What makes this one any different?
 
 - **Inline styles**: Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or
   ~~strikethrough~~ to reveal the Markdown delimiters while keeping the style. Move outside to hide
-  the delimiters again.
-- **Headings**: Type one to six `#` characters followed by a space. The heading grows as you type
-  and stays large while you edit the line. Use `--kitty` to force scaled headings and images, or
-  `--plain` to disable them.
-- **Ordered lists**: Items count up automatically from the first number, even if you type `1.` on
-  each line. Nested lists count separately. Move the cursor onto a number to edit the original
-  digits. Saving keeps the numbers you typed.
+  the delimiters again. Use Ctrl-B (bold), Ctrl-I (italic), Ctrl-E (inline code), and Ctrl-K (link)
+  to toggle or insert formatting around the cursor or selection.
+- **Headings**: Type one to six `#` characters followed by a space, or press Ctrl-1 through Ctrl-6
+  to toggle a heading level on the current line. The heading grows as you type and stays large while
+  you edit the line. Use `--kitty` to force scaled headings and images, or `--plain` to disable
+  them.
+- **Lists and task lists**: Ordered lists count up automatically from the first number, even if you
+  type `1.` on each line. Unordered bullets render with nested bullet glyphs when the cursor is
+  outside the marker. Task list checkboxes (`- [ ]` and `- [x]`) render as checkboxes; click a
+  checkbox or press Space on it to toggle its state, or Shift-click or arrow inside to edit the raw
+  brackets. Pressing Enter continues lists and blockquotes (and clears an empty prefix on a second
+  Enter). Press Tab or Shift-Tab on list lines to indent or outdent them. Saving keeps your original
+  Markdown.
+- **Blockquotes, callouts, and rules**: Blockquotes render with vertical bars, and GitHub alerts
+  (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) color their bars and
+  bold header labels. Horizontal rules (`---`, `***`, `___`) draw across the line width until the
+  cursor moves onto them.
+- **YAML frontmatter**: A leading `--- ... ---` YAML metadata block renders as a collapsible
+  `Frontmatter` section with YAML syntax highlighting when expanded.
 - **Fenced code**: Add a language name or file extension after the opening backticks or tildes (for
   example ```` ```rust ```` or `~~~py`) for syntax highlighting using your terminal palette. Set
   `NO_COLOR` to disable syntax colors.
@@ -69,6 +84,8 @@ Relative paths start in the current file's directory.
 
 ## Links and footnotes
 
+- Markdown link delimiters and URLs hide when the cursor is outside the link and reveal when editing
+  inside it. Moving the cursor onto a link previews its target in the status bar.
 - Click an underlined link to follow it. To edit a link instead, Shift-click it, drag to select, or
   move into it with the arrow keys.
 - Click a local file link to open it in the current tab, or Ctrl-click to open it in a new tab.
@@ -87,12 +104,14 @@ Relative paths start in the current file's directory.
   Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Hold
   Shift to extend the selection. Press Ctrl-A to select the whole file, or Esc to clear the
   selection.
-- **Copy and paste**: Press Ctrl-C to copy the selected text (including hidden Markdown markers) and
-  Ctrl-V to paste. Copy and paste also work in the Find bar and Save As prompt.
-- **Find**: Press Ctrl-F to search the current file. Single-line selections prefill the search bar.
-  Press Enter, Down, or F3 for the next match, and Up, Shift-Enter, or Shift-F3 for the previous
-  match. Press Ctrl-T to toggle case sensitivity, Ctrl-U to clear the query, or Esc to close the
-  bar. Press F3 or Shift-F3 after closing to repeat the search.
+- **Copy, cut, and paste**: Press Ctrl-C to copy, Ctrl-X to cut (including hidden Markdown markers),
+  and Ctrl-V to paste. Copy, cut, and paste also work in the Find, Replace, Open, and Save As bars.
+- **Find and replace**: Press Ctrl-F to search the current file, or Ctrl-H to open Find and Replace.
+  Single-line selections prefill the search bar. Press Enter, Down, or F3 for the next match, and
+  Up, Shift-Enter, or Shift-F3 for the previous match. In Replace mode, press Tab to switch between
+  Find and Replace, Enter in the Replace field to replace the current match, or Ctrl-L to replace
+  all matches in one undoable step. Press Ctrl-T to toggle case sensitivity, Ctrl-U to clear the
+  active field, or Esc to close the bar. Press F3 or Shift-F3 after closing to repeat the search.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 
 </details>

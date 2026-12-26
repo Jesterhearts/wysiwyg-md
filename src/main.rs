@@ -197,9 +197,11 @@ fn main() -> io::Result<()> {
     let CliAction::Open { kitty, inputs } = parse_args(env::args_os().skip(1))? else {
         println!(
             "{USAGE}\nOpen each file in a tab, or read piped stdin. Use - to read stdin \
-             explicitly.\nDefault file: untitled.md\nCtrl-N and Ctrl-P switch tabs. Ctrl-W closes \
-             a tab.\nCtrl-C copies. Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds text. Ctrl-Z \
-             undoes. Ctrl-Y redoes. Ctrl-S saves. Ctrl-Q quits."
+             explicitly.\nDefault file: untitled.md\nCtrl-T opens a new tab. Ctrl-O opens a file. \
+             Ctrl-N and Ctrl-P switch tabs. Ctrl-W closes a tab.\nCtrl-C copies. Ctrl-X cuts. \
+             Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I \
+             italicizes. Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. \
+             Ctrl-Y redoes. Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits."
         );
         return Ok(());
     };
