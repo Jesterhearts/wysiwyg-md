@@ -8197,4 +8197,254 @@ fn round_twenty_one_review_regressions_for_numbered_paragraph_setext_headings_an
     }
 }
 
+#[test]
+fn round_twenty_two_review_regressions_for_footnote_headings_multiline_setext_list_quotes_and_unparsed_prefixes()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use pulldown_cmark::Event as MdEvent;
+    use pulldown_cmark::HeadingLevel;
+    use pulldown_cmark::Options;
+    use pulldown_cmark::Parser;
+    use pulldown_cmark::Tag;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+
+    // 1. Footnote definition prefixes and 4-space continuations are preserved
+    //    when adding, changing, or toggling headings.
+    for (initial, cursor, digit, expected, expect_heading) in [
+        (
+            "[^n]: Note",
+            8,
+            '2',
+            "[^n]: ## Note",
+            Some(HeadingLevel::H2),
+        ),
+        ("[^n]:Note", 7, '2', "[^n]: ## Note", Some(HeadingLevel::H2)),
+        (
+            "[^n]: ## Note",
+            10,
+            '3',
+            "[^n]: ### Note",
+            Some(HeadingLevel::H3),
+        ),
+        ("[^n]: ## Note", 10, '2', "[^n]: Note", None),
+        (
+            "[^n]: First\n\n    Second",
+            20,
+            '2',
+            "[^n]: First\n\n    ## Second",
+            Some(HeadingLevel::H2),
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("fn_h.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+        let mut saw_fn = false;
+        let mut saw_heading = None;
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::FootnoteDefinition(name)) if &*name == "n" => saw_fn = true,
+                MdEvent::Start(Tag::Heading { level, .. }) => saw_heading = Some(level),
+                _ => {}
+            }
+        }
+        assert!(saw_fn, "footnote definition broke in {src:?}");
+        assert_eq!(saw_heading, expect_heading, "heading mismatch in {src:?}");
+    }
+
+    // 2. Multiline Setext headings preserve their full body across level
+    //    changes (keeping Setext syntax for H1/H2 and joining into single-line
+    //    ATX for H3-H6).
+    for (initial, cursor, digit, expected, expect_level, expect_text) in [
+        (
+            "Long heading\ncontinued here\n---",
+            5,
+            '1',
+            "Long heading\ncontinued here\n===",
+            Some(HeadingLevel::H1),
+            "Long headingcontinued here",
+        ),
+        (
+            "Long heading\ncontinued here\n===",
+            5,
+            '2',
+            "Long heading\ncontinued here\n---",
+            Some(HeadingLevel::H2),
+            "Long headingcontinued here",
+        ),
+        (
+            "Long heading\ncontinued here\n---",
+            15,
+            '3',
+            "### Long heading continued here",
+            Some(HeadingLevel::H3),
+            "Long heading continued here",
+        ),
+        (
+            "> Long heading\n> continued here\n> ---",
+            4,
+            '1',
+            "> Long heading\n> continued here\n> ===",
+            Some(HeadingLevel::H1),
+            "Long headingcontinued here",
+        ),
+        (
+            "> Long heading\n> continued here\n> ---",
+            18,
+            '3',
+            "> ### Long heading continued here",
+            Some(HeadingLevel::H3),
+            "Long heading continued here",
+        ),
+        (
+            "10. parent\n    > Long heading\n    > continued here\n    > ---",
+            38,
+            '3',
+            "10. parent\n    > ### Long heading continued here",
+            Some(HeadingLevel::H3),
+            "Long heading continued here",
+        ),
+        (
+            "Long heading\ncontinued here\n---",
+            5,
+            '2',
+            "Long heading\ncontinued here",
+            None,
+            "",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("msx.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+        let mut in_heading = false;
+        let mut found_level = None;
+        let mut heading_text = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::Heading { level, .. }) => {
+                    in_heading = true;
+                    found_level = Some(level);
+                }
+                MdEvent::End(pulldown_cmark::TagEnd::Heading(_)) => in_heading = false,
+                MdEvent::Text(t) if in_heading => heading_text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(found_level, expect_level, "level mismatch in {src:?}");
+        if expect_level.is_some() {
+            assert_eq!(heading_text, expect_text, "body mismatch in {src:?}");
+        }
+    }
+
+    // 3. List-indented blockquotes (`10. parent\n    > - item`) continue on
+    //    Enter and indent/outdent on Tab/Shift-Tab, while lazy non-quote lines
+    //    after a paragraph are left untouched.
+    let list_quote = "10. parent\n    > - item";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lq1.md".into(), Document::new(list_quote.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(list_quote.len());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "10. parent\n    > - item\n    > - "
+    );
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lq2.md".into(), Document::new(list_quote.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(list_quote.len());
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "10. parent\n    >   - item"
+    );
+    press(&mut editor, KeyCode::BackTab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), list_quote);
+
+    let nested_lq = "> 10. parent\n>     > - item";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lq3.md".into(), Document::new(nested_lq.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(nested_lq.len());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "> 10. parent\n>     > - item\n>     > - "
+    );
+
+    let lazy_quote = "paragraph\n    > lazy";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("lq4.md".into(), Document::new(lazy_quote.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(lazy_quote.len());
+    press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "paragraph\n    > lazy\n");
+
+    // 4. Adding a heading strips only parser-confirmed container prefixes, so
+    //    non-list `2. text` after a paragraph becomes a real ATX heading.
+    for (initial, cursor, expected, expected_text) in [
+        ("paragraph\n2. text", 14, "paragraph\n# 2. text", "2. text"),
+        ("> para\n> 2. text", 14, "> para\n> # 2. text", "2. text"),
+        (
+            "10. Parent\n    > para\n    > 2. text",
+            32,
+            "10. Parent\n    > para\n    > # 2. text",
+            "2. text",
+        ),
+        (
+            "- - item\n    continuation",
+            20,
+            "- - item\n    # continuation",
+            "continuation",
+        ),
+    ] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("up.md".into(), Document::new(initial.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, expected, "{initial:?}");
+        let mut in_h1 = false;
+        let mut text = String::new();
+        for ev in Parser::new_ext(&src, opts) {
+            match ev {
+                MdEvent::Start(Tag::Heading {
+                    level: HeadingLevel::H1,
+                    ..
+                }) => in_h1 = true,
+                MdEvent::End(pulldown_cmark::TagEnd::Heading(_)) => in_h1 = false,
+                MdEvent::Text(t) if in_h1 => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(text, expected_text, "expected H1 in {src:?}");
+    }
+}
+
 mod images;

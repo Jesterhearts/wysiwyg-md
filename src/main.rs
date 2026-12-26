@@ -3012,69 +3012,42 @@ impl Editor {
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(k.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
                 {
-                    let (block_ctx, has_list_item) = {
+                    let smart = {
                         let tab = &self.tabs[active];
-                        let sel = tab.selection.range();
-                        let len = tab.document.text.byte_len();
-                        let start = sel.start.min(len);
-                        let end = sel.end.min(len);
-                        let first_line = tab.document.text.line_of_byte(start);
-                        let line_start = tab.document.text.byte_of_line(first_line);
-                        let eff_end = if end > start && tab.document.text.byte(end - 1) == b'\n' {
-                            end - 1
-                        } else {
-                            end
-                        };
-                        let last_line = tab.document.text.line_of_byte(eff_end);
-                        let line_end = if last_line < tab.document.text.line_len() {
-                            tab.document.text.byte_of_line(last_line)
-                                + tab.document.text.line(last_line).byte_len()
-                        } else {
-                            len
-                        };
                         let preview = tab.document.preview(&mut self.syntax);
-                        (
-                            preview.block_context_at(start),
-                            preview.has_list_item_in(line_start..line_end),
-                        )
-                    };
-                    let tab = &self.tabs[active];
-                    let smart = match k.code {
-                        KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            editing::smart_enter(
-                                &tab.document.text,
-                                tab.selection,
-                                tab.newline,
-                                block_ctx,
-                                has_list_item,
-                            )
-                        }
-                        KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            editing::indent_list(
-                                &tab.document.text,
-                                tab.selection,
-                                false,
-                                block_ctx,
-                                has_list_item,
-                            )
-                        }
-                        KeyCode::BackTab => editing::indent_list(
-                            &tab.document.text,
-                            tab.selection,
-                            true,
-                            block_ctx,
-                            has_list_item,
-                        ),
-                        KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                            editing::indent_list(
+                        match k.code {
+                            KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                                editing::smart_enter(
+                                    &tab.document.text,
+                                    tab.selection,
+                                    tab.newline,
+                                    preview,
+                                )
+                            }
+                            KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                                editing::indent_list(
+                                    &tab.document.text,
+                                    tab.selection,
+                                    false,
+                                    preview,
+                                )
+                            }
+                            KeyCode::BackTab => editing::indent_list(
                                 &tab.document.text,
                                 tab.selection,
                                 true,
-                                block_ctx,
-                                has_list_item,
-                            )
+                                preview,
+                            ),
+                            KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                                editing::indent_list(
+                                    &tab.document.text,
+                                    tab.selection,
+                                    true,
+                                    preview,
+                                )
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     };
                     if let Some(op) = smart {
                         self.apply_edit(op);

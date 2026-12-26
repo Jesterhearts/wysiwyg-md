@@ -375,6 +375,7 @@ pub(super) fn parse_fragment(
     let mut link_stack: Vec<ActiveLink> = Vec::new();
     let mut heading_depth = 0usize;
     let mut table_depth = 0usize;
+    let mut footnote_depth = 0usize;
     let mut quote_depth = 0u8;
     let mut html_state = html_image::HtmlScanState::default();
     let mut details_tags: Vec<details::DetailsTag> = Vec::new();
@@ -621,6 +622,7 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
+                footnote_depth += 1;
                 if let Some(end) = source.find("]:") {
                     result.link(Link {
                         range: range.start..range.start + end + 2,
@@ -628,6 +630,10 @@ pub(super) fn parse_fragment(
                         target: Target::Reference(name.into_string()),
                     });
                 }
+                continue;
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                footnote_depth = footnote_depth.saturating_sub(1);
                 continue;
             }
             Event::Start(Tag::Image {
@@ -794,7 +800,7 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Start(Tag::BlockQuote(kind)) => {
-                let container_col = if lists.is_empty() {
+                let container_col = if lists.is_empty() && footnote_depth == 0 {
                     0
                 } else {
                     quote_container_col(text, range.start)

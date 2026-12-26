@@ -337,6 +337,41 @@ impl Preview {
         false
     }
 
+    pub fn quote_cols_in(
+        &self,
+        range: Range<usize>,
+    ) -> Vec<usize> {
+        let mut cols = Vec::new();
+        let Some(edit) = &self.edit else {
+            index_quote_cols_in(&self.original, range.start, range.end, &mut cols);
+            return cols;
+        };
+        if range.start < edit.original.start {
+            index_quote_cols_in(
+                &self.original,
+                range.start,
+                range.end.min(edit.original.start.saturating_sub(1)),
+                &mut cols,
+            );
+        }
+        let edit_limit = if edit.guard_len > 0 {
+            edit.end
+        } else {
+            usize::MAX
+        };
+        if range.end >= edit.original.start && range.start < edit_limit {
+            let local_start = range.start.saturating_sub(edit.original.start);
+            let local_end = range.end.min(edit_limit) - edit.original.start;
+            index_quote_cols_in(&edit.parsed, local_start, local_end, &mut cols);
+        }
+        if edit.guard_len > 0 && range.end >= edit.end {
+            let orig_start = edit.original.end + range.start.saturating_sub(edit.end);
+            let orig_end = edit.original.end + (range.end - edit.end);
+            index_quote_cols_in(&self.original, orig_start, orig_end, &mut cols);
+        }
+        cols
+    }
+
     pub fn table_at(
         &self,
         offset: usize,
@@ -631,6 +666,35 @@ fn index_has_list_item_in(
         }
     }
     false
+}
+
+fn index_quote_cols_in(
+    index: &Index,
+    start: usize,
+    end: usize,
+    cols: &mut Vec<usize>,
+) {
+    let first = index.spans.partition_point(|s| s.furthest_end <= start);
+    for span in &index.spans[first..] {
+        if span.range.start > end {
+            break;
+        }
+        if span.range.end <= start {
+            continue;
+        }
+        if let Style::BlockQuote {
+            depth,
+            container_col,
+            ..
+        } = span.style
+        {
+            let idx = usize::from(depth);
+            if cols.len() <= idx {
+                cols.resize(idx + 1, 0);
+            }
+            cols[idx] = cols[idx].max(usize::from(container_col));
+        }
+    }
 }
 
 fn starts_with_frontmatter_header(text: &Rope) -> bool {
