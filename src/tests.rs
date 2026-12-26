@@ -8447,4 +8447,103 @@ fn round_twenty_two_review_regressions_for_footnote_headings_multiline_setext_li
     }
 }
 
+#[test]
+fn round_twenty_three_review_regressions_for_frontmatter_headings_code_block_cursors_and_nested_quotes()
+ {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Heading shortcuts are no-ops on YAML frontmatter lines, including both
+    //    opening and closing fences, while working on body lines after
+    //    frontmatter.
+    let fm = "---\ntitle: Hello\n---\n\nBody";
+    for cursor in [0, 8, 17, 20] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("fmh.md".into(), Document::new(fm.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), fm, "cursor={cursor}");
+    }
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("fmh_body.md".into(), Document::new(fm.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(fm.len());
+    press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        "---\ntitle: Hello\n---\n\n## Body"
+    );
+
+    // Heading shortcuts are also no-ops inside fenced code blocks.
+    let fenced = "```rust\nlet value = 1;\n```";
+    for cursor in [0, 15, fenced.len()] {
+        let mut editor = crate::Editor::new(
+            vec![Tab::new("fh.md".into(), Document::new(fenced.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cursor);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), fenced, "cursor={cursor}");
+    }
+
+    // 2. Cursor-only inline formatting and link insertion are no-ops inside
+    //    fenced code blocks, indented code blocks, HTML blocks, and task
+    //    checkboxes.
+    for (initial, cursor) in [
+        ("```rust\nlet value = 1;\n```", 15),
+        ("```rust\nlet value = 1;\n```", 0),
+        ("    let value = 1;", 10),
+        ("<div>\nhello\n</div>", 8),
+        ("- [ ] task", 3),
+    ] {
+        for key in ['b', 'i', 'e', 'k'] {
+            let mut editor = crate::Editor::new(
+                vec![Tab::new("cb.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                initial,
+                "{initial:?} at {cursor} Ctrl-{key}"
+            );
+        }
+    }
+
+    // Formatting right after a task checkbox (`- [ ] |task`) still works.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "t_ok.md".into(),
+            Document::new("- [ ] task".into()),
+        )],
+        false,
+    );
+    editor.tabs[0].selection = Selection::at(6);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "- [ ] ****task");
+
+    // 3. Nested blockquote continuation lines inside a list inside an outer
+    //    blockquote render both quote bars cleanly without turning lazy
+    //    over-indented lines into quote bars.
+    let nested = "> 10. > body\n>     > next\n\nend\n";
+    assert_eq!(
+        preview(nested, nested.len()),
+        "\u{2502} 10. \u{2502} body\n\u{2502}     \u{2502} next\n\nend\n"
+    );
+    let lazy_nested = "> > body\n>     > lazy\n\nend\n";
+    assert_eq!(
+        preview(lazy_nested, lazy_nested.len()),
+        "\u{2502} \u{2502} body\n\u{2502}     > lazy\n\nend\n"
+    );
+}
+
 mod images;

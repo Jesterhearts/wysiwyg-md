@@ -69,7 +69,7 @@ pub fn toggle_inline(
     }
 
     let cursor = range.start;
-    if cursor < body_start {
+    if in_frontmatter(source, body_start, cursor) {
         return EditOp {
             range: cursor..cursor,
             replacement: String::new(),
@@ -78,7 +78,10 @@ pub fn toggle_inline(
     }
     let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
     let cursor_probe = cursor..cursor;
-    if cursor_in_parsed_delimiter(cursor, source, &parsed)
+    if parsed
+        .excluded_blocks
+        .any_overlapping(&cursor_probe, true, |_| true)
+        || cursor_in_parsed_delimiter(cursor, source, &parsed)
         || parsed
             .atomic_inlines
             .any_overlapping(&cursor_probe, true, |a| a.start < cursor && cursor < a.end)
@@ -1592,14 +1595,17 @@ pub fn insert_link(
     let body_start = frontmatter_end(source);
     if range.is_empty() {
         let start = range.start;
-        if start < body_start {
+        if in_frontmatter(source, body_start, start) {
             return noop_edit(&range);
         }
         let parsed = ParsedDoc::parse(source, body_start, &(start..start));
         let start_probe = start..start;
         if parsed
-            .links
-            .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
+            .excluded_blocks
+            .any_overlapping(&start_probe, true, |_| true)
+            || parsed
+                .links
+                .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
             || parsed
                 .code
                 .any_overlapping(&start_probe, true, |c| c.start < start && start < c.end)
@@ -1795,10 +1801,24 @@ pub fn set_heading(
         .map_or(source.len(), |i| line_start + i);
     let line = source[line_start..line_end].trim_end_matches('\r');
     let line_text_end = line_start + line.len();
+    let body_start = frontmatter_end(source);
+    if line_start < body_start {
+        return EditOp {
+            range: cursor..cursor,
+            replacement: String::new(),
+            selection,
+        };
+    }
     if let Some(op) = set_setext_heading(source, selection, level, line_start, line_text_end) {
         return op;
     }
-    let content_origin = heading_content_origin(source, line_start, line_text_end);
+    let Some(content_origin) = heading_content_origin(source, line_start, line_text_end) else {
+        return EditOp {
+            range: cursor..cursor,
+            replacement: String::new(),
+            selection,
+        };
+    };
     let content_line = &source[content_origin..line_text_end];
     let (edit_start, prefix_len, replacement) = match existing_heading_prefix(content_line) {
         Some((indent, old_level, len)) if old_level == level => {
@@ -2380,7 +2400,8 @@ fn heading_content_origin(
     source: &str,
     line_start: usize,
     line_text_end: usize,
-) -> usize {
+) -> Option<usize> {
+    use pulldown_cmark::CodeBlockKind;
     use pulldown_cmark::Event;
     use pulldown_cmark::Options;
     use pulldown_cmark::Parser;
@@ -2390,7 +2411,7 @@ fn heading_content_origin(
     let body_start = frontmatter_end(source);
     let line = &source[line_start..line_text_end];
     if line_start < body_start {
-        return line_start;
+        return None;
     }
     let opts = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
@@ -2408,14 +2429,23 @@ fn heading_content_origin(
             break;
         }
         match event {
-            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::Start(Tag::CodeBlock(kind)) => {
+                if matches!(kind, CodeBlockKind::Fenced(_)) {
+                    let trimmed_end =
+                        range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
+                    if line_start <= trimmed_end && line_text_end >= range.start {
+                        return None;
+                    }
+                }
+                in_code_block = true;
+            }
             Event::End(TagEnd::CodeBlock) => in_code_block = false,
             _ if in_code_block => {}
             Event::Start(Tag::Heading { .. })
                 if range.start >= line_start && range.start <= line_text_end =>
             {
                 if existing_heading_prefix(&source[range.start..line_text_end]).is_some() {
-                    return range.start;
+                    return Some(range.start);
                 }
             }
             Event::Start(Tag::Item) => {
@@ -2460,11 +2490,11 @@ fn heading_content_origin(
     }
 
     if let Some(after) = best_container {
-        return after;
+        return Some(after);
     }
     let active = active_containers.as_deref().unwrap_or(&containers);
     let (consumed, _) = apply_active_containers(line, line_start, active);
-    line_start + consumed
+    Some(line_start + consumed)
 }
 
 fn list_item_marker_width_at(
@@ -2695,6 +2725,7 @@ struct RefLink {
 struct ParsedDoc {
     blocks: Vec<Range<usize>>,
     block_contexts: Vec<(Range<usize>, bool)>,
+    excluded_blocks: SpanIndex,
     emphasis: SpanIndex,
     strong: SpanIndex,
     code: SpanIndex,
@@ -2704,6 +2735,28 @@ struct ParsedDoc {
     atomic_inlines: SpanIndex,
     ref_links: RefLinkIndex,
     empty_spans: SpanIndex,
+}
+
+fn in_frontmatter(
+    source: &str,
+    body_start: usize,
+    offset: usize,
+) -> bool {
+    body_start > 0
+        && (offset < body_start || (offset == body_start && !source[..body_start].ends_with('\n')))
+}
+
+fn leading_ws_start(
+    source: &str,
+    min_start: usize,
+    offset: usize,
+) -> usize {
+    let bytes = source.as_bytes();
+    let mut start = offset.min(bytes.len());
+    while start > min_start && matches!(bytes[start - 1], b' ' | b'\t') {
+        start -= 1;
+    }
+    start
 }
 
 impl ParsedDoc {
@@ -2726,6 +2779,7 @@ impl ParsedDoc {
             | Options::ENABLE_GFM;
         let mut blocks: Vec<Range<usize>> = Vec::new();
         let mut block_contexts: Vec<(Range<usize>, bool)> = Vec::new();
+        let mut excluded_blocks: Vec<Range<usize>> = Vec::new();
         let mut emphasis: Vec<Range<usize>> = Vec::new();
         let mut strong: Vec<Range<usize>> = Vec::new();
         let mut code: Vec<Range<usize>> = Vec::new();
@@ -2775,12 +2829,28 @@ impl ParsedDoc {
                         &mut block_contexts,
                         in_table_cell,
                     );
+                    let start = leading_ws_start(source, body_start, range.start);
+                    let trimmed_end =
+                        range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
+                    excluded_blocks.push(start..trimmed_end);
                     in_code_block = true;
                 }
                 Event::End(TagEnd::CodeBlock) => {
                     in_code_block = false;
                 }
                 _ if in_code_block => {}
+                Event::Start(Tag::HtmlBlock) => {
+                    flush(
+                        &mut current,
+                        &mut blocks,
+                        &mut block_contexts,
+                        in_table_cell,
+                    );
+                    let start = leading_ws_start(source, body_start, range.start);
+                    let trimmed_end =
+                        range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
+                    excluded_blocks.push(start..trimmed_end);
+                }
                 Event::Start(Tag::TableCell) => {
                     flush(
                         &mut current,
@@ -2808,8 +2878,7 @@ impl ParsedDoc {
                     | Tag::Table(_)
                     | Tag::TableHead
                     | Tag::TableRow
-                    | Tag::FootnoteDefinition(_)
-                    | Tag::HtmlBlock,
+                    | Tag::FootnoteDefinition(_),
                 )
                 | Event::End(
                     TagEnd::Paragraph
@@ -2823,14 +2892,25 @@ impl ParsedDoc {
                     | TagEnd::FootnoteDefinition
                     | TagEnd::HtmlBlock,
                 )
-                | Event::Rule
-                | Event::TaskListMarker(_) => {
+                | Event::Rule => {
                     flush(
                         &mut current,
                         &mut blocks,
                         &mut block_contexts,
                         in_table_cell,
                     );
+                }
+                Event::TaskListMarker(_) => {
+                    flush(
+                        &mut current,
+                        &mut blocks,
+                        &mut block_contexts,
+                        in_table_cell,
+                    );
+                    if range.start < range.end {
+                        excluded_blocks.push(range.clone());
+                        atomic_inlines.push(range.clone());
+                    }
                 }
                 Event::Start(Tag::Emphasis) => {
                     if range.start < range.end {
@@ -2981,6 +3061,7 @@ impl ParsedDoc {
         Self {
             blocks,
             block_contexts,
+            excluded_blocks: SpanIndex::new(excluded_blocks),
             emphasis: SpanIndex::new(emphasis),
             strong: SpanIndex::new(strong),
             code: SpanIndex::new(code),

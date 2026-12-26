@@ -1344,6 +1344,7 @@ fn nth_quote_marker(
             col += 1;
             // Consume the single optional space/column after '>' before
             // checking indentation for any nested quote marker.
+            let min_base = usize::from(container_col);
             if i < bytes.len() && bytes[i] == b' ' {
                 i += 1;
                 col += 1;
@@ -1355,13 +1356,13 @@ fn nth_quote_marker(
                 } else {
                     // Tab expands to multiple spaces; one space belongs to '>'
                     // and the rest count toward the next marker's indentation.
-                    base_col = col + 1;
+                    base_col = (col + 1).max(min_base);
                     col = next_tab;
                     i += 1;
                     continue;
                 }
             }
-            base_col = col;
+            base_col = col.max(min_base);
         } else {
             return None;
         }
