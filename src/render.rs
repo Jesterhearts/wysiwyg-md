@@ -13,6 +13,7 @@ use ratatui::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::find::FindMode;
 use crate::find::FindView;
 use crate::images::ImageStore;
 use crate::images::write_delete_placements;
@@ -173,7 +174,9 @@ fn tab_label(
 
 pub(crate) struct FindBar {
     line: Line<'static>,
+    replace_line: Option<Line<'static>>,
     pub cursor_x: Option<u16>,
+    cursor_on_replace: bool,
 }
 
 impl FindBar {
@@ -196,11 +199,22 @@ impl FindBar {
         } else {
             ""
         };
-        let (line, cursor_x) = build_input_bar(
+        let hints = if view.replace.is_some() {
+            "  |  Tab Replace  ^T Case  Esc Close"
+        } else {
+            "  |  Enter Next  Up/Down Match  ^T Case  Esc Close"
+        };
+        let query_focused = view.mode != FindMode::ReplaceValue;
+        let query_selected = if query_focused {
+            view.selected.clone()
+        } else {
+            0..0
+        };
+        let (line, query_cursor_x) = build_input_bar(
             prefix,
             view.query,
             view.cursor,
-            view.selected.clone(),
+            query_selected,
             |avail, total_query_width| {
                 if view.query.is_empty() {
                     String::new()
@@ -223,10 +237,53 @@ impl FindBar {
                     }
                 }
             },
-            "  |  Enter Next  Up/Down Match  ^T Case  Esc Close",
+            hints,
             width,
         );
-        Self { line, cursor_x }
+        let (replace_line, replace_cursor_x) = if let Some(rep) = &view.replace {
+            let rep_prefix = if total_width >= 15 {
+                " Replace: "
+            } else if total_width >= 6 {
+                "Rep: "
+            } else if total_width >= 3 {
+                "> "
+            } else {
+                ""
+            };
+            let rep_selected = if view.mode == FindMode::ReplaceValue {
+                rep.selected.clone()
+            } else {
+                0..0
+            };
+            let (rline, rx) = build_input_bar(
+                rep_prefix,
+                rep.value,
+                rep.cursor,
+                rep_selected,
+                |_, _| String::new(),
+                "  |  Enter Replace  ^L All  Tab Find  Esc Close",
+                width,
+            );
+            (Some(rline), rx)
+        } else {
+            (None, None)
+        };
+        let cursor_on_replace = view.mode == FindMode::ReplaceValue && replace_line.is_some();
+        let cursor_x = if cursor_on_replace {
+            replace_cursor_x
+        } else {
+            query_cursor_x
+        };
+        Self {
+            line,
+            replace_line,
+            cursor_x,
+            cursor_on_replace,
+        }
+    }
+
+    pub fn height(&self) -> u16 {
+        if self.replace_line.is_some() { 2 } else { 1 }
     }
 }
 
@@ -396,6 +453,15 @@ pub(crate) enum Footer<'a> {
     Save(&'a SaveBar),
 }
 
+impl Footer<'_> {
+    fn height(&self) -> u16 {
+        match self {
+            Footer::Find(find) => find.height(),
+            Footer::Status(_) | Footer::Save(_) => 1,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     terminal: &mut DefaultTerminal,
@@ -438,11 +504,11 @@ where
     B::Error: Into<io::Error>,
 {
     if kitty_graphics {
-        let clear_rows = terminal
-            .current_buffer_mut()
-            .area
-            .height
-            .max(bar.height().saturating_add(height).saturating_add(1));
+        let clear_rows = terminal.current_buffer_mut().area.height.max(
+            bar.height()
+                .saturating_add(height)
+                .saturating_add(footer.height()),
+        );
         if let Some(store) = images.as_deref_mut() {
             for id in store.take_pending_deletes() {
                 write_free_image(out, id)?;
@@ -461,10 +527,10 @@ where
     }
     let prev_area = terminal.current_buffer_mut().area;
     terminal.swap_buffers();
-    let mut bottom = None;
+    let mut area_height = 0u16;
     terminal
         .draw(|frame| {
-            bottom = frame.area().height.checked_sub(1);
+            area_height = frame.area().height;
             body(frame, page, top, height, &footer, bar);
         })
         .map_err(Into::into)?;
@@ -488,8 +554,17 @@ where
         let placements = collect_kitty_placements(page, top, height, bar.height());
         emit_kitty_placements(out, &placements, store)?;
     }
+    let bottom = area_height.checked_sub(1);
     match footer {
-        Footer::Find(find) => cursor = find.cursor_x.zip(bottom),
+        Footer::Find(find) => {
+            let row = if find.replace_line.is_some() && !find.cursor_on_replace && area_height >= 2
+            {
+                Some(area_height - 2)
+            } else {
+                bottom
+            };
+            cursor = find.cursor_x.zip(row);
+        }
         Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
         Footer::Status(_) => {}
     }
@@ -602,7 +677,19 @@ pub(crate) fn body(
             frame.render_widget(Line::from(safe).reversed(), bottom);
         }
         Footer::Find(find) => {
-            frame.render_widget(&find.line, bottom);
+            if let Some(replace_line) = &find.replace_line {
+                if area.height >= 2 {
+                    let top_row = Rect::new(area.x, area.y + area.height - 2, area.width, 1);
+                    frame.render_widget(&find.line, top_row);
+                    frame.render_widget(replace_line, bottom);
+                } else if find.cursor_on_replace {
+                    frame.render_widget(replace_line, bottom);
+                } else {
+                    frame.render_widget(&find.line, bottom);
+                }
+            } else {
+                frame.render_widget(&find.line, bottom);
+            }
         }
         Footer::Save(save) => {
             frame.render_widget(&save.line, bottom);

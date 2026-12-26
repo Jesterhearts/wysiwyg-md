@@ -5556,4 +5556,122 @@ fn yaml_frontmatter_collapses_expands_highlights_and_stays_at_document_start() {
     assert!(idx.details_blocks().is_empty());
 }
 
+#[test]
+fn ctrl_x_cuts_selection_and_ctrl_h_replaces_single_and_all() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "edit.md".into(),
+            Document::new("alpha beta alpha gamma alpha".into()),
+        )],
+        false,
+    );
+    let now = Instant::now();
+
+    // Select "alpha" and cut with Ctrl-X, then paste at the end.
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: 5,
+        drag_reveal: None,
+    };
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(editor.tabs[0].document.source(), " beta alpha gamma alpha");
+    assert_eq!(editor.status(), " Cut");
+
+    editor.tabs[0].selection = Selection::at(editor.tabs[0].document.source().len());
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        " beta alpha gamma alphaalpha"
+    );
+
+    // Open Find and Replace with Ctrl-H, search "alpha", Tab to Replace, enter
+    // "aa".
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert!(editor.find.is_replace());
+    for c in "alpha".chars() {
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+            60,
+            10,
+            now,
+        );
+    }
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        60,
+        10,
+        now,
+    );
+    for c in "ALPHA!".chars() {
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+            60,
+            10,
+            now,
+        );
+    }
+
+    // Enter replaces the active match and advances past it (no infinite loop
+    // even though "ALPHA!" contains "alpha" case-insensitively).
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        " beta ALPHA! gamma alphaalpha"
+    );
+
+    // Replace All with Ctrl-L replaces all remaining matches atomically.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        " beta ALPHA!! gamma ALPHA!ALPHA!"
+    );
+
+    // Close Find bar and verify one Ctrl-Z undoes the entire Replace All.
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        60,
+        10,
+        now,
+    );
+    assert!(!editor.find.is_open());
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+        60,
+        10,
+        now,
+    );
+    assert_eq!(
+        editor.tabs[0].document.source(),
+        " beta ALPHA! gamma alphaalpha"
+    );
+}
+
 mod images;

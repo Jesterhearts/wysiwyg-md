@@ -1479,8 +1479,12 @@ fn apply_find(
             *follow = true;
             *scrolled = false;
         }
-        find::FindOutcome::Copy | find::FindOutcome::Paste => {
-            unreachable!("clipboard find outcomes are handled by Editor")
+        find::FindOutcome::Copy
+        | find::FindOutcome::Cut
+        | find::FindOutcome::Paste
+        | find::FindOutcome::ReplaceOne { .. }
+        | find::FindOutcome::ReplaceAll { .. } => {
+            unreachable!("editor-owned find outcomes are handled by Editor")
         }
         find::FindOutcome::NextTab | find::FindOutcome::PrevTab => {
             let count = tabs.len();
@@ -1752,14 +1756,156 @@ impl Editor {
         }
     }
 
+    fn footer_height(
+        &self,
+        total_height: u16,
+        bar_height: u16,
+    ) -> u16 {
+        if !self.save_as.is_open()
+            && self.find.is_replace()
+            && total_height >= bar_height.saturating_add(4)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     fn copy_text(
         &mut self,
         text: &str,
-    ) {
+    ) -> bool {
         match self.clipboard.copy(text) {
-            Ok(()) => self.message = " Copied".into(),
-            Err(e) => self.message = format!(" Copy failed: {e}"),
+            Ok(()) => {
+                self.message = " Copied".into();
+                true
+            }
+            Err(e) => {
+                self.message = format!(" Copy failed: {e}");
+                false
+            }
         }
+    }
+
+    fn cut_active(&mut self) {
+        let range = self.tabs[self.active].selection.range();
+        if range.is_empty() {
+            return;
+        }
+        let selected = self.tabs[self.active]
+            .document
+            .text
+            .byte_slice(range.clone())
+            .to_string();
+        if !self.copy_text(&selected) {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        tab.adjust_details_after_edit(&range, 0);
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &range,
+            "",
+            &tab.document.text,
+        );
+        tab.selection = Selection::at(tab.document.replace(tab.selection, range, "", None));
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+        self.message = " Cut".into();
+    }
+
+    fn replace_one_match(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        if range.end > tab.document.text.byte_len() {
+            return;
+        }
+        tab.adjust_details_after_edit(&range, replacement.len());
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &range,
+            replacement,
+            &tab.document.text,
+        );
+        let end = tab
+            .document
+            .replace(tab.selection, range, replacement, None);
+        tab.selection = Selection::at(end);
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+        let outcome = self.find.after_replace(&tab.document.text, end);
+        apply_find(
+            outcome,
+            &mut self.tabs,
+            &mut self.active,
+            &mut self.first_visible,
+            &mut self.find,
+            &mut self.syntax,
+            &mut self.follow,
+            &mut self.scrolled,
+        );
+    }
+
+    fn replace_all_matches(
+        &mut self,
+        matches: &[Range<usize>],
+        replacement: &str,
+    ) {
+        let Some(first) = matches.first() else {
+            return;
+        };
+        let last = matches.last().expect("non-empty matches");
+        let tab = &mut self.tabs[self.active];
+        if last.end > tab.document.text.byte_len() {
+            return;
+        }
+        let span = first.start..last.end;
+        let mut built = String::with_capacity(span.len());
+        let mut cursor = span.start;
+        for m in matches {
+            if m.start > cursor {
+                for chunk in tab.document.text.byte_slice(cursor..m.start).chunks() {
+                    built.push_str(chunk);
+                }
+            }
+            built.push_str(replacement);
+            cursor = m.end;
+        }
+        for m in matches.iter().rev() {
+            tab.adjust_details_after_edit(m, replacement.len());
+        }
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &span,
+            &built,
+            &tab.document.text,
+        );
+        let end = tab.document.replace(tab.selection, span, &built, None);
+        tab.selection = Selection::at(end);
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+        let outcome = self.find.after_replace(&tab.document.text, end);
+        apply_find(
+            outcome,
+            &mut self.tabs,
+            &mut self.active,
+            &mut self.first_visible,
+            &mut self.find,
+            &mut self.syntax,
+            &mut self.follow,
+            &mut self.scrolled,
+        );
+        self.message = format!(
+            " Replaced {} match{}",
+            matches.len(),
+            if matches.len() == 1 { "" } else { "es" }
+        );
     }
 
     fn paste_into_active(
@@ -1971,6 +2117,16 @@ impl Editor {
                                 }
                                 self.follow = false;
                             }
+                            save_as::SavePromptOutcome::Cut => {
+                                if let Some(selected) =
+                                    self.save_as.selected_text().map(str::to_owned)
+                                    && self.copy_text(&selected)
+                                {
+                                    let _ = self.save_as.cut_selected();
+                                    self.message = " Cut".into();
+                                }
+                                self.follow = false;
+                            }
                             save_as::SavePromptOutcome::Paste => {
                                 match self.clipboard.paste() {
                                     Ok(value) if !value.is_empty() => self.save_as.paste(&value),
@@ -2034,6 +2190,36 @@ impl Editor {
                                     self.copy_text(&selected);
                                 }
                                 self.follow = false;
+                            }
+                            find::FindOutcome::Cut => {
+                                if let Some(selected) = self.find.selected_text().map(str::to_owned)
+                                    && self.copy_text(&selected)
+                                    && let Some((_, outcome)) =
+                                        self.find.cut_selected(&self.tabs[active].document.text)
+                                {
+                                    apply_find(
+                                        outcome,
+                                        &mut self.tabs,
+                                        &mut self.active,
+                                        &mut self.first_visible,
+                                        &mut self.find,
+                                        &mut self.syntax,
+                                        &mut self.follow,
+                                        &mut self.scrolled,
+                                    );
+                                    self.message = " Cut".into();
+                                } else {
+                                    self.follow = false;
+                                }
+                            }
+                            find::FindOutcome::ReplaceOne { range, replacement } => {
+                                self.replace_one_match(range, &replacement);
+                            }
+                            find::FindOutcome::ReplaceAll {
+                                matches,
+                                replacement,
+                            } => {
+                                self.replace_all_matches(&matches, &replacement);
                             }
                             find::FindOutcome::Paste => match self.clipboard.paste() {
                                 Ok(value) if !value.is_empty() => {
@@ -2417,6 +2603,9 @@ impl Editor {
                             self.copy_text(&selected);
                         }
                     }
+                    KeyCode::Char('x' | 'X') => {
+                        self.cut_active();
+                    }
                     KeyCode::Char('v' | 'V') => match self.clipboard.paste() {
                         Ok(value) if !value.is_empty() => self.paste_into_active(&value),
                         Ok(_) => {}
@@ -2445,6 +2634,25 @@ impl Editor {
                         self.scrolled = was_scrolled;
                         let tab = &self.tabs[active];
                         let outcome = self.find.open(
+                            &tab.document.text,
+                            tab.selection,
+                            tab.active_match().cloned(),
+                        );
+                        apply_find(
+                            outcome,
+                            &mut self.tabs,
+                            &mut self.active,
+                            &mut self.first_visible,
+                            &mut self.find,
+                            &mut self.syntax,
+                            &mut self.follow,
+                            &mut self.scrolled,
+                        );
+                    }
+                    KeyCode::Char('h' | 'H') => {
+                        self.scrolled = was_scrolled;
+                        let tab = &self.tabs[active];
+                        let outcome = self.find.open_replace(
                             &tab.document.text,
                             tab.selection,
                             tab.active_match().cloned(),
@@ -2716,7 +2924,8 @@ impl Editor {
             self.images.poll_finished();
         }
         let bar = render::TabBar::new(&self.tabs, self.active, self.first_visible, width, height);
-        let body_height = height.saturating_sub(1 + bar.height());
+        let body_height =
+            height.saturating_sub(self.footer_height(height, bar.height()) + bar.height());
         let view = layout::View {
             width,
             height: body_height,
@@ -2866,7 +3075,9 @@ where
         size.width,
         size.height,
     );
-    let height = size.height.saturating_sub(1 + bar.height());
+    let height = size
+        .height
+        .saturating_sub(editor.footer_height(size.height, bar.height()) + bar.height());
     let view = layout::View {
         width: size.width,
         height,

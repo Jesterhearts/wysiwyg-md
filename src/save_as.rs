@@ -17,6 +17,7 @@ pub enum SavePromptOutcome {
     Closed,
     Submit(PathBuf),
     Copy,
+    Cut,
     Paste,
 }
 
@@ -97,6 +98,7 @@ impl SavePrompt {
                 SavePromptKey::PassThrough
             }
             KeyCode::Char('c' | 'C') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Copy),
+            KeyCode::Char('x' | 'X') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Cut),
             KeyCode::Char('v' | 'V') if ctrl => SavePromptKey::Handled(SavePromptOutcome::Paste),
             KeyCode::Char('s' | 'S' | 'a' | 'A') if ctrl => {
                 self.select_all();
@@ -180,6 +182,16 @@ impl SavePrompt {
             }
             _ => SavePromptKey::Handled(SavePromptOutcome::Stay),
         }
+    }
+
+    pub fn cut_selected(&mut self) -> Option<String> {
+        let range = self.selected_range();
+        if range.is_empty() {
+            return None;
+        }
+        let cut = self.path[range.clone()].to_owned();
+        self.replace_path(range, "");
+        Some(cut)
     }
 
     pub fn paste(
