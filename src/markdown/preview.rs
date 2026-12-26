@@ -11,6 +11,7 @@ use super::Style;
 use super::SyntaxCache;
 use super::is_details_open;
 use super::parse;
+use super::parse_fragment;
 
 // Rebuild checkpoints once after a large paste or a long typing session.
 // A large *existing* block may have no closer checkpoints to switch to.
@@ -112,7 +113,7 @@ impl Preview {
         if source.contains("]:") || (self.has_definitions && source.contains("[^")) {
             return false;
         }
-        edit.parsed = parse(&source, &mut edit.syntax);
+        edit.parsed = parse_fragment(&source, &mut edit.syntax, start == 0);
         if edit.parsed.has_cross_block_html || (self.has_definitions && edit.parsed.unresolved_link)
         {
             return false;

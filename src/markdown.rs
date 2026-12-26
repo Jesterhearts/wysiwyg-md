@@ -63,16 +63,20 @@ pub enum Target {
     Reference(String),
 }
 
-fn options() -> Options {
-    Options::ENABLE_STRIKETHROUGH
+fn options(allow_frontmatter: bool) -> Options {
+    let mut opts = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM
+        | Options::ENABLE_GFM;
+    if allow_frontmatter {
+        opts |= Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    }
+    opts
 }
 
 fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    Parser::new_ext(text, options()).into_offset_iter()
+    Parser::new_ext(text, options(true)).into_offset_iter()
 }
 
 pub fn footnote(
@@ -307,8 +311,17 @@ pub fn parse(
     text: &str,
     cache: &mut SyntaxCache,
 ) -> Index {
+    parse_fragment(text, cache, true)
+}
+
+pub(super) fn parse_fragment(
+    text: &str,
+    cache: &mut SyntaxCache,
+    allow_frontmatter: bool,
+) -> Index {
     let mut current = SyntaxCache::default();
     let mut tables = Vec::new();
+    let mut frontmatter: Option<DetailsBlock> = None;
     let mut result = Index::default();
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
@@ -329,7 +342,8 @@ pub fn parse(
         unresolved_link = true;
         None
     };
-    let parser = Parser::new_with_broken_link_callback(text, options(), Some(missing));
+    let parser =
+        Parser::new_with_broken_link_callback(text, options(allow_frontmatter), Some(missing));
     // Observe the end of a fence even when the syntax highlighter consumes it.
     let mut input = parser
         .into_offset_iter()
@@ -358,8 +372,10 @@ pub fn parse(
             html_state.reconcile_closing_only(&text[scanned_end..range.start]);
             html_state.break_delimiter_run();
         }
-        let advances_to_end = matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock))
-            || !matches!(event, Event::Start(_));
+        let advances_to_end = matches!(
+            event,
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_))
+        ) || !matches!(event, Event::Start(_));
         scanned_end = scanned_end.max(if advances_to_end {
             range.end
         } else {
@@ -380,6 +396,17 @@ pub fn parse(
             has_cross_block_html = true;
         }
         let (width, style) = match event {
+            Event::Start(Tag::MetadataBlock(_)) => {
+                result.no_image(range.clone());
+                let body = input.by_ref().take_while(|(event, _)| {
+                    !matches!(event, Event::End(TagEnd::MetadataBlock(_)))
+                });
+                syntax::highlight("yaml", body, &mut result, cache, &mut current);
+                if frontmatter.is_none() {
+                    frontmatter = frontmatter_block(text, &range);
+                }
+                continue;
+            }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                 result.no_image(range);
                 html_state.advance_suppression_text(source);
@@ -714,7 +741,11 @@ pub fn parse(
     }
     *cache = current;
     result.tables = tables;
-    result.details = details::build_blocks(text, details_tags);
+    let mut blocks = details::build_blocks(text, details_tags);
+    if let Some(fm) = frontmatter {
+        blocks.insert(0, fm);
+    }
+    result.details = blocks;
     result.checkpoints = checkpoints;
     result.unresolved_link = unresolved_link;
     result.has_cross_block_html = has_cross_block_html;
@@ -1253,6 +1284,41 @@ fn find_matching_bracket(bytes: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+fn frontmatter_block(
+    text: &str,
+    range: &Range<usize>,
+) -> Option<DetailsBlock> {
+    if range.start != 0 || range.end > text.len() {
+        return None;
+    }
+    let slice = &text[range.clone()];
+    let without_lf = slice.strip_suffix('\n').unwrap_or(slice);
+    let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+    let close_line_end = range.start + trimmed.len();
+    let open_line_end = {
+        let end = text[range.start..close_line_end]
+            .find('\n')
+            .map_or(close_line_end, |i| range.start + i);
+        if end > range.start && text.as_bytes()[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        }
+    };
+    let close_line_start = text[..close_line_end].rfind('\n').map_or(0, |i| i + 1);
+    if close_line_start <= open_line_end {
+        return None;
+    }
+    Some(DetailsBlock {
+        range: range.start..close_line_end,
+        open_tag: range.start..open_line_end,
+        header: Some(range.start..open_line_end),
+        footer: Some(close_line_start..close_line_end),
+        summary: "Frontmatter".into(),
+        default_open: false,
+    })
 }
 
 fn hide(

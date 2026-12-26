@@ -5449,4 +5449,111 @@ fn links_hide_syntax_until_edited_and_preview_target_in_status_bar() {
     assert!(!default_status.contains("-> "), "status: {default_status}");
 }
 
+#[test]
+fn yaml_frontmatter_collapses_expands_highlights_and_stays_at_document_start() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+    use ratatui::style::Color;
+
+    let text = "---\ntitle: Hello\ntags: [rust]\n---\n\n# Heading\n\nBody\n";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("post.md".into(), Document::new(text.into()))],
+        false,
+    );
+    let view = crate::layout::View {
+        width: 40,
+        height: 10,
+        kitty: false,
+    };
+    let render = |editor: &mut crate::Editor| -> Vec<String> {
+        let tab = &mut editor.tabs[0];
+        let index = tab.document.preview(&mut editor.syntax);
+        let window = view.window_with_state(
+            &tab.document.text,
+            index,
+            tab.selection.cursor,
+            tab.stable_image_preview.as_ref(),
+            &tab.details_open,
+        );
+        let details_ctx = crate::layout::DetailsContext {
+            open: &tab.details_open,
+            revealed: tab.revealed_details,
+        };
+        let page = view.page_with_state(
+            &window,
+            index,
+            tab.selection,
+            Default::default(),
+            None,
+            Some(&details_ctx),
+        );
+        let backend = ratatui::backend::TestBackend::new(40, 10);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let bar = crate::render::TabBar::default();
+        let status = editor.status();
+        terminal
+            .draw(|f| {
+                crate::render::body(
+                    f,
+                    &page,
+                    0,
+                    9,
+                    &crate::render::Footer::Status(&status),
+                    &bar,
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..9)
+            .map(|y| {
+                (0..40)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    // Frontmatter starts collapsed with a twisty header.
+    let collapsed = render(&mut editor);
+    assert_eq!(collapsed[0], "\u{25B8} Frontmatter");
+    assert_eq!(collapsed[1], "");
+    assert_eq!(collapsed[2], "Heading");
+
+    // Pressing Enter on the collapsed header expands it without editing the
+    // file.
+    let now = Instant::now();
+    editor.send(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        40,
+        10,
+        now,
+    );
+    assert!(!editor.tabs[0].document.dirty());
+    let expanded = render(&mut editor);
+    assert_eq!(expanded[0], "\u{25BE} Frontmatter");
+    assert_eq!(expanded[1], "title: Hello");
+    assert_eq!(expanded[2], "tags: [rust]");
+    assert_eq!(expanded[3], "└───");
+    assert_eq!(expanded[5], "Heading");
+
+    // YAML keys/values inside frontmatter receive syntax highlighting.
+    let md =
+        crate::markdown::parse(text, &mut Default::default()).formats(text, 0..text.len(), 0, None);
+    let title_pos = text.find("title").unwrap();
+    assert_ne!(md.formats[title_pos].foreground, Color::Reset);
+
+    // Mid-document horizontal rules are never misparsed as frontmatter even on
+    // local edits.
+    let mid = "intro\n\n---\n\nmiddle\n\n---\n\nend";
+    let mut doc = Document::new(mid.into());
+    let mut syntax = Default::default();
+    let _ = doc.preview(&mut syntax);
+    let edit_at = mid.find("middle").unwrap();
+    doc.replace(Selection::at(edit_at), edit_at..edit_at, "x", None);
+    let idx = doc.preview(&mut syntax);
+    assert!(idx.details_blocks().is_empty());
+}
+
 mod images;
