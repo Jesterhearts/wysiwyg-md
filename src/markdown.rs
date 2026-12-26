@@ -63,20 +63,19 @@ pub enum Target {
     Reference(String),
 }
 
-fn options(allow_frontmatter: bool) -> Options {
-    let mut opts = Options::ENABLE_STRIKETHROUGH
+fn options() -> Options {
+    Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
-    if allow_frontmatter {
-        opts |= Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    }
-    opts
+        | Options::ENABLE_GFM
 }
 
 fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    Parser::new_ext(text, options(true)).into_offset_iter()
+    let body_start = leading_yaml_frontmatter(text).map_or(0, |fm| fm.full_end);
+    Parser::new_ext(&text[body_start..], options())
+        .into_offset_iter()
+        .map(move |(event, range)| (event, range.start + body_start..range.end + body_start))
 }
 
 pub fn footnote(
@@ -342,6 +341,34 @@ pub(super) fn parse_fragment(
     let mut tables = Vec::new();
     let mut frontmatter: Option<DetailsBlock> = None;
     let mut result = Index::default();
+    // Parse leading YAML frontmatter directly instead of enabling
+    // ENABLE_YAML_STYLE_METADATA_BLOCKS globally, because pulldown-cmark also
+    // accepts metadata blocks mid-document between ordinary horizontal rules.
+    let body_start = if allow_frontmatter && let Some(fm) = leading_yaml_frontmatter(text) {
+        result.suppressed_blocks.push(BlockSpan {
+            start: 0,
+            body_start: Some(0),
+            end: fm.close_line_end,
+        });
+        result.no_image(0..fm.full_end);
+        if fm.yaml_body.start < fm.yaml_body.end {
+            let yaml_slice = &text[fm.yaml_body.clone()];
+            let body_events =
+                std::iter::once((Event::Text(yaml_slice.into()), fm.yaml_body.clone()));
+            syntax::highlight("yaml", body_events, &mut result, cache, &mut current);
+        }
+        frontmatter = Some(DetailsBlock {
+            range: 0..fm.close_line_end,
+            open_tag: 0..fm.open_line_end,
+            header: Some(0..fm.open_line_end),
+            footer: Some(fm.close_line_start..fm.close_line_end),
+            summary: "Frontmatter".into(),
+            default_open: false,
+        });
+        fm.full_end
+    } else {
+        0
+    };
     // Bullet lists also need a stack entry so they pause the enclosing counter.
     let mut lists = Vec::new();
     let mut image_stack: Vec<usize> = Vec::new();
@@ -351,7 +378,7 @@ pub(super) fn parse_fragment(
     let mut html_state = html_image::HtmlScanState::default();
     let mut details_tags: Vec<details::DetailsTag> = Vec::new();
     let mut has_cross_block_html = false;
-    let mut scanned_end = 0usize;
+    let mut scanned_end = body_start;
     let depth = Cell::new(0usize);
     let mut checkpoints = Vec::new();
     // Let the parser distinguish inline links from reference syntax, including
@@ -362,10 +389,11 @@ pub(super) fn parse_fragment(
         None
     };
     let parser =
-        Parser::new_with_broken_link_callback(text, options(allow_frontmatter), Some(missing));
+        Parser::new_with_broken_link_callback(&text[body_start..], options(), Some(missing));
     // Observe the end of a fence even when the syntax highlighter consumes it.
     let mut input = parser
         .into_offset_iter()
+        .map(|(event, range)| (event, range.start + body_start..range.end + body_start))
         .inspect(|(event, range)| match event {
             Event::Start(tag) => {
                 if depth.get() == 0
@@ -415,24 +443,6 @@ pub(super) fn parse_fragment(
             has_cross_block_html = true;
         }
         let (width, style) = match event {
-            Event::Start(Tag::MetadataBlock(_)) => {
-                let without_lf = source.strip_suffix('\n').unwrap_or(source);
-                let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
-                result.suppressed_blocks.push(BlockSpan {
-                    start: range.start,
-                    body_start: Some(range.start),
-                    end: range.start + trimmed.len(),
-                });
-                result.no_image(range.clone());
-                let body = input.by_ref().take_while(|(event, _)| {
-                    !matches!(event, Event::End(TagEnd::MetadataBlock(_)))
-                });
-                syntax::highlight("yaml", body, &mut result, cache, &mut current);
-                if frontmatter.is_none() {
-                    frontmatter = frontmatter_block(text, &range);
-                }
-                continue;
-            }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                 let without_lf = source.strip_suffix('\n').unwrap_or(source);
                 let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
@@ -1431,39 +1441,47 @@ fn find_matching_bracket(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn frontmatter_block(
-    text: &str,
-    range: &Range<usize>,
-) -> Option<DetailsBlock> {
-    if range.start != 0 || range.end > text.len() {
+struct LeadingFrontmatter {
+    open_line_end: usize,
+    yaml_body: Range<usize>,
+    close_line_start: usize,
+    close_line_end: usize,
+    full_end: usize,
+}
+
+fn leading_yaml_frontmatter(text: &str) -> Option<LeadingFrontmatter> {
+    let first_lf = text.find('\n')?;
+    let open_line = text[..first_lf].trim_end_matches('\r');
+    if open_line.trim_end_matches([' ', '\t']) != "---" {
         return None;
     }
-    let slice = &text[range.clone()];
-    let without_lf = slice.strip_suffix('\n').unwrap_or(slice);
-    let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
-    let close_line_end = range.start + trimmed.len();
-    let open_line_end = {
-        let end = text[range.start..close_line_end]
-            .find('\n')
-            .map_or(close_line_end, |i| range.start + i);
-        if end > range.start && text.as_bytes()[end - 1] == b'\r' {
-            end - 1
-        } else {
-            end
+    let open_line_end = open_line.len();
+    let body_start = first_lf + 1;
+    let mut pos = body_start;
+    while pos < text.len() {
+        let next_lf = text[pos..].find('\n').map(|i| pos + i);
+        let raw_end = next_lf.unwrap_or(text.len());
+        let line = text[pos..raw_end].trim_end_matches('\r');
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed == "---" || trimmed == "..." {
+            let close_line_end = pos + line.len();
+            let full_end = next_lf.map_or(text.len(), |lf| lf + 1);
+            return Some(LeadingFrontmatter {
+                open_line_end,
+                yaml_body: body_start..pos,
+                close_line_start: pos,
+                close_line_end,
+                full_end,
+            });
         }
-    };
-    let close_line_start = text[..close_line_end].rfind('\n').map_or(0, |i| i + 1);
-    if close_line_start <= open_line_end {
-        return None;
+        // A blank line immediately after the opening '---' means it is an
+        // ordinary horizontal rule, not a YAML frontmatter block.
+        if pos == body_start && trimmed.is_empty() {
+            return None;
+        }
+        pos = next_lf.map_or(text.len(), |lf| lf + 1);
     }
-    Some(DetailsBlock {
-        range: range.start..close_line_end,
-        open_tag: range.start..open_line_end,
-        header: Some(range.start..open_line_end),
-        footer: Some(close_line_start..close_line_end),
-        summary: "Frontmatter".into(),
-        default_open: false,
-    })
+    None
 }
 
 fn hide(

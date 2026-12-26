@@ -6453,4 +6453,60 @@ fn round_four_review_regressions_for_paragraphs_rope_headings_html_and_lazy_quot
     assert_eq!(row1, "    > literal");
 }
 
+#[test]
+fn round_five_review_regressions_for_utf8_tab_mid_rules_and_split_emphasis() {
+    use crossterm::event::Event;
+    use crossterm::event::KeyEvent;
+
+    let now = Instant::now();
+    let press = |editor: &mut crate::Editor, code: KeyCode, mods: KeyModifiers| {
+        editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+    };
+
+    // 1. Tab/Shift-Tab on a list selection ending in a multibyte UTF-8
+    //    character does not panic.
+    let utf8_list = "- 界";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("u.md".into(), Document::new(utf8_list.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 0,
+        cursor: utf8_list.len(),
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(editor.tabs[0].document.source(), "  - 界");
+    press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(editor.tabs[0].document.source(), "- 界");
+
+    // 2. Mid-document horizontal rules never swallow Markdown content as YAML
+    //    metadata.
+    let mid_rules = "intro\n\n---\ntitle: [docs](url)\n\n---\n";
+    let md = crate::markdown::parse(mid_rules, &mut Default::default()).formats(
+        mid_rules,
+        0..mid_rules.len(),
+        0,
+        None,
+    );
+    assert_eq!(md.links.len(), 1);
+    assert_eq!(md.links[0].target, Target::Url("url".into()));
+    assert!(md.details.is_empty());
+
+    // 3. Selecting across two separate bold spans does not unwrap their outer
+    //    markers.
+    let split = "**one** and **two**";
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("s.md".into(), Document::new(split.into()))],
+        false,
+    );
+    editor.tabs[0].selection = Selection {
+        anchor: 2,
+        cursor: 17,
+        drag_reveal: None,
+    };
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_ne!(editor.tabs[0].document.source(), "one** and **two");
+}
+
 mod images;

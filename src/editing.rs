@@ -474,7 +474,13 @@ fn has_surrounding_marker(
     if marker == "*" {
         let left_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
         let right_stars = after.bytes().take_while(|&b| b == b'*').count();
-        return left_stars % 2 == 1 && right_stars % 2 == 1;
+        if left_stars % 2 == 0 || right_stars % 2 == 0 {
+            return false;
+        }
+    }
+    if !range.is_empty() {
+        let m = marker.len();
+        return has_enclosed_marker(&source[range.start - m..range.end + m], marker);
     }
     true
 }
@@ -593,7 +599,7 @@ pub fn indent_list(
     let end = range.end.min(len);
     let first_line_idx = text.line_of_byte(start);
     let first_line_start = text.byte_of_line(first_line_idx);
-    let effective_end = if end > start && text.byte_slice(end - 1..end) == "\n" {
+    let effective_end = if end > start && text.byte(end - 1) == b'\n' {
         end - 1
     } else {
         end
