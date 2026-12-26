@@ -21,6 +21,7 @@ use super::update_stable_preview;
 use crate::document::History;
 use crate::editing;
 use crate::find;
+use crate::help;
 use crate::images;
 use crate::layout;
 use crate::navigation::Direction;
@@ -108,11 +109,13 @@ pub fn key_action<'a>(
 }
 
 impl Editor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch(
         &mut self,
         input: Event,
         bar: &render::TabBar,
         view: layout::View,
+        screen_height: u16,
         page: layout::Page<'_>,
         top: usize,
         now: Instant,
@@ -120,7 +123,8 @@ impl Editor {
         let height = view.height;
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
-        if let Event::Mouse(m) = input
+        if !self.help.is_open()
+            && let Event::Mouse(m) = input
             && m.row < bar.height()
         {
             if m.kind == MouseEventKind::Down(MouseButton::Left)
@@ -146,6 +150,7 @@ impl Editor {
         let caret_window;
         let caret_page;
         let page = if !self.follow
+            && !self.help.is_open()
             && !self.find.is_open()
             && !self.save_as.is_open()
             && matches!(input, Event::Key(_))
@@ -188,7 +193,8 @@ impl Editor {
         };
         let typed_at = match input {
             Event::Key(k)
-                if !self.find.is_open()
+                if !self.help.is_open()
+                    && !self.find.is_open()
                     && !self.save_as.is_open()
                     && matches!(k.code, KeyCode::Char(_))
                     && !k.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -221,13 +227,28 @@ impl Editor {
             input,
             Event::Resize(..) | Event::FocusLost | Event::FocusGained
         ) {
-            self.follow = true;
-            self.scrolled = false;
+            if !self.help.is_open() {
+                self.follow = true;
+                self.scrolled = false;
+            }
             return false;
         }
         let quitting = self.confirm.take();
         let pending = self.conflict.take();
         self.message.clear();
+        if self.help.is_open() && self.dispatch_help_pane(&input, view.width, screen_height) {
+            return false;
+        }
+        if matches!(
+            input,
+            Event::Key(k)
+                if k.code == KeyCode::F(1)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+        ) {
+            self.help.open();
+            return false;
+        }
         if self.save_as.is_open() && self.dispatch_save_prompt(&input, bar, height) {
             return false;
         }
@@ -308,6 +329,35 @@ impl Editor {
             _ => {}
         }
         false
+    }
+
+    fn dispatch_help_pane(
+        &mut self,
+        input: &Event,
+        width: u16,
+        screen_height: u16,
+    ) -> bool {
+        match input {
+            Event::Key(k) => {
+                self.help.handle_key(*k, width, screen_height) == help::HelpKey::Handled
+            }
+            Event::Mouse(m) => {
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.help
+                            .scroll_by(-help::WHEEL_SCROLL_LINES, width, screen_height);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.help
+                            .scroll_by(help::WHEEL_SCROLL_LINES, width, screen_height);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Event::Paste(_) => true,
+            _ => true,
+        }
     }
 
     fn dispatch_save_prompt(
@@ -2975,5 +3025,215 @@ mod tests {
         assert!(editor.tabs[0].document.source.get().is_none());
         press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
         assert!(editor.tabs[0].document.source.get().is_none());
+    }
+
+    #[test]
+    fn f1_help_pane_scrolls_blocks_edits_preserves_prompts_and_handles_ctrl_q() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let now = Instant::now();
+        let body = (0..30)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = crate::editor::Editor::new(
+            vec![
+                Tab::new("first.md".into(), Document::new(body.clone())),
+                Tab::new("second.md".into(), Document::new("second".into())),
+            ],
+            false,
+        );
+        assert!(editor.status().contains("F1 Help"));
+
+        // Manually scroll the document so follow is false, then open help.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            14,
+            now,
+        );
+        assert!(!editor.follow);
+        assert!(editor.scrolled);
+        let top_before = editor.tabs[0].top;
+
+        // F1 opens the help pane at scroll 0.
+        assert!(!editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        ));
+        assert!(editor.help.is_open());
+        assert_eq!(editor.help.scroll(), 0);
+
+        // Mouse wheel and keys scroll the help pane.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            14,
+            now,
+        );
+        assert_eq!(editor.help.scroll(), 3);
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert_eq!(editor.help.scroll(), 4);
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            14,
+            now,
+        );
+        assert_eq!(editor.help.scroll(), 1);
+
+        // Edits, pastes, tab-bar clicks, and body clicks are ignored while help
+        // is open.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            80,
+            14,
+            now,
+        );
+        editor.send(Event::Paste("pasted".into()), 80, 14, now);
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            14,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 3,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            14,
+            now,
+        );
+        assert_eq!(editor.active, 0);
+        assert_eq!(editor.tabs[0].document.source(), body);
+        assert_eq!(editor.tabs[0].selection, Selection::at(0));
+
+        // Focus changes and resize keep help open without clobbering document
+        // scroll state.
+        editor.send(Event::FocusLost, 80, 14, now);
+        editor.send(Event::Resize(100, 14), 100, 14, now);
+        assert!(editor.help.is_open());
+
+        // Closing with Esc restores the scrolled document viewport unchanged.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert!(!editor.help.is_open());
+        assert!(!editor.follow);
+        assert!(editor.scrolled);
+        assert_eq!(editor.tabs[0].top, top_before);
+
+        // Opening F1 while Find is open preserves the Find bar underneath.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            80,
+            14,
+            now,
+        );
+        editor.send(Event::Paste("Line".into()), 80, 14, now);
+        assert!(editor.find.is_open());
+        assert_eq!(editor.find.view().query, "Line");
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert!(editor.help.is_open());
+        assert!(editor.find.is_open());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert!(!editor.help.is_open());
+        assert!(editor.find.is_open());
+        assert_eq!(editor.find.view().query, "Line");
+
+        // Ctrl-Q from help closes help (and Find) and quits a clean editor.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert!(editor.help.is_open());
+        assert!(editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            80,
+            14,
+            now,
+        ));
+        assert!(!editor.help.is_open());
+        assert!(!editor.find.is_open());
+
+        // Ctrl-Q from help on a dirty tab closes help and asks for
+        // confirmation instead of discarding edits.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert!(editor.tabs[0].document.dirty());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            80,
+            14,
+            now,
+        );
+        assert!(!editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            80,
+            14,
+            now,
+        ));
+        assert!(!editor.help.is_open());
+        assert_eq!(editor.confirm, Some('q'));
     }
 }

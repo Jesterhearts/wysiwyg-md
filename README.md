@@ -129,5 +129,8 @@ renders equation text to match.
   all matches in one undoable step. Press Ctrl-T to toggle case sensitivity, Ctrl-U to clear the
   active field, or Esc to close the bar. Press F3 or Shift-F3 after closing to repeat the search.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
+- **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
+  arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to
+  close it.
 
 </details>

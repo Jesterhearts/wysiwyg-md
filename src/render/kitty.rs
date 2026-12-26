@@ -845,4 +845,117 @@ mod tests {
         assert!(!output.contains('\x07'));
         assert_eq!(preview(text, text.len()), "界e\u{301}??\n");
     }
+
+    #[test]
+    fn help_frame_clears_kitty_placements_without_evicting_transmitted_images() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("pic.png"), 100, 60, [20, 120, 220, 255]);
+        let text = "# Heading\n![Pic](pic.png)\nend";
+        let mut store = crate::images::ImageStore::synchronous();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: Some(dir.path()),
+            cell: crate::images::CellSize::default(),
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
+        };
+        let page = crate::layout::layout_with_images(
+            text,
+            Selection::at(text.len()),
+            Default::default(),
+            60,
+            14,
+            true,
+            &mut cache,
+            Some(&mut ctx),
+        );
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(
+                &mut self,
+                buf: &[u8],
+            ) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut shared = SharedBuf::default();
+        let bar = crate::render::TabBar::default();
+        let backend = ratatui::backend::CrosstermBackend::new(shared.clone());
+        let mut terminal = ratatui::Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 60, 14)),
+            },
+        )
+        .unwrap();
+
+        // Draw document frame: transmits image and emits scaled heading.
+        crate::render::draw_frame(
+            &mut terminal,
+            &mut shared,
+            &page,
+            0,
+            13,
+            crate::render::Footer::Status("ready"),
+            &bar,
+            true,
+            Some(&mut store),
+        )
+        .unwrap();
+        let doc_frame = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        assert_eq!(doc_frame.matches("a=t,").count(), 1);
+        assert_eq!(doc_frame.matches("a=p,").count(), 1);
+        assert!(doc_frame.contains("\x1b]66;"));
+
+        // Draw help frame: deletes active placements with CSI 2K, never CSI 2J,
+        // emits no scaled headings or image placements.
+        let mut pane = crate::help::HelpPane::default();
+        pane.open();
+        let help_view = pane.view(60, 14);
+        crate::render::draw_help_frame(
+            &mut terminal,
+            &mut shared,
+            &help_view,
+            14,
+            true,
+            Some(&mut store),
+        )
+        .unwrap();
+        let help_frame = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        assert!(!help_frame.contains("\x1b[2J"));
+        assert!(help_frame.contains("\x1b[2K"));
+        assert!(help_frame.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert_eq!(help_frame.matches("a=t,").count(), 0);
+        assert_eq!(help_frame.matches("a=p,").count(), 0);
+        assert!(!help_frame.contains("\x1b]66;"));
+
+        // Closing help and redrawing the document places the cached image
+        // without retransmitting it.
+        crate::render::draw_frame(
+            &mut terminal,
+            &mut shared,
+            &page,
+            0,
+            13,
+            crate::render::Footer::Status("ready"),
+            &bar,
+            true,
+            Some(&mut store),
+        )
+        .unwrap();
+        let after_help = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        assert_eq!(after_help.matches("a=t,").count(), 0);
+        assert_eq!(after_help.matches("a=p,").count(), 1);
+    }
 }

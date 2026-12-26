@@ -4,6 +4,7 @@ mod document;
 mod editing;
 mod editor;
 mod find;
+mod help;
 mod images;
 mod layout;
 mod markdown;
@@ -69,7 +70,8 @@ fn main() -> io::Result<()> {
              back and forward in navigation history.\nCtrl-C copies. Ctrl-X cuts. Ctrl-V pastes. \
              Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I italicizes. \
              Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. Ctrl-Y redoes. \
-             Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits."
+             Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits.\nF1 opens the keyboard shortcuts \
+             help pane."
         );
         return Ok(());
     };

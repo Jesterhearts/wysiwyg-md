@@ -10,6 +10,7 @@ use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::prelude::*;
 
+use crate::help::HelpView;
 use crate::images::ImageStore;
 use crate::images::write_delete_placements;
 use crate::images::write_free_image;
@@ -18,6 +19,7 @@ use crate::layout::DetailsRow;
 use crate::layout::Page;
 
 mod bars;
+mod help;
 mod kitty;
 
 pub(crate) use bars::FindBar;
@@ -57,28 +59,34 @@ pub fn draw(
     })?
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_frame<B: Backend>(
+pub fn draw_help(
+    terminal: &mut DefaultTerminal,
+    view: &HelpView,
+    height: u16,
+    kitty_graphics: bool,
+    images: Option<&mut ImageStore>,
+) -> io::Result<()> {
+    io::stdout()
+        .sync_update(|out| draw_help_frame(terminal, out, view, height, kitty_graphics, images))?
+}
+
+fn prepare_frame<B: Backend>(
     terminal: &mut Terminal<B>,
     out: &mut impl Write,
-    page: &Page,
-    top: usize,
-    height: u16,
-    footer: Footer<'_>,
-    bar: &TabBar,
+    min_clear_rows: u16,
     kitty_graphics: bool,
-    mut images: Option<&mut ImageStore>,
-) -> io::Result<()>
+    images: Option<&mut ImageStore>,
+) -> io::Result<Rect>
 where
     B::Error: Into<io::Error>,
 {
     if kitty_graphics {
-        let clear_rows = terminal.current_buffer_mut().area.height.max(
-            bar.height()
-                .saturating_add(height)
-                .saturating_add(footer.height()),
-        );
-        if let Some(store) = images.as_deref_mut() {
+        let clear_rows = terminal
+            .current_buffer_mut()
+            .area
+            .height
+            .max(min_clear_rows);
+        if let Some(store) = images {
             for id in store.take_pending_deletes() {
                 write_free_image(out, id)?;
             }
@@ -96,6 +104,64 @@ where
     }
     let prev_area = terminal.current_buffer_mut().area;
     terminal.swap_buffers();
+    Ok(prev_area)
+}
+
+pub(crate) fn draw_help_frame<B: Backend>(
+    terminal: &mut Terminal<B>,
+    out: &mut impl Write,
+    view: &HelpView,
+    height: u16,
+    kitty_graphics: bool,
+    mut images: Option<&mut ImageStore>,
+) -> io::Result<()>
+where
+    B::Error: Into<io::Error>,
+{
+    let prev_area = prepare_frame(terminal, out, height, kitty_graphics, images.as_deref_mut())?;
+    terminal
+        .draw(|frame| {
+            help::draw_help_pane(frame, view);
+        })
+        .map_err(Into::into)?;
+    let resized = terminal.current_buffer_mut().area != prev_area;
+    if kitty_graphics
+        && resized
+        && let Some(store) = images
+    {
+        // Ratatui's fullscreen autoresize clears via CSI 2J, which frees
+        // stored Kitty image data in terminal memory.
+        store.invalidate_transmitted();
+    }
+    out.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_frame<B: Backend>(
+    terminal: &mut Terminal<B>,
+    out: &mut impl Write,
+    page: &Page,
+    top: usize,
+    height: u16,
+    footer: Footer<'_>,
+    bar: &TabBar,
+    kitty_graphics: bool,
+    mut images: Option<&mut ImageStore>,
+) -> io::Result<()>
+where
+    B::Error: Into<io::Error>,
+{
+    let min_clear_rows = bar
+        .height()
+        .saturating_add(height)
+        .saturating_add(footer.height());
+    let prev_area = prepare_frame(
+        terminal,
+        out,
+        min_clear_rows,
+        kitty_graphics,
+        images.as_deref_mut(),
+    )?;
     let mut area_height = 0u16;
     terminal
         .draw(|frame| {

@@ -20,6 +20,7 @@ use crate::document::Document;
 use crate::document::SaveOutcome;
 use crate::editing;
 use crate::find;
+use crate::help;
 use crate::images;
 use crate::layout;
 use crate::markdown;
@@ -75,6 +76,7 @@ pub struct Editor {
     pub message: String,
     pub find: find::Find,
     pub save_as: save_as::SavePrompt,
+    pub help: help::HelpPane,
     pub history: NavigationHistory,
     pub syntax: markdown::SyntaxCache,
     pub images: images::ImageStore,
@@ -123,6 +125,7 @@ impl Editor {
             message: String::new(),
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
+            help: help::HelpPane::default(),
             history,
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
@@ -191,8 +194,8 @@ impl Editor {
                 format!(" {indicator}{}{dirty}  |  {preview}", tab.display_path())
             } else {
                 format!(
-                    " {indicator}{}{dirty}  |  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A \
-                     Select all",
+                    " {indicator}{}{dirty}  |  F1 Help  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y \
+                     Redo  ^A Select all",
                     tab.display_path()
                 )
             }
@@ -674,7 +677,7 @@ impl Editor {
             tab.top = page.anchor(resolved);
             top = resolved;
         }
-        let quit = self.dispatch(input, &bar, view, page, top, now);
+        let quit = self.dispatch(input, &bar, view, height, page, top, now);
         self.images.set_gesture_frozen(self.is_dragging());
         quit
     }
@@ -827,7 +830,7 @@ where
             if matches!(input, Event::Resize(..)) {
                 editor.cell = images::CellSize::detect();
             }
-            let quit = editor.dispatch(input, &bar, view, page, top, now_fn());
+            let quit = editor.dispatch(input, &bar, view, size.height, page, top, now_fn());
             Ok(quit)
         }
     }
@@ -865,7 +868,16 @@ pub fn edit(
             |editor, page, top, width, height, bar| {
                 let kitty_graphics = editor.kitty_graphics;
                 let footer_rows = editor.footer_height(size.height, bar.height());
-                if editor.save_as.is_open() {
+                if editor.help.is_open() {
+                    let help_view = editor.help.view(size.width, size.height);
+                    render::draw_help(
+                        terminal,
+                        &help_view,
+                        size.height,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
+                } else if editor.save_as.is_open() {
                     let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
                     render::draw(
                         terminal,
