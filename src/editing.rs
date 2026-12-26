@@ -65,7 +65,7 @@ fn toggle_inline_single(
 ) -> EditOp {
     let m = marker.len();
     let selected = &source[range.clone()];
-    if has_enclosed_marker(selected, marker) {
+    if has_enclosed_marker(source, range, marker) {
         let inner = &selected[m..selected.len() - m];
         return EditOp {
             range: range.clone(),
@@ -90,7 +90,7 @@ fn toggle_inline_single(
         };
     }
     let inner = &source[trimmed.clone()];
-    if has_enclosed_marker(inner, marker) {
+    if has_enclosed_marker(source, trimmed, marker) {
         let unwrapped = &inner[m..inner.len() - m];
         return EditOp {
             range: trimmed.clone(),
@@ -398,13 +398,18 @@ fn editable_inline_blocks(
                 | Tag::Strikethrough
                 | Tag::Link { .. }
                 | Tag::Image { .. },
-            ) if range.start < range.end => match &mut current {
-                Some(span) => {
-                    span.start = span.start.min(range.start);
-                    span.end = span.end.max(range.end);
+            ) if range.start < range.end => {
+                // Include a leading backslash escape prefix so escaped text
+                // like `\# title` or `\**` stays intact inside the span.
+                let start = expand_leading_escape(source, range.start);
+                match &mut current {
+                    Some(span) => {
+                        span.start = span.start.min(start);
+                        span.end = span.end.max(range.end);
+                    }
+                    None => current = Some(start..range.end),
                 }
-                None => current = Some(range),
-            },
+            }
             _ => {}
         }
     }
@@ -423,7 +428,7 @@ fn toggle_inline_blocks(
     let m = marker.len();
     let unwrap_all = blocks
         .iter()
-        .all(|b| has_enclosed_marker(&source[b.clone()], marker));
+        .all(|b| has_enclosed_marker(source, b, marker));
     let mut out = String::with_capacity(span.len() + blocks.len() * 2 * m);
     let mut cursor = span.start;
     for b in blocks {
@@ -588,15 +593,47 @@ fn surrounding_code_span(
     None
 }
 
+fn is_escaped_at(
+    source: &str,
+    offset: usize,
+) -> bool {
+    let bytes = source.as_bytes();
+    if offset == 0 || offset >= bytes.len() || !bytes[offset].is_ascii_punctuation() {
+        return false;
+    }
+    let backslashes = bytes[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes % 2 == 1
+}
+
+fn expand_leading_escape(
+    source: &str,
+    start: usize,
+) -> usize {
+    if is_escaped_at(source, start) {
+        start - 1
+    } else {
+        start
+    }
+}
+
 fn has_enclosed_marker(
-    selected: &str,
+    source: &str,
+    range: &Range<usize>,
     marker: &str,
 ) -> bool {
+    let selected = &source[range.clone()];
     let m = marker.len();
     if selected.len() < 2 * m || !selected.starts_with(marker) || !selected.ends_with(marker) {
         return false;
     }
     if marker == "*" || marker == "**" {
+        if is_escaped_at(source, range.start) {
+            return false;
+        }
         let left_stars = selected.bytes().take_while(|&b| b == b'*').count();
         let right_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
         if left_stars == selected.len() {
@@ -605,11 +642,28 @@ fn has_enclosed_marker(
         if marker == "*" && (left_stars % 2 == 0 || right_stars % 2 == 0) {
             return false;
         }
-        // Verify that the opening delimiter matches the closing delimiter at
-        // the end of `selected` rather than closing earlier (as in
-        // "**first** and **second**").
-        let mut saw_target = false;
-        for (event, range) in pulldown_cmark::Parser::new(selected).into_offset_iter() {
+        // Expand across any shared contiguous star run on both sides (for
+        // example selecting `hello` inside `***hello***` where `Emphasis`
+        // wraps `Strong` at the outer boundary) and validate against the full
+        // document so enclosing container prefixes keep their meaning.
+        let extra_left = source[..range.start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'*')
+            .count();
+        let extra_right = source[range.end..]
+            .bytes()
+            .take_while(|&b| b == b'*')
+            .count();
+        let extra = extra_left.min(extra_right);
+        let full_start = range.start - extra;
+        let full_end = range.end + extra;
+        let inner_start = range.start + m;
+        let inner_end = range.end - m;
+        let opts = pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+            | pulldown_cmark::Options::ENABLE_TABLES
+            | pulldown_cmark::Options::ENABLE_TASKLISTS;
+        for (event, ev_range) in pulldown_cmark::Parser::new_ext(source, opts).into_offset_iter() {
             let is_target = matches!(
                 (marker, event),
                 (
@@ -620,20 +674,16 @@ fn has_enclosed_marker(
                     pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong)
                 )
             );
-            if is_target {
-                let covers_whole = range.start == 0 && range.end == selected.len();
-                let covers_inside_triple = marker == "**"
-                    && left_stars >= 3
-                    && right_stars >= 3
-                    && range.start == 1
-                    && range.end + 1 == selected.len();
-                if covers_whole || covers_inside_triple {
-                    saw_target = true;
-                    break;
-                }
+            if is_target
+                && ev_range.start >= full_start
+                && ev_range.end <= full_end
+                && ev_range.start < inner_start
+                && ev_range.end > inner_end
+            {
+                return true;
             }
         }
-        return saw_target;
+        return false;
     }
     true
 }
@@ -656,9 +706,12 @@ fn has_surrounding_marker(
             return false;
         }
     }
+    let m = marker.len();
+    if is_escaped_at(source, range.start - m) {
+        return false;
+    }
     if !range.is_empty() {
-        let m = marker.len();
-        return has_enclosed_marker(&source[range.start - m..range.end + m], marker);
+        return has_enclosed_marker(source, &(range.start - m..range.end + m), marker);
     }
     true
 }

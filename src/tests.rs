@@ -6577,6 +6577,45 @@ fn round_six_review_regressions_for_list_emphasis_code_spans_and_tab_outdent() {
         editor.tabs[0].document.source(),
         "- outer\n  - parent\n  - child"
     );
+    // 5. Escaped leading punctuation stays inside the formatted span instead of
+    //    being dropped.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new("esc1.md".into(), Document::new("\\**".into()))],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "*\\***");
+
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "esc2.md".into(),
+            Document::new("\\# title".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "**\\# title**");
+
+    // 6. Multiline blockquote emphasis toggles on and off cleanly in block
+    //    context.
+    let mut editor = crate::Editor::new(
+        vec![Tab::new(
+            "bq.md".into(),
+            Document::new("> one\n> two".into()),
+        )],
+        false,
+    );
+    press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "> **one\n> two**");
+    press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "> one\n> two");
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "> *one\n> two*");
+    press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(editor.tabs[0].document.source(), "> one\n> two");
 }
 
 mod images;
