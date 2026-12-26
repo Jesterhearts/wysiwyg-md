@@ -640,3 +640,168 @@ pub(super) fn verify_jpeg_complete(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use image::metadata::Orientation;
+
+    use super::DecoderWorkBuffers;
+    use super::probe_dimensions;
+    use super::probe_header;
+    use crate::images::MAX_DECODE_ALLOC;
+    use crate::images::decode::estimate_decode_peak;
+
+    #[test]
+    fn probes_headers_for_png_jpeg_gif_webp_bmp_and_rejects_corrupt_jpeg_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbaImage::from_pixel(37, 29, image::Rgba([10, 20, 30, 255]));
+        for name in ["a.png", "a.gif", "a.webp", "a.bmp"] {
+            let path = dir.path().join(name);
+            img.save(&path).unwrap();
+            assert_eq!(probe_dimensions(&path).unwrap(), (37, 29), "{name}");
+        }
+        let rgb = image::RgbImage::from_pixel(53, 41, image::Rgb([10, 20, 30]));
+        let jpg = dir.path().join("a.jpg");
+        rgb.save(&jpg).unwrap();
+        assert_eq!(probe_dimensions(&jpg).unwrap(), (53, 41));
+
+        // Corrupt JPEG with SOI followed by non-marker garbage rejects
+        // immediately.
+        let bad = dir.path().join("corrupt.jpg");
+        let mut garbage = vec![0xFF, 0xD8];
+        garbage.resize(200_000, 0x00);
+        fs::write(&bad, garbage).unwrap();
+        assert!(probe_dimensions(&bad).is_err());
+    }
+
+    #[test]
+    fn jpeg_probe_caps_cumulative_exif_reads_across_multiple_app1_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgb = image::RgbImage::from_pixel(32, 24, image::Rgb([1, 2, 3]));
+        let base_path = dir.path().join("base.jpg");
+        rgb.save(&base_path).unwrap();
+        let raw = fs::read(&base_path).unwrap();
+
+        // Insert 32 APP1 `Exif\0\0` segments of 4 KiB each (128 KiB total >
+        // MAX_EXIF_BYTES) with no orientation tag before the real JPEG body.
+        let mut stuffed = Vec::new();
+        stuffed.extend_from_slice(&raw[..2]);
+        let payload = vec![0u8; 4096];
+        let seg_len = (2 + 6 + payload.len()) as u16;
+        for _ in 0..32 {
+            stuffed.extend_from_slice(&[0xFF, 0xE1]);
+            stuffed.extend_from_slice(&seg_len.to_be_bytes());
+            stuffed.extend_from_slice(b"Exif\0\0");
+            stuffed.extend_from_slice(&payload);
+        }
+        stuffed.extend_from_slice(&raw[2..]);
+        let stuffed_path = dir.path().join("stuffed.jpg");
+        fs::write(&stuffed_path, &stuffed).unwrap();
+
+        let probed = probe_header(&stuffed_path).unwrap();
+        assert_eq!(probed.width, 32);
+        assert_eq!(probed.height, 24);
+        assert_eq!(probed.orientation, Orientation::NoTransforms);
+    }
+
+    #[test]
+    fn vp8x_lossless_selects_webp_lossless_work_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        // Extended VP8X container inspects the actual bitstream chunk:
+        // VP8X+ALPHA+EXIF wrapping VP8L selects WebPLossless (not
+        // WebPStaticAlpha).
+        let vp8l_img = image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 80, 160, 255]));
+        let raw_vp8l_path = dir.path().join("vp8l_inner.webp");
+        vp8l_img.save(&raw_vp8l_path).unwrap();
+        let raw_vp8l = fs::read(&raw_vp8l_path).unwrap();
+        let inner_vp8l_chunk = &raw_vp8l[12..];
+        let mut vp8x_lossless_body = Vec::new();
+        vp8x_lossless_body.extend_from_slice(b"VP8X");
+        vp8x_lossless_body.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_lossless_body.extend_from_slice(&[0x18, 0, 0, 0]); // ALPHA (0x10) + EXIF (0x08)
+        vp8x_lossless_body.extend_from_slice(&(40u32 - 1).to_le_bytes()[..3]);
+        vp8x_lossless_body.extend_from_slice(&(20u32 - 1).to_le_bytes()[..3]);
+        vp8x_lossless_body.extend_from_slice(inner_vp8l_chunk);
+        if inner_vp8l_chunk.len() % 2 == 1 {
+            vp8x_lossless_body.push(0);
+        }
+        let mut vp8x_lossless = Vec::new();
+        vp8x_lossless.extend_from_slice(b"RIFF");
+        vp8x_lossless.extend_from_slice(&((4 + vp8x_lossless_body.len()) as u32).to_le_bytes());
+        vp8x_lossless.extend_from_slice(b"WEBP");
+        vp8x_lossless.extend_from_slice(&vp8x_lossless_body);
+        let vp8x_lossless_path = dir.path().join("vp8x_lossless_alpha.webp");
+        fs::write(&vp8x_lossless_path, &vp8x_lossless).unwrap();
+        let vp8x_lossless_probed = probe_header(&vp8x_lossless_path).unwrap();
+        assert_eq!(
+            vp8x_lossless_probed.decoder_buffers,
+            DecoderWorkBuffers::WebPLossless
+        );
+    }
+
+    #[test]
+    fn multi_scan_baseline_jpeg_detection_and_memory_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grad_rgb = image::RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                grad_rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([(x * 2) as u8, (y * 2) as u8, (x ^ y) as u8]),
+                );
+            }
+        }
+        let full_jpg_path = dir.path().join("full128.jpg");
+        grad_rgb.save(&full_jpg_path).unwrap();
+        assert_eq!(
+            probe_header(&full_jpg_path).unwrap().decoder_buffers,
+            DecoderWorkBuffers::JpegBaseline
+        );
+
+        let mut multi_scan = Vec::new();
+        multi_scan.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // SOF0: len=17 (8 + 3*3), precision=8, height=512, width=512, 3
+        // components
+        multi_scan.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        multi_scan.extend_from_slice(&512u16.to_be_bytes());
+        multi_scan.extend_from_slice(&512u16.to_be_bytes());
+        multi_scan.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        // SOS #1: len=8, Ns=1 (single component in first scan -> multi-scan)
+        multi_scan.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0]);
+        multi_scan.extend_from_slice(&[0xFF, 0xD9]);
+        let multi_scan_path = dir.path().join("multiscan512.jpg");
+        fs::write(&multi_scan_path, &multi_scan).unwrap();
+        let multi_probed = probe_header(&multi_scan_path).unwrap();
+        assert_eq!(
+            multi_probed.decoder_buffers,
+            DecoderWorkBuffers::JpegMultiScan(3)
+        );
+        let peak_512 = estimate_decode_peak(
+            512,
+            512,
+            512 * 512 * 3,
+            image::ColorType::Rgb8,
+            multi_scan.len() as u64,
+            multi_probed.decoder_buffers,
+        );
+        assert!(
+            peak_512 > 2 * 1024 * 1024,
+            "512x512 multi-scan 3-component JPEG must exceed 2 MiB decode budget (got {peak_512})"
+        );
+        let peak_6k = estimate_decode_peak(
+            6000,
+            4000,
+            6000 * 4000 * 3,
+            image::ColorType::Rgb8,
+            1024 * 1024,
+            DecoderWorkBuffers::JpegMultiScan(3),
+        );
+        assert!(
+            peak_6k > MAX_DECODE_ALLOC,
+            "6000x4000 multi-scan 4:4:4 JPEG must exceed MAX_DECODE_ALLOC (got {peak_6k})"
+        );
+    }
+}

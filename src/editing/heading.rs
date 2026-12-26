@@ -1160,3 +1160,1042 @@ fn existing_heading_prefix(line: &str) -> Option<(usize, usize, usize)> {
     }
     Some((indent, hashes, hashes + ws))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn inserting_heading_on_empty_line_advances_caret_past_prefix() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Inserting a heading at an empty line advances the caret past the
+        //    prefix.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("h.md".into(), Document::new(String::new()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('H'), KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "## H");
+    }
+
+    #[test]
+    fn indented_headings_change_level_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Indented headings (up to 3 spaces) change level cleanly without
+        //    duplicating '#'.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ih.md".into(), Document::new("  # Title".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(5);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "  ## Title");
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "  Title");
+    }
+
+    #[test]
+    fn toggling_atx_heading_off_removes_valid_closing_hashes_only() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Toggling an ATX heading off removes valid closing hashes while
+        //    preserving literal `#` characters that are not closing delimiters.
+        for (initial, cursor, expected, expected_cursor) in [
+            ("## Title ##", 5, "Title", 2),
+            ("## Title ##  ", 11, "Title", 5),
+            ("## ###", 4, "", 0),
+            ("## C#", 5, "C#", 2),
+            ("## Title \\#", 11, "Title \\#", 8),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("atx.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+            assert_eq!(
+                editor.tabs[0].selection,
+                Selection::at(expected_cursor),
+                "{initial:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_atx_headings_without_trailing_space_toggle_off() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Empty ATX headings without trailing whitespace toggle off cleanly
+        //    while `##text` is still treated as ordinary text.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("eh.md".into(), Document::new("##".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("eh2.md".into(), Document::new("##".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "### ");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("eh3.md".into(), Document::new("##text".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(0);
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "## ##text");
+    }
+
+    #[test]
+    fn container_prefixes_preserved_when_toggling_headings() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Container prefixes (blockquotes and list items) are preserved when
+        //    changing or toggling heading levels.
+        for (initial, cursor, digit, expected) in [
+            ("> ## Title", 6, '3', "> ### Title"),
+            ("> ## Title ##", 6, '2', "> Title"),
+            ("> > ## Title", 8, '3', "> > ### Title"),
+            ("> Title", 4, '2', "> ## Title"),
+            ("- ## Title", 6, '3', "- ### Title"),
+            ("- ## Title", 6, '2', "- Title"),
+            ("1. ## Title", 7, '3', "1. ### Title"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ch.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected,
+                "{initial:?} Ctrl-{digit}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_list_headings_indented_four_plus_spaces_preserve_container() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Nested list headings indented by 4+ spaces preserve container
+        //    prefixes.
+        for (initial, cursor, digit, expected) in [
+            (
+                "10. Parent\n    - ## Child",
+                22,
+                '3',
+                "10. Parent\n    - ### Child",
+            ),
+            (
+                "10. Parent\n    - ## Child",
+                22,
+                '2',
+                "10. Parent\n    - Child",
+            ),
+            (
+                "10. Parent\n    - Child",
+                19,
+                '2',
+                "10. Parent\n    - ## Child",
+            ),
+            (
+                "10. Parent\n    - > ## Deep",
+                24,
+                '3',
+                "10. Parent\n    - > ### Deep",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("nlh.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected,
+                "{initial:?} Ctrl-{digit}"
+            );
+        }
+    }
+
+    #[test]
+    fn adding_heading_on_four_space_indented_paragraph_continuation() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Adding a heading on a 4-space indented paragraph continuation line
+        //    creates a real ATX heading instead of leaving it as paragraph
+        //    text.
+        let lazy = "paragraph\n    line";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lh.md".into(), Document::new(lazy.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(lazy.len());
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        let after_lh = editor.tabs[0].document.source().to_owned();
+        let mut saw_heading = false;
+        for ev in pulldown_cmark::Parser::new(&after_lh) {
+            if matches!(
+                ev,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading {
+                    level: pulldown_cmark::HeadingLevel::H1,
+                    ..
+                })
+            ) {
+                saw_heading = true;
+            }
+        }
+        assert!(saw_heading, "expected H1 heading in {after_lh:?}");
+    }
+
+    #[test]
+    fn changing_or_toggling_setext_heading_removes_underline() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Changing or toggling a setext heading removes its underline
+        //    cleanly.
+        for (initial, cursor, digit, expected) in [
+            ("Title\n-----", 2, '1', "# Title"),
+            ("Title\n-----", 2, '2', "Title"),
+            ("Title\n=====", 2, '2', "## Title"),
+            ("Title\n=====", 2, '1', "Title"),
+            ("Title\n-----\nnext", 2, '1', "# Title\nnext"),
+            ("> Title\n> -----", 4, '1', "> # Title"),
+            ("> Title\n> -----", 4, '2', "> Title"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("sx.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected,
+                "{initial:?} Ctrl-{digit}"
+            );
+        }
+    }
+
+    #[test]
+    fn footnote_prefixes_and_continuations_preserved_on_headings() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::HeadingLevel;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 1. Footnote definition prefixes and 4-space continuations are
+        //    preserved when adding, changing, or toggling headings.
+        for (initial, cursor, digit, expected, expect_heading) in [
+            (
+                "[^n]: Note",
+                8,
+                '2',
+                "[^n]: ## Note",
+                Some(HeadingLevel::H2),
+            ),
+            ("[^n]:Note", 7, '2', "[^n]: ## Note", Some(HeadingLevel::H2)),
+            (
+                "[^n]: ## Note",
+                10,
+                '3',
+                "[^n]: ### Note",
+                Some(HeadingLevel::H3),
+            ),
+            ("[^n]: ## Note", 10, '2', "[^n]: Note", None),
+            (
+                "[^n]: First\n\n    Second",
+                20,
+                '2',
+                "[^n]: First\n\n    ## Second",
+                Some(HeadingLevel::H2),
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("fn_h.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+            let mut saw_fn = false;
+            let mut saw_heading = None;
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::FootnoteDefinition(name)) if &*name == "n" => saw_fn = true,
+                    MdEvent::Start(Tag::Heading { level, .. }) => saw_heading = Some(level),
+                    _ => {}
+                }
+            }
+            assert!(saw_fn, "footnote definition broke in {src:?}");
+            assert_eq!(saw_heading, expect_heading, "heading mismatch in {src:?}");
+        }
+    }
+
+    #[test]
+    fn multiline_setext_headings_preserve_full_body_across_changes() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::HeadingLevel;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 2. Multiline Setext headings preserve their full body across level
+        //    changes (keeping Setext syntax for H1/H2 and joining into
+        //    single-line ATX for H3-H6).
+        for (initial, cursor, digit, expected, expect_level, expect_text) in [
+            (
+                "Long heading\ncontinued here\n---",
+                5,
+                '1',
+                "Long heading\ncontinued here\n===",
+                Some(HeadingLevel::H1),
+                "Long headingcontinued here",
+            ),
+            (
+                "Long heading\ncontinued here\n===",
+                5,
+                '2',
+                "Long heading\ncontinued here\n---",
+                Some(HeadingLevel::H2),
+                "Long headingcontinued here",
+            ),
+            (
+                "Long heading\ncontinued here\n---",
+                15,
+                '3',
+                "### Long heading continued here",
+                Some(HeadingLevel::H3),
+                "Long heading continued here",
+            ),
+            (
+                "> Long heading\n> continued here\n> ---",
+                4,
+                '1',
+                "> Long heading\n> continued here\n> ===",
+                Some(HeadingLevel::H1),
+                "Long headingcontinued here",
+            ),
+            (
+                "> Long heading\n> continued here\n> ---",
+                18,
+                '3',
+                "> ### Long heading continued here",
+                Some(HeadingLevel::H3),
+                "Long heading continued here",
+            ),
+            (
+                "10. parent\n    > Long heading\n    > continued here\n    > ---",
+                38,
+                '3',
+                "10. parent\n    > ### Long heading continued here",
+                Some(HeadingLevel::H3),
+                "Long heading continued here",
+            ),
+            (
+                "Long heading\ncontinued here\n---",
+                5,
+                '2',
+                "Long heading\ncontinued here",
+                None,
+                "",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("msx.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+            let mut in_heading = false;
+            let mut found_level = None;
+            let mut heading_text = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::Heading { level, .. }) => {
+                        in_heading = true;
+                        found_level = Some(level);
+                    }
+                    MdEvent::End(pulldown_cmark::TagEnd::Heading(_)) => in_heading = false,
+                    MdEvent::Text(t) if in_heading => heading_text.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert_eq!(found_level, expect_level, "level mismatch in {src:?}");
+            if expect_level.is_some() {
+                assert_eq!(heading_text, expect_text, "body mismatch in {src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn adding_heading_strips_only_parser_confirmed_container_prefixes() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::HeadingLevel;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 4. Adding a heading strips only parser-confirmed container prefixes,
+        //    so non-list `2. text` after a paragraph becomes a real ATX
+        //    heading.
+        for (initial, cursor, expected, expected_text) in [
+            ("paragraph\n2. text", 14, "paragraph\n# 2. text", "2. text"),
+            ("> para\n> 2. text", 14, "> para\n> # 2. text", "2. text"),
+            (
+                "10. Parent\n    > para\n    > 2. text",
+                32,
+                "10. Parent\n    > para\n    > # 2. text",
+                "2. text",
+            ),
+            (
+                "- - item\n    continuation",
+                20,
+                "- - item\n    # continuation",
+                "continuation",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("up.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?}");
+            let mut in_h1 = false;
+            let mut text = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::Heading {
+                        level: HeadingLevel::H1,
+                        ..
+                    }) => in_h1 = true,
+                    MdEvent::End(pulldown_cmark::TagEnd::Heading(_)) => in_h1 = false,
+                    MdEvent::Text(t) if in_h1 => text.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert_eq!(text, expected_text, "expected H1 in {src:?}");
+        }
+    }
+
+    #[test]
+    fn heading_shortcuts_are_no_ops_on_yaml_frontmatter() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Heading shortcuts are no-ops on YAML frontmatter lines, including
+        //    both opening and closing fences, while working on body lines after
+        //    frontmatter.
+        let fm = "---\ntitle: Hello\n---\n\nBody";
+        for cursor in [0, 8, 17, 20] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("fmh.md".into(), Document::new(fm.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), fm, "cursor={cursor}");
+        }
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fmh_body.md".into(), Document::new(fm.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(fm.len());
+        press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "---\ntitle: Hello\n---\n\n## Body"
+        );
+
+        // Heading shortcuts are also no-ops inside fenced code blocks.
+        let fenced = "```rust\nlet value = 1;\n```";
+        for cursor in [0, 15, fenced.len()] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("fh.md".into(), Document::new(fenced.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), fenced, "cursor={cursor}");
+        }
+    }
+
+    #[test]
+    fn trailing_literal_hashes_escaped_when_adding_headings() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::HeadingLevel;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+        use pulldown_cmark::TagEnd;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        for (
+            initial,
+            cursor,
+            expected_heading,
+            expected_text,
+            expected_after_toggle,
+            expected_cursor,
+        ) in [
+            ("Issue #", 7, "## Issue \\#", "Issue #", "Issue \\#", 11),
+            ("Issue #", 6, "## Issue \\#", "Issue #", "Issue \\#", 9),
+            (
+                "Issue ##  ",
+                10,
+                "## Issue \\##  ",
+                "Issue ##",
+                "Issue \\##  ",
+                14,
+            ),
+            ("#######", 7, "## \\#######", "#######", "\\#######", 11),
+            (
+                "> Issue #",
+                9,
+                "> ## Issue \\#",
+                "Issue #",
+                "> Issue \\#",
+                13,
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("th.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            let after_add = editor.tabs[0].document.source().to_owned();
+            assert_eq!(after_add, expected_heading, "{initial:?} cursor={cursor}");
+            assert_eq!(
+                editor.tabs[0].selection,
+                Selection::at(expected_cursor),
+                "{initial:?} cursor={cursor}"
+            );
+            let mut in_h2 = false;
+            let mut text = String::new();
+            for ev in Parser::new(&after_add) {
+                match ev {
+                    MdEvent::Start(Tag::Heading {
+                        level: HeadingLevel::H2,
+                        ..
+                    }) => in_h2 = true,
+                    MdEvent::End(TagEnd::Heading(_)) => in_h2 = false,
+                    MdEvent::Text(t) if in_h2 => text.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                text, expected_text,
+                "rendered heading text in {after_add:?}"
+            );
+
+            // Toggling off preserves the literal trailing hashes instead of
+            // deleting them, and toggling back on does not double-escape.
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected_after_toggle,
+                "toggle off {initial:?}"
+            );
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected_heading,
+                "re-toggle {initial:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn toggling_atx_heading_off_escapes_exposed_block_markers() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 2. Toggling an ATX heading off escapes newly exposed block markers so
+        //    the line becomes plain paragraph text with the same visible
+        //    content, while keeping inline emphasis intact.
+        for (initial, digit, expected_src, expected_text) in [
+            ("# # Title", '1', "\\# Title", "# Title"),
+            ("# # Title ##", '1', "\\# Title", "# Title"),
+            ("## - item", '2', "\\- item", "- item"),
+            ("## 1. item", '2', "1\\. item", "1. item"),
+            ("## > quote", '2', "\\> quote", "> quote"),
+            ("## ---", '2', "\\---", "---"),
+            ("## ___", '2', "\\___", "___"),
+            ("## ```rust", '2', "\\```rust", "```rust"),
+            (
+                "## [id]: https://example.com",
+                '2',
+                "\\[id]: https://example.com",
+                "[id]: https://example.com",
+            ),
+            ("## *italic*", '2', "*italic*", "italic"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ht.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected_src, "{initial:?} Ctrl-{digit}");
+            let mut first_block = None;
+            let mut rendered = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                if first_block.is_none()
+                    && let MdEvent::Start(tag) = &ev
+                {
+                    first_block = Some(matches!(tag, Tag::Paragraph));
+                }
+                if let MdEvent::Text(t) = ev {
+                    rendered.push_str(&t);
+                }
+            }
+            assert_eq!(first_block, Some(true), "expected paragraph in {src:?}");
+            assert_eq!(rendered, expected_text, "text mismatch in {src:?}");
+        }
+    }
+
+    #[test]
+    fn toggling_heading_off_validates_against_surrounding_blocks() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 1. Toggling a heading off validates against surrounding blocks so
+        //    `paragraph\n## ===` does not become a Setext H1 and `##
+        //    Title\n---` or `Title\n===\n---` preserves the following
+        //    rule/paragraph cleanly.
+        for (initial, cursor, digit, expected, expect_rules, expect_text) in [
+            (
+                "paragraph\n## ===",
+                15,
+                '2',
+                "paragraph\n\\===",
+                0,
+                "paragraph===",
+            ),
+            (
+                "paragraph\n## -",
+                13,
+                '2',
+                "paragraph\n\\-",
+                0,
+                "paragraph-",
+            ),
+            ("## Title\n---", 5, '2', "Title\n\n---", 1, "Title"),
+            ("## Title\n===", 5, '2', "Title\n\n===", 0, "Title==="),
+            ("> ## Title\n> ---", 6, '2', "> Title\n>\n> ---", 1, "Title"),
+            ("Title\n===\n---", 2, '1', "Title\n\n---", 1, "Title"),
+            (
+                "a | b\n## --- | ---",
+                12,
+                '2',
+                "a | b\n\\--- | ---",
+                0,
+                "a | b--- | ---",
+            ),
+            (
+                "## a | b\n--- | ---",
+                4,
+                '2',
+                "a | b\n\n--- | ---",
+                0,
+                "a | b--- | ---",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("shr.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+            let mut headings = 0usize;
+            let mut rules = 0usize;
+            let mut tables = 0usize;
+            let mut text = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::Heading { .. }) => headings += 1,
+                    MdEvent::Start(Tag::Table(_)) => tables += 1,
+                    MdEvent::Rule => rules += 1,
+                    MdEvent::Text(t) => text.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert_eq!(headings, 0, "heading still present in {src:?}");
+            assert_eq!(tables, 0, "unexpected table in {src:?}");
+            assert_eq!(rules, expect_rules, "rule count mismatch in {src:?}");
+            assert_eq!(text, expect_text, "rendered text mismatch in {src:?}");
+        }
+    }
+
+    #[test]
+    fn heading_removal_inside_loose_lists_and_footnotes_preserves_structure() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 1. Heading removal inside loose lists and footnotes preserves the
+        //    enclosing container context and escapes exposed block markers.
+        for (initial, cursor, digit, expected, expect_lists, expect_text) in [
+            (
+                "10. Parent\n\n    ## - item",
+                22,
+                '2',
+                "10. Parent\n\n    \\- item",
+                1,
+                "Parent- item",
+            ),
+            (
+                "[^n]: First\n\n    ## - item",
+                23,
+                '2',
+                "[^n]: First\n\n    \\- item",
+                0,
+                "First- item",
+            ),
+            (
+                "[docs]\n\n## [docs]: https://example.com",
+                18,
+                '2',
+                "[docs]\n\n\\[docs]: https://example.com",
+                0,
+                "[docs][docs]: https://example.com",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("llh.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?}");
+            let mut headings = 0usize;
+            let mut lists = 0usize;
+            let mut text = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::Heading { .. }) => headings += 1,
+                    MdEvent::Start(Tag::List(_)) => lists += 1,
+                    MdEvent::Text(t) => text.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert_eq!(headings, 0, "heading remained in {src:?}");
+            assert_eq!(lists, expect_lists, "list count mismatch in {src:?}");
+            assert_eq!(text, expect_text, "text mismatch in {src:?}");
+        }
+    }
+
+    #[test]
+    fn adding_heading_does_not_split_multiline_links_emphasis_or_code() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Adding a heading does not split multiline links, emphasis, or code
+        //    spans across a new block boundary.
+        for (initial, cursor) in [
+            ("hello [link\nlabel](url)", 12),
+            ("hello [link\nlabel](url)", 2),
+            ("hello **bold\nmore**", 14),
+            ("hello **bold\nmore**", 2),
+            ("hello `code\nspan`", 13),
+            ("hello `code\nspan`", 2),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("mlh.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('2'), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                initial,
+                "{initial:?} cursor={cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn converting_setext_heading_preserves_code_backslash_and_collapses_hard_break() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::HeadingLevel;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Converting a multiline Setext heading containing a backslash
+        //    before a newline inside a code span preserves the literal
+        //    backslash, while still collapsing real hard breaks outside code
+        //    spans.
+        let code_setext = "`a\\\nb`\n===\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("scb.md".into(), Document::new(code_setext.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+        let after = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after, "### `a\\ b`\n");
+        let mut codes = Vec::new();
+        let mut saw_h3 = false;
+        for ev in Parser::new(&after) {
+            match ev {
+                MdEvent::Start(Tag::Heading {
+                    level: HeadingLevel::H3,
+                    ..
+                }) => saw_h3 = true,
+                MdEvent::Code(c) => codes.push(c.into_string()),
+                _ => {}
+            }
+        }
+        assert!(saw_h3);
+        assert_eq!(codes, vec!["a\\ b"]);
+
+        let hb_setext = "Long\\\ncontinued\n===\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("shb.md".into(), Document::new(hb_setext.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "### Long continued\n");
+    }
+
+    #[test]
+    fn adding_heading_strips_orphaned_hard_break_backslash() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 2. Adding a heading on either line of a backslash hard-break
+        //    paragraph strips the orphaned hard-break backslash instead of
+        //    turning it into a literal backslash, while preserving escaped
+        //    double backslashes.
+        for (initial, cursor, expected, expect_text) in [
+            ("first\\\nsecond", 2, "# first\nsecond", "firstsecond"),
+            ("first\\\nsecond", 9, "first\n# second", "firstsecond"),
+            (
+                "first\\\nsecond\\\nthird",
+                10,
+                "first\n# second\nthird",
+                "firstsecondthird",
+            ),
+            (
+                "> first\\\n> second",
+                12,
+                "> first\n> # second",
+                "firstsecond",
+            ),
+            (
+                "first\\\\\nsecond",
+                10,
+                "first\\\\\n# second",
+                "first\\second",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("hb.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?} cursor={cursor}");
+            let mut text = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                if let MdEvent::Text(t) = ev {
+                    text.push_str(&t);
+                }
+            }
+            assert_eq!(text, expect_text, "rendered text mismatch in {src:?}");
+        }
+    }
+}

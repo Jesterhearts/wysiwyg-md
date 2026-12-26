@@ -906,3 +906,433 @@ fn unwrap_code_span(selected: &str) -> Option<&str> {
         Some(inner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::markdown::Target;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn ctrl_e_chooses_longer_backtick_delimiter_for_embedded_backticks() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Ctrl-E chooses a longer backtick delimiter when selection contains
+        //    backticks.
+        let raw = "code with `ticks` inside";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ticks.md".into(), Document::new(raw.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: raw.len(),
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "``code with `ticks` inside``"
+        );
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "code with \\`ticks\\` inside"
+        );
+    }
+
+    #[test]
+    fn ctrl_e_on_separator_between_code_spans_does_not_fuse_them() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Ctrl-E on separator between two separate code spans does not fuse
+        //    them.
+        let sep_code = "`one` and `two`";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("sc.md".into(), Document::new(sep_code.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 5,
+            cursor: 10,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`one` `and` `two`");
+    }
+
+    #[test]
+    fn ctrl_e_across_paragraphs_formats_each_paragraph_separately() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Ctrl-E across paragraphs formats each paragraph as its own code
+        //    span and unwraps back.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "pc.md".into(),
+                Document::new("first\n\nsecond".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`first`\n\n`second`");
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "first\n\nsecond");
+    }
+
+    #[test]
+    fn multiblock_ctrl_e_preserves_existing_code_span_boundaries() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Multi-block Ctrl-E preserves existing code-span boundaries.
+        let multi_code = "`hello world`\n\nsecond";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mc.md".into(), Document::new(multi_code.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 7,
+            cursor: multi_code.len(),
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "`hello world`\n\n`second`"
+        );
+
+        let straddle_code = "`hello` world\n\nsecond";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "sc.md".into(),
+                Document::new(straddle_code.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 4,
+            cursor: straddle_code.len(),
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "`hello world`\n\n`second`"
+        );
+
+        let both_code = "`hello world`\n\n`foo bar`";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("bc.md".into(), Document::new(both_code.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 7,
+            cursor: 19,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "`hello` world\n\nfoo `bar`"
+        );
+    }
+
+    #[test]
+    fn literal_backticks_inside_multi_backtick_code_span_not_unwrapped() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Literal backticks inside a multi-backtick code span are not
+        //    unwrapped as a separate code span.
+        let nested = "``a `hi` b``";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("nc.md".into(), Document::new(nested.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 4,
+            cursor: 8,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let after_code = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after_code, "`a` \\`hi\\` `b`");
+        let mut visible = String::new();
+        let mut codes = Vec::new();
+        for ev in pulldown_cmark::Parser::new(&after_code) {
+            match ev {
+                pulldown_cmark::Event::Code(c) => {
+                    visible.push_str(&c);
+                    codes.push(c.into_string());
+                }
+                pulldown_cmark::Event::Text(t) => visible.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(visible, "a `hi` b");
+        assert_eq!(codes, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn ctrl_e_does_not_break_inline_link_boundaries_on_partial_selection() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Ctrl-E does not break inline link boundaries on partial
+        //    selections.
+        let link = "[docs](url)";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("cl.md".into(), Document::new(link.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 3,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), link);
+    }
+
+    #[test]
+    fn merging_existing_code_span_does_not_cross_into_adjacent_link() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Merging an existing code span does not cross into an adjacent
+        //    link.
+        let code_link = "`abc` [docs](target.md)";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("clm.md".into(), Document::new(code_link.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 9,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), code_link);
+
+        // Multi-block selection ending inside a link after an existing code
+        // span keeps the link intact while formatting the first block.
+        let multi_cl = "first\n\n`abc` [docs](target.md)";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mcl.md".into(), Document::new(multi_cl.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 16,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(src, "`first`\n\n`abc` [docs](target.md)");
+        let md = crate::markdown::parse(&src, &mut Default::default()).formats(
+            &src,
+            0..src.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(md.links[0].target, Target::Url("target.md".into()));
+    }
+
+    #[test]
+    fn multiline_inline_code_wrapping_guards_triple_backtick_fence() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Multi-line inline code wrapping that would form a triple-backtick
+        //    fenced code block leaves the paragraph unchanged instead of
+        //    swallowing following content.
+        let fence_risk = "first\nsecond with ``ticks``\n\nafter";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fr.md".into(), Document::new(fence_risk.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 27,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), fence_risk);
+    }
+
+    #[test]
+    fn merging_leading_plain_prefix_with_bold_or_code_span() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Merging a leading plain-text prefix with an existing bold or code
+        //    span keeps the full merged text selected and toggles cleanly back
+        //    off.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "mp1.md".into(),
+                Document::new("hello **world**".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**hello world**");
+        assert_eq!(editor.tabs[0].selection.range(), 2..13);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "hello world");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "mp2.md".into(),
+                Document::new("hello `world`".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 10,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`hello world`");
+        assert_eq!(editor.tabs[0].selection.range(), 1..10);
+    }
+
+    #[test]
+    fn removing_inline_code_escapes_syntax_triggering_content() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 1. Removing inline code escapes syntax-triggering content so the
+        //    visible literal text and block structure stay intact, while
+        //    keeping ordinary plain text clean.
+        for (initial, start, end, expected_src, expected_text) in [
+            ("`a &amp; b`", 0, 11, "a \\&amp; b", "a &amp; b"),
+            ("`a &amp; b`", 1, 10, "a \\&amp; b", "a &amp; b"),
+            ("`*bold*`", 0, 8, "\\*bold\\*", "*bold*"),
+            ("`[docs](url)`", 0, 13, "\\[docs\\](url)", "[docs](url)"),
+            ("`# title`", 0, 9, "\\# title", "# title"),
+            ("`- item`", 0, 8, "\\- item", "- item"),
+            ("`1. item`", 0, 9, "1\\. item", "1. item"),
+            ("`---`", 0, 5, "\\---", "---"),
+            ("`<b>hi</b>`", 0, 11, "\\<b>hi\\</b>", "<b>hi</b>"),
+            ("`hello`", 0, 7, "hello", "hello"),
+            ("`foo_bar`", 0, 9, "foo_bar", "foo_bar"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("cu.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected_src, "{initial:?}");
+            let mut rendered = String::new();
+            let mut saw_non_para = false;
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Text(t) => rendered.push_str(&t),
+                    MdEvent::Start(Tag::Paragraph)
+                    | MdEvent::End(pulldown_cmark::TagEnd::Paragraph) => {}
+                    _ => saw_non_para = true,
+                }
+            }
+            assert!(!saw_non_para, "unexpected syntax in {src:?}");
+            assert_eq!(rendered, expected_text, "literal mismatch in {src:?}");
+        }
+
+        // Splitting a code span around an HTML entity also preserves literal
+        // text.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "cs.md".into(),
+                Document::new("`a &amp; c`".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 8,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let split_src = editor.tabs[0].document.source().to_owned();
+        assert_eq!(split_src, "`a` \\&amp; `c`");
+    }
+}

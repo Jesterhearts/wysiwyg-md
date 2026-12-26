@@ -1,0 +1,2932 @@
+use std::ops::Range;
+use std::path::Path;
+use std::time::Instant;
+
+use crossterm::event::Event;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::Conflict;
+use super::Editor;
+use super::drag::page_scroll_bounds;
+use super::find_ops::active_highlights;
+use super::find_ops::apply_find;
+use super::find_ops::set_details_open;
+use super::update_stable_preview;
+use crate::document::History;
+use crate::editing;
+use crate::find;
+use crate::images;
+use crate::layout;
+use crate::render;
+use crate::save_as;
+use crate::selection;
+use crate::selection::Clicks;
+use crate::selection::DragAction;
+use crate::selection::DragScroll;
+use crate::selection::Selection;
+
+pub fn is_selection_event(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left)
+    )
+}
+
+pub enum Action {
+    Ignore,
+    Move(usize),
+    Replace(Range<usize>, String),
+}
+
+pub fn key_action<'a>(
+    code: KeyCode,
+    page: &layout::Page,
+    source: impl FnOnce() -> &'a str,
+    selection: Selection,
+    newline: &str,
+    modifiers: KeyModifiers,
+) -> Action {
+    let extend = modifiers.contains(KeyModifiers::SHIFT);
+    let cursor = selection.cursor;
+    let range = selection.range();
+    let (index, x) = page.caret;
+    let row = &page.rows[index];
+    let text = page.source;
+    debug_assert!(page.contains_cursor);
+    let local = cursor - page.start;
+    debug_assert!(local > 0 || page.start == 0);
+    let previous = || {
+        text[..local]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(page.start, |(i, _)| page.start + i)
+    };
+    let next = || cursor + text[local..].graphemes(true).next().map_or(0, str::len);
+    match code {
+        KeyCode::Left | KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::Move(selection::word_jump(
+                source(),
+                cursor,
+                code == KeyCode::Right,
+            ))
+        }
+        KeyCode::Esc => Action::Move(cursor),
+        KeyCode::Left if !extend && !range.is_empty() => Action::Move(range.start),
+        KeyCode::Right if !extend && !range.is_empty() => Action::Move(range.end),
+        KeyCode::Left => Action::Move(previous()),
+        KeyCode::Right => Action::Move(next()),
+        KeyCode::Up => match page.row_above(index) {
+            Some(prev) => Action::Move(page.rows[prev].hit(x)),
+            None => Action::Ignore,
+        },
+        KeyCode::Down => match page.row_below(index) {
+            Some(next) => Action::Move(page.rows[next].hit(x)),
+            None => Action::Ignore,
+        },
+        KeyCode::Home => Action::Move(row.home()),
+        KeyCode::End => Action::Move(row.hit(u16::MAX)),
+        KeyCode::Backspace | KeyCode::Delete if !range.is_empty() => {
+            Action::Replace(range, String::new())
+        }
+        KeyCode::Backspace if cursor > 0 => Action::Replace(previous()..cursor, String::new()),
+        KeyCode::Delete if local < text.len() => Action::Replace(cursor..next(), String::new()),
+        KeyCode::Char(c) if !c.is_control() => Action::Replace(range, c.to_string()),
+        KeyCode::Enter => Action::Replace(range, newline.into()),
+        KeyCode::Tab => Action::Replace(range, "\t".into()),
+        _ => Action::Ignore,
+    }
+}
+
+impl Editor {
+    pub(super) fn dispatch(
+        &mut self,
+        input: Event,
+        bar: &render::TabBar,
+        view: layout::View,
+        page: layout::Page<'_>,
+        top: usize,
+        now: Instant,
+    ) -> bool {
+        let height = view.height;
+        let active = self.active;
+        let dirty = self.tabs[active].document.dirty();
+        if let Event::Mouse(m) = input
+            && m.row < bar.height()
+        {
+            if m.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(first) = bar.scroll_target(m.column)
+            {
+                self.first_visible = Some(first);
+                self.clicks = Clicks::default();
+                self.tabs[active].selection.drag_reveal = None;
+                self.drag_scroll.reset();
+                return false;
+            }
+            if m.kind == MouseEventKind::Up(MouseButton::Left)
+                && self.tabs[active].selection.drag_reveal.is_none()
+            {
+                return false;
+            }
+        }
+        if matches!(input, Event::Resize(..)) {
+            self.first_visible = None;
+        }
+        // Scrolling leaves the editing cursor in place, possibly far outside
+        // the displayed window. Keyboard movement needs its neighboring rows.
+        let caret_window;
+        let caret_page;
+        let page = if !self.follow
+            && !self.find.is_open()
+            && !self.save_as.is_open()
+            && matches!(input, Event::Key(_))
+        {
+            let tab = &self.tabs[active];
+            let index = tab.document.preview(&mut self.syntax);
+            caret_window = view.window_with_state(
+                &tab.document.text,
+                index,
+                tab.selection.cursor,
+                tab.stable_image_preview.as_ref(),
+                &tab.details_open,
+            );
+            let mut img_ctx = layout::ImageContext {
+                store: &mut self.images,
+                base_dir: tab.path.as_deref().and_then(Path::parent),
+                cell: self.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: self.kitty_graphics,
+            };
+            let details_ctx = layout::DetailsContext {
+                open: &tab.details_open,
+                revealed: tab.revealed_details,
+            };
+            let mut next = view.page_with_state(
+                &caret_window,
+                index,
+                tab.selection,
+                active_highlights(&self.find, tab),
+                Some(&mut img_ctx),
+                Some(&details_ctx),
+            );
+            next.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+            caret_page = next;
+            &caret_page
+        } else {
+            &page
+        };
+        let typed_at = match input {
+            Event::Key(k)
+                if !self.find.is_open()
+                    && !self.save_as.is_open()
+                    && matches!(k.code, KeyCode::Char(_))
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                Some(now)
+            }
+            _ => {
+                self.tabs[active].document.last_typed = None;
+                None
+            }
+        };
+        if !matches!(input, Event::Mouse(m) if is_selection_event(m.kind)) {
+            self.clicks = Clicks::default();
+            if !matches!(input, Event::Mouse(_)) {
+                self.tabs[active].selection.drag_reveal = None;
+                self.drag_scroll.reset();
+            }
+        }
+        if matches!(
+            input,
+            Event::Resize(..) | Event::FocusLost | Event::FocusGained
+        ) {
+            self.follow = true;
+            self.scrolled = false;
+            return false;
+        }
+        let quitting = self.confirm.take();
+        let pending = self.conflict.take();
+        self.message.clear();
+        if self.save_as.is_open() && self.dispatch_save_prompt(&input, bar, height) {
+            return false;
+        }
+        if self.find.is_open() && self.dispatch_find_prompt(&input, bar, height) {
+            return false;
+        }
+        let was_scrolled = self.scrolled;
+        self.follow = true;
+        self.scrolled = false;
+        match input {
+            Event::Mouse(m) => {
+                self.dispatch_mouse(m, bar, page, top, height, now);
+            }
+            Event::Paste(value) => {
+                self.paste_into_active(&value);
+            }
+            Event::Key(k)
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(k.code, KeyCode::Home | KeyCode::End) =>
+            {
+                let tab = &mut self.tabs[active];
+                let offset = if k.code == KeyCode::Home {
+                    0
+                } else {
+                    tab.document.text.byte_len()
+                };
+                tab.selection
+                    .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
+                tab.last_match = None;
+                tab.preferred_caret = None;
+                tab.revealed_inline_image = None;
+            }
+            Event::Key(k)
+                if !k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::F(3) =>
+            {
+                self.dispatch_closed_find_step(k);
+            }
+            Event::Key(k)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) =>
+            {
+                let tab = &mut self.tabs[active];
+                let (row, x) = page.page_jump(k.code == KeyCode::PageDown, height);
+                let offset = page.rows[row].hit(x);
+                tab.selection
+                    .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
+                tab.last_match = None;
+                tab.preferred_caret = Some(page.caret_hint(row, x, tab.selection.cursor));
+            }
+            Event::Key(k)
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !matches!(k.code, KeyCode::Left | KeyCode::Right) =>
+            {
+                return self.dispatch_ctrl_key(k, quitting, pending, dirty, was_scrolled);
+            }
+            Event::Key(k)
+                if k.modifiers.contains(KeyModifiers::ALT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.dispatch_alt_key(k);
+            }
+            Event::Key(k)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+                    && k.code == KeyCode::F(12) =>
+            {
+                let current = self.tabs[active].path.clone();
+                self.save_as.open_save_as(current.as_deref());
+                self.follow = false;
+            }
+            Event::Key(k) => {
+                self.dispatch_editing_key(k, page, typed_at);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn dispatch_save_prompt(
+        &mut self,
+        input: &Event,
+        bar: &render::TabBar,
+        height: u16,
+    ) -> bool {
+        match input {
+            Event::Key(k) => {
+                if let save_as::SavePromptKey::Handled(outcome) = self.save_as.handle_key(*k) {
+                    match outcome {
+                        save_as::SavePromptOutcome::Stay => self.follow = false,
+                        save_as::SavePromptOutcome::Closed => {}
+                        save_as::SavePromptOutcome::Submit(path) => {
+                            self.save_active_to(path, None);
+                        }
+                        save_as::SavePromptOutcome::SubmitOpen(path) => {
+                            self.open_file_tab(path);
+                        }
+                        save_as::SavePromptOutcome::Copy => {
+                            if let Some(selected) = self.save_as.selected_text().map(str::to_owned)
+                            {
+                                self.copy_text(&selected);
+                            }
+                            self.follow = false;
+                        }
+                        save_as::SavePromptOutcome::Cut => {
+                            if let Some(selected) = self.save_as.selected_text().map(str::to_owned)
+                                && self.copy_text(&selected)
+                            {
+                                let _ = self.save_as.cut_selected();
+                                self.message = " Cut".into();
+                            }
+                            self.follow = false;
+                        }
+                        save_as::SavePromptOutcome::Paste => {
+                            match self.clipboard.paste() {
+                                Ok(value) if !value.is_empty() => self.save_as.paste(&value),
+                                Ok(_) => {}
+                                Err(e) => self.message = format!(" Paste failed: {e}"),
+                            }
+                            self.follow = false;
+                        }
+                    }
+                    return true;
+                }
+            }
+            Event::Paste(value) => {
+                self.save_as.paste(value);
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
+                if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+            {
+                if bar.hit(m.column).is_some() {
+                    self.save_as.close();
+                } else {
+                    self.follow = false;
+                    return true;
+                }
+            }
+            Event::Mouse(m)
+                if is_selection_event(m.kind)
+                    && (m.row >= bar.height() + height
+                        || (m.row >= bar.height()
+                            && matches!(
+                                m.kind,
+                                MouseEventKind::Drag(MouseButton::Left)
+                                    | MouseEventKind::Up(MouseButton::Left)
+                            ))) =>
+            {
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
+                if m.row >= bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+            {
+                self.save_as.close();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn dispatch_find_prompt(
+        &mut self,
+        input: &Event,
+        bar: &render::TabBar,
+        height: u16,
+    ) -> bool {
+        let active = self.active;
+        match input {
+            Event::Key(k) => {
+                if let find::FindKey::Handled(outcome) =
+                    self.find.handle_key(*k, &self.tabs[active].document.text)
+                {
+                    match outcome {
+                        find::FindOutcome::Copy => {
+                            if let Some(selected) = self.find.selected_text().map(str::to_owned) {
+                                self.copy_text(&selected);
+                            }
+                            self.follow = false;
+                        }
+                        find::FindOutcome::Cut => {
+                            if let Some(selected) = self.find.selected_text().map(str::to_owned)
+                                && self.copy_text(&selected)
+                                && let Some((_, outcome)) =
+                                    self.find.cut_selected(&self.tabs[active].document.text)
+                            {
+                                apply_find(
+                                    outcome,
+                                    &mut self.tabs,
+                                    &mut self.active,
+                                    &mut self.first_visible,
+                                    &mut self.find,
+                                    &mut self.syntax,
+                                    &mut self.follow,
+                                    &mut self.scrolled,
+                                );
+                                self.message = " Cut".into();
+                            } else {
+                                self.follow = false;
+                            }
+                        }
+                        find::FindOutcome::ReplaceOne { range, replacement } => {
+                            self.replace_one_match(range, &replacement);
+                        }
+                        find::FindOutcome::ReplaceAll {
+                            matches,
+                            replacement,
+                        } => {
+                            self.replace_all_matches(&matches, &replacement);
+                        }
+                        find::FindOutcome::Paste => match self.clipboard.paste() {
+                            Ok(value) if !value.is_empty() => {
+                                let outcome =
+                                    self.find.paste(&value, &self.tabs[active].document.text);
+                                apply_find(
+                                    outcome,
+                                    &mut self.tabs,
+                                    &mut self.active,
+                                    &mut self.first_visible,
+                                    &mut self.find,
+                                    &mut self.syntax,
+                                    &mut self.follow,
+                                    &mut self.scrolled,
+                                );
+                            }
+                            Ok(_) => self.follow = false,
+                            Err(e) => {
+                                self.message = format!(" Paste failed: {e}");
+                                self.follow = false;
+                            }
+                        },
+                        other => apply_find(
+                            other,
+                            &mut self.tabs,
+                            &mut self.active,
+                            &mut self.first_visible,
+                            &mut self.find,
+                            &mut self.syntax,
+                            &mut self.follow,
+                            &mut self.scrolled,
+                        ),
+                    }
+                    return true;
+                }
+            }
+            Event::Paste(value) => {
+                let outcome = self.find.paste(value, &self.tabs[active].document.text);
+                apply_find(
+                    outcome,
+                    &mut self.tabs,
+                    &mut self.active,
+                    &mut self.first_visible,
+                    &mut self.find,
+                    &mut self.syntax,
+                    &mut self.follow,
+                    &mut self.scrolled,
+                );
+                return true;
+            }
+            Event::Mouse(m)
+                if is_selection_event(m.kind)
+                    && (m.row >= bar.height() + height
+                        || (m.row >= bar.height()
+                            && matches!(
+                                m.kind,
+                                MouseEventKind::Drag(MouseButton::Left)
+                                    | MouseEventKind::Up(MouseButton::Left)
+                            ))) =>
+            {
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
+                if m.row >= bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+            {
+                self.find.close();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn dispatch_mouse(
+        &mut self,
+        m: MouseEvent,
+        bar: &render::TabBar,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
+        now: Instant,
+    ) {
+        let active = self.active;
+        match m.kind {
+            kind if is_selection_event(kind) => {
+                if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
+                    self.clicks = Clicks::default();
+                    self.tabs[active].selection.drag_reveal = None;
+                    self.drag_scroll.reset();
+                    if let Some(index) = bar.hit(m.column) {
+                        self.first_visible = Some(bar.first);
+                        self.active = index;
+                        if self.find.is_open() {
+                            let tab = &self.tabs[self.active];
+                            let outcome = self.find.switch_tab(
+                                &tab.document.text,
+                                tab.selection,
+                                tab.active_match().cloned(),
+                            );
+                            apply_find(
+                                outcome,
+                                &mut self.tabs,
+                                &mut self.active,
+                                &mut self.first_visible,
+                                &mut self.find,
+                                &mut self.syntax,
+                                &mut self.follow,
+                                &mut self.scrolled,
+                            );
+                        }
+                    }
+                    return;
+                }
+                if m.kind == MouseEventKind::Drag(MouseButton::Left) {
+                    if self.is_dragging() {
+                        let bounds = page_scroll_bounds(
+                            page,
+                            top,
+                            height,
+                            self.tabs[active].document.text.byte_len(),
+                        );
+                        match self.drag_scroll.on_drag(
+                            m.column,
+                            m.row,
+                            bar.height(),
+                            height,
+                            bounds,
+                            now,
+                        ) {
+                            DragAction::Step(step) => {
+                                self.apply_drag_scroll(
+                                    page,
+                                    top,
+                                    height,
+                                    step.direction,
+                                    step.column,
+                                    step.outside_body,
+                                    true,
+                                );
+                                return;
+                            }
+                            DragAction::HoldOutside { direction, column } => {
+                                self.apply_drag_scroll(
+                                    page, top, height, direction, column, true, false,
+                                );
+                                return;
+                            }
+                            DragAction::Body => {}
+                        }
+                    } else {
+                        self.drag_scroll.reset();
+                    }
+                } else if m.kind == MouseEventKind::Up(MouseButton::Left) {
+                    self.drag_scroll.reset();
+                }
+                let body_row = m.row.checked_sub(bar.height());
+                let is_drag_target = matches!(
+                    m.kind,
+                    MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                ) && self.tabs[active].selection.drag_reveal.is_some()
+                    && !self.clicks.is_click_release(m);
+                let hit = body_row
+                    .and_then(|row| page.hit(m.column, row, top, height))
+                    .map(|(row_idx, offset)| {
+                        // Revealed preview rows sit below the editable source,
+                        // so drags across them target the trailing boundary
+                        // while clicks keep targeting the image start.
+                        if is_drag_target && page.rows[row_idx].preview_only {
+                            (row_idx, page.rows[row_idx].end())
+                        } else {
+                            (row_idx, offset)
+                        }
+                    });
+                let on_row = body_row.and_then(|row| page.hit_row(row, top, height));
+                let image_hit = hit
+                    .filter(|(row_idx, _)| on_row == Some(*row_idx))
+                    .and_then(|h| page.image_at(m.column, h))
+                    .cloned();
+                let on_rendered_image = hit
+                    .is_some_and(|(row_idx, _)| page.rows[row_idx].block_image.is_some())
+                    || image_hit.as_ref().is_some_and(|h| !h.revealed);
+                let select_image_range = on_rendered_image
+                    .then(|| image_hit.as_ref().map(|h| h.range.clone()))
+                    .flatten();
+                let tab = &mut self.tabs[active];
+                let before_sel = tab.selection;
+                if let Some(index) = tab.selection.mouse_with_image(
+                    m,
+                    hit,
+                    select_image_range,
+                    tab.document.source(),
+                    &mut self.clicks,
+                    now,
+                ) {
+                    if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                        if tab.selection.drag_reveal.is_some() {
+                            self.drag_scroll = DragScroll::begin(m.row);
+                        } else {
+                            self.drag_scroll.reset();
+                        }
+                    }
+                    // Keep any forced find reveal stationary until release,
+                    // matching Selection::drag_reveal.
+                    if tab.selection.drag_reveal.is_none() {
+                        tab.last_match = None;
+                    } else {
+                        // Keep the viewport stationary until MouseUp so the
+                        // release resolves against the same rows even when
+                        // pressing a preview slice whose source is offscreen.
+                        self.follow = false;
+                    }
+                    tab.preferred_caret = (!page.rows[index].preview_only)
+                        .then(|| page.caret_hint(index, m.column, tab.selection.cursor));
+                    if let Some(hit) = hit
+                        && let Some(modifiers) = self.clicks.released(m, hit.1)
+                    {
+                        self.dispatch_click_release(
+                            m,
+                            page,
+                            hit,
+                            on_row,
+                            image_hit.as_ref(),
+                            modifiers,
+                        );
+                    }
+                } else if tab.selection != before_sel && tab.selection.drag_reveal.is_none() {
+                    tab.last_match = None;
+                    tab.preferred_caret = None;
+                    self.drag_scroll.reset();
+                } else {
+                    if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                        self.drag_scroll.reset();
+                    }
+                    self.follow = false;
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.drag_scroll.stop_scrolling();
+                self.follow = false;
+                self.scrolled = true;
+                self.tabs[active].top = page.anchor(if m.kind == MouseEventKind::ScrollUp {
+                    top.saturating_sub(3)
+                } else {
+                    (top + 3).min(page.first_visible_above(page.rows.len() - 1, height))
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_click_release(
+        &mut self,
+        m: MouseEvent,
+        page: &layout::Page<'_>,
+        hit: (usize, usize),
+        on_row: Option<usize>,
+        image_hit: Option<&layout::ImageHit>,
+        modifiers: KeyModifiers,
+    ) {
+        let active = self.active;
+        let tab = &mut self.tabs[active];
+        if on_row == Some(hit.0)
+            && m.column < page.rows[hit.0].width
+            && let Some((open_tag_start, default_open, currently_open)) =
+                page.details_header_at(hit.0)
+        {
+            if modifiers.is_empty() {
+                set_details_open(
+                    &mut tab.details_open,
+                    open_tag_start,
+                    default_open,
+                    !currently_open,
+                );
+                tab.revealed_details = None;
+                tab.selection = Selection::at(page.rows[hit.0].hit(0));
+                self.clicks.followed();
+            } else if modifiers == KeyModifiers::SHIFT {
+                if !currently_open {
+                    set_details_open(&mut tab.details_open, open_tag_start, default_open, true);
+                }
+                tab.revealed_details = Some(open_tag_start);
+                tab.selection = Selection::at(page.rows[hit.0].hit(0));
+                self.clicks.followed();
+            }
+        } else if on_row == Some(hit.0)
+            && let Some(task) = page.task_at(m.column, hit).cloned()
+        {
+            if modifiers.is_empty() {
+                self.toggle_task(&task);
+                self.clicks.followed();
+            } else if modifiers == KeyModifiers::SHIFT {
+                tab.selection = Selection::at(task.range.start + 1);
+                tab.last_match = None;
+                tab.preferred_caret = None;
+                self.clicks.followed();
+            }
+        } else if modifiers == KeyModifiers::CONTROL {
+            if let Some(target) = page.link(m.column, hit).cloned() {
+                self.follow_link(target, true);
+            } else if let Some(target) = image_hit.and_then(|h| h.open_target.as_ref()) {
+                self.clicks.followed();
+                if let Err(e) = self.images.request_open(target.clone()) {
+                    self.message = format!(" Cannot open image: {e}");
+                }
+            }
+        } else if modifiers.is_empty() {
+            if let Some(img) = image_hit {
+                if img.mode == images::ImageMode::Inline && !img.revealed {
+                    tab.revealed_inline_image = Some(img.range.start);
+                } else if img.mode == images::ImageMode::Inline
+                    && let Some(target) = page.link(m.column, hit).cloned()
+                {
+                    self.follow_link(target, false);
+                }
+            } else if let Some(target) = page.link(m.column, hit).cloned() {
+                self.follow_link(target, false);
+            }
+        }
+    }
+
+    fn dispatch_closed_find_step(
+        &mut self,
+        k: KeyEvent,
+    ) {
+        let forward = !k.modifiers.contains(KeyModifiers::SHIFT);
+        let tab = &mut self.tabs[self.active];
+        if let Some((range, index, total)) = self.find.step_closed(
+            &tab.document.text,
+            tab.selection,
+            tab.active_match(),
+            forward,
+        ) {
+            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+            tab.expand_details_for(&blocks, &range);
+            let snapped = tab.document.snap_range(range.clone());
+            tab.selection = Selection {
+                anchor: snapped.start,
+                cursor: snapped.end,
+                drag_reveal: None,
+            };
+            tab.last_match = Some(find::MatchReveal {
+                exact: range,
+                selection: snapped,
+            });
+            tab.preferred_caret = None;
+            tab.revealed_inline_image = None;
+            self.message = format!(" Match {index}/{total}");
+        } else if self.find.has_query() {
+            self.message = " No matches".into();
+        }
+    }
+
+    fn dispatch_ctrl_key(
+        &mut self,
+        k: KeyEvent,
+        quitting: Option<char>,
+        pending: Option<Conflict>,
+        dirty: bool,
+        was_scrolled: bool,
+    ) -> bool {
+        let count = self.tabs.len();
+        let active = self.active;
+        match k.code {
+            KeyCode::Char('q' | 'Q') => {
+                if quitting == Some('q') || !self.tabs.iter().any(|t| t.document.dirty()) {
+                    return true;
+                }
+                self.confirm = Some('q');
+            }
+            KeyCode::Char('c' | 'C') => {
+                let range = self.tabs[active].selection.range();
+                if !range.is_empty() {
+                    let selected = self.tabs[active]
+                        .document
+                        .text
+                        .byte_slice(range)
+                        .to_string();
+                    self.copy_text(&selected);
+                }
+            }
+            KeyCode::Char('x' | 'X') => {
+                self.cut_active();
+            }
+            KeyCode::Char('v' | 'V') => match self.clipboard.paste() {
+                Ok(value) if !value.is_empty() => self.paste_into_active(&value),
+                Ok(_) => {}
+                Err(e) => self.message = format!(" Paste failed: {e}"),
+            },
+            KeyCode::Char('n') | KeyCode::Tab => {
+                self.first_visible = None;
+                self.active = (active + 1) % count;
+            }
+            KeyCode::Char('p') | KeyCode::BackTab => {
+                self.first_visible = None;
+                self.active = (active + count - 1) % count;
+            }
+            KeyCode::Char('w') => {
+                if dirty && quitting != Some('w') {
+                    self.confirm = Some('w');
+                } else if count == 1 {
+                    return true;
+                } else {
+                    self.tabs.remove(active);
+                    self.first_visible = None;
+                    self.active = active.min(self.tabs.len() - 1);
+                }
+            }
+            KeyCode::Char('f' | 'F') => {
+                self.scrolled = was_scrolled;
+                let tab = &self.tabs[active];
+                let outcome = self.find.open(
+                    &tab.document.text,
+                    tab.selection,
+                    tab.active_match().cloned(),
+                );
+                apply_find(
+                    outcome,
+                    &mut self.tabs,
+                    &mut self.active,
+                    &mut self.first_visible,
+                    &mut self.find,
+                    &mut self.syntax,
+                    &mut self.follow,
+                    &mut self.scrolled,
+                );
+            }
+            KeyCode::Char('h' | 'H') => {
+                self.scrolled = was_scrolled;
+                let tab = &self.tabs[active];
+                let outcome = self.find.open_replace(
+                    &tab.document.text,
+                    tab.selection,
+                    tab.active_match().cloned(),
+                );
+                apply_find(
+                    outcome,
+                    &mut self.tabs,
+                    &mut self.active,
+                    &mut self.first_visible,
+                    &mut self.find,
+                    &mut self.syntax,
+                    &mut self.follow,
+                    &mut self.scrolled,
+                );
+            }
+            KeyCode::Char('a' | 'A') => {
+                let tab = &mut self.tabs[active];
+                tab.selection = Selection {
+                    cursor: tab.document.text.byte_len(),
+                    ..Selection::default()
+                };
+                tab.last_match = None;
+                tab.preferred_caret = None;
+                tab.revealed_inline_image = None;
+            }
+            KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
+                let tab = &mut self.tabs[active];
+                let direction = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
+                    History::Undo
+                } else {
+                    History::Redo
+                };
+                if let Some((restored, deltas)) = tab.document.restore_with_deltas(direction) {
+                    for d in deltas {
+                        tab.adjust_details_after_edit(
+                            &(d.start..d.start + d.removed_len),
+                            d.inserted_len,
+                        );
+                    }
+                    tab.selection = restored;
+                    tab.last_match = None;
+                    tab.preferred_caret = None;
+                    tab.revealed_inline_image = None;
+                    tab.revealed_details = None;
+                    tab.stable_image_preview = None;
+                    let cursor = restored.cursor;
+                    let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
+                    tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
+                }
+            }
+            KeyCode::Char('o' | 'O') => {
+                if let Some(conflict) = pending {
+                    self.save_active_to(conflict.path, Some(&conflict.disk));
+                } else {
+                    let dir = self.tabs[active]
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf);
+                    self.save_as.open_file(dir.as_deref());
+                    self.follow = false;
+                }
+            }
+            KeyCode::Char('t' | 'T') => {
+                self.new_untitled_tab();
+            }
+            KeyCode::Char('r' | 'R') => {
+                self.reload_active(quitting == Some('r'), was_scrolled);
+            }
+            KeyCode::Char('b' | 'B') => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_inline(tab.document.source(), tab.selection, "**");
+                self.apply_edit(op);
+            }
+            KeyCode::Char('i' | 'I') => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
+                self.apply_edit(op);
+            }
+            KeyCode::Char('e' | 'E') => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_code(tab.document.source(), tab.selection);
+                self.apply_edit(op);
+            }
+            KeyCode::Char('k' | 'K') => {
+                let tab = &self.tabs[active];
+                let op = editing::insert_link(tab.document.source(), tab.selection);
+                self.apply_edit(op);
+            }
+            KeyCode::Char(d @ '1'..='6') => {
+                let level = (d as u8 - b'0') as usize;
+                let tab = &self.tabs[active];
+                let op = editing::set_heading(tab.document.source(), tab.selection, level);
+                self.apply_edit(op);
+            }
+            KeyCode::Char('s' | 'S') if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                let current = self.tabs[active].path.clone();
+                self.save_as.open_save_as(current.as_deref());
+                self.follow = false;
+            }
+            KeyCode::Char('s') => {
+                if let Some(path) = self.tabs[active].path.clone() {
+                    self.save_active_to(path, None);
+                } else {
+                    self.save_as.open();
+                    self.follow = false;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn dispatch_alt_key(
+        &mut self,
+        k: KeyEvent,
+    ) {
+        let active = self.active;
+        match k.code {
+            KeyCode::Char('i' | 'I') => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
+                self.apply_edit(op);
+            }
+            KeyCode::Char('s' | 'S') => {
+                let current = self.tabs[active].path.clone();
+                self.save_as.open_save_as(current.as_deref());
+                self.follow = false;
+            }
+            KeyCode::Char(d @ '1'..='6') => {
+                let level = (d as u8 - b'0') as usize;
+                let tab = &self.tabs[active];
+                let op = editing::set_heading(tab.document.source(), tab.selection, level);
+                self.apply_edit(op);
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_editing_key(
+        &mut self,
+        k: KeyEvent,
+        page: &layout::Page<'_>,
+        typed_at: Option<Instant>,
+    ) {
+        let active = self.active;
+        if self.tabs[active].selection.range().is_empty()
+            && !k.modifiers.contains(KeyModifiers::SHIFT)
+            && !k.modifiers.contains(KeyModifiers::CONTROL)
+            && k.code == KeyCode::Char(' ')
+            && let Some(task) = page
+                .task_at_cursor(self.tabs[active].selection.cursor)
+                .cloned()
+        {
+            self.toggle_task(&task);
+            return;
+        }
+        let tab = &mut self.tabs[active];
+        if tab.selection.range().is_empty()
+            && !k.modifiers.contains(KeyModifiers::SHIFT)
+            && !k.modifiers.contains(KeyModifiers::CONTROL)
+            && let Some((open_tag_start, default_open, currently_open)) =
+                page.details_header_at(page.caret.0)
+        {
+            match k.code {
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    set_details_open(
+                        &mut tab.details_open,
+                        open_tag_start,
+                        default_open,
+                        !currently_open,
+                    );
+                    tab.revealed_details = None;
+                    tab.selection = Selection::at(page.rows[page.caret.0].hit(0));
+                    tab.last_match = None;
+                    tab.preferred_caret = None;
+                    return;
+                }
+                KeyCode::Right => {
+                    if currently_open {
+                        tab.revealed_details = Some(open_tag_start);
+                        tab.last_match = None;
+                        tab.preferred_caret = None;
+                        return;
+                    }
+                    let block_end = page.rows[page.caret.0].end();
+                    if tab.selection.cursor < block_end {
+                        tab.selection = Selection::at(block_end);
+                        tab.last_match = None;
+                        tab.preferred_caret = None;
+                        return;
+                    }
+                }
+                KeyCode::Left if !currently_open => {
+                    let block_start = page.rows[page.caret.0].hit(0);
+                    if tab.selection.cursor > block_start {
+                        tab.selection = Selection::at(block_start);
+                        tab.last_match = None;
+                        tab.preferred_caret = None;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !k.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
+        {
+            let smart = {
+                let tab = &self.tabs[active];
+                let preview = tab.document.preview(&mut self.syntax);
+                match k.code {
+                    KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                        editing::smart_enter(
+                            &tab.document.text,
+                            tab.selection,
+                            tab.newline,
+                            preview,
+                        )
+                    }
+                    KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                        editing::indent_list(&tab.document.text, tab.selection, false, preview)
+                    }
+                    KeyCode::BackTab => {
+                        editing::indent_list(&tab.document.text, tab.selection, true, preview)
+                    }
+                    KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                        editing::indent_list(&tab.document.text, tab.selection, true, preview)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(op) = smart {
+                self.apply_edit(op);
+                return;
+            }
+        }
+        let tab = &mut self.tabs[active];
+        match key_action(
+            k.code,
+            page,
+            || tab.document.source(),
+            tab.selection,
+            tab.newline,
+            k.modifiers,
+        ) {
+            Action::Ignore => {}
+            Action::Move(offset) => {
+                let (row, x) = page.caret;
+                tab.preferred_caret = match k.code {
+                    KeyCode::Home => Some((row, 0)),
+                    KeyCode::End => Some((row, u16::MAX)),
+                    KeyCode::Up => page.row_above(row).map(|i| (i, x)),
+                    KeyCode::Down => page.row_below(row).map(|i| (i, x)),
+                    _ => None,
+                }
+                .map(|(i, col)| page.caret_hint(i, col, offset));
+                tab.selection.move_to(
+                    offset,
+                    k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
+                );
+                tab.last_match = None;
+            }
+            Action::Replace(range, value) => {
+                tab.preferred_caret = None;
+                tab.last_match = None;
+                if tab
+                    .revealed_inline_image
+                    .is_some_and(|start| range.start < start)
+                {
+                    tab.revealed_inline_image = None;
+                }
+                tab.adjust_details_after_edit(&range, value.len());
+                update_stable_preview(
+                    &mut tab.stable_image_preview,
+                    &range,
+                    &value,
+                    &tab.document.text,
+                );
+                tab.selection =
+                    Selection::at(tab.document.replace(tab.selection, range, &value, typed_at));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::images::write_test_png;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn block_image_reveals_source_above_image_on_click_and_keeps_preview_visible() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("diagram.png");
+        write_test_png(&img_path, 200, 100, [40, 120, 200, 255]);
+
+        let text = "Before\n\n![Arch](diagram.png)\n\nAfter";
+        let doc_path = dir.path().join("note.md");
+        let mut editor =
+            crate::editor::Editor::new(vec![Tab::new(doc_path, Document::new(text.into()))], true);
+        editor.images = crate::images::ImageStore::synchronous();
+
+        let build = |ed: &mut crate::editor::Editor| {
+            let view = crate::layout::View {
+                width: 60,
+                height: 20,
+                kitty: true,
+            };
+            let tab = &ed.tabs[0];
+            let index = tab.document.preview(&mut ed.syntax);
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut ed.images,
+                base_dir: tab.path.as_deref().and_then(std::path::Path::parent),
+                cell: ed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+            };
+            let mut page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            page.prepare_visible_images(&mut ed.images, 0, view.height);
+            page.rows
+                .into_iter()
+                .map(|r| {
+                    let line: String = r.glyphs.iter().map(|g| g.text).collect();
+                    (line, r.block_image, r.preview_only)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Collapsed state: 5 slice rows (100px / 20px) + 1 caption row, raw
+        // source hidden.
+        let collapsed = build(&mut editor);
+        assert_eq!(collapsed[0].0, "Before");
+        assert_eq!(collapsed[1].0, "");
+        for slice in 0..5 {
+            assert!(matches!(
+                collapsed[2 + slice].1,
+                Some(crate::layout::BlockImageRow::Slice {
+                    image_id: Some(_),
+                    slice_row,
+                    total_rows: 5,
+                    cols: 20,
+                    ..
+                }) if slice_row == slice as u16
+            ));
+            assert!(!collapsed[2 + slice].2);
+        }
+        assert!(matches!(
+            &collapsed[7].1,
+            Some(crate::layout::BlockImageRow::Label {
+                text,
+                kind: crate::layout::ImageLabelKind::Caption,
+                ..
+            }) if text == "Arch"
+        ));
+        assert_eq!(collapsed[8].0, "");
+        assert_eq!(collapsed[9].0, "After");
+
+        // MouseDown on image slice row 4 keeps layout stationary until MouseUp.
+        let now = Instant::now();
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            21,
+            now,
+        );
+        assert!(editor.tabs[0].selection.drag_reveal.is_some());
+        let during_down = build(&mut editor);
+        assert_eq!(during_down.len(), collapsed.len());
+
+        // MouseUp completes the click: cursor moves to image start and source
+        // reveals above image.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            21,
+            now,
+        );
+        let img_start = text.find("![Arch]").unwrap();
+        assert_eq!(editor.tabs[0].selection, Selection::at(img_start));
+        let revealed = build(&mut editor);
+        assert_eq!(revealed[2].0, "![Arch](diagram.png)");
+        assert!(!revealed[2].2);
+        for slice in 0..5 {
+            assert!(matches!(
+                revealed[3 + slice].1,
+                Some(crate::layout::BlockImageRow::Slice {
+                    image_id: Some(_),
+                    slice_row,
+                    total_rows: 5,
+                    ..
+                }) if slice_row == slice as u16
+            ));
+            assert!(revealed[3 + slice].2);
+        }
+        assert!(revealed[8].2);
+
+        // Down arrow skips all preview_only rows and lands on the blank line
+        // below the image.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            60,
+            21,
+            now,
+        );
+        let after_blank = text.find("\n\nAfter").unwrap() + 1;
+        assert_eq!(editor.tabs[0].selection, Selection::at(after_blank));
+
+        // Up arrow returns cleanly to the image line and reveals it again.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            60,
+            21,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(img_start));
+    }
+
+    #[test]
+    fn inline_image_hides_on_click_and_reappears_when_cursor_leaves() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("gear.png"), 40, 20, [200, 200, 50, 255]);
+        let text = "Click ![gear](gear.png) now";
+        let doc_path = dir.path().join("note.md");
+        let mut editor =
+            crate::editor::Editor::new(vec![Tab::new(doc_path, Document::new(text.into()))], true);
+        editor.images = crate::images::ImageStore::synchronous();
+        let now = Instant::now();
+
+        let inspect = |ed: &mut crate::editor::Editor| {
+            let view = crate::layout::View {
+                width: 60,
+                height: 10,
+                kitty: true,
+            };
+            let tab = &ed.tabs[0];
+            let index = tab.document.preview(&mut ed.syntax);
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut ed.images,
+                base_dir: tab.path.as_deref().and_then(std::path::Path::parent),
+                cell: ed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+            };
+            let mut page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            page.prepare_visible_images(&mut ed.images, 0, view.height);
+            let line: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+            (line, page.rows[0].inline_images.clone())
+        };
+
+        // Collapsed inline image sits at x=6, 4 cols wide (40px / 10px), on 1
+        // row.
+        let (line, inlines) = inspect(&mut editor);
+        assert_eq!(line, "Click  now");
+        assert_eq!(inlines.len(), 1);
+        assert_eq!(inlines[0].x, 6);
+        assert_eq!(inlines[0].cols, 4);
+        assert!(inlines[0].ready.is_some());
+
+        // Click on the inline image at x=7: cursor lands at offset 6 and hides
+        // the image.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 7,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                60,
+                11,
+                now,
+            );
+        }
+        assert_eq!(editor.tabs[0].selection, Selection::at(6));
+        assert_eq!(editor.tabs[0].revealed_inline_image, Some(6));
+        let (revealed_line, revealed_inlines) = inspect(&mut editor);
+        assert_eq!(revealed_line, text);
+        assert!(revealed_inlines.is_empty());
+
+        // Moving Left outside the image element restores the inline image.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            60,
+            11,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(5));
+        let (restored_line, restored_inlines) = inspect(&mut editor);
+        assert_eq!(restored_line, "Click  now");
+        assert_eq!(restored_inlines.len(), 1);
+    }
+
+    #[test]
+    fn double_click_on_image_selects_entire_element_and_html_img_works() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("logo.png"), 400, 200, [100, 150, 250, 255]);
+        let text = "Top\n<img\n  src=\"logo.png\"\n  alt=\"Logo\"\n  width=\"100\"\n/>\nEnd";
+        let doc_path = dir.path().join("note.md");
+        let mut editor =
+            crate::editor::Editor::new(vec![Tab::new(doc_path, Document::new(text.into()))], true);
+        editor.images = crate::images::ImageStore::synchronous();
+        let now = Instant::now();
+
+        // Verify HTML width="100" scaled 400x200 proportionally to 100x50 -> 10
+        // cols x 3 rows.
+        let view = crate::layout::View {
+            width: 60,
+            height: 20,
+            kitty: true,
+        };
+        {
+            let tab = &editor.tabs[0];
+            let index = tab.document.preview(&mut editor.syntax);
+            let window = view.window(&tab.document.text, index, 0);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut editor.images,
+                base_dir: tab.path.as_deref().and_then(std::path::Path::parent),
+                cell: editor.cell,
+                revealed_inline: None,
+                stable_preview: None,
+                kitty_graphics: true,
+            };
+            let page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            assert!(matches!(
+                page.rows[1].block_image,
+                Some(crate::layout::BlockImageRow::Slice {
+                    cols: 10,
+                    total_rows: 3,
+                    ..
+                })
+            ));
+        }
+
+        // Double-click at cell (2, 1) selects the entire multi-line <img ... />
+        // tag.
+        for step in 0..2 {
+            let t = now + Duration::from_millis(step * 100);
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                editor.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: 2,
+                        row: 1,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    60,
+                    21,
+                    t,
+                );
+            }
+        }
+        let img_start = text.find("<img").unwrap();
+        let img_end = text.find("/>").unwrap() + 2;
+        assert_eq!(editor.tabs[0].selection.range(), img_start..img_end);
+    }
+
+    #[test]
+    fn find_reveals_image_source_and_plain_remote_async_and_invalidation_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        write_test_png(&png, 100, 60, [255, 0, 0, 255]);
+
+        let text = "![My Photo](photo.png)\n![Web](https://example.com/a.png)\n```md\n![Code](photo.png)\n```\n| ![Cell](photo.png) |\n|---|\n# ![Head](photo.png)\nend";
+        let mut cache = crate::markdown::SyntaxCache::default();
+
+        // Find matching "Photo" reveals the block image's raw source even when
+        // cursor is at EOF.
+        let photo_start = text.find("Photo").unwrap();
+        let photo_match = photo_start..photo_start + 5;
+        let matches = [photo_match.clone()];
+        let mut store = crate::images::ImageStore::synchronous();
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: Some(dir.path()),
+            cell: crate::images::CellSize::default(),
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+        };
+        let found_page = crate::layout::layout_with_images(
+            text,
+            Selection::at(text.len()),
+            crate::find::Highlights {
+                matches: &matches,
+                active: Some(&photo_match),
+            },
+            60,
+            30,
+            true,
+            &mut cache,
+            Some(&mut ctx),
+        );
+        let first_line: String = found_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(first_line, "![My Photo](photo.png)");
+        // Preview image slices still appear right beneath the revealed find
+        // match.
+        assert!(matches!(
+            found_page.rows[1].block_image,
+            Some(crate::layout::BlockImageRow::Slice {
+                image_id: Some(_),
+                ..
+            })
+        ));
+
+        // Plain mode degrades to styled badges with zero Kitty placements.
+        let mut plain_ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: Some(dir.path()),
+            cell: crate::images::CellSize::default(),
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: false,
+        };
+        let plain = crate::layout::layout_with_images(
+            text,
+            Selection::at(text.len()),
+            Default::default(),
+            60,
+            30,
+            false,
+            &mut cache,
+            Some(&mut plain_ctx),
+        );
+        assert!(crate::render::collect_kitty_placements(&plain, 0, 30, 0).is_empty());
+        assert!(matches!(
+            &plain.rows[0].block_image,
+            Some(crate::layout::BlockImageRow::Label {
+                text,
+                kind: crate::layout::ImageLabelKind::Plain,
+                ..
+            }) if text == "[Image: My Photo]"
+        ));
+        assert!(matches!(
+            &plain.rows[1].block_image,
+            Some(crate::layout::BlockImageRow::Label {
+                text,
+                kind: crate::layout::ImageLabelKind::Remote,
+                ..
+            }) if text == "[Remote image: Web]"
+        ));
+        // Fenced code, table cell, and heading keep raw image syntax intact.
+        let raw_lines: Vec<String> = plain
+            .rows
+            .iter()
+            .map(|r| r.glyphs.iter().map(|g| g.text).collect())
+            .collect();
+        assert!(raw_lines.iter().any(|l| l == "![Code](photo.png)"));
+        assert!(raw_lines.iter().any(|l| l.contains("![Cell](photo.png)")));
+        assert!(raw_lines.iter().any(|l| l.contains("![Head](photo.png)")));
+
+        // Async ImageStore returns Loading with exact header-derived
+        // dimensions, then Ready.
+        let mut async_store = crate::images::ImageStore::default();
+        let first = async_store.resolve(
+            "photo.png",
+            "Photo",
+            Default::default(),
+            crate::images::ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            crate::images::CellSize::default(),
+            true,
+        );
+        let (load_cols, load_rows) = match first {
+            crate::images::ImageDisplay::Loading(l) => (l.cols, l.rows),
+            other => panic!("expected Loading, got {other:?}"),
+        };
+        assert_eq!((load_cols, load_rows), (10, 3));
+        assert!(async_store.has_pending());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !async_store.poll_finished() {
+            assert!(Instant::now() < deadline, "async decode timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ready1 = async_store.resolve(
+            "photo.png",
+            "Photo",
+            Default::default(),
+            crate::images::ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            crate::images::CellSize::default(),
+            true,
+        );
+        let id1 = match ready1 {
+            crate::images::ImageDisplay::Ready(r) => {
+                assert_eq!((r.cols, r.rows), (load_cols, load_rows));
+                r.id
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        };
+
+        // Modifying the file on disk invalidates the cache and produces a fresh
+        // image ID on the next frame.
+        write_test_png(&png, 120, 80, [0, 255, 0, 255]);
+        async_store.begin_frame();
+        let second = async_store.resolve(
+            "photo.png",
+            "Photo",
+            Default::default(),
+            crate::images::ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            crate::images::CellSize::default(),
+            true,
+        );
+        assert!(
+            matches!(second, crate::images::ImageDisplay::Loading(l) if (l.cols, l.rows) == (12, 4))
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !async_store.poll_finished() {
+            assert!(Instant::now() < deadline, "async decode timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ready2 = async_store.resolve(
+            "photo.png",
+            "Photo",
+            Default::default(),
+            crate::images::ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            crate::images::CellSize::default(),
+            true,
+        );
+        match ready2 {
+            crate::images::ImageDisplay::Ready(r) => {
+                assert_ne!(r.id, id1);
+                assert_eq!((r.cols, r.rows), (12, 4));
+            }
+            other => panic!("expected Ready after update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dragging_across_collapsed_image_selects_it_without_jumping() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("box.png"), 100, 60, [50, 60, 70, 255]);
+        let text = "Start\n![Box](box.png)\nEnd";
+        let doc_path = dir.path().join("note.md");
+        let mut editor =
+            crate::editor::Editor::new(vec![Tab::new(doc_path, Document::new(text.into()))], true);
+        editor.images = crate::images::ImageStore::synchronous();
+        let now = Instant::now();
+
+        // Row 0 = "Start", Rows 1..=3 = 3 image slices, Row 4 = caption, Row 5
+        // = "End".
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 2,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            10,
+            now,
+        );
+        let end_offset = text.find("End").unwrap() + 2;
+        assert_eq!(editor.tabs[0].selection.range(), 0..end_offset);
+
+        // Render body into a Ratatui test buffer and confirm selection
+        // highlight on image & caption.
+        let view = crate::layout::View {
+            width: 40,
+            height: 9,
+            kitty: true,
+        };
+        let tab = &editor.tabs[0];
+        let index = tab.document.preview(&mut editor.syntax);
+        let window = view.window(&tab.document.text, index, tab.selection.cursor);
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut editor.images,
+            base_dir: tab.path.as_deref().and_then(std::path::Path::parent),
+            cell: editor.cell,
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+        };
+        let page = view.page_with_images(
+            &window,
+            index,
+            tab.selection,
+            Default::default(),
+            Some(&mut ctx),
+        );
+        let backend = ratatui::backend::TestBackend::new(40, 10);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let bar = crate::render::TabBar::default();
+        terminal
+            .draw(|frame| {
+                crate::render::body(frame, &page, 0, 9, &crate::render::Footer::Status(""), &bar);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(10, 1)].bg, ratatui::style::Color::Blue);
+        assert_eq!(buf[(0, 4)].bg, ratatui::style::Color::Blue);
+    }
+
+    #[test]
+    fn double_click_on_image_snaps_trailing_combining_mark_to_grapheme_boundary() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let text = "![a](b.png)\u{0301} next";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("note.md".into(), Document::new(text.into()))],
+            false,
+        );
+        let now = Instant::now();
+        for step in 0..2 {
+            let t = now + Duration::from_millis(step * 100);
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                editor.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: 1,
+                        row: 0,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    60,
+                    10,
+                    t,
+                );
+            }
+        }
+        let expected_end = "![a](b.png)\u{0301}".len();
+        assert_eq!(editor.tabs[0].selection.range(), 0..expected_end);
+    }
+
+    #[test]
+    fn clicking_scrolled_block_image_keeps_viewport_stationary_until_release() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbaImage::from_pixel(200, 160, image::Rgba([20, 40, 80, 255]));
+        img.save(dir.path().join("tall.png")).unwrap();
+
+        let text = "![Tall](tall.png)\n\na\nb\nc\nd\ne\nf\n".to_string();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(dir.path().join("note.md"), Document::new(text))],
+            true,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        // Cursor is at offset 0, so the standalone image source is revealed at
+        // row 0 with preview slices below it. Scroll down so the source row is
+        // above the viewport while preview slices remain visible.
+        let now = Instant::now();
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            7,
+            now,
+        );
+        let scrolled_top = editor.tabs[0].top;
+        assert_ne!(scrolled_top, crate::layout::Anchor::default());
+        assert!(!editor.follow);
+
+        // Press MouseDown on a visible slice row at column 5 (which would hit
+        // byte 5 of `![Tall](tall.png)` if the viewport jumped back to row 0).
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            7,
+            now,
+        );
+        assert!(editor.tabs[0].selection.drag_reveal.is_some());
+        assert!(!editor.follow);
+        assert_eq!(editor.tabs[0].top, scrolled_top);
+
+        // Releasing at the same cell must resolve against the stationary slice
+        // row (placing cursor cleanly at 0 with empty selection) instead of
+        // selecting source bytes 0..5.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            7,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(0));
+        assert!(editor.follow);
+    }
+
+    #[test]
+    fn dragging_from_revealed_image_source_into_preview_selects_forward() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbaImage::from_pixel(120, 80, image::Rgba([20, 90, 160, 255]));
+        img.save(dir.path().join("diagram.png")).unwrap();
+
+        let source = "![Arch](diagram.png)\n\nAfter".to_string();
+        let source_end = "![Arch](diagram.png)".len();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(dir.path().join("note.md"), Document::new(source))],
+            true,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        // Cursor at 0 reveals the editable source on row 0 with preview slices
+        // below on rows 1..=4.
+        let now = Instant::now();
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            15,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 3,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            15,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.anchor, 5);
+        assert_eq!(editor.tabs[0].selection.cursor, source_end);
+
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 3,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            15,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.range(), 5..source_end);
+
+        // A plain click on the revealed preview slice still places the cursor
+        // at 0.
+        let later = now + Duration::from_secs(1);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                60,
+                15,
+                later,
+            );
+        }
+        assert_eq!(editor.tabs[0].selection, Selection::at(0));
+    }
+
+    #[test]
+    fn double_clicking_revealed_image_source_selects_word_instead_of_whole_element() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("directory");
+        std::fs::create_dir_all(&sub).unwrap();
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([40, 120, 200, 255]))
+            .save(sub.join("file.png"))
+            .unwrap();
+
+        // 1. Revealed block image: double-clicking `directory` in the source
+        //    row must select only `directory`, while double-clicking the
+        //    preview row below must still select the entire image element.
+        let block_src = "![name](directory/file.png)\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("note.md"),
+                Document::new(block_src.into()),
+            )],
+            true,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        editor.tabs[0].selection = Selection::at(0);
+        let now = Instant::now();
+        let dir_col = block_src.find("directory").unwrap() as u16 + 2;
+        for step in 0..2 {
+            let t = now + Duration::from_millis(step * 40);
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: dir_col,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t,
+            );
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: dir_col,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t + Duration::from_millis(10),
+            );
+        }
+        let dir_start = block_src.find("directory").unwrap();
+        assert_eq!(
+            editor.tabs[0].selection.range(),
+            dir_start..dir_start + "directory".len(),
+            "double-click in revealed block image source should select only the word"
+        );
+
+        // Double-clicking the rendered preview row (row 1, below revealed
+        // source) selects the whole image element.
+        let t_preview = now + Duration::from_secs(1);
+        for step in 0..2 {
+            let t = t_preview + Duration::from_millis(step * 40);
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 1,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t,
+            );
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: 1,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t + Duration::from_millis(10),
+            );
+        }
+        assert_eq!(
+            editor.tabs[0].selection.range(),
+            0.."![name](directory/file.png)".len(),
+            "double-click on block preview row should select the whole image element"
+        );
+
+        // 2. Inline image: double-clicking a word in already-revealed inline
+        //    source selects only that word, while double-clicking a collapsed
+        //    inline image still selects the whole element.
+        let inline_src = "See ![name](directory/file.png) here";
+        let img_start = inline_src.find("![").unwrap();
+        let img_end = inline_src.find(')').unwrap() + 1;
+        let mut inline_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("inline.md"),
+                Document::new(inline_src.into()),
+            )],
+            true,
+        );
+        inline_ed.images = crate::images::ImageStore::synchronous();
+        inline_ed.tabs[0].selection = Selection::at(0);
+
+        // Double-click collapsed inline image at column `img_start` -> whole
+        // element.
+        for step in 0..2 {
+            let t = now + Duration::from_millis(step * 40);
+            inline_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: img_start as u16,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t,
+            );
+            inline_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: img_start as u16,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t + Duration::from_millis(10),
+            );
+        }
+        assert_eq!(
+            inline_ed.tabs[0].selection.range(),
+            img_start..img_end,
+            "double-click on collapsed inline image should select the whole element"
+        );
+
+        // Now the inline image is revealed; double-clicking `directory` must
+        // select only `directory`.
+        let inline_dir_start = inline_src.find("directory").unwrap();
+        let t_word = now + Duration::from_secs(1);
+        for step in 0..2 {
+            let t = t_word + Duration::from_millis(step * 40);
+            inline_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: (inline_dir_start + 2) as u16,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t,
+            );
+            inline_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: (inline_dir_start + 2) as u16,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t + Duration::from_millis(10),
+            );
+        }
+        assert_eq!(
+            inline_ed.tabs[0].selection.range(),
+            inline_dir_start..inline_dir_start + "directory".len(),
+            "double-click in revealed inline image source should select only the word"
+        );
+    }
+
+    #[test]
+    fn unedited_failed_decode_shows_error_fallback_and_combining_mark_search_reveals_inline_image()
+    {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. A truncated PNG with valid IHDR (100x200 -> 10 loading rows)
+        //    starts as Pending while cursor sits on line 0; once the unedited
+        //    initial decode fails, the editor must show the compact error
+        //    fallback instead of retaining 10 empty loading rows.
+        let mut trunc_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        trunc_png.extend_from_slice(&100u32.to_be_bytes());
+        trunc_png.extend_from_slice(&200u32.to_be_bytes());
+        trunc_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(dir.path().join("trunc.png"), &trunc_png).unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("note.md"),
+                Document::new("![Broken](trunc.png)\nnext".into()),
+            )],
+            true,
+        );
+        let view = crate::layout::View {
+            width: 60,
+            height: 20,
+            kitty: true,
+        };
+        // Frame 1: async decode queued -> establishes Pending
+        // stable_image_preview.
+        {
+            let tab = &mut editor.tabs[0];
+            let index = tab.document.preview(&mut editor.syntax);
+            let win = view.window_with_stable(
+                &tab.document.text,
+                index,
+                tab.selection.cursor,
+                tab.stable_image_preview.as_ref(),
+            );
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut editor.images,
+                base_dir: Some(dir.path()),
+                cell: editor.cell,
+                revealed_inline: None,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+            };
+            let mut page = view.page_with_images(
+                &win,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            page.prepare_visible_images(&mut editor.images, 0, view.height);
+            tab.stable_image_preview = page.active_block_preview.clone();
+            assert!(tab.stable_image_preview.is_some());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !editor.images.poll_finished() {
+            assert!(Instant::now() < deadline, "async failed decode timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Frame 2: without editing the path, the failed decode collapses to the
+        // error fallback label (no empty loading slices retained).
+        {
+            let tab = &mut editor.tabs[0];
+            let index = tab.document.preview(&mut editor.syntax);
+            let win = view.window_with_stable(
+                &tab.document.text,
+                index,
+                tab.selection.cursor,
+                tab.stable_image_preview.as_ref(),
+            );
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut editor.images,
+                base_dir: Some(dir.path()),
+                cell: editor.cell,
+                revealed_inline: None,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+            };
+            let page = view.page_with_images(
+                &win,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            assert!(
+                !page.rows.iter().any(|r| matches!(
+                    r.block_image,
+                    Some(crate::layout::BlockImageRow::Slice { .. })
+                )),
+                "unedited image whose initial decode failed must not retain empty loading slices"
+            );
+            assert!(page.rows.iter().any(|r| matches!(
+                r.block_image,
+                Some(crate::layout::BlockImageRow::Label {
+                    kind: crate::layout::ImageLabelKind::Error,
+                    ..
+                })
+            )));
+        }
+
+        // 2. Searching for a combining mark immediately following an inline
+        //    image (`![a](ok.png)\u{0301}`) reveals the inline image so the
+        //    match inside that final grapheme is visible.
+        write_test_png(&dir.path().join("ok.png"), 20, 20, [10, 120, 200, 255]);
+        let inline_src = "See ![a](ok.png)\u{0301} end";
+        let mark_start = inline_src.find('\u{0301}').unwrap();
+        let mark_range = mark_start..mark_start + '\u{0301}'.len_utf8();
+        let mut store = crate::images::ImageStore::synchronous();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: Some(dir.path()),
+            cell: crate::images::CellSize::default(),
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+        };
+        let page = crate::layout::layout_with_images(
+            inline_src,
+            Selection::at(0),
+            crate::find::Highlights {
+                matches: std::slice::from_ref(&mark_range),
+                active: Some(&mark_range),
+            },
+            80,
+            10,
+            true,
+            &mut cache,
+            Some(&mut ctx),
+        );
+        assert!(
+            page.rows[0].inline_images.is_empty(),
+            "active match in trailing combining mark must reveal the inline image"
+        );
+        let rendered: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(rendered.contains("![a](ok.png)"));
+    }
+
+    #[test]
+    fn double_clicking_image_preserves_selection_across_reveal_reflow() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        // Double-clicking an image preserves its selection even when revealing
+        // the image on the first click reflows the page so the original cell no
+        // longer has a fresh row hit on the second click (e.g., two consecutive
+        // images followed by a scaled H1 in a 32x9 terminal where the revealed
+        // source wraps onto 3 rows).
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("demo.png"), 40, 40, [40, 120, 200, 255]);
+        let reflow_note = dir.path().join("reflow_dbl.md");
+        let first_img = "![first image with long wrapped description](demo.png)";
+        let reflow_src = format!("{first_img}\n![second](demo.png)\n# Heading\n");
+        let mut reflow_tab = Tab::new(reflow_note, Document::new(reflow_src.clone()));
+        reflow_tab.selection = Selection::at(reflow_src.len());
+        let mut reflow_ed = crate::editor::Editor::new(vec![reflow_tab], true);
+        reflow_ed.images = crate::images::ImageStore::synchronous();
+        reflow_ed.follow = false;
+
+        let now = Instant::now();
+        // Click on the first image's rendered slice at (0, 1) twice within 400
+        // ms.
+        let click_cell = (0u16, 1u16);
+        for step in 0..2 {
+            let t = now + Duration::from_millis(step * 100);
+            reflow_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: click_cell.0,
+                    row: click_cell.1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                32,
+                9,
+                t,
+            );
+            reflow_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: click_cell.0,
+                    row: click_cell.1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                32,
+                9,
+                t,
+            );
+        }
+        assert_eq!(
+            reflow_ed.tabs[0].selection.range(),
+            0..first_img.len(),
+            "double-clicking an image must select its full source range even if reveal reflow \
+             leaves the cell without a hit"
+        );
+
+        // Also directly verify Selection::mouse_with_image when hit == None on
+        // the second click at the same cell.
+        let mut sel = Selection::at(0);
+        let mut clicks = crate::selection::Clicks::default();
+        let sample = "![alt](demo.png) after";
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        let up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            ..down
+        };
+        assert_eq!(
+            sel.mouse_with_image(down, Some((0, 0)), Some(0..16), sample, &mut clicks, now),
+            Some(0)
+        );
+        assert_eq!(
+            sel.mouse_with_image(up, Some((0, 0)), Some(0..16), sample, &mut clicks, now),
+            Some(0)
+        );
+        // Second click at the exact same cell, now with hit == None after
+        // reflow.
+        let _ = sel.mouse_with_image(
+            down,
+            None,
+            None,
+            sample,
+            &mut clicks,
+            now + Duration::from_millis(100),
+        );
+        assert_eq!(sel.range(), 0..16);
+    }
+
+    #[test]
+    fn editor_dispatch_handles_find_mouse_tabs_and_passthrough_prompts() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        let body_one = format!("alpha\n{}alpha\n", "line\n".repeat(20));
+        let body_two = "second alpha".to_string();
+        std::fs::write(&first, &body_one).unwrap();
+        std::fs::write(&second, &body_two).unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![
+                Tab::new(first.clone(), Document::new(body_one)),
+                Tab::new(second.clone(), Document::new(body_two)),
+            ],
+            false,
+        );
+        let now = Instant::now();
+
+        // Open Find and search "alpha".
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        editor.send(Event::Paste("alpha".into()), 40, 8, now);
+        assert!(editor.find.is_open());
+        assert_eq!(editor.tabs[0].selection.range(), 0..5);
+
+        // Clicking on the Find bar (row 7) keeps Find open.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            8,
+            now,
+        );
+        assert!(editor.find.is_open());
+
+        // Drag/Up in the document without a prior document Down keeps Find
+        // open.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            8,
+            now,
+        );
+        assert!(editor.find.is_open());
+
+        // Mouse wheel scrolling (even over the bottom Find bar) scrolls without
+        // closing Find.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            8,
+            now,
+        );
+        assert!(editor.find.is_open());
+        assert!(!editor.follow);
+        assert!(editor.tabs[0].top.offset > 0);
+
+        // Clicking the second tab in the tab bar switches tabs and searches the
+        // new tab.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            8,
+            now,
+        );
+        assert!(editor.find.is_open());
+        assert_eq!(editor.active, 1);
+        assert_eq!(editor.tabs[1].selection.range(), 7..12);
+
+        // Clicking inside the document closes Find and places the cursor.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            8,
+            now,
+        );
+        assert!(!editor.find.is_open());
+        assert_eq!(editor.tabs[1].selection.cursor, 2);
+
+        // Make tab 1 dirty and modify it on disk to test Ctrl-S conflict,
+        // Ctrl-W, and Ctrl-Q passing through cleanly while Find is open.
+        editor.tabs[1]
+            .document
+            .replace(Selection::at(0), 0..0, "edit ", None);
+        std::fs::write(&second, "external change").unwrap();
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        assert!(editor.find.is_open());
+        let quit = editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        assert!(!quit);
+        assert!(!editor.find.is_open());
+        assert!(editor.conflict.is_some());
+        assert!(editor.status().contains("Ctrl-O to overwrite"));
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        let quit = editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        assert!(!quit);
+        assert!(!editor.find.is_open());
+        assert_eq!(editor.confirm, Some('w'));
+        assert!(editor.status().contains("Press Ctrl-W again"));
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        let quit = editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            40,
+            8,
+            now,
+        );
+        assert!(!quit);
+        assert!(!editor.find.is_open());
+        assert_eq!(editor.confirm, Some('q'));
+        assert!(editor.status().contains("Press Ctrl-Q again"));
+    }
+
+    #[test]
+    fn shift_click_escape_sequences_and_link_editing() {
+        use crossterm::Command;
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let mut enable = String::new();
+        crate::terminal::EnableShiftClick
+            .write_ansi(&mut enable)
+            .unwrap();
+        assert_eq!(enable, "\x1b[>1s");
+
+        let mut disable = String::new();
+        crate::terminal::DisableShiftClick
+            .write_ansi(&mut disable)
+            .unwrap();
+        assert_eq!(disable, "\x1b[>0s");
+
+        let text = "[target](#heading)\n\n# Heading\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("note.md".into(), Document::new(text.into()))],
+            false,
+        );
+        let now = Instant::now();
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 0,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                40,
+                10,
+                now,
+            );
+        }
+        assert_eq!(editor.tabs[0].selection, Selection::at(3));
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_v_copy_and_paste_without_quitting() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "note.md".into(),
+                Document::new("**bold** text\r\nsecond".into()),
+            )],
+            false,
+        );
+        let now = Instant::now();
+
+        // Ctrl-C with no selection does not quit and does not overwrite
+        // clipboard.
+        assert!(!editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        ));
+
+        // Select all and copy raw Markdown source.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert!(!editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        ));
+        assert_eq!(editor.status(), " Copied");
+        assert_eq!(editor.tabs[0].selection.range(), 0..21);
+
+        // Move to end and paste with Ctrl-V; line endings match the tab.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            40,
+            10,
+            now,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "**bold** text\r\nsecond\r\n**bold** text\r\nsecond"
+        );
+
+        // Undo reverses the paste in one step.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "**bold** text\r\nsecond\r\n"
+        );
+
+        // Ctrl-C and Ctrl-V also work inside the Find bar without closing it.
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert!(editor.find.is_open());
+        assert_eq!(editor.find.view().query, "bold");
+        assert!(!editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        ));
+        assert!(editor.find.is_open());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            40,
+            10,
+            now,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(editor.find.view().query, "boldbold");
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            40,
+            10,
+            now,
+        );
+
+        // Ctrl-C and Ctrl-V also work inside the Save As prompt.
+        let mut stdin_editor = crate::editor::Editor::new(
+            vec![Tab::from_stdin(Document::from_stdin("hello".into()))],
+            false,
+        );
+        stdin_editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert!(stdin_editor.save_as.is_open());
+        assert!(!stdin_editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        ));
+        assert!(stdin_editor.save_as.is_open());
+        stdin_editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(stdin_editor.save_as.view().path, "");
+        stdin_editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(stdin_editor.save_as.view().path, "untitled.md");
+    }
+
+    #[test]
+    fn formatting_shortcuts_toggle_inline_styles_links_and_headings() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "fmt.md".into(),
+                Document::new("hello world".into()),
+            )],
+            false,
+        );
+        let now = Instant::now();
+
+        // Select "hello" and toggle bold with Ctrl-B, then italic inside bold
+        // with Ctrl-I, then unwrap italic and bold.
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "**hello** world");
+        assert_eq!(editor.tabs[0].selection.range(), 2..7);
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "***hello*** world");
+        assert_eq!(editor.tabs[0].selection.range(), 3..8);
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "**hello** world");
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "hello world");
+
+        // Ctrl-E wraps selection in inline code, and with empty cursor inserts
+        // and removes ``.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "`hello` world");
+
+        editor.tabs[0].selection = Selection::at(editor.tabs[0].document.source().len());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "`hello` world****");
+        assert_eq!(editor.tabs[0].selection, Selection::at(15));
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "`hello` world");
+
+        // Ctrl-K wraps selected text as a link and selects "url", and wraps a URL into [](url).
+        editor.tabs[0].selection = Selection {
+            anchor: 8,
+            cursor: 13,
+            drag_reveal: None,
+        };
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "`hello` [world](url)");
+        let url_range = editor.tabs[0].selection.range();
+        assert_eq!(&editor.tabs[0].document.source()[url_range], "url");
+
+        // Ctrl-2 sets heading level 2, Ctrl-3 changes to level 3, Ctrl-3 again
+        // removes heading.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "## `hello` [world](url)");
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "### `hello` [world](url)");
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "`hello` [world](url)");
+    }
+
+    #[test]
+    fn fallback_save_as_and_alt_heading_shortcuts_work() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 7. Fallback Save As (F12 and Alt-S) and Alt-1..6 headings work.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fb.md".into(), Document::new("Title".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert_eq!(editor.tabs[0].document.source(), "# Title");
+        press(&mut editor, KeyCode::F(12), KeyModifiers::NONE);
+        assert!(editor.save_as.is_open());
+        press(&mut editor, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!editor.save_as.is_open());
+        press(&mut editor, KeyCode::Char('s'), KeyModifiers::ALT);
+        assert!(editor.save_as.is_open());
+    }
+
+    #[test]
+    fn save_as_fallback_keys_pass_through_prompts() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 11. Save As fallback keys (Alt-S and F12) pass through Find, Replace,
+        //     and Open.
+        for open_key in ['f', 'h', 'o'] {
+            for (code, mods) in [
+                (KeyCode::Char('s'), KeyModifiers::ALT),
+                (KeyCode::F(12), KeyModifiers::NONE),
+            ] {
+                let mut editor = crate::editor::Editor::new(
+                    vec![Tab::new("p.md".into(), Document::new("hello".into()))],
+                    false,
+                );
+                press(&mut editor, KeyCode::Char(open_key), KeyModifiers::CONTROL);
+                press(&mut editor, code, mods);
+                assert!(editor.save_as.is_open(), "open={open_key} key={code:?}");
+                assert_eq!(
+                    editor.save_as.view().mode,
+                    crate::save_as::PromptMode::SaveAs
+                );
+                assert!(!editor.find.is_open());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_enter_and_tab_keep_large_note_source_lazy() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Ordinary Enter and Tab in a large note do not materialize
+        //    Document::source.
+        let side = "A **paragraph** with some text.\n\n".repeat(2000);
+        let large = format!("{side}plain line\n\n{side}");
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("big.md".into(), Document::new(large))],
+            false,
+        );
+        let pos = side.len() + 5;
+        editor.tabs[0].selection = Selection::at(pos);
+        // Warm incremental preview, then trigger one edit to clear
+        // Document::source.
+        press(&mut editor, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(editor.tabs[0].document.source.get().is_none());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(editor.tabs[0].document.source.get().is_none());
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(editor.tabs[0].document.source.get().is_none());
+    }
+}

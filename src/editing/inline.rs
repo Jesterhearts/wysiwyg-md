@@ -1213,3 +1213,1307 @@ fn has_surrounding_marker(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::markdown::Target;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn toggling_italic_on_fully_selected_bold_wraps_to_triple_stars() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Toggling italic on fully selected **bold** wraps it to ***bold***.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("b.md".into(), Document::new("**hello**".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 9,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::ALT);
+        assert_eq!(editor.tabs[0].document.source(), "***hello***");
+        assert_eq!(editor.tabs[0].selection.range(), 1..10);
+    }
+
+    #[test]
+    fn boundary_whitespace_stays_outside_emphasis_delimiters() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Boundary whitespace stays outside emphasis delimiters (Ctrl-A +
+        //    Ctrl-B).
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ws.md".into(), Document::new("hello\n".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**hello**\n");
+        assert_eq!(editor.tabs[0].selection.range(), 2..7);
+    }
+
+    #[test]
+    fn cross_paragraph_emphasis_formats_and_unwraps_each_paragraph() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Cross-paragraph emphasis formats each paragraph separately and
+        //    unwraps back.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "para.md".into(),
+                Document::new("first\n\nsecond\n".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "**first**\n\n**second**\n"
+        );
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "first\n\nsecond\n");
+    }
+
+    #[test]
+    fn selecting_across_two_bold_spans_does_not_unwrap_outer_delims() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Selecting across two separate bold spans does not unwrap their
+        //    outer markers.
+        let split = "**one** and **two**";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("s.md".into(), Document::new(split.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 17,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_ne!(editor.tabs[0].document.source(), "one** and **two");
+    }
+
+    #[test]
+    fn ctrl_b_across_adjacent_list_items_preserves_list_markers() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Ctrl-B across adjacent list items preserves list markers and bolds
+        //    each item.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "lb.md".into(),
+                Document::new("- one\n- two".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "- **one**\n- **two**");
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "- one\n- two");
+    }
+
+    #[test]
+    fn escaped_leading_punctuation_stays_inside_formatted_span() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Escaped leading punctuation stays inside the formatted span
+        //    instead of being dropped.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("esc1.md".into(), Document::new("\\**".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "_\\**_");
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "\\**");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "esc2.md".into(),
+                Document::new("\\# title".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**\\# title**");
+    }
+
+    #[test]
+    fn multiline_blockquote_emphasis_toggles_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 6. Multiline blockquote emphasis toggles on and off cleanly in block
+        //    context.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "bq.md".into(),
+                Document::new("> one\n> two".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "> **one\n> two**");
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "> one\n> two");
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "> *one\n> two*");
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "> one\n> two");
+    }
+
+    #[test]
+    fn ctrl_a_ctrl_b_leaves_yaml_frontmatter_untouched() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Ctrl-A + Ctrl-B leaves YAML frontmatter untouched and formats only
+        //    body.
+        let fm_doc = "---\ntitle: foo\n---\nbody";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fm.md".into(), Document::new(fm_doc.into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "---\ntitle: foo\n---\n**body**"
+        );
+    }
+
+    #[test]
+    fn footnote_definition_marker_stays_outside_bold_and_code() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Footnote definition marker stays outside bold and code delimiters.
+        let fn_doc = "[^note]: footnote";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fn.md".into(), Document::new(fn_doc.into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "[^note]: **footnote**");
+    }
+
+    #[test]
+    fn trailing_backslash_in_selection_is_escaped_on_emphasis() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Trailing backslash in selection is escaped so it does not break
+        //    closing marker.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("bs.md".into(), Document::new("hello\\".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**hello\\\\**");
+    }
+
+    #[test]
+    fn underscore_bold_and_italic_delimiters_toggle_off_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Underscore bold/italic delimiters toggle off cleanly.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("u1.md".into(), Document::new("__hello__".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "hello");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("u2.md".into(), Document::new("_hello_".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "hello");
+    }
+
+    #[test]
+    fn ctrl_b_preserves_literal_asterisks_and_toggles_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Ctrl-B preserves literal asterisks inside the selection and
+        //    toggles cleanly back off.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "lit.md".into(),
+                Document::new("foo *literal".into()),
+            )],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let bolded = editor.tabs[0].document.source().to_owned();
+        let mut text_out = String::new();
+        let mut saw_strong = false;
+        for ev in pulldown_cmark::Parser::new(&bolded) {
+            match ev {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => saw_strong = true,
+                pulldown_cmark::Event::Text(t) => text_out.push_str(&t),
+                _ => {}
+            }
+        }
+        assert!(saw_strong, "expected strong span in {bolded}");
+        assert_eq!(text_out, "foo *literal");
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "foo *literal");
+    }
+
+    #[test]
+    fn collapsed_reference_link_suffix_stays_inside_bold() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Collapsed reference link suffix `[]` stays inside the formatted
+        //    bold span.
+        let cref = "See [docs][]\n\n[docs]: https://example.org";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("cr.md".into(), Document::new(cref.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 12,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "**See [docs][]**\n\n[docs]: https://example.org"
+        );
+    }
+
+    #[test]
+    fn partial_selection_inside_emphasis_splits_and_reformats_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Partial selection inside an existing emphasis/strong span splits
+        //    cleanly and round-trips back on a second toggle without literal
+        //    delimiters.
+        for (initial, start, end, key, after_first, after_second) in [
+            ("**hello**", 5, 7, 'b', "**hel**lo", "**hello**"),
+            ("**hello**", 2, 4, 'b', "he**llo**", "**hello**"),
+            ("**hello**", 3, 6, 'b', "**h**ell**o**", "**hello**"),
+            (
+                "**hello world**",
+                8,
+                13,
+                'b',
+                "**hello** world",
+                "**hello** **world**",
+            ),
+            (
+                "**hello world**",
+                2,
+                7,
+                'b',
+                "hello **world**",
+                "**hello** **world**",
+            ),
+            ("__hello__", 5, 7, 'b', "**hel**lo", "**hello**"),
+            ("*hello*", 4, 6, 'i', "*hel*lo", "*hello*"),
+            ("***hello***", 6, 8, 'b', "***hel**lo*", "***hello***"),
+            ("***hello***", 6, 8, 'i', "***hel*lo**", "***hello***"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("part.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_first,
+                "first toggle for {initial:?} [{start}..{end}] Ctrl-{key}"
+            );
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_second,
+                "second toggle for {initial:?} [{start}..{end}] Ctrl-{key}"
+            );
+        }
+
+        // Partial overlap extending outside an existing strong span merges
+        // cleanly.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ov.md".into(),
+                Document::new("**hello** world".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 15,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**hello world**");
+
+        // Unsplittable punctuation-flanking or code-span interior selections do
+        // not corrupt visible text.
+        for (initial, start, end) in [
+            ("**foo(bar)**", 6, 9),
+            ("**`hello`**", 6, 8),
+            ("`hello`", 4, 6),
+            ("**[hello][ref]**\n\n[ref]: https://example.com", 6, 8),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("noop.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), initial);
+        }
+
+        // Partial code-span toggle splits and round-trips cleanly.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("code.md".into(), Document::new("`hello`".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 4,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`hel`lo");
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`hello`");
+
+        // Multi-block selection starting inside an existing bold span keeps
+        // that block bold instead of nesting literal asterisks.
+        let multi = "**hello world**\n\nsecond";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mb.md".into(), Document::new(multi.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 8,
+            cursor: multi.len(),
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "**hello world**\n\n**second**"
+        );
+    }
+
+    #[test]
+    fn emphasis_wrapping_validates_in_surrounding_paragraph_context() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Emphasis wrapping validates in the surrounding paragraph context.
+        for key in ['b', 'i'] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new(
+                    "ctx.md".into(),
+                    Document::new("foo(bar)baz".into()),
+                )],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 3,
+                cursor: 8,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), "foo(bar)baz");
+        }
+
+        // With surrounding spaces, `(bar)` wraps cleanly.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ctx2.md".into(),
+                Document::new("foo (bar) baz".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 4,
+            cursor: 9,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "foo **(bar)** baz");
+
+        // Adjacent literal asterisk falls back to `_` and round-trips cleanly.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("adj.md".into(), Document::new("a*b".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 3,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "a*_b_");
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "a*b");
+    }
+
+    #[test]
+    fn literal_marker_runs_in_code_or_text_are_never_deleted() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Literal marker runs inside code spans or plain text are never
+        //    deleted as empty emphasis spans.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("c1.md".into(), Document::new("`****`".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**`****`**");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("c2.md".into(), Document::new("`a **** b`".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 7,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`a **** b`");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("c3.md".into(), Document::new("`****`".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(3);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "`****`");
+    }
+
+    #[test]
+    fn formatting_shortcut_or_collapsed_ref_link_label_preserves_target() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Formatting the label of a shortcut or collapsed reference link
+        //    converts it to a full reference link so resolution stays intact.
+        for (initial, key, expected) in [
+            (
+                "[docs]\n\n[docs]: https://example.com",
+                'b',
+                "[**docs**][docs]\n\n[docs]: https://example.com",
+            ),
+            (
+                "[docs][]\n\n[docs]: https://example.com",
+                'b',
+                "[**docs**][docs]\n\n[docs]: https://example.com",
+            ),
+            (
+                "[docs]\n\n[docs]: https://example.com",
+                'e',
+                "[`docs`][docs]\n\n[docs]: https://example.com",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("rl.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 1,
+                cursor: 5,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected);
+            let md = crate::markdown::parse(&src, &mut Default::default()).formats(
+                &src,
+                0..src.len(),
+                0,
+                None,
+            );
+            assert_eq!(md.links.len(), 1);
+            assert_eq!(
+                md.links[0].target,
+                Target::Url("https://example.com".into())
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_cursor_formatting_inside_shortcut_ref_link() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Collapsed cursor formatting inside a shortcut/collapsed reference
+        //    link preserves its reference target.
+        for (initial, key, expected) in [
+            (
+                "[docs]\n\n[docs]: target.md",
+                'b',
+                "[do****cs][docs]\n\n[docs]: target.md",
+            ),
+            (
+                "[docs][]\n\n[docs]: target.md",
+                'b',
+                "[do****cs][docs]\n\n[docs]: target.md",
+            ),
+            (
+                "[docs]\n\n[docs]: target.md",
+                'e',
+                "[do``cs][docs]\n\n[docs]: target.md",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("cr.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(3);
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected);
+            let md = crate::markdown::parse(&src, &mut Default::default()).formats(
+                &src,
+                0..src.len(),
+                0,
+                None,
+            );
+            assert_eq!(md.links.len(), 1);
+            assert_eq!(md.links[0].target, Target::Url("target.md".into()));
+        }
+    }
+
+    #[test]
+    fn partial_selections_sharing_inline_boundary_do_not_corrupt() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Partial selections sharing an opening or closing inline boundary
+        //    do not break the inline construct.
+        let ref_doc = "[docs]\n\n[docs]: target.md";
+        for (start, end) in [(0, 3), (3, 6)] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("bd.md".into(), Document::new(ref_doc.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), ref_doc);
+        }
+    }
+
+    #[test]
+    fn unwrapping_bold_adjacent_to_underscore_emphasis_preserves_neighbor() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Unwrapping bold adjacent to underscore emphasis preserves
+        //    neighboring formatting and visible text instead of leaving literal
+        //    underscores.
+        for (initial, start, end, expected) in [
+            ("**foo**_bar_", 2, 5, "foo*bar*"),
+            ("**foo**_bar_", 0, 7, "foo*bar*"),
+            ("_bar_**foo**", 7, 10, "*bar*foo"),
+            ("_a_**foo**_b_", 5, 8, "*a*foo*b*"),
+            ("**foo**__bar__", 2, 5, "foo**bar**"),
+            ("**foo**___bar___", 2, 5, "foo***bar***"),
+            ("x**foo**_bar_", 3, 6, "xfoo*bar*"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ae.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+    }
+
+    #[test]
+    fn caret_inside_bold_or_multi_backtick_delims_does_not_corrupt() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Caret inside existing bold or multi-backtick delimiters does not
+        //    remove half of the delimiter pair.
+        for (initial, cursor, key) in [
+            ("**hello**", 1, 'i'),
+            ("**hello**", 8, 'i'),
+            ("**hello**", 1, 'b'),
+            ("``code``", 1, 'e'),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ed.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                initial,
+                "{initial:?} at {cursor} Ctrl-{key}"
+            );
+        }
+
+        // Freshly inserted empty pairs still toggle off cleanly.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ep.md".into(), Document::new(String::new()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "****");
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "");
+    }
+
+    #[test]
+    fn formatting_whole_shortcut_ref_link_preserves_reference_key() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Formatting a whole shortcut reference link whose inner emphasis is
+        //    merged preserves its original reference key.
+        let ref_em = "[a *b*]\n\n[a *b*]: target.md";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("rk.md".into(), Document::new(ref_em.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 7,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        let after_rk = editor.tabs[0].document.source().to_owned();
+        let md = crate::markdown::parse(&after_rk, &mut Default::default()).formats(
+            &after_rk,
+            0..after_rk.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1, "link broke in {after_rk:?}");
+        assert_eq!(md.links[0].target, Target::Url("target.md".into()));
+    }
+
+    #[test]
+    fn footnote_references_are_treated_as_atomic_ranges() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Footnote references are treated as atomic ranges; partial
+        //    selections inside `[^foo]` do not insert formatting into the
+        //    identifier.
+        let fn_doc = "a[^foo]\n\n[^foo]: note";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fn.md".into(), Document::new(fn_doc.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), fn_doc);
+    }
+
+    #[test]
+    fn clamped_full_content_unwrap_preserves_adjacent_emphasis() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Selecting `**foo` (clamped full-content branch) next to `_bar_`
+        //    preserves neighboring underscore emphasis just like full unwrap.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "cu.md".into(),
+                Document::new("**foo**_bar_".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "foo*bar*");
+    }
+
+    #[test]
+    fn removing_emphasis_escapes_exposed_block_triggering_punctuation() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Removing emphasis from leading block-triggering punctuation
+        //    escapes the marker so the line stays a paragraph with the same
+        //    visible text.
+        for (initial, start, end, expected) in [
+            ("**# title**", 2, 9, "\\# title"),
+            ("**# title**", 0, 11, "\\# title"),
+            ("**- item**", 2, 8, "\\- item"),
+            ("**> quote**", 2, 9, "\\> quote"),
+            ("**1. item**", 2, 9, "1\\. item"),
+            ("**---**", 2, 5, "\\---"),
+            ("- **# title**", 4, 11, "- \\# title"),
+            ("> **# title**", 4, 11, "> \\# title"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("bm.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+    }
+
+    #[test]
+    fn full_ref_link_keys_and_inline_destinations_are_protected() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Full reference link keys and inline link destinations are
+        //    protected from formatting while labels remain formattable.
+        let full_ref = "[docs][id]\n\n[id]: target.md";
+        for key in ['b', 'i', 'e'] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("fr.md".into(), Document::new(full_ref.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 7,
+                cursor: 9,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), full_ref, "Ctrl-{key}");
+        }
+
+        // Formatting the label of a full reference link still works and
+        // preserves link resolution.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("frl.md".into(), Document::new(full_ref.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "[**docs**][id]\n\n[id]: target.md"
+        );
+
+        // Inline link destination `(target.md)` is also protected from
+        // formatting.
+        let inline_link = "[docs](target.md)";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("il.md".into(), Document::new(inline_link.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 7,
+            cursor: 13,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), inline_link);
+    }
+
+    #[test]
+    fn unwrapping_italic_adjacent_to_nested_underscore_star_emphasis() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Unwrapping italic adjacent to nested underscore-star emphasis
+        //    keeps the neighbor italic instead of turning it bold.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ne.md".into(),
+                Document::new("*first*_*second*_".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        let after_ne = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after_ne, "first*second*");
+        let mut saw_strong = false;
+        let mut saw_em = false;
+        for ev in pulldown_cmark::Parser::new(&after_ne) {
+            match ev {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => saw_strong = true,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis) => saw_em = true,
+                _ => {}
+            }
+        }
+        assert!(saw_em && !saw_strong, "unexpected styles in {after_ne:?}");
+    }
+
+    #[test]
+    fn literal_backslashes_before_selection_are_doubled_on_wrap() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Literal backslashes immediately before a selection are doubled so
+        //    the inserted code or emphasis delimiter is not escaped.
+        let bs_doc = "foo\\bar";
+        for (key, expected) in [
+            ('e', "foo\\\\`bar`"),
+            ('b', "foo\\\\**bar**"),
+            ('i', "foo\\\\*bar*"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("bs.md".into(), Document::new(bs_doc.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 4,
+                cursor: 7,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "Ctrl-{key}");
+        }
+    }
+
+    #[test]
+    fn escaping_literal_asterisks_during_merged_emphasis_remaps_utf8_selection() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Escaping literal asterisks during merged emphasis remaps selection
+        //    endpoints onto valid UTF-8 boundaries without panicking.
+        let cjk = "a*b**\u{754c}*\u{754c}**";
+        let second_cjk_start = cjk.rfind('\u{754c}').unwrap();
+        let second_cjk_end = second_cjk_start + '\u{754c}'.len_utf8();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("utf8.md".into(), Document::new(cjk.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: second_cjk_start,
+            cursor: second_cjk_end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        let sel = editor.tabs[0].selection.range();
+        assert!(src.is_char_boundary(sel.start));
+        assert!(src.is_char_boundary(sel.end));
+    }
+
+    #[test]
+    fn toggling_italic_rejects_edit_that_removes_neighbor_bold() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Toggling italic does not accept an edit that silently removes bold
+        //    from unselected neighboring text (`and` in `**_one_**and**two**`).
+        let tricky = "**_one_**and**two**";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ns.md".into(), Document::new(tricky.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), tricky);
+    }
+
+    #[test]
+    fn inserting_empty_inline_markers_after_literal_backslash_escapes_it() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Inserting empty inline markers immediately after a literal
+        //    backslash doubles the backslash so typed text gets the requested
+        //    formatting.
+        for (key, expected) in [
+            ('b', "foo\\\\**bar**"),
+            ('i', "foo\\\\*bar*"),
+            ('e', "foo\\\\`bar`"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("cbs.md".into(), Document::new("foo\\".into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(4);
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            for ch in "bar".chars() {
+                press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
+            }
+            assert_eq!(editor.tabs[0].document.source(), expected, "Ctrl-{key}");
+        }
+    }
+
+    #[test]
+    fn selecting_escaped_punctuation_preserves_literal_character() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 3. Selecting escaped punctuation (`*literal` in `x \*literal`) keeps
+        //    the escape pair intact while leaving inserted link/formatting
+        //    delimiters unescaped.
+        let esc_src = "x \\*literal";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("le.md".into(), Document::new(esc_src.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 11,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let after_k = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after_k, "x [\\*literal](url)");
+        let mut in_link = false;
+        let mut link_text = String::new();
+        for ev in Parser::new_ext(&after_k, opts) {
+            match ev {
+                MdEvent::Start(Tag::Link { dest_url, .. }) if &*dest_url == "url" => in_link = true,
+                MdEvent::End(pulldown_cmark::TagEnd::Link) => in_link = false,
+                MdEvent::Text(t) if in_link => link_text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(link_text, "*literal", "expected parsed link in {after_k:?}");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("le_b.md".into(), Document::new(esc_src.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 11,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "x **\\*literal**");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("le_e.md".into(), Document::new(esc_src.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 3,
+            cursor: 11,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "x `*literal`");
+    }
+
+    #[test]
+    fn removing_emphasis_or_code_in_literal_brackets_validates_all_ref_defs() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 1. Removing emphasis or code inside literal brackets `[**foo**]` /
+        //    `[`foo`]` when `[foo]: target.md` exists escapes `[` so literal
+        //    brackets stay visible and do not turn into a link.
+        for (initial, start, end, key, expected) in [
+            (
+                "[**foo**]\n\n[foo]: target.md",
+                3,
+                6,
+                'b',
+                "\\[foo]\n\n[foo]: target.md",
+            ),
+            (
+                "[`foo`]\n\n[foo]: target.md",
+                2,
+                5,
+                'e',
+                "\\[foo]\n\n[foo]: target.md",
+            ),
+            (
+                "[a **foo** b]\n\n[a foo b]: target.md",
+                5,
+                8,
+                'b',
+                "\\[a foo b]\n\n[a foo b]: target.md",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ard.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?} Ctrl-{key}");
+            let mut saw_link = false;
+            let mut text = String::new();
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::Link { .. }) => saw_link = true,
+                    MdEvent::Text(t) => text.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert!(!saw_link, "unexpected link created in {src:?}");
+            assert!(
+                text.starts_with('[') && text.ends_with(']'),
+                "lost brackets in {text:?}"
+            );
+        }
+    }
+}

@@ -639,3 +639,633 @@ fn quote_prefix_len(
     }
     pos
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn smart_enter_and_tab_continue_exit_and_indent_lists_and_quotes() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // Unordered list continues on Enter and exits on a second Enter.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("list.md".into(), Document::new("- first".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(7);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n- ");
+        assert_eq!(editor.tabs[0].selection, Selection::at(10));
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n");
+        assert_eq!(editor.tabs[0].selection, Selection::at(8));
+
+        // Task list continues with an unchecked marker even after a checked
+        // item.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "tasks.md".into(),
+                Document::new("- [x] done".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(10);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- [x] done\n- [ ] ");
+
+        // Ordered list increments the number automatically.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("num.md".into(), Document::new("1. one".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(6);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. one\n2. ");
+
+        // Blockquote continues and exits on empty quote line.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("q.md".into(), Document::new("> quote".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(7);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "> quote\n> ");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "> quote\n");
+
+        // Tab indents list items by two spaces and BackTab outdents them.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "indent.md".into(),
+                Document::new("- one\n- two".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 9,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "  - one\n  - two");
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(editor.tabs[0].document.source(), "- one\n- two");
+
+        // Inside a fenced code block, Enter does not add list prefixes.
+        let code = "```\n- item";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("code.md".into(), Document::new(code.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(code.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "```\n- item\n");
+    }
+
+    #[test]
+    fn list_contained_fenced_code_blocks_disable_smart_enter_and_tab() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. List-contained fenced code blocks disable smart Enter and Tab.
+        let fenced_in_list = "- ~~~\n  - code";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "code.md".into(),
+                Document::new(fenced_in_list.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(fenced_in_list.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- ~~~\n  - code\n");
+    }
+
+    #[test]
+    fn tab_on_ordered_list_item_indents_to_nest_under_parent() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Tab on ordered list item indents enough columns to nest under
+        //    parent.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ord.md".into(),
+                Document::new("1. one\n1. two".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(10);
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. one\n   1. two");
+        let nested_events: Vec<_> = pulldown_cmark::Parser::new(editor.tabs[0].document.source())
+            .filter(|e| {
+                matches!(
+                    e,
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
+                )
+            })
+            .collect();
+        assert_eq!(nested_events.len(), 2);
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(editor.tabs[0].document.source(), "1. one\n1. two");
+
+        let mut wide_ord = crate::editor::Editor::new(
+            vec![Tab::new(
+                "wide.md".into(),
+                Document::new("10. ten\n1. sub".into()),
+            )],
+            false,
+        );
+        wide_ord.tabs[0].selection = Selection::at(11);
+        press(&mut wide_ord, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(wide_ord.tabs[0].document.source(), "10. ten\n    1. sub");
+        let wide_nested: Vec<_> = pulldown_cmark::Parser::new(wide_ord.tabs[0].document.source())
+            .filter(|e| {
+                matches!(
+                    e,
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
+                )
+            })
+            .collect();
+        assert_eq!(wide_nested.len(), 2);
+    }
+
+    #[test]
+    fn outdent_across_continuation_line_aligns_with_enclosing_parent() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 9. Outdent across a continuation line aligns with the enclosing
+        //    parent.
+        let cont = "- root\n  - parent\n    continued\n    1. child";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("cont.md".into(), Document::new(cont.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cont.len());
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "- root\n  - parent\n    continued\n  1. child"
+        );
+    }
+
+    #[test]
+    fn enter_on_quoted_and_list_opening_fence_lines() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 10. Enter on the opening fence line of a quoted code block continues
+        //     "> ", while list-opened fences do not repeat the list marker.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("qf.md".into(), Document::new("> ~~~".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(5);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "> ~~~\n> ");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lf.md".into(), Document::new("- ~~~".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(5);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- ~~~\n");
+    }
+
+    #[test]
+    fn parsed_fence_context_and_unrelated_paragraph_stop_indent_scan() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 12. Parsed fence context distinguishes task text ("- [x] ~~~") from
+        //     real nested fences ("- > ~~~"), and unrelated indented paragraphs
+        //     stop the list-indent parent scan.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("tf.md".into(), Document::new("- [x] ~~~".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(9);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- [x] ~~~\n- [ ] ");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("nqf.md".into(), Document::new("- > ~~~".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(7);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- > ~~~\n  > ");
+
+        let sep = "10. old\n\n paragraph\n\n- new";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("sep.md".into(), Document::new(sep.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(sep.len());
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "10. old\n\n paragraph\n\n  - new"
+        );
+    }
+
+    #[test]
+    fn indented_code_and_thematic_breaks_suppress_smart_list_edits() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Indented code and thematic breaks do not trigger smart list
+        //    continuation.
+        for sample in ["    - code", "- - -"] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("blk.md".into(), Document::new(sample.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(sample.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), format!("{sample}\n"));
+        }
+    }
+
+    #[test]
+    fn padded_list_markers_compute_actual_content_column() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Padded list markers ("-   parent") compute actual content column
+        //    width.
+        let padded = "-   parent\n- child";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("pad.md".into(), Document::new(padded.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(padded.len());
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "-   parent\n    - child");
+        let list_count = pulldown_cmark::Parser::new(editor.tabs[0].document.source())
+            .filter(|e| {
+                matches!(
+                    e,
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
+                )
+            })
+            .count();
+        assert_eq!(list_count, 2);
+    }
+
+    #[test]
+    fn ordered_task_lists_continue_unchecked_and_exit_when_empty() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Ordered task lists continue with an unchecked marker and exit when
+        //    empty.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "otask.md".into(),
+                Document::new("1. [x] done".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(11);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n2. [ ] ");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n");
+    }
+
+    #[test]
+    fn indented_code_block_suppresses_tab_list_indentation() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Indented code block suppresses Tab list-indentation even at column
+        //    0.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ic.md".into(), Document::new("    - code".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(0);
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "\t    - code");
+    }
+
+    #[test]
+    fn raw_html_blocks_and_yaml_frontmatter_suppress_smart_list_continuation() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Raw HTML blocks and YAML frontmatter suppress smart list
+        //    continuation.
+        let html = "<pre>\n- code\n</pre>";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("h.md".into(), Document::new(html.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(html.find("\n</pre>").unwrap());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "<pre>\n- code\n\n</pre>");
+
+        let fm = "---\ntext: |\n  - code\n---\nbody";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("fm.md".into(), Document::new(fm.into()))],
+            false,
+        );
+        editor.tabs[0].details_open.insert(0, true);
+        editor.tabs[0].selection = Selection::at(fm.find("\n---").unwrap());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "---\ntext: |\n  - code\n\n---\nbody"
+        );
+    }
+
+    #[test]
+    fn tab_and_shift_tab_on_multibyte_utf8_list_selection() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Tab/Shift-Tab on a list selection ending in a multibyte UTF-8
+        //    character does not panic.
+        let utf8_list = "- 界";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("u.md".into(), Document::new(utf8_list.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: utf8_list.len(),
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "  - 界");
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(editor.tabs[0].document.source(), "- 界");
+    }
+
+    #[test]
+    fn outdenting_tab_indented_child_removes_only_parent_columns() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Outdenting a tab-indented child under a 2-space parent removes
+        //    only 2 columns.
+        let tab_list = "- outer\n  - parent\n\t- child";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("tl.md".into(), Document::new(tab_list.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(tab_list.len());
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "- outer\n  - parent\n  - child"
+        );
+    }
+
+    #[test]
+    fn empty_task_marker_without_trailing_space_clears_on_enter() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 5. Empty task marker without trailing space clears cleanly on Enter.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("et.md".into(), Document::new("- [ ]\n".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(5);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "\n");
+    }
+
+    #[test]
+    fn smart_enter_continues_innermost_nested_container() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Smart Enter continues the innermost container when multiple
+        //    containers start on the same line, indenting enclosing list
+        //    markers cleanly.
+        for (initial, expected) in [
+            ("- - first", "- - first\n  - "),
+            ("- > quote", "- > quote\n  > "),
+            ("1. - first", "1. - first\n   - "),
+            ("10. - [x] done", "10. - [x] done\n    - [ ] "),
+            ("> - - first", "> - - first\n>   - "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ne.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+    }
+
+    #[test]
+    fn smart_enter_and_list_indent_suppressed_in_multiline_inline_code() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Smart Enter and list indentation are suppressed inside multiline
+        //    inline code spans (`first\n2. second`).
+        let code_doc = "`first\n2. second`";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mic.md".into(), Document::new(code_doc.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(code_doc.len() - 1);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "`first\n2. second\n`");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mic2.md".into(), Document::new(code_doc.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(code_doc.len() - 1);
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "`first\n2. second\t`");
+    }
+
+    #[test]
+    fn non_list_numbered_or_empty_marker_after_paragraph_not_continued() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Non-list numbered or empty marker lines following a paragraph do
+        //    not delete literal text or insert list continuations on Enter.
+        for (initial, expected) in [
+            ("paragraph\n2. ", "paragraph\n2. \n"),
+            ("paragraph\n2. text", "paragraph\n2. text\n"),
+            ("paragraph\n- ", "paragraph\n- \n"),
+            ("> paragraph\n> 2. ", "> paragraph\n> 2. \n> "),
+            ("1. first\n2. ", "1. first\n"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("np.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+    }
+
+    #[test]
+    fn list_indented_blockquotes_continue_and_exit_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. List-indented blockquotes (`10. parent\n    > - item`) continue on
+        //    Enter and indent/outdent on Tab/Shift-Tab, while lazy non-quote
+        //    lines after a paragraph are left untouched.
+        let list_quote = "10. parent\n    > - item";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lq1.md".into(), Document::new(list_quote.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(list_quote.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "10. parent\n    > - item\n    > - "
+        );
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lq2.md".into(), Document::new(list_quote.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(list_quote.len());
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "10. parent\n    >   - item"
+        );
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), list_quote);
+
+        let nested_lq = "> 10. parent\n>     > - item";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lq3.md".into(), Document::new(nested_lq.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(nested_lq.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "> 10. parent\n>     > - item\n>     > - "
+        );
+
+        let lazy_quote = "paragraph\n    > lazy";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lq4.md".into(), Document::new(lazy_quote.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(lazy_quote.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "paragraph\n    > lazy\n");
+    }
+}

@@ -1,0 +1,795 @@
+use std::ops::Range;
+
+use ratatui::prelude::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::find::FindMode;
+use crate::find::FindView;
+use crate::layout::printable;
+use crate::save_as::PromptMode;
+use crate::save_as::SavePromptView;
+use crate::tabs::Tab;
+
+#[derive(Default)]
+pub(crate) struct TabBar {
+    pub first: usize,
+    left_arrow: bool,
+    pub(super) line: Line<'static>,
+    pub(super) right_arrow: Option<u16>,
+}
+
+impl TabBar {
+    pub fn new(
+        tabs: &[Tab],
+        active: usize,
+        first_visible: Option<usize>,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        if tabs.len() < 2 || height < 3 || width == 0 {
+            return Self::default();
+        }
+        // Manual scrolling pins the first label. Otherwise keep the active file
+        // visible.
+        let anchor = first_visible.unwrap_or(active);
+        let arrow = usize::from(width >= 3);
+        let right = if anchor + 1 < tabs.len() { arrow } else { 0 };
+        let left = if anchor > 0 { arrow } else { 0 };
+        let width = usize::from(width);
+        let limit = if width < 12 {
+            width - left - right
+        } else {
+            (width / 2).min(32)
+        };
+        let current = tab_label(&tabs[anchor], limit);
+        let mut remaining = width - current.width();
+        let mut labels = vec![current];
+        let mut first = anchor;
+        for index in (first_visible.unwrap_or(0)..anchor).rev() {
+            let label = tab_label(&tabs[index], limit);
+            let reserve = right + if index > 0 { arrow } else { 0 };
+            if label.width() + reserve > remaining {
+                break;
+            }
+            remaining -= label.width();
+            labels.push(label);
+            first = index;
+        }
+        let left_arrow = first > 0 && arrow != 0;
+        if left_arrow {
+            labels.push(Span::raw("<").bold());
+            remaining -= 1;
+        }
+        labels.reverse();
+        let mut right_arrow = None;
+        for (index, tab) in tabs.iter().enumerate().skip(anchor + 1) {
+            let label = tab_label(tab, limit);
+            let reserve = if index + 1 < tabs.len() { arrow } else { 0 };
+            if label.width() + reserve > remaining {
+                right_arrow = (arrow != 0).then_some((width - 1) as u16);
+                break;
+            }
+            remaining -= label.width();
+            labels.push(label);
+        }
+        if active >= first
+            && let Some(label) = labels.get_mut(active - first + usize::from(left_arrow))
+        {
+            label.style = label.style.bold().reversed();
+        }
+        Self {
+            first,
+            left_arrow,
+            line: Line::from(labels),
+            right_arrow,
+        }
+    }
+
+    pub fn height(&self) -> u16 {
+        u16::from(!self.line.spans.is_empty())
+    }
+
+    pub fn scroll_target(
+        &self,
+        column: u16,
+    ) -> Option<usize> {
+        if self.left_arrow && column == 0 {
+            return Some(self.first - 1);
+        }
+        (self.right_arrow == Some(column)).then_some(self.first + 1)
+    }
+
+    pub fn hit(
+        &self,
+        column: u16,
+    ) -> Option<usize> {
+        let start = usize::from(self.left_arrow);
+        let mut x = usize::from(column).checked_sub(start)?;
+        for (offset, span) in self.line.spans[start..].iter().enumerate() {
+            if x < span.width() {
+                return Some(self.first + offset);
+            }
+            x -= span.width();
+        }
+        None
+    }
+}
+
+fn tab_label(
+    tab: &Tab,
+    limit: usize,
+) -> Span<'static> {
+    let name = tab.label();
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let mut label = String::new();
+    if tab.document.dirty() {
+        label.push('*');
+    } else if limit >= 4 {
+        label.push(' ');
+    }
+    let padding = usize::from(limit >= 4);
+    let available = limit - label.len() - padding;
+    if name.width() <= available {
+        label.push_str(&name);
+    } else if available > 0 {
+        let mut remaining = available - 1;
+        for glyph in name.graphemes(true) {
+            if glyph.width() > remaining {
+                break;
+            }
+            label.push_str(glyph);
+            remaining -= glyph.width();
+        }
+        label.push('…');
+    }
+    if padding > 0 {
+        label.push(' ');
+    }
+    Span::raw(label)
+}
+
+pub(crate) struct FindBar {
+    pub(super) line: Line<'static>,
+    pub(super) replace_line: Option<Line<'static>>,
+    pub cursor_x: Option<u16>,
+    pub(super) cursor_on_replace: bool,
+}
+
+impl FindBar {
+    pub fn new(
+        view: &FindView<'_>,
+        width: u16,
+        max_rows: u16,
+    ) -> Self {
+        let total_width = usize::from(width);
+        let full_prefix = if view.case_sensitive {
+            " Find [Aa]: "
+        } else {
+            " Find: "
+        };
+        let prefix = if total_width >= full_prefix.width() + 5 {
+            full_prefix
+        } else if view.case_sensitive && total_width >= 8 {
+            "[Aa]/"
+        } else if total_width >= 3 {
+            "/"
+        } else {
+            ""
+        };
+        let hints = if view.replace.is_some() {
+            "  |  Tab Replace  ^T Case  Esc Close"
+        } else {
+            "  |  Enter Next  Up/Down Match  ^T Case  Esc Close"
+        };
+        let query_focused = view.mode != FindMode::ReplaceValue;
+        let query_selected = if query_focused {
+            view.selected.clone()
+        } else {
+            0..0
+        };
+        let (query_line, query_cursor_x) = build_input_bar(
+            prefix,
+            view.query,
+            view.cursor,
+            query_selected,
+            |avail, total_query_width| {
+                if view.query.is_empty() {
+                    String::new()
+                } else if view.total == 0 {
+                    let long = "  No matches";
+                    if avail >= long.width() + 4 || total_query_width + 1 + long.width() <= avail {
+                        long.into()
+                    } else if avail >= 5 + 4 {
+                        "  0/0".into()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    let label = format!("  {}/{}", view.current.map_or(0, |i| i + 1), view.total);
+                    if avail >= label.width() + 4 || total_query_width + 1 + label.width() <= avail
+                    {
+                        label
+                    } else {
+                        String::new()
+                    }
+                }
+            },
+            hints,
+            width,
+        );
+        let replace_parts = view.replace.as_ref().map(|rep| {
+            let rep_prefix = if total_width >= 15 {
+                " Replace: "
+            } else if total_width >= 6 {
+                "Rep: "
+            } else if total_width >= 3 {
+                "> "
+            } else {
+                ""
+            };
+            let rep_selected = if view.mode == FindMode::ReplaceValue {
+                rep.selected.clone()
+            } else {
+                0..0
+            };
+            build_input_bar(
+                rep_prefix,
+                rep.value,
+                rep.cursor,
+                rep_selected,
+                |_, _| String::new(),
+                "  |  Enter Replace  ^L All  Tab Find  Esc Close",
+                width,
+            )
+        });
+        if max_rows < 2 {
+            return if view.mode == FindMode::ReplaceValue
+                && let Some((rline, rx)) = replace_parts
+            {
+                Self {
+                    line: rline,
+                    replace_line: None,
+                    cursor_x: rx,
+                    cursor_on_replace: false,
+                }
+            } else {
+                Self {
+                    line: query_line,
+                    replace_line: None,
+                    cursor_x: query_cursor_x,
+                    cursor_on_replace: false,
+                }
+            };
+        }
+        let (replace_line, replace_cursor_x) = match replace_parts {
+            Some((rline, rx)) => (Some(rline), rx),
+            None => (None, None),
+        };
+        let cursor_on_replace = view.mode == FindMode::ReplaceValue && replace_line.is_some();
+        let cursor_x = if cursor_on_replace {
+            replace_cursor_x
+        } else {
+            query_cursor_x
+        };
+        Self {
+            line: query_line,
+            replace_line,
+            cursor_x,
+            cursor_on_replace,
+        }
+    }
+
+    pub fn height(&self) -> u16 {
+        if self.replace_line.is_some() { 2 } else { 1 }
+    }
+}
+
+pub(crate) struct SaveBar {
+    pub(super) line: Line<'static>,
+    pub cursor_x: Option<u16>,
+}
+
+impl SaveBar {
+    pub fn new(
+        view: &SavePromptView<'_>,
+        width: u16,
+    ) -> Self {
+        let total_width = usize::from(width);
+        let (full_prefix, short_prefix, hints) = match view.mode {
+            PromptMode::SaveAs => (
+                " Save as: ",
+                "Save: ",
+                "  |  Enter Save  Tab Complete  Esc Cancel",
+            ),
+            PromptMode::Open => (
+                " Open: ",
+                "Open: ",
+                "  |  Enter Open  Tab Complete  Esc Cancel",
+            ),
+        };
+        let prefix = if total_width >= full_prefix.width() + 5 {
+            full_prefix
+        } else if total_width >= 8 {
+            short_prefix
+        } else if total_width >= 3 {
+            "> "
+        } else {
+            ""
+        };
+        let (line, cursor_x) = build_input_bar(
+            prefix,
+            view.path,
+            view.cursor,
+            view.selected.clone(),
+            |_, _| String::new(),
+            hints,
+            width,
+        );
+        Self { line, cursor_x }
+    }
+}
+
+fn build_input_bar(
+    prefix: &str,
+    input: &str,
+    cursor: usize,
+    selected: Range<usize>,
+    suffix_fn: impl FnOnce(usize, usize) -> String,
+    hints: &str,
+    width: u16,
+) -> (Line<'static>, Option<u16>) {
+    let total_width = usize::from(width);
+    if total_width == 0 {
+        return (Line::default(), None);
+    }
+    let base = Style::new().add_modifier(Modifier::REVERSED);
+    let selected_style = Style::new().white().on_blue();
+
+    let mut glyphs = Vec::new();
+    let mut total_input_width = 0;
+    let mut cursor_col = 0;
+    let mut cursor_cell_width = 1;
+    for (offset, raw) in input.grapheme_indices(true) {
+        let text = printable(raw);
+        let w = text.width();
+        if offset < cursor {
+            cursor_col += w;
+        } else if offset == cursor {
+            cursor_cell_width = w;
+        }
+        glyphs.push((text, total_input_width, w, selected.contains(&offset)));
+        total_input_width += w;
+    }
+
+    let avail = total_width.saturating_sub(prefix.width());
+    let suffix = suffix_fn(avail, total_input_width);
+    let input_budget = avail.saturating_sub(suffix.width());
+    let mut spans = Vec::new();
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix.to_owned(), base));
+    }
+    let (input_used, cursor_offset) = if total_input_width < input_budget {
+        push_query_spans(&mut spans, &glyphs, base, selected_style);
+        (total_input_width, cursor_col)
+    } else {
+        let cell = cursor_cell_width.min(input_budget);
+        let scroll_col = (cursor_col + cell).saturating_sub(input_budget);
+        let mut start_index = glyphs
+            .iter()
+            .position(|&(_, col, _, _)| col >= scroll_col)
+            .unwrap_or(glyphs.len());
+        // Keep a preceding wide glyph visible instead of rendering a blank
+        // box when the cursor sits just past it in a tight input area.
+        if start_index == glyphs.len()
+            && let Some(prev) = start_index.checked_sub(1)
+            && glyphs[prev].2 <= input_budget
+        {
+            start_index = prev;
+        }
+        let visible_start_col = glyphs
+            .get(start_index)
+            .map_or(total_input_width, |&(_, col, _, _)| col);
+        let mut emitted = 0;
+        let mut end_index = start_index;
+        for &(_, _, w, _) in &glyphs[start_index..] {
+            if emitted + w > input_budget {
+                break;
+            }
+            emitted += w;
+            end_index += 1;
+        }
+        push_query_spans(
+            &mut spans,
+            &glyphs[start_index..end_index],
+            base,
+            selected_style,
+        );
+        if emitted < input_budget {
+            spans.push(Span::styled(" ".repeat(input_budget - emitted), base));
+        }
+        (
+            input_budget,
+            cursor_col
+                .saturating_sub(visible_start_col)
+                .min(input_budget.saturating_sub(1)),
+        )
+    };
+
+    if !suffix.is_empty() {
+        spans.push(Span::styled(suffix.clone(), base));
+    }
+    let used = prefix.width() + input_used + suffix.width();
+    let remaining = total_width.saturating_sub(used);
+    if remaining > 0 {
+        spans.push(Span::styled(
+            hints[..remaining.min(hints.len())].to_owned(),
+            base,
+        ));
+    }
+
+    let cursor_x = (prefix.width() + cursor_offset).min(total_width - 1) as u16;
+    (Line::from(spans), Some(cursor_x))
+}
+
+fn push_query_spans(
+    spans: &mut Vec<Span<'static>>,
+    glyphs: &[(&str, usize, usize, bool)],
+    base: Style,
+    selected_style: Style,
+) {
+    let mut text = String::new();
+    let mut current_selected = None;
+    for &(glyph, _, _, selected) in glyphs {
+        if current_selected != Some(selected) {
+            if let Some(was_selected) = current_selected {
+                let style = if was_selected { selected_style } else { base };
+                spans.push(Span::styled(std::mem::take(&mut text), style));
+            }
+            current_selected = Some(selected);
+        }
+        text.push_str(glyph);
+    }
+    if let Some(was_selected) = current_selected {
+        let style = if was_selected { selected_style } else { base };
+        spans.push(Span::styled(text, style));
+    }
+}
+
+pub(crate) enum Footer<'a> {
+    Status(&'a str),
+    Find(&'a FindBar),
+    Save(&'a SaveBar),
+}
+
+impl Footer<'_> {
+    pub(super) fn height(&self) -> u16 {
+        match self {
+            Footer::Find(find) => find.height(),
+            Footer::Status(_) | Footer::Save(_) => 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+    use ratatui::style::Modifier;
+
+    use crate::document::Document;
+    use crate::layout::test_layout as layout;
+    use crate::layout::test_selected_layout as selected_layout;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn tab_bar_shows_active_and_unsaved_files_above_the_document() {
+        use crate::render::TabBar;
+        let mut tabs = vec![
+            Tab::new("notes/a.md".into(), Document::untitled()),
+            Tab::new("界.md".into(), Document::new("body".into())),
+        ];
+        tabs[0]
+            .document
+            .replace(Selection::at(0), 0..0, "edit", None);
+        let bar = TabBar::new(&tabs, 1, None, 24, 5);
+        let page = selected_layout("body", Selection::default(), 24, 3, false);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    0,
+                    3,
+                    &crate::render::Footer::Status("status"),
+                    &bar,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].symbol(), "*");
+        assert_eq!(buffer[(1, 0)].symbol(), "a");
+        assert_eq!(buffer[(7, 0)].symbol(), "界");
+        assert!(buffer[(7, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buffer[(0, 1)].symbol(), "b");
+        assert_eq!(buffer[(0, 4)].symbol(), "s");
+        assert_eq!(bar.hit(5), Some(0));
+        assert_eq!(bar.hit(6), Some(1));
+        assert_eq!(bar.hit(12), Some(1));
+        assert_eq!(bar.hit(13), None);
+        assert_eq!(TabBar::new(&tabs[..1], 0, None, 24, 5).height(), 0);
+        assert_eq!(TabBar::new(&tabs, 0, None, 24, 2).height(), 0);
+    }
+
+    #[test]
+    fn tab_arrows_scroll_one_label_without_selecting_a_file() {
+        use crate::render::TabBar;
+        let tabs: Vec<_> = ["a.md", "b.md", "c.md", "d.md"]
+            .into_iter()
+            .map(|name| Tab::new(name.into(), Document::untitled()))
+            .collect();
+        let page = selected_layout("body", Selection::default(), 15, 3, false);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(15, 5)).unwrap();
+        for (first, left, right) in [
+            (0, None, Some(1)),
+            (1, Some(0), Some(2)),
+            (2, Some(1), None),
+        ] {
+            let bar = TabBar::new(&tabs, 0, Some(first), 15, 5);
+            terminal
+                .draw(|frame| {
+                    crate::render::body(
+                        frame,
+                        &page,
+                        0,
+                        3,
+                        &crate::render::Footer::Status(""),
+                        &bar,
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(0, 0)].symbol() == "<", left.is_some());
+            assert_eq!(buffer[(14, 0)].symbol() == ">", right.is_some());
+            assert_eq!(bar.scroll_target(0), left);
+            assert_eq!(bar.scroll_target(14), right);
+            assert_eq!(bar.hit(0), (first == 0).then_some(0));
+            assert_eq!(bar.hit(14), None);
+            assert_eq!(bar.hit(13), None);
+            assert_eq!(bar.hit(1), Some(first));
+            assert_eq!(bar.hit(8), Some(first + 1));
+            assert_eq!(
+                buffer[(2, 0)].modifier.contains(Modifier::REVERSED),
+                first == 0
+            );
+        }
+        let exact = TabBar::new(&tabs, 2, None, 24, 5);
+        assert_eq!(exact.hit(0), Some(0));
+        assert_eq!(exact.hit(23), Some(3));
+    }
+
+    #[test]
+    fn narrow_tab_bar_keeps_the_active_tab_clickable() {
+        let tabs: Vec<_> = (0..8)
+            .map(|i| Tab::new(format!("long filename {i}.md").into(), Document::untitled()))
+            .collect();
+        for width in 1..50 {
+            let bar = crate::render::TabBar::new(&tabs, 5, None, width, 6);
+            assert!((0..width).any(|x| bar.hit(x) == Some(5)));
+            assert_eq!(bar.hit(width), None);
+        }
+    }
+
+    #[test]
+    fn find_bar_renders_selection_counts_hints_and_scrolls_wide_queries() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+
+        let rope = crop::Rope::from("hello world hello");
+        let mut find = crate::find::Find::default();
+        find.open(&rope, Selection::at(0), None);
+        find.paste("hello", &rope);
+        // Select entire query with Ctrl-A.
+        find.handle_key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &rope,
+        );
+
+        let bar = crate::render::FindBar::new(&find.view(), 70, 2);
+        assert_eq!(bar.cursor_x, Some(12));
+        let page = layout("hello world hello", 0, 70, 3, false);
+        let mut terminal = Terminal::new(TestBackend::new(70, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    0,
+                    3,
+                    &crate::render::Footer::Find(&bar),
+                    &Default::default(),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let bottom: String = (0..70).map(|x| buffer[(x, 3)].symbol()).collect();
+        assert!(bottom.starts_with(" Find: hello  1/2  |  Enter Next"));
+        assert_eq!(buffer[(7, 3)].bg, Color::Blue);
+        assert_eq!(buffer[(11, 3)].bg, Color::Blue);
+        assert!(buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
+
+        // Wide CJK query scrolls cleanly across narrow and tiny widths without
+        // panicking, keeping typed characters visible even on narrow terminals.
+        let mut wide_find = crate::find::Find::default();
+        wide_find.open(&rope, Selection::at(0), None);
+        wide_find.paste("a界界界bc", &rope);
+        for width in 0..40 {
+            let bar = crate::render::FindBar::new(&wide_find.view(), width, 2);
+            if width == 0 {
+                assert_eq!(bar.cursor_x, None);
+            } else {
+                let x = bar.cursor_x.expect("cursor should be placed");
+                assert!(x < width, "cursor {x} out of bounds for width {width}");
+            }
+        }
+
+        // Verify actual rendered text on narrow bars with wide chars, tabs,
+        // reversed selection, and a cursor inside a scrolled query.
+        let render_bar =
+            |find: &crate::find::Find, width: u16| -> (String, Vec<Color>, Option<u16>) {
+                let bar = crate::render::FindBar::new(&find.view(), width, 2);
+                let page = layout("x", 0, width, 1, false);
+                let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        crate::render::body(
+                            frame,
+                            &page,
+                            0,
+                            1,
+                            &crate::render::Footer::Find(&bar),
+                            &Default::default(),
+                        )
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let text: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+                let bgs: Vec<Color> = (0..width).map(|x| buffer[(x, 1)].bg).collect();
+                (text, bgs, bar.cursor_x)
+            };
+
+        // Width 9 with a single wide CJK character keeps the character visible.
+        let mut narrow_cjk = crate::find::Find::default();
+        narrow_cjk.open(&rope, Selection::at(0), None);
+        narrow_cjk.paste("界", &rope);
+        let (text, _, cursor_x) = render_bar(&narrow_cjk, 9);
+        assert!(text.contains('界'), "expected CJK glyph in {text:?}");
+        assert_eq!(cursor_x, Some(3));
+
+        // Width 5 with a single tab keeps the 4-cell tab visible under "/".
+        let mut narrow_tab = crate::find::Find::default();
+        narrow_tab.open(&rope, Selection::at(0), None);
+        narrow_tab.paste("\t", &rope);
+        let (text, _, cursor_x) = render_bar(&narrow_tab, 5);
+        assert_eq!(text, "/    ");
+        assert_eq!(cursor_x, Some(4));
+
+        // Reversed selection (Shift+Left from end) highlights selected cells in
+        // blue.
+        let mut rev = crate::find::Find::default();
+        rev.open(&rope, Selection::at(0), None);
+        rev.paste("abcd", &rope);
+        rev.handle_key(
+            crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            &rope,
+        );
+        rev.handle_key(
+            crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            &rope,
+        );
+        let (text, bgs, cursor_x) = render_bar(&rev, 25);
+        assert!(text.starts_with(" Find: abcd"));
+        assert_eq!(bgs[7], Color::Reset);
+        assert_eq!(bgs[8], Color::Reset);
+        assert_eq!(bgs[9], Color::Blue);
+        assert_eq!(bgs[10], Color::Blue);
+        assert_eq!(cursor_x, Some(9));
+
+        // Cursor inside a horizontally scrolled query stays visible on its
+        // char.
+        let mut scrolled = crate::find::Find::default();
+        scrolled.open(&rope, Selection::at(0), None);
+        scrolled.paste("abcdefghijkl", &rope);
+        for _ in 0..4 {
+            scrolled.handle_key(
+                crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                &rope,
+            );
+        }
+        let (text, _, cursor_x) = render_bar(&scrolled, 12);
+        let x = cursor_x.unwrap() as usize;
+        assert_eq!(&text[x..x + 1], "i");
+    }
+
+    #[test]
+    fn save_bar_renders_prefix_selection_hints_and_narrow_widths() {
+        use crate::render::SaveBar;
+        use crate::save_as::SavePrompt;
+
+        let mut prompt = SavePrompt::default();
+        prompt.open();
+        let bar = SaveBar::new(&prompt.view(), 60);
+        assert!(bar.cursor_x.is_some());
+        let page = selected_layout("body", Selection::default(), 60, 4, false);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    0,
+                    4,
+                    &crate::render::Footer::Save(&bar),
+                    &Default::default(),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let line: String = (0..60)
+            .map(|x| buffer[(x, 4)].symbol().to_owned())
+            .collect();
+        assert!(line.starts_with(" Save as: untitled.md"));
+        assert!(line.contains("Enter Save"));
+        // "untitled.md" is selected in blue.
+        assert_eq!(buffer[(10, 4)].bg, ratatui::style::Color::Blue);
+
+        // Wide Unicode and very narrow widths never panic and keep cursor in
+        // bounds.
+        prompt.paste("目录/文档名称很长很长.md");
+        for width in 0..30 {
+            let bar = SaveBar::new(&prompt.view(), width);
+            if width == 0 {
+                assert_eq!(bar.cursor_x, None);
+            } else {
+                assert!(bar.cursor_x.unwrap() < width);
+            }
+        }
+    }
+
+    #[test]
+    fn find_bar_respects_one_row_footer_budget_on_short_terminal() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+
+        // 8. On a 3-row terminal, FindBar respects the 1-row footer budget
+        //    reserved by layout.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "small.md".into(),
+                Document::new("line 1\nline 2".into()),
+            )],
+            false,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+            40,
+            3,
+            now,
+        );
+        let reserved = editor.footer_height(3, 0);
+        assert_eq!(reserved, 1);
+        let bar = crate::render::FindBar::new(&editor.find.view(), 40, reserved);
+        assert_eq!(bar.height(), 1);
+    }
+}

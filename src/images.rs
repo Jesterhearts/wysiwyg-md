@@ -7,12 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
-use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
-
-use image::metadata::Orientation;
 
 use crate::markdown::ImageSizeHint;
 
@@ -21,11 +17,12 @@ mod kitty;
 mod probe;
 mod source;
 mod svg;
-#[cfg(test)]
-mod tests;
+mod types;
+mod worker;
 
 use decode::DecodeError;
 pub use decode::compute_display_layout;
+#[cfg(test)]
 use decode::decode_canvas;
 pub use kitty::KittyPlacement;
 pub use kitty::write_delete_all;
@@ -33,7 +30,6 @@ pub use kitty::write_delete_placements;
 pub use kitty::write_free_image;
 pub use kitty::write_place_image;
 pub use kitty::write_transmit_rgba;
-use probe::DecoderWorkBuffers;
 use probe::ProbeError;
 use probe::ProbedHeader;
 use probe::probe_header;
@@ -48,154 +44,38 @@ pub use source::local_image_open_target;
 pub use source::resolve_source;
 pub use source::sanitize_text;
 use source::stable_path_key;
-
-pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
-pub(super) const MAX_IMAGE_DIM: u32 = 16_384;
-pub(super) const MAX_IMAGE_PIXELS: u64 = 64_000_000;
-pub(super) const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
-const MAX_HEADER_ENTRIES: usize = 256;
-const MAX_FAILED_ENTRIES: usize = 256;
-const MAX_CACHED_IMAGES: usize = 64;
-const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
-const MAX_TRANSIENT_RETRIES: u8 = 3;
-const TRANSIENT_RETRY_BASE_MS: u64 = 500;
-const WORKER_RESPONSE_BOUND: usize = 4;
-const MAX_PENDING_OPENS: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CellSize {
-    pub width: u16,
-    pub height: u16,
-}
-
-impl Default for CellSize {
-    fn default() -> Self {
-        Self {
-            width: 10,
-            height: 20,
-        }
-    }
-}
-
-impl CellSize {
-    pub fn detect() -> Self {
-        let Ok(ws) = crossterm::terminal::window_size() else {
-            return Self::default();
-        };
-        if ws.columns == 0 || ws.rows == 0 || ws.width == 0 || ws.height == 0 {
-            return Self::default();
-        }
-        let width = (ws.width / ws.columns).clamp(4, 64);
-        let height = (ws.height / ws.rows).clamp(6, 128);
-        Self { width, height }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ImageMode {
-    Block,
-    Inline,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpenTarget {
-    Local(PathBuf),
-    Remote(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResolvedSource {
-    Local(PathBuf),
-    Remote(String),
-    Invalid(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FallbackKind {
-    Plain,
-    Remote,
-    Missing,
-    Error,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadyImage {
-    pub id: u32,
-    pub cols: u16,
-    pub rows: u16,
-    pub px_w: u32,
-    pub px_h: u32,
-    pub caption: String,
-    pub open_target: OpenTarget,
-}
-
+pub(crate) use types::AdmitOutcome;
+pub use types::CellSize;
+pub(crate) use types::DecodeKey;
+pub use types::DisplayLayout;
+pub use types::FallbackImage;
+pub use types::FallbackKind;
 #[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadingImage {
-    pub cols: u16,
-    pub rows: u16,
-    pub caption: String,
-    pub open_target: OpenTarget,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FallbackImage {
-    pub label: String,
-    pub kind: FallbackKind,
-    pub open_target: Option<OpenTarget>,
-}
-
+pub use types::ImageDisplay;
+pub use types::ImageMode;
 #[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImageDisplay {
-    Ready(ReadyImage),
-    Loading(LoadingImage),
-    Fallback(FallbackImage),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PlannedDisplay {
-    Ready(ReadyImage, DecodeKey),
-    Pending {
-        key: DecodeKey,
-        cols: u16,
-        rows: u16,
-        caption: String,
-        open_target: OpenTarget,
-    },
-    Fallback(FallbackImage),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AdmitOutcome {
-    Ready { id: u32, px_w: u32, px_h: u32 },
-    Loading,
-    Deferred,
-    Failed(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DisplayLayout {
-    pub cols: u16,
-    pub rows: u16,
-    pub canvas_w: u32,
-    pub canvas_h: u32,
-    pub draw_w: u32,
-    pub draw_h: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DecodeKey {
-    stamp: FileStamp,
-    probed_dims: (u32, u32),
-    orientation: Orientation,
-    decoder_buffers: DecoderWorkBuffers,
-    canvas_w: u32,
-    canvas_h: u32,
-    draw_w: u32,
-    draw_h: u32,
-    center_y: bool,
-}
+pub use types::LoadingImage;
+use types::MAX_CACHED_BYTES;
+use types::MAX_CACHED_IMAGES;
+use types::MAX_DECODE_ALLOC;
+use types::MAX_FAILED_ENTRIES;
+use types::MAX_FILE_BYTES;
+use types::MAX_HEADER_ENTRIES;
+use types::MAX_IMAGE_DIM;
+use types::MAX_IMAGE_PIXELS;
+use types::MAX_PENDING_OPENS;
+use types::MAX_TRANSIENT_RETRIES;
+pub use types::OpenTarget;
+pub(crate) use types::PlannedDisplay;
+pub use types::ReadyImage;
+pub use types::ResolvedSource;
+use types::TRANSIENT_RETRY_BASE_MS;
+use types::WORKER_RESPONSE_BOUND;
+use worker::DecodeQueue;
+use worker::DecodeResponse;
+use worker::OpenQueue;
+use worker::OpenWorkerHandle;
+use worker::WorkerHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PlanCacheKey {
@@ -260,56 +140,6 @@ struct CachedImage {
     rgba: Vec<u8>,
     transmitted: bool,
     last_used: u64,
-}
-
-#[derive(Default)]
-struct DecodeQueue {
-    pending: VecDeque<DecodeKey>,
-    active: HashSet<DecodeKey>,
-    shutdown: bool,
-}
-
-struct WorkerHandle {
-    queue: Arc<(Mutex<DecodeQueue>, Condvar)>,
-    rx: mpsc::Receiver<DecodeResponse>,
-}
-
-impl Drop for WorkerHandle {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.queue;
-        if let Ok(mut queue) = lock.lock() {
-            queue.shutdown = true;
-            queue.pending.clear();
-            cvar.notify_all();
-        }
-    }
-}
-
-#[derive(Default)]
-struct OpenQueue {
-    pending: VecDeque<OpenTarget>,
-    shutdown: bool,
-}
-
-struct OpenWorkerHandle {
-    queue: Arc<(Mutex<OpenQueue>, Condvar)>,
-    rx: mpsc::Receiver<Result<(), String>>,
-}
-
-impl Drop for OpenWorkerHandle {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.queue;
-        if let Ok(mut queue) = lock.lock() {
-            queue.shutdown = true;
-            queue.pending.clear();
-            cvar.notify_all();
-        }
-    }
-}
-
-struct DecodeResponse {
-    key: DecodeKey,
-    result: Result<Vec<u8>, DecodeError>,
 }
 
 pub struct ImageStore {
@@ -667,43 +497,7 @@ impl ImageStore {
             if self.fail_worker_spawn {
                 return Err("image opener unavailable: simulated thread spawn failure".into());
             }
-            let queue = Arc::new((Mutex::new(OpenQueue::default()), Condvar::new()));
-            let worker_queue = Arc::clone(&queue);
-            let (res_tx, res_rx) = mpsc::channel::<Result<(), String>>();
-            thread::Builder::new()
-                .name("md-edit-img-open".into())
-                .spawn(move || {
-                    let (lock, cvar) = &*worker_queue;
-                    loop {
-                        let target = {
-                            let Ok(mut state) = lock.lock() else {
-                                break;
-                            };
-                            loop {
-                                if state.shutdown {
-                                    return;
-                                }
-                                if let Some(target) = state.pending.pop_front() {
-                                    break target;
-                                }
-                                state = match cvar.wait(state) {
-                                    Ok(guard) => guard,
-                                    Err(_) => return,
-                                };
-                            }
-                        };
-                        let outcome = target.open_detached().map_err(|e| e.to_string());
-                        if res_tx.send(outcome).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|err| format!("image opener unavailable: {err}"))?;
-            self.open_worker = Some(OpenWorkerHandle {
-                queue: Arc::clone(&queue),
-                rx: res_rx,
-            });
-            return Ok(queue);
+            self.open_worker = Some(OpenWorkerHandle::spawn()?);
         }
         Ok(Arc::clone(
             &self.open_worker.as_ref().expect("open worker").queue,
@@ -1630,48 +1424,7 @@ impl ImageStore {
             if self.fail_worker_spawn {
                 return Err("image worker unavailable: simulated thread spawn failure".into());
             }
-            let queue = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
-            let worker_queue = Arc::clone(&queue);
-            let (res_tx, res_rx) = mpsc::sync_channel::<DecodeResponse>(WORKER_RESPONSE_BOUND);
-            thread::Builder::new()
-                .name("md-edit-img-decode".into())
-                .spawn(move || {
-                    let (lock, cvar) = &*worker_queue;
-                    loop {
-                        let next_key = {
-                            let Ok(mut state) = lock.lock() else {
-                                break;
-                            };
-                            loop {
-                                if state.shutdown {
-                                    return;
-                                }
-                                if let Some(key) = state.pending.pop_front() {
-                                    if state.active.contains(&key) {
-                                        break key;
-                                    }
-                                    continue;
-                                }
-                                state = match cvar.wait(state) {
-                                    Ok(guard) => guard,
-                                    Err(_) => return,
-                                };
-                            }
-                        };
-                        let result = decode_canvas(&next_key);
-                        if res_tx
-                            .send(DecodeResponse {
-                                key: next_key,
-                                result,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|err| format!("image worker unavailable: {err}"))?;
-            self.worker = Some(WorkerHandle { queue, rx: res_rx });
+            self.worker = Some(WorkerHandle::spawn()?);
         }
         Ok(Arc::clone(
             &self.worker.as_ref().expect("worker spawned").queue,
@@ -1793,7 +1546,1547 @@ impl ImageStore {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_pending_open_and_expired_retry(deadline: Instant) -> Self {
+        let dormant_q = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
+        let (_tx, rx) = std::sync::mpsc::channel::<DecodeResponse>();
+        Self {
+            worker: Some(WorkerHandle {
+                queue: dormant_q,
+                rx,
+            }),
+            in_flight_opens: 1,
+            frame_retry_at: Some(deadline),
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]
-use std::fs;
+pub(crate) fn write_test_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: [u8; 4],
+) {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+    img.save(path).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::Condvar;
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use image::metadata::Orientation;
+
+    use super::*;
+    use crate::images::probe::DecoderWorkBuffers;
+
+    #[test]
+    fn cache_budget_and_failure_cache_enforce_limits_without_thrashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([1, 2, 3, 255]));
+        for i in 0..3 {
+            img.save(dir.path().join(format!("img{i}.png"))).unwrap();
+        }
+        let mut store = ImageStore::with_limits(2, MAX_CACHED_BYTES);
+        store.sync_decode = true;
+
+        // First populate B and C (2 cached images).
+        store.begin_frame();
+        assert!(matches!(
+            store.resolve(
+                "img1.png",
+                "1",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ),
+            ImageDisplay::Ready(_)
+        ));
+        assert!(matches!(
+            store.resolve(
+                "img2.png",
+                "2",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ),
+            ImageDisplay::Ready(_)
+        ));
+        store.end_frame();
+        assert_eq!(store.decoded.len(), 2);
+
+        // Now request A, B, C in order: A and B fit in budget, C falls back and
+        // is evicted so decoded count stays strictly <= 2.
+        store.begin_frame();
+        let d0 = store.resolve(
+            "img0.png",
+            "0",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        let d1 = store.resolve(
+            "img1.png",
+            "1",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        let d2 = store.resolve(
+            "img2.png",
+            "2",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        store.end_frame();
+        assert!(matches!(d0, ImageDisplay::Ready(_)));
+        assert!(matches!(d1, ImageDisplay::Ready(_)));
+        assert!(matches!(d2, ImageDisplay::Fallback(_)));
+        assert!(store.decoded.len() <= 2);
+
+        // Failure cache does not clear active entries and loop when exceeding
+        // limit.
+        let mut fail_store = ImageStore::with_limits(4, MAX_CACHED_BYTES);
+        fail_store.max_failed_entries = 2;
+        fail_store.sync_decode = true;
+        let mut corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        for i in 0..4 {
+            fs::write(dir.path().join(format!("bad{i}.png")), &corrupt_png).unwrap();
+        }
+        for round in 0..3 {
+            fail_store.begin_frame();
+            for i in 0..4 {
+                let d = fail_store.resolve(
+                    &format!("bad{i}.png"),
+                    "bad",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                );
+                assert!(matches!(d, ImageDisplay::Fallback(_)));
+            }
+            fail_store.end_frame();
+            assert_eq!(fail_store.failed.len(), 4, "round {round}");
+        }
+    }
+
+    #[test]
+    fn cache_invalidates_on_same_size_same_mtime_replacement_and_recovers_after_chmod() {
+        let dir = tempfile::tempdir().unwrap();
+        let red_path = dir.path().join("photo.bmp");
+        let blue_path = dir.path().join("replacement.bmp");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([255, 0, 0, 255]))
+            .save(&red_path)
+            .unwrap();
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 255, 255]))
+            .save(&blue_path)
+            .unwrap();
+        let mtime = fs::metadata(&red_path).unwrap().modified().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&blue_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&red_path).unwrap().len(),
+            fs::metadata(&blue_path).unwrap().len()
+        );
+
+        let mut store = ImageStore::synchronous();
+        store.begin_frame();
+        let first = store.resolve(
+            "photo.bmp",
+            "Photo",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        store.end_frame();
+        let ImageDisplay::Ready(first) = first else {
+            panic!("expected Ready");
+        };
+        let (_, _, rgba1, _) = store.image_data(first.id).unwrap();
+        assert_eq!(&rgba1[0..4], &[255, 0, 0, 255]);
+
+        // Replace file with a different inode that has the exact same length
+        // and modification timestamp.
+        fs::rename(&blue_path, &red_path).unwrap();
+        store.begin_frame();
+        let second = store.resolve(
+            "photo.bmp",
+            "Photo",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        store.end_frame();
+        let ImageDisplay::Ready(second) = second else {
+            panic!("expected Ready after replacement");
+        };
+        let (_, _, rgba2, _) = store.image_data(second.id).unwrap();
+        assert_eq!(&rgba2[0..4], &[0, 0, 255, 255]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_path = dir.path().join("locked.png");
+            image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 200, 0, 255]))
+                .save(&perm_path)
+                .unwrap();
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&perm_path).is_err() {
+                store.begin_frame();
+                let denied = store.resolve(
+                    "locked.png",
+                    "Locked",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                );
+                store.end_frame();
+                assert!(matches!(denied, ImageDisplay::Fallback(_)));
+
+                fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+                store.begin_frame();
+                let recovered = store.resolve(
+                    "locked.png",
+                    "Locked",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                );
+                store.end_frame();
+                assert!(matches!(recovered, ImageDisplay::Ready(_)));
+            } else {
+                fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn end_frame_reprioritizes_pending_queue_and_trims_oversized_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        for i in 0..4 {
+            fs::write(dir.path().join(format!("bad{i}.png")), &corrupt_png).unwrap();
+        }
+
+        // Frame 1 pins 4 headers and 4 failures above the limit of 2.
+        let mut store = ImageStore::with_limits(4, MAX_CACHED_BYTES)
+            .with_header_limit(2)
+            .with_failed_limit(2);
+        store.sync_decode = true;
+        store.begin_frame();
+        for i in 0..4 {
+            let _ = store.resolve(
+                &format!("bad{i}.png"),
+                "bad",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+        }
+        store.end_frame();
+        assert_eq!(store.header_count(), 4);
+        assert_eq!(store.failed_count(), 4);
+
+        // Switching to an image-free frame clears pins and trims both caches
+        // back to their limits immediately.
+        store.begin_frame();
+        store.end_frame();
+        assert_eq!(store.header_count(), 2);
+        assert_eq!(store.failed_count(), 2);
+
+        // Deterministic pending-queue reprioritization test without a racing
+        // worker thread.
+        let mut reprio = ImageStore::default();
+        let queue = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
+        let (_tx, rx) = mpsc::channel::<DecodeResponse>();
+        reprio.worker = Some(WorkerHandle {
+            queue: Arc::clone(&queue),
+            rx,
+        });
+        let make_key = |name: &str| {
+            let p = dir.path().join(name);
+            DecodeKey {
+                stamp: file_stamp(&p).unwrap(),
+                probed_dims: (20, 20),
+                orientation: Orientation::NoTransforms,
+                decoder_buffers: DecoderWorkBuffers::None,
+                canvas_w: 20,
+                canvas_h: 20,
+                draw_w: 20,
+                draw_h: 20,
+                center_y: false,
+            }
+        };
+        let keys: Vec<DecodeKey> = (0..4).map(|i| make_key(&format!("bad{i}.png"))).collect();
+        {
+            let mut state = queue.0.lock().unwrap();
+            for k in &keys {
+                state.pending.push_back(k.clone());
+                state.active.insert(k.clone());
+                reprio.in_flight.insert(k.clone());
+            }
+        }
+        reprio.begin_frame();
+        assert!(matches!(
+            reprio.admit_and_request(&keys[2]),
+            AdmitOutcome::Loading
+        ));
+        assert!(matches!(
+            reprio.admit_and_request(&keys[3]),
+            AdmitOutcome::Loading
+        ));
+        assert!(matches!(
+            reprio.admit_and_request(&keys[1]),
+            AdmitOutcome::Loading
+        ));
+        reprio.end_frame();
+
+        assert_eq!(
+            reprio.queued_decode_paths(),
+            vec![
+                keys[2].stamp.path.clone(),
+                keys[3].stamp.path.clone(),
+                keys[1].stamp.path.clone(),
+            ]
+        );
+        assert!(!reprio.in_flight.contains(&keys[0]));
+        assert!(reprio.in_flight.contains(&keys[1]));
+    }
+
+    #[test]
+    fn deferred_responses_drain_obsolete_buffers_and_transient_io_errors_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("a.png");
+        let p1 = dir.path().join("b.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&p0)
+            .unwrap();
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([40, 50, 60, 255]))
+            .save(&p1)
+            .unwrap();
+
+        let mut store = ImageStore::default();
+        let queue = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
+        let (tx, rx) = mpsc::sync_channel::<DecodeResponse>(WORKER_RESPONSE_BOUND);
+        store.worker = Some(WorkerHandle { queue, rx });
+        let k0 = DecodeKey {
+            stamp: file_stamp(&p0).unwrap(),
+            probed_dims: (20, 20),
+            orientation: Orientation::NoTransforms,
+            decoder_buffers: DecoderWorkBuffers::None,
+            canvas_w: 20,
+            canvas_h: 20,
+            draw_w: 20,
+            draw_h: 20,
+            center_y: false,
+        };
+        let k1 = DecodeKey {
+            stamp: file_stamp(&p1).unwrap(),
+            probed_dims: (20, 20),
+            orientation: Orientation::NoTransforms,
+            decoder_buffers: DecoderWorkBuffers::None,
+            canvas_w: 20,
+            canvas_h: 20,
+            draw_w: 20,
+            draw_h: 20,
+            center_y: false,
+        };
+        store.in_flight.insert(k0.clone());
+        store.in_flight.insert(k1.clone());
+        tx.send(DecodeResponse {
+            key: k0.clone(),
+            result: Ok(vec![0; 20 * 20 * 4]),
+        })
+        .unwrap();
+        tx.send(DecodeResponse {
+            key: k1.clone(),
+            result: Ok(vec![0; 20 * 20 * 4]),
+        })
+        .unwrap();
+
+        store.begin_frame();
+        assert!(matches!(
+            store.admit_and_request(&k1),
+            AdmitOutcome::Loading
+        ));
+        store.end_frame();
+        assert!(!store.in_flight.contains(&k0));
+        assert!(store.in_flight.contains(&k1));
+        assert_eq!(store.deferred_response_count(), 1);
+        assert!(store.decoded.is_empty());
+
+        store.begin_frame();
+        store.end_frame();
+        assert_eq!(store.deferred_response_count(), 0);
+        assert!(!store.has_pending());
+
+        // Transient I/O failure cools down, retries after expiry, recovers, and
+        // stops retrying after MAX_TRANSIENT_RETRIES attempts.
+        let mut retry_store = ImageStore::synchronous();
+        retry_store.begin_frame();
+        let PlannedDisplay::Pending { key, .. } = retry_store.plan_geometry(
+            "a.png",
+            "a",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending");
+        };
+        retry_store.frame_keys.insert(key.clone());
+        retry_store.in_flight.insert(key.clone());
+        assert!(retry_store.finish_decode(DecodeResponse {
+            key: key.clone(),
+            result: Err(DecodeError {
+                message: "temporarily locked".into(),
+                is_io: true,
+                changed: false,
+                allow_open: false,
+            }),
+        }));
+        retry_store.end_frame();
+
+        retry_store.begin_frame();
+        let cooled = retry_store.plan_geometry(
+            "a.png",
+            "a",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert!(matches!(cooled, PlannedDisplay::Fallback(_)));
+        assert!(retry_store.next_retry_at().is_some());
+
+        retry_store.expire_transient_failures();
+        retry_store.begin_frame();
+        let recovered = retry_store.resolve(
+            "a.png",
+            "a",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        retry_store.end_frame();
+        assert!(matches!(recovered, ImageDisplay::Ready(_)));
+        assert_eq!(retry_store.failed_count(), 0);
+        assert!(retry_store.next_retry_at().is_none());
+
+        let mut capped = ImageStore::default();
+        capped.frame_keys.insert(key.clone());
+        for _ in 0..MAX_TRANSIENT_RETRIES {
+            capped.in_flight.insert(key.clone());
+            capped.finish_decode(DecodeResponse {
+                key: key.clone(),
+                result: Err(DecodeError {
+                    message: "io error".into(),
+                    is_io: true,
+                    changed: false,
+                    allow_open: false,
+                }),
+            });
+        }
+        capped.expire_transient_failures();
+        capped.begin_frame();
+        assert!(matches!(
+            capped.plan_geometry(
+                "a.png",
+                "a",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ),
+            PlannedDisplay::Fallback(_)
+        ));
+        assert!(capped.next_retry_at().is_none());
+    }
+
+    #[test]
+    fn missing_file_and_broken_symlink_preserve_transient_retry_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued.png");
+        image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 10, 10, 255]))
+            .save(&path)
+            .unwrap();
+
+        let mut store = ImageStore::default();
+        store.begin_frame();
+        let PlannedDisplay::Pending { key: pkey, .. } = store.plan_geometry(
+            "queued.png",
+            "q",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending");
+        };
+        store.frame_keys.insert(pkey.clone());
+        store.in_flight.insert(pkey.clone());
+        store.finish_decode(DecodeResponse {
+            key: pkey,
+            result: Err(DecodeError {
+                message: "temporarily unavailable".into(),
+                is_io: true,
+                changed: false,
+                allow_open: false,
+            }),
+        });
+        store.end_frame();
+
+        fs::remove_file(&path).unwrap();
+        store.begin_frame();
+        let missing = store.plan_geometry(
+            "queued.png",
+            "q",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        store.end_frame();
+        assert!(matches!(missing, PlannedDisplay::Fallback(_)));
+        assert!(store.next_retry_at().is_some());
+
+        #[cfg(unix)]
+        {
+            let real_target = dir.path().join("real_target.png");
+            image::RgbaImage::from_pixel(20, 20, image::Rgba([5, 6, 7, 255]))
+                .save(&real_target)
+                .unwrap();
+            let sub = dir.path().join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let symlink_path = sub.join("alias.png");
+            std::os::unix::fs::symlink(&real_target, &symlink_path).unwrap();
+            let mut rel_store = ImageStore::default();
+            rel_store.begin_frame();
+            let PlannedDisplay::Pending { key: rkey, .. } = rel_store.plan_geometry(
+                "sub/alias.png",
+                "a",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ) else {
+                panic!("expected Pending for symlink");
+            };
+            rel_store.frame_keys.insert(rkey.clone());
+            rel_store.in_flight.insert(rkey.clone());
+            rel_store.finish_decode(DecodeResponse {
+                key: rkey,
+                result: Err(DecodeError {
+                    message: "temporarily unavailable".into(),
+                    is_io: true,
+                    changed: false,
+                    allow_open: false,
+                }),
+            });
+            rel_store.end_frame();
+            fs::remove_file(&real_target).unwrap();
+            fs::remove_file(&symlink_path).unwrap();
+            rel_store.begin_frame();
+            let _ = rel_store.plan_geometry(
+                "sub/alias.png",
+                "a",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            rel_store.end_frame();
+            assert!(rel_store.next_retry_at().is_some());
+        }
+    }
+
+    #[test]
+    fn pending_paths_prune_without_worker_and_initial_probe_io_failure_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_png = dir.path().join("good.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&good_png)
+            .unwrap();
+
+        let mut no_worker = ImageStore::with_limits(0, 0);
+        no_worker.begin_frame();
+        let PlannedDisplay::Pending { key: pkey, .. } = no_worker.plan_geometry(
+            "good.png",
+            "good",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending");
+        };
+        assert_eq!(no_worker.admit_and_request(&pkey), AdmitOutcome::Deferred);
+        no_worker.end_frame();
+        assert_eq!(no_worker.pending_path_count(), 0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("initial_locked.png");
+            fs::copy(&good_png, &locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&locked).is_err() {
+                let mut probe_store = ImageStore::default();
+                probe_store.begin_frame();
+                let _ = probe_store.plan_geometry(
+                    "initial_locked.png",
+                    "locked",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                );
+                probe_store.end_frame();
+                assert!(probe_store.next_retry_at().is_some());
+
+                for _ in 0..MAX_TRANSIENT_RETRIES {
+                    probe_store.expire_transient_failures();
+                    probe_store.begin_frame();
+                    let _ = probe_store.plan_geometry(
+                        "initial_locked.png",
+                        "locked",
+                        ImageSizeHint::default(),
+                        ImageMode::Block,
+                        Some(dir.path()),
+                        (60, 20),
+                        CellSize::default(),
+                        true,
+                    );
+                    probe_store.end_frame();
+                }
+                assert!(probe_store.next_retry_at().is_none());
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn within_frame_plan_reuse_resets_on_begin_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let dup_path = dir.path().join("dup.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&dup_path)
+            .unwrap();
+        let mut store = ImageStore::default();
+        store.begin_frame();
+        let first = store.plan_geometry(
+            "dup.png",
+            "dup",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        image::RgbaImage::from_pixel(160, 120, image::Rgba([200, 10, 10, 255]))
+            .save(&dup_path)
+            .unwrap();
+        let second = store.plan_geometry(
+            "dup.png",
+            "dup",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert_eq!(first, second);
+        let diff_caption = store.plan_geometry(
+            "dup.png",
+            "different caption",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        let (first_cols, first_rows) = match &first {
+            PlannedDisplay::Pending { cols, rows, .. } => (*cols, *rows),
+            other => panic!("expected Pending, got {other:?}"),
+        };
+        let (diff_cols, diff_rows) = match &diff_caption {
+            PlannedDisplay::Pending { cols, rows, .. } => (*cols, *rows),
+            other => panic!("expected Pending, got {other:?}"),
+        };
+        assert_eq!((first_cols, first_rows), (diff_cols, diff_rows));
+
+        store.begin_frame();
+        let next_frame = store.plan_geometry(
+            "dup.png",
+            "dup",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert_ne!(first, next_frame);
+    }
+
+    #[test]
+    fn trailing_separator_and_memory_limit_fallback_open_target() {
+        let dir = tempfile::tempdir().unwrap();
+
+        #[cfg(unix)]
+        {
+            let good_png = dir.path().join("sep_target.png");
+            image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+                .save(&good_png)
+                .unwrap();
+            let mut sep_store = ImageStore::default();
+            sep_store.begin_frame();
+            let bad = sep_store.plan_geometry(
+                "sep_target.png/",
+                "bad",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            let good = sep_store.plan_geometry(
+                "sep_target.png",
+                "good",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            sep_store.end_frame();
+            assert!(matches!(bad, PlannedDisplay::Fallback(_)));
+            assert!(matches!(good, PlannedDisplay::Pending { .. }));
+        }
+
+        // Preview memory-limit failures keep Ctrl-click OpenTarget available.
+        let img_path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&img_path)
+            .unwrap();
+        let mut mem_store = ImageStore::default();
+        mem_store.begin_frame();
+        let PlannedDisplay::Pending { key: pkey, .. } = mem_store.plan_geometry(
+            "photo.png",
+            "Photo",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending");
+        };
+        mem_store.frame_keys.insert(pkey.clone());
+        mem_store.in_flight.insert(pkey.clone());
+        mem_store.finish_decode(DecodeResponse {
+            key: pkey,
+            result: Err(DecodeError {
+                message: "decoded image exceeds memory limit".into(),
+                is_io: false,
+                changed: false,
+                allow_open: true,
+            }),
+        });
+        mem_store.end_frame();
+
+        mem_store.begin_frame();
+        let PlannedDisplay::Fallback(fb) = mem_store.plan_geometry(
+            "photo.png",
+            "Photo",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Fallback after memory-limit failure");
+        };
+        assert_eq!(fb.open_target, Some(OpenTarget::Local(img_path)));
+    }
+
+    #[test]
+    fn retry_count_preserved_in_flight_truncated_jpeg_and_frozen_plan_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let retry_png = dir.path().join("retry_count.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&retry_png)
+            .unwrap();
+        let mut retry_store = ImageStore::default().with_failed_limit(4);
+        let dormant_queue = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
+        let (_tx, rx) = mpsc::channel::<DecodeResponse>();
+        retry_store.worker = Some(WorkerHandle {
+            queue: Arc::clone(&dormant_queue),
+            rx,
+        });
+        let base_retry_stamp = file_stamp(&retry_png).unwrap();
+        let mut pinned_failed_keys = Vec::new();
+        for i in 0..4 {
+            let mut st = base_retry_stamp.clone();
+            st.path = dir.path().join(format!("pinned_fail_{i}.png"));
+            let fk = DecodeKey {
+                stamp: st,
+                probed_dims: (20, 20),
+                orientation: Orientation::NoTransforms,
+                decoder_buffers: DecoderWorkBuffers::None,
+                canvas_w: 20,
+                canvas_h: 20,
+                draw_w: 20,
+                draw_h: 20,
+                center_y: false,
+            };
+            retry_store.failed.insert(
+                fk.clone(),
+                FailedEntry {
+                    reason: "corrupt".into(),
+                    last_used: 100 + i as u64,
+                    retry_after: None,
+                    attempts: MAX_TRANSIENT_RETRIES,
+                    source_path: None,
+                    allow_open: false,
+                },
+            );
+            pinned_failed_keys.push(fk);
+        }
+        for attempt in 1..=MAX_TRANSIENT_RETRIES {
+            retry_store.begin_frame();
+            for fk in &pinned_failed_keys {
+                retry_store.frame_failed.insert(fk.clone());
+            }
+            if attempt > 1 {
+                for entry in retry_store.failed.values_mut() {
+                    if entry.retry_after.is_some() {
+                        entry.retry_after = Some(Instant::now() - Duration::from_secs(1));
+                    }
+                }
+            }
+            let PlannedDisplay::Pending { key, .. } = retry_store.plan_geometry(
+                "retry_count.png",
+                "retry",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ) else {
+                panic!("expected Pending on retry attempt {attempt}");
+            };
+            assert!(matches!(
+                retry_store.admit_and_request(&key),
+                AdmitOutcome::Loading
+            ));
+            retry_store.end_frame();
+            if attempt > 1 {
+                assert!(
+                    retry_store.failed.contains_key(&key),
+                    "in-flight retry must retain previous FailedEntry under cache pressure"
+                );
+            }
+            assert!(retry_store.finish_decode(DecodeResponse {
+                key: key.clone(),
+                result: Err(DecodeError {
+                    message: "transient I/O error".into(),
+                    is_io: true,
+                    changed: false,
+                    allow_open: false,
+                }),
+            }));
+            let entry = retry_store.failed.get(&key).expect("failed entry");
+            assert_eq!(entry.attempts, attempt);
+            if attempt < MAX_TRANSIENT_RETRIES {
+                assert!(entry.retry_after.is_some());
+            } else {
+                assert!(entry.retry_after.is_none());
+            }
+        }
+        retry_store.begin_frame();
+        for fk in &pinned_failed_keys {
+            retry_store.frame_failed.insert(fk.clone());
+        }
+        assert!(matches!(
+            retry_store.plan_geometry(
+                "retry_count.png",
+                "retry",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ),
+            PlannedDisplay::Fallback(_)
+        ));
+        assert!(retry_store.next_retry_at().is_none());
+
+        // Truncated JPEG scan produces Fallback rather than Ready.
+        let mut grad_rgb = image::RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                grad_rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([(x * 2) as u8, (y * 2) as u8, (x ^ y) as u8]),
+                );
+            }
+        }
+        let full_jpg_path = dir.path().join("full128.jpg");
+        grad_rgb.save(&full_jpg_path).unwrap();
+        let full_jpg = fs::read(&full_jpg_path).unwrap();
+        let trunc_jpg_path = dir.path().join("trunc128.jpg");
+        fs::write(&trunc_jpg_path, &full_jpg[..full_jpg.len() / 2]).unwrap();
+        let mut jpg_store = ImageStore::synchronous();
+        jpg_store.begin_frame();
+        let trunc_display = jpg_store.resolve(
+            "trunc128.jpg",
+            "trunc",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        jpg_store.end_frame();
+        assert!(
+            matches!(trunc_display, ImageDisplay::Fallback(_)),
+            "truncated JPEG scan must produce an error fallback rather than Ready"
+        );
+
+        // Repeated frozen frames editing a large alt string must keep only the
+        // active frame's plan instead of accumulating every intermediate edit.
+        let bmp_path = dir.path().join("flip.bmp");
+        image::RgbImage::from_pixel(40, 80, image::Rgb([10, 80, 160]))
+            .save(&bmp_path)
+            .unwrap();
+        let mut frozen_store = ImageStore::default();
+        frozen_store.set_gesture_frozen(true);
+        let base_alt = "x".repeat(4096);
+        for i in 0..200 {
+            frozen_store.begin_frame();
+            let alt = format!("{base_alt}_{i}");
+            let _ = frozen_store.plan_geometry(
+                "flip.bmp",
+                &alt,
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                false,
+            );
+            frozen_store.end_frame();
+        }
+        assert!(
+            frozen_store.last_frame_plans.len() <= 1 && frozen_store.curr_frame_plans.is_empty(),
+            "frozen frames must not accumulate stale intermediate plans (got last={}, curr={})",
+            frozen_store.last_frame_plans.len(),
+            frozen_store.curr_frame_plans.len()
+        );
+    }
+
+    #[test]
+    fn frozen_pin_eviction_indexed_transient_retry_and_worker_spawn_failure() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Across 50 frozen frames each showing a different image, obsolete
+        //    header pins are released on every frame.
+        let mut frozen_pin_store = ImageStore::default().with_header_limit(4);
+        let dormant = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
+        let (_tx, rx) = mpsc::channel::<DecodeResponse>();
+        frozen_pin_store.worker = Some(WorkerHandle {
+            queue: Arc::clone(&dormant),
+            rx,
+        });
+        frozen_pin_store.set_gesture_frozen(true);
+        for i in 0..50 {
+            let name = format!("frozen_{i}.svg");
+            let p = dir.path().join(&name);
+            fs::write(&p, b"<svg></svg>").unwrap();
+            frozen_pin_store.begin_frame();
+            let _ = frozen_pin_store.plan_geometry(
+                &name,
+                "s",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            frozen_pin_store.end_frame();
+        }
+        assert!(
+            frozen_pin_store.headers.len() <= 4,
+            "frozen frames must release obsolete header pins (got {})",
+            frozen_pin_store.headers.len()
+        );
+        assert_eq!(frozen_pin_store.frame_headers.len(), 1);
+        assert_eq!(frozen_pin_store.last_frame_plans.len(), 1);
+
+        // 2. Indexed transient retry lookup avoids scanning unrelated failures
+        //    on missing images while still preserving retries for matching
+        //    paths.
+        let target_png = dir.path().join("transient_target.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&target_png)
+            .unwrap();
+        let mut idx_store = ImageStore::default();
+        let base_stamp = file_stamp(&target_png).unwrap();
+        for i in 0..64 {
+            let mut st = base_stamp.clone();
+            st.path = dir.path().join(format!("unrelated_{i}.png"));
+            let k = DecodeKey {
+                stamp: st,
+                probed_dims: (20, 20),
+                orientation: Orientation::NoTransforms,
+                decoder_buffers: DecoderWorkBuffers::None,
+                canvas_w: 20,
+                canvas_h: 20,
+                draw_w: 20,
+                draw_h: 20,
+                center_y: false,
+            };
+            idx_store.frame_keys.insert(k.clone());
+            idx_store.in_flight.insert(k.clone());
+            idx_store.finish_decode(DecodeResponse {
+                key: k,
+                result: Err(DecodeError {
+                    message: "io".into(),
+                    is_io: true,
+                    changed: false,
+                    allow_open: false,
+                }),
+            });
+        }
+        idx_store.begin_frame();
+        let PlannedDisplay::Pending { key: tkey, .. } = idx_store.plan_geometry(
+            "transient_target.png",
+            "t",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending");
+        };
+        idx_store.frame_keys.insert(tkey.clone());
+        idx_store.in_flight.insert(tkey.clone());
+        idx_store.finish_decode(DecodeResponse {
+            key: tkey,
+            result: Err(DecodeError {
+                message: "io".into(),
+                is_io: true,
+                changed: false,
+                allow_open: false,
+            }),
+        });
+        idx_store.end_frame();
+
+        fs::remove_file(&target_png).unwrap();
+        idx_store.begin_frame();
+        for i in 0..32 {
+            let _ = idx_store.plan_geometry(
+                &format!("absent_{i}.png"),
+                "m",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+        }
+        assert!(!idx_store.retry_failed_index_dirty);
+        assert!(idx_store.next_retry_at().is_none());
+        let _ = idx_store.plan_geometry(
+            "transient_target.png",
+            "t",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert!(
+            idx_store.next_retry_at().is_some(),
+            "indexed lookup must still preserve transient retry deadline for matching path"
+        );
+
+        // 3. Worker thread startup failures degrade cleanly.
+        let fail_png = dir.path().join("worker_fail.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 40, 60, 255]))
+            .save(&fail_png)
+            .unwrap();
+        let mut fail_worker_store = ImageStore {
+            fail_worker_spawn: true,
+            ..ImageStore::default()
+        };
+        fail_worker_store.begin_frame();
+        let PlannedDisplay::Pending { key: fkey, .. } = fail_worker_store.plan_geometry(
+            "worker_fail.png",
+            "w",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending before admit");
+        };
+        let outcome = fail_worker_store.admit_and_request(&fkey);
+        assert!(
+            matches!(outcome, AdmitOutcome::Failed(ref msg) if msg.contains("image worker unavailable")),
+            "decode worker spawn failure must return AdmitOutcome::Failed (got {outcome:?})"
+        );
+        fail_worker_store.end_frame();
+        assert!(!fail_worker_store.has_pending());
+        assert!(fail_worker_store.failed.contains_key(&fkey));
+
+        let open_err = fail_worker_store
+            .request_open(OpenTarget::Local(fail_png))
+            .expect_err("open worker spawn failure must return Err instead of panicking");
+        assert!(open_err.contains("image opener unavailable"));
+        assert!(!fail_worker_store.has_pending());
+
+        // 4. Reusing a frozen plan carries its file stamp forward.
+        let dup_png = dir.path().join("frozen_dup.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([30, 90, 150, 255]))
+            .save(&dup_png)
+            .unwrap();
+        let mut dup_store = ImageStore::synchronous();
+        for _ in 0..2 {
+            dup_store.begin_frame();
+            assert!(matches!(
+                dup_store.resolve(
+                    "frozen_dup.png",
+                    "cap A",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                ),
+                ImageDisplay::Ready(_)
+            ));
+            dup_store.end_frame();
+        }
+        fs::remove_file(&dup_png).unwrap();
+        dup_store.set_gesture_frozen(true);
+        dup_store.begin_frame();
+        assert!(matches!(
+            dup_store.plan_geometry(
+                "frozen_dup.png",
+                "cap A",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ),
+            PlannedDisplay::Ready(_, _)
+        ));
+        dup_store.end_frame();
+        dup_store.begin_frame();
+        let plan_a = dup_store.plan_geometry(
+            "frozen_dup.png",
+            "cap A",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        let plan_b = dup_store.plan_geometry(
+            "frozen_dup.png",
+            "cap B",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        dup_store.end_frame();
+        assert!(matches!(plan_a, PlannedDisplay::Ready(_, _)));
+        assert!(
+            matches!(plan_b, PlannedDisplay::Ready(_, _)),
+            "differently captioned reference to same path must reuse carried frozen stamp"
+        );
+
+        // 5. Duplicate references sharing a transiently failing path and
+        //    clearing obsolete probe retries on disappearance / permanent
+        //    corruption.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let locked_dir = dir.path().join("locked_dir");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let locked_img = locked_dir.join("pic.png");
+            image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+                .save(&locked_img)
+                .unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let mut retry_dup = ImageStore::default();
+            retry_dup.begin_frame();
+            let _ = retry_dup.plan_geometry(
+                "locked_dir/pic.png",
+                "first",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            let _ = retry_dup.plan_geometry(
+                "locked_dir/pic.png",
+                "second",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            retry_dup.end_frame();
+
+            if let Some(expected_deadline) = retry_dup.next_retry_at() {
+                assert_eq!(retry_dup.probe_retries.values().next().unwrap().attempts, 1);
+
+                retry_dup.set_gesture_frozen(true);
+                retry_dup.begin_frame();
+                let _ = retry_dup.plan_geometry(
+                    "locked_dir/pic.png",
+                    "second",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                );
+                retry_dup.end_frame();
+                assert_eq!(
+                    retry_dup.next_retry_at(),
+                    Some(expected_deadline),
+                    "second duplicate reference must retain probe retry deadline when first \
+                     scrolls off"
+                );
+            }
+            let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+
+            let perm_file = dir.path().join("vanish.png");
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]))
+                .save(&perm_file)
+                .unwrap();
+            let _ = fs::set_permissions(&perm_file, fs::Permissions::from_mode(0o000));
+            let mut vanish_store = ImageStore::default();
+            vanish_store.begin_frame();
+            let _ = vanish_store.plan_geometry(
+                "vanish.png",
+                "A",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            let _ = vanish_store.plan_geometry(
+                "vanish.png",
+                "B",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            vanish_store.end_frame();
+            if vanish_store.next_retry_at().is_some() {
+                vanish_store.expire_transient_failures();
+                let _ = fs::set_permissions(&perm_file, fs::Permissions::from_mode(0o644));
+                fs::remove_file(&perm_file).unwrap();
+                for _ in 0..2 {
+                    vanish_store.begin_frame();
+                    let _ = vanish_store.plan_geometry(
+                        "vanish.png",
+                        "A",
+                        ImageSizeHint::default(),
+                        ImageMode::Block,
+                        Some(dir.path()),
+                        (60, 20),
+                        CellSize::default(),
+                        true,
+                    );
+                    let _ = vanish_store.plan_geometry(
+                        "vanish.png",
+                        "B",
+                        ImageSizeHint::default(),
+                        ImageMode::Block,
+                        Some(dir.path()),
+                        (60, 20),
+                        CellSize::default(),
+                        true,
+                    );
+                    vanish_store.end_frame();
+                    assert!(
+                        vanish_store.next_retry_at().is_none(),
+                        "obsolete probe retry must be cleared once the unreadable file becomes \
+                         missing"
+                    );
+                }
+            } else {
+                let _ = fs::set_permissions(&perm_file, fs::Permissions::from_mode(0o644));
+            }
+
+            let corrupt_file = dir.path().join("turns_corrupt.png");
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]))
+                .save(&corrupt_file)
+                .unwrap();
+            let _ = fs::set_permissions(&corrupt_file, fs::Permissions::from_mode(0o000));
+            let mut corrupt_store = ImageStore::default();
+            corrupt_store.begin_frame();
+            let _ = corrupt_store.plan_geometry(
+                "turns_corrupt.png",
+                "A",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            let _ = corrupt_store.plan_geometry(
+                "turns_corrupt.png",
+                "B",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            corrupt_store.end_frame();
+            if corrupt_store.next_retry_at().is_some() {
+                corrupt_store.expire_transient_failures();
+                let _ = fs::set_permissions(&corrupt_file, fs::Permissions::from_mode(0o644));
+                fs::write(&corrupt_file, b"not an image at all").unwrap();
+                for _ in 0..2 {
+                    corrupt_store.begin_frame();
+                    let _ = corrupt_store.plan_geometry(
+                        "turns_corrupt.png",
+                        "A",
+                        ImageSizeHint::default(),
+                        ImageMode::Block,
+                        Some(dir.path()),
+                        (60, 20),
+                        CellSize::default(),
+                        true,
+                    );
+                    let _ = corrupt_store.plan_geometry(
+                        "turns_corrupt.png",
+                        "B",
+                        ImageSizeHint::default(),
+                        ImageMode::Block,
+                        Some(dir.path()),
+                        (60, 20),
+                        CellSize::default(),
+                        true,
+                    );
+                    corrupt_store.end_frame();
+                    assert!(
+                        corrupt_store.next_retry_at().is_none(),
+                        "obsolete probe retry must be cleared once header error is cacheable"
+                    );
+                }
+            } else {
+                let _ = fs::set_permissions(&corrupt_file, fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        // 6. Truncated PNG and BMP fail persistently with no retry scheduled.
+        let trunc_png = dir.path().join("truncated.png");
+        image::RgbaImage::from_pixel(200, 200, image::Rgba([20, 40, 60, 255]))
+            .save(&trunc_png)
+            .unwrap();
+        let full_png = fs::read(&trunc_png).unwrap();
+        fs::write(&trunc_png, &full_png[..full_png.len() / 2]).unwrap();
+
+        let trunc_bmp = dir.path().join("truncated.bmp");
+        image::RgbaImage::from_pixel(200, 200, image::Rgba([20, 40, 60, 255]))
+            .save(&trunc_bmp)
+            .unwrap();
+        let full_bmp = fs::read(&trunc_bmp).unwrap();
+        fs::write(&trunc_bmp, &full_bmp[..full_bmp.len() / 2]).unwrap();
+
+        let mut trunc_store = ImageStore::synchronous();
+        for name in ["truncated.png", "truncated.bmp"] {
+            trunc_store.begin_frame();
+            let display = trunc_store.resolve(
+                name,
+                "img",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            trunc_store.end_frame();
+            assert!(
+                matches!(
+                    display,
+                    ImageDisplay::Fallback(FallbackImage {
+                        kind: FallbackKind::Error,
+                        ..
+                    })
+                ),
+                "{name} should fail decode"
+            );
+            assert!(
+                trunc_store.next_retry_at().is_none(),
+                "unchanged truncated {name} must not schedule transient retries"
+            );
+        }
+
+        // 7. A valid file plus a trailing-slash spelling must not collide or
+        //    schedule infinite NotADirectory retries.
+        #[cfg(unix)]
+        {
+            let valid_photo = dir.path().join("photo_dir_err.png");
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]))
+                .save(&valid_photo)
+                .unwrap();
+            assert_ne!(
+                stable_path_key(&valid_photo).into_os_string(),
+                stable_path_key(&dir.path().join("photo_dir_err.png/")).into_os_string(),
+                "trailing slash spelling must stay distinct from the regular file key"
+            );
+            let mut slash_store = ImageStore::synchronous();
+            slash_store.begin_frame();
+            let _ = slash_store.resolve(
+                "photo_dir_err.png/",
+                "bad",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            let _ = slash_store.resolve(
+                "photo_dir_err.png",
+                "good",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            );
+            slash_store.end_frame();
+            assert!(
+                slash_store.next_retry_at().is_none(),
+                "NotADirectory failure on photo.png/ must be permanent with no retries"
+            );
+        }
+    }
+}

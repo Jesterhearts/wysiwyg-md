@@ -232,3 +232,463 @@ fn escape_link_label(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::markdown::Target;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn ctrl_k_escapes_special_characters_in_urls_and_labels() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Ctrl-K escapes special characters in selected URLs and labels.
+        let url = "https://example.com/a)b";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("u.md".into(), Document::new(url.into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let with_label = editor.tabs[0].document.source().replace("[]", "[go]");
+        let md = crate::markdown::parse(&with_label, &mut Default::default()).formats(
+            &with_label,
+            0..with_label.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(md.links[0].target, Target::Url(url.into()));
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("lbl.md".into(), Document::new("price]".into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let src = editor.tabs[0].document.source().to_owned();
+        let md = crate::markdown::parse(&src, &mut Default::default()).formats(
+            &src,
+            0..src.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(md.links[0].target, Target::Url("url".into()));
+    }
+
+    #[test]
+    fn ctrl_k_preserves_brackets_inside_parsed_code_spans() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Ctrl-K preserves brackets inside parsed code spans while escaping
+        //    brackets in plain text around them.
+        for (selected, expected_src, expected_code, expected_text) in [
+            ("`arr[i]`", "[`arr[i]`](url)", vec!["arr[i]"], ""),
+            ("`a[`", "[`a[`](url)", vec!["a["], ""),
+            (
+                "`arr[i]` and a[0]",
+                "[`arr[i]` and a\\[0\\]](url)",
+                vec!["arr[i]"],
+                " and a[0]",
+            ),
+            (
+                "a\n    `arr[i]`",
+                "[a\n    `arr[i]`](url)",
+                vec!["arr[i]"],
+                "a",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("lk.md".into(), Document::new(selected.into()))],
+                false,
+            );
+            press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected_src);
+            let mut codes = Vec::new();
+            let mut texts = String::new();
+            let mut saw_link = false;
+            for ev in pulldown_cmark::Parser::new(&src) {
+                match ev {
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                        dest_url, ..
+                    }) => {
+                        assert_eq!(&*dest_url, "url");
+                        saw_link = true;
+                    }
+                    pulldown_cmark::Event::Code(c) => codes.push(c.into_string()),
+                    pulldown_cmark::Event::Text(t) => texts.push_str(&t),
+                    _ => {}
+                }
+            }
+            assert!(saw_link, "expected parsed link in {src}");
+            assert_eq!(codes, expected_code);
+            assert_eq!(texts, expected_text);
+        }
+    }
+
+    #[test]
+    fn ctrl_k_rejects_multiblock_and_code_block_selections() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Ctrl-K rejects multi-block and code-block selections instead of
+        //    creating broken link syntax.
+        for initial in [
+            "first\n\nsecond",
+            "- one\n- two",
+            "```rust\nlet x = 1;\n```",
+            "    `arr[i]`",
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ml.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), initial, "{initial:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_k_does_not_nest_links_inside_or_around_existing_link() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Ctrl-K does not nest links inside or around an existing link.
+        let linked = "[docs](target.md)";
+        for (start, end) in [(1, 5), (0, linked.len()), (3, 3)] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("nl.md".into(), Document::new(linked.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), linked);
+        }
+    }
+
+    #[test]
+    fn ctrl_k_preserves_inline_and_reference_image_markup_in_labels() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Ctrl-K preserves inline and reference image markup inside link
+        //    labels.
+        for (initial, end, expected_src) in [
+            ("![alt](photo.png)", 17, "[![alt](photo.png)](url)"),
+            (
+                "see ![alt](photo.png) and a[0]",
+                30,
+                "[see ![alt](photo.png) and a\\[0\\]](url)",
+            ),
+            (
+                "![alt][pic]\n\n[pic]: photo.png",
+                11,
+                "[![alt][pic]](url)\n\n[pic]: photo.png",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("imgk.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 0,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected_src, "{initial:?}");
+            let mut saw_link = false;
+            let mut saw_img = false;
+            for ev in pulldown_cmark::Parser::new(&src) {
+                match ev {
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }) => {
+                        saw_link = true
+                    }
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
+                        dest_url, ..
+                    }) => {
+                        assert_eq!(&*dest_url, "photo.png");
+                        saw_img = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_link && saw_img, "expected linked image in {src:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_k_inside_inline_code_expands_full_content_outside_ticks() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 3. Ctrl-K inside inline code expands full-content selection outside
+        //    the backticks and ignores partial or collapsed cursor positions
+        //    inside code spans.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ck1.md".into(), Document::new("`abc`".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 4,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "[`abc`](url)");
+
+        for (start, end) in [(1, 3), (2, 2)] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ck2.md".into(), Document::new("`abc`".into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), "`abc`");
+        }
+    }
+
+    #[test]
+    fn ctrl_k_preserves_preceding_bang_and_prefixes() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Ctrl-K preserves preceding `!` (without turning the link into an
+        //    image) and preceding literal `\`.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("bang.md".into(), Document::new("!hello".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "\\![hello](url)");
+        let src = editor.tabs[0].document.source().to_owned();
+        let mut saw_link = false;
+        let mut saw_img = false;
+        for ev in pulldown_cmark::Parser::new(&src) {
+            match ev {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }) => saw_link = true,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => saw_img = true,
+                _ => {}
+            }
+        }
+        assert!(saw_link && !saw_img, "unexpected parse of {src:?}");
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("sl.md".into(), Document::new("\\hello".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "\\\\[hello](url)");
+    }
+
+    #[test]
+    fn ctrl_k_inside_reference_image_label_protects_image_syntax() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use pulldown_cmark::Event as MdEvent;
+        use pulldown_cmark::Options;
+        use pulldown_cmark::Parser;
+        use pulldown_cmark::Tag;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+        let opts = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+
+        // 2. Ctrl-K inside a reference-image label expands full alt selections
+        //    to wrap the whole image (preserving its reference target) and
+        //    ignores partial or collapsed-cursor selections inside the image.
+        for (initial, start, end, expected) in [
+            (
+                "![alt]\n\n[alt]: photo.png",
+                2,
+                5,
+                "[![alt]](url)\n\n[alt]: photo.png",
+            ),
+            (
+                "![alt][]\n\n[alt]: photo.png",
+                2,
+                5,
+                "[![alt][]](url)\n\n[alt]: photo.png",
+            ),
+            (
+                "![alt][pic]\n\n[pic]: photo.png",
+                2,
+                5,
+                "[![alt][pic]](url)\n\n[pic]: photo.png",
+            ),
+            ("![alt](photo.png)", 2, 5, "[![alt](photo.png)](url)"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ri.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            let src = editor.tabs[0].document.source().to_owned();
+            assert_eq!(src, expected, "{initial:?}");
+            let mut saw_link = false;
+            let mut saw_image = false;
+            for ev in Parser::new_ext(&src, opts) {
+                match ev {
+                    MdEvent::Start(Tag::Link { dest_url, .. }) if &*dest_url == "url" => {
+                        saw_link = true;
+                    }
+                    MdEvent::Start(Tag::Image { dest_url, .. }) if &*dest_url == "photo.png" => {
+                        saw_image = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_link && saw_image, "expected linked image in {src:?}");
+        }
+
+        let ref_img = "![alt]\n\n[alt]: photo.png";
+        for (start, end) in [(2, 4), (3, 3)] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ri_noop.md".into(), Document::new(ref_img.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                ref_img,
+                "range={start}..{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_k_guards_collapsed_carets_and_partial_selections_on_delims() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Ctrl-K guards both collapsed carets and partial selections against
+        //    splitting emphasis or strikethrough delimiters, while still
+        //    allowing inner content or full-span selections.
+        for (initial, start, end) in [
+            ("**word**", 1, 1),
+            ("**word**", 7, 7),
+            ("**word**", 1, 3),
+            ("**word**", 5, 7),
+            ("~~word~~", 1, 1),
+            ("~~word~~", 1, 3),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ld.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                initial,
+                "{initial:?} {start}..{end}"
+            );
+        }
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ld_ok.md".into(),
+                Document::new("**word**".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 6,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "**[word](url)**");
+    }
+}

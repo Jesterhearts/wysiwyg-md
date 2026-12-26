@@ -1030,3 +1030,202 @@ pub(super) fn task_marker_len(rest: &str) -> Option<usize> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn post_edit_selection_snaps_to_grapheme_boundaries_on_unwrap() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 6. Post-edit selection snaps to grapheme boundaries when unwrapping
+        //    joins a combining mark.
+        let comb = "**a**\u{0301}";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("comb.md".into(), Document::new(comb.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 2,
+            cursor: 3,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "a\u{0301}");
+        assert_eq!(editor.tabs[0].selection.range(), 0..3);
+        press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].selection.range(), 0..3);
+    }
+
+    #[test]
+    fn ctrl_a_formatting_on_fenced_code_only_doc_leaves_fences_intact() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Ctrl-A + Ctrl-B / Ctrl-E on a fenced-code-only document leaves
+        //    fences untouched.
+        let fenced = "```rust\nlet x = 1;\n```";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("f.md".into(), Document::new(fenced.into()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), fenced);
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), fenced);
+    }
+
+    #[test]
+    fn formatting_800_item_list_scales_linearly() {
+        // 4. Formatting an 800-item list scales linearly without reparsing the
+        //    full list for each item.
+        let mut big_list = String::new();
+        for i in 0..800 {
+            big_list.push_str(&format!("- item {i}\n"));
+        }
+        let op = crate::editing::toggle_inline(
+            &big_list,
+            Selection {
+                anchor: 0,
+                cursor: big_list.len(),
+                drag_reveal: None,
+            },
+            "**",
+        );
+        assert!(op.replacement.starts_with("**item 0**"));
+        assert!(op.replacement.ends_with("**item 799**"));
+    }
+
+    #[test]
+    fn multiblock_formatting_over_thousands_of_items_scales_linearly() {
+        // 3. Multi-block formatting over thousands of items containing existing
+        //    emphasis uses indexed span lookups instead of quadratic scans.
+        let big = "- **already bold** then plain\n".repeat(4000);
+        let op = crate::editing::toggle_inline(
+            &big,
+            Selection {
+                anchor: 0,
+                cursor: big.len(),
+                drag_reveal: None,
+            },
+            "**",
+        );
+        assert!(op.replacement.starts_with("**already bold then plain**"));
+        assert!(op.replacement.ends_with("**already bold then plain**"));
+    }
+
+    #[test]
+    fn cursor_only_formatting_and_links_are_no_ops_in_code_blocks() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 2. Cursor-only inline formatting and link insertion are no-ops inside
+        //    fenced code blocks, indented code blocks, HTML blocks, and task
+        //    checkboxes.
+        for (initial, cursor) in [
+            ("```rust\nlet value = 1;\n```", 15),
+            ("```rust\nlet value = 1;\n```", 0),
+            ("    let value = 1;", 10),
+            ("<div>\nhello\n</div>", 8),
+            ("- [ ] task", 3),
+        ] {
+            for key in ['b', 'i', 'e', 'k'] {
+                let mut editor = crate::editor::Editor::new(
+                    vec![Tab::new("cb.md".into(), Document::new(initial.into()))],
+                    false,
+                );
+                editor.tabs[0].selection = Selection::at(cursor);
+                press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+                assert_eq!(
+                    editor.tabs[0].document.source(),
+                    initial,
+                    "{initial:?} at {cursor} Ctrl-{key}"
+                );
+            }
+        }
+
+        // Formatting right after a task checkbox (`- [ ] |task`) still works.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "t_ok.md".into(),
+                Document::new("- [ ] task".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(6);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "- [ ] ****task");
+    }
+
+    #[test]
+    fn multiblock_formatting_across_expanded_details_preserves_open_state() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 4. Multi-block formatting (Ctrl-B / Ctrl-E) across an expanded
+        //    `<details>` block preserves its expansion state across apply,
+        //    undo, and redo.
+        let doc =
+            "before\n\n<details>\n<summary>Info</summary>\n\nhidden body\n</details>\n\nafter\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mb_det.md".into(), Document::new(doc.into()))],
+            false,
+        );
+        let open_pos = doc.find("<details>").unwrap();
+        editor.tabs[0].details_open.insert(open_pos, true);
+
+        press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].details_open.get(&(open_pos + 4)),
+            Some(&true),
+            "details should stay expanded after multi-block Ctrl-B"
+        );
+
+        press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), doc);
+        assert_eq!(
+            editor.tabs[0].details_open.get(&open_pos),
+            Some(&true),
+            "details should stay expanded after undo"
+        );
+
+        press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].details_open.get(&(open_pos + 4)),
+            Some(&true),
+            "details should stay expanded after redo"
+        );
+    }
+}

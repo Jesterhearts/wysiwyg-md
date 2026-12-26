@@ -1,0 +1,1462 @@
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
+
+use crossterm::event;
+use crossterm::event::EnableBracketedPaste;
+use crossterm::event::EnableMouseCapture;
+use crossterm::event::Event;
+use crossterm::event::KeyboardEnhancementFlags;
+use crossterm::event::PushKeyboardEnhancementFlags;
+use crossterm::execute;
+use ratatui::DefaultTerminal;
+
+use crate::cli::startup_path_key;
+use crate::clipboard;
+use crate::document::Document;
+use crate::document::SaveOutcome;
+use crate::editing;
+use crate::editing::EditDelta;
+use crate::find;
+use crate::images;
+use crate::layout;
+use crate::markdown;
+use crate::render;
+use crate::save_as;
+use crate::selection::Clicks;
+use crate::selection::DragScroll;
+use crate::selection::Selection;
+use crate::tabs;
+use crate::tabs::Tab;
+use crate::terminal::Capture;
+use crate::terminal::EnableShiftClick;
+use crate::terminal::LateProbeFilter;
+use crate::terminal::LoopEvent;
+use crate::terminal::TerminalCapabilities;
+use crate::terminal::poll_next_event;
+
+mod dispatch;
+mod drag;
+mod find_ops;
+mod image_sync;
+
+#[cfg(test)]
+pub use dispatch::Action;
+pub use dispatch::is_selection_event;
+#[cfg(test)]
+pub use dispatch::key_action;
+pub use find_ops::active_highlights;
+#[cfg(test)]
+pub use find_ops::apply_find;
+pub(crate) use image_sync::sync_tab_image_state;
+pub(crate) use image_sync::update_stable_preview;
+
+pub(crate) struct Conflict {
+    pub(crate) path: PathBuf,
+    pub(crate) disk: String,
+}
+
+pub struct Editor {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub first_visible: Option<usize>,
+    pub clicks: Clicks,
+    pub drag_scroll: DragScroll,
+    pub follow: bool,
+    pub scrolled: bool,
+    pub confirm: Option<char>,
+    pub(crate) conflict: Option<Conflict>,
+    pub message: String,
+    pub find: find::Find,
+    pub save_as: save_as::SavePrompt,
+    pub syntax: markdown::SyntaxCache,
+    pub images: images::ImageStore,
+    pub clipboard: clipboard::Clipboard,
+    pub cell: images::CellSize,
+    pub kitty: bool,
+    pub kitty_graphics: bool,
+}
+
+impl Editor {
+    #[cfg(test)]
+    pub fn new(
+        tabs: Vec<Tab>,
+        kitty: bool,
+    ) -> Self {
+        Self::with_capabilities(
+            tabs,
+            TerminalCapabilities {
+                sizing: kitty,
+                graphics: kitty,
+            },
+        )
+    }
+
+    pub fn with_capabilities(
+        tabs: Vec<Tab>,
+        caps: TerminalCapabilities,
+    ) -> Self {
+        Self {
+            tabs,
+            active: 0,
+            first_visible: None,
+            clicks: Clicks::default(),
+            drag_scroll: DragScroll::default(),
+            follow: true,
+            scrolled: false,
+            confirm: None,
+            conflict: None,
+            message: String::new(),
+            find: find::Find::default(),
+            save_as: save_as::SavePrompt::default(),
+            syntax: markdown::SyntaxCache::default(),
+            images: images::ImageStore::default(),
+            #[cfg(test)]
+            clipboard: clipboard::Clipboard::in_memory(),
+            #[cfg(not(test))]
+            clipboard: clipboard::Clipboard::system(),
+            cell: images::CellSize::default(),
+            kitty: caps.sizing,
+            kitty_graphics: caps.graphics,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status(&self) -> String {
+        self.status_for(None)
+    }
+
+    pub fn status_for(
+        &self,
+        link: Option<&markdown::Target>,
+    ) -> String {
+        if let Some(key) = self.confirm {
+            if key == 'w' {
+                " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
+            } else if key == 'r' {
+                " Unsaved edits. Press Ctrl-R again to reload from disk and discard edits.".into()
+            } else {
+                " Unsaved edits. Press Ctrl-Q again to discard edits in ALL tabs.".into()
+            }
+        } else if self.message.is_empty() {
+            let count = self.tabs.len();
+            let indicator = if count > 1 {
+                format!("[{}/{count}] ^N Next ^P Prev ^W Close | ", self.active + 1)
+            } else {
+                String::new()
+            };
+            let tab = &self.tabs[self.active];
+            let dirty = if tab.document.dirty() { " *" } else { "" };
+            if let Some(target) = link {
+                let preview = match target {
+                    markdown::Target::Url(url) => format!("-> {url}"),
+                    markdown::Target::Definition(name) | markdown::Target::Reference(name) => {
+                        format!("-> [^{name}]")
+                    }
+                };
+                format!(" {indicator}{}{dirty}  |  {preview}", tab.display_path())
+            } else {
+                format!(
+                    " {indicator}{}{dirty}  |  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y Redo  ^A \
+                     Select all",
+                    tab.display_path()
+                )
+            }
+        } else {
+            self.message.clone()
+        }
+    }
+
+    pub(crate) fn reload_active(
+        &mut self,
+        confirmed: bool,
+        was_scrolled: bool,
+    ) {
+        let active = self.active;
+        let Some(path) = self.tabs[active].path.clone() else {
+            self.tabs[active].stable_image_preview = None;
+            self.images.refresh();
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            self.message = " Refreshed images; [stdin] has no file to reload.".into();
+            return;
+        };
+        if self.tabs[active].document.dirty() && !confirmed {
+            self.confirm = Some('r');
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let tab = &mut self.tabs[active];
+                let old_cursor = tab.selection.cursor;
+                let old_top = tab.top.offset;
+                let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                tab.document = Document::new(text);
+                tab.newline = newline;
+                let source = tab.document.source();
+                let safe_cursor = source.floor_char_boundary(old_cursor.min(source.len()));
+                let safe_top = source.floor_char_boundary(old_top.min(source.len()));
+                let top_line = tab.document.text.line_of_byte(safe_top);
+                let top_offset = tab.document.text.byte_of_line(top_line);
+                let cursor = tab.document.snap_cursor(safe_cursor);
+                tab.selection = Selection::at(cursor);
+                tab.top.offset = top_offset;
+                tab.last_match = None;
+                tab.preferred_caret = None;
+                tab.revealed_inline_image = None;
+                tab.revealed_details = None;
+                tab.details_open.clear();
+                tab.stable_image_preview = None;
+                self.images.refresh();
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+                self.message = format!(" Reloaded {}", path.display());
+            }
+            Err(e) => {
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+                self.message = format!(" Reload failed: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn save_active_to(
+        &mut self,
+        path: PathBuf,
+        confirmed: Option<&str>,
+    ) {
+        let active = self.active;
+        let target_key = startup_path_key(&path);
+        let is_new_target = self.tabs[active]
+            .path
+            .as_deref()
+            .is_none_or(|current| startup_path_key(current) != target_key);
+        if is_new_target {
+            let duplicate = self.tabs.iter().enumerate().any(|(i, tab)| {
+                i != active
+                    && tab
+                        .path
+                        .as_deref()
+                        .is_some_and(|existing| startup_path_key(existing) == target_key)
+            });
+            if duplicate {
+                self.message = format!(" Already open in another tab: {}", path.display());
+                return;
+            }
+        }
+        let outcome = if is_new_target {
+            self.tabs[active].document.save_as(&path, confirmed)
+        } else {
+            self.tabs[active].document.save(&path, confirmed)
+        };
+        match outcome {
+            Ok(SaveOutcome::Saved) => {
+                if is_new_target {
+                    self.tabs[active].path = Some(path.clone());
+                    self.tabs[active].stable_image_preview = None;
+                    self.save_as.reset();
+                }
+                self.message = format!(" Saved {}", path.display());
+            }
+            Ok(SaveOutcome::Conflict(disk)) => {
+                self.message = if confirmed.is_some() {
+                    " File changed again on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                } else if is_new_target {
+                    " File already exists on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                } else {
+                    " File changed on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                };
+                self.conflict = Some(Conflict { path, disk });
+            }
+            Err(e) => self.message = format!(" Save failed: {e}"),
+        }
+    }
+
+    pub(crate) fn open_file_tab(
+        &mut self,
+        path: PathBuf,
+    ) {
+        let target_key = startup_path_key(&path);
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.path
+                .as_deref()
+                .is_some_and(|existing| startup_path_key(existing) == target_key)
+        }) {
+            self.active = index;
+            self.first_visible = None;
+            self.message = format!(" Switched to {}", path.display());
+            return;
+        }
+        let document = match fs::read_to_string(&path) {
+            Ok(text) => Document::new(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
+            Err(e) => {
+                self.message = format!(" Open failed: {e}");
+                return;
+            }
+        };
+        let tab = Tab::new(path.clone(), document);
+        if self.tabs[self.active].is_empty_untitled() {
+            self.tabs[self.active] = tab;
+        } else {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.first_visible = None;
+        }
+        self.message = format!(" Opened {}", path.display());
+    }
+
+    pub(crate) fn new_untitled_tab(&mut self) {
+        self.tabs.push(Tab::untitled(Document::untitled()));
+        self.active = self.tabs.len() - 1;
+        self.first_visible = None;
+    }
+
+    pub fn footer_height(
+        &self,
+        total_height: u16,
+        bar_height: u16,
+    ) -> u16 {
+        if !self.save_as.is_open()
+            && self.find.is_replace()
+            && total_height >= bar_height.saturating_add(4)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn copy_text(
+        &mut self,
+        text: &str,
+    ) -> bool {
+        match self.clipboard.copy(text) {
+            Ok(()) => {
+                self.message = " Copied".into();
+                true
+            }
+            Err(e) => {
+                self.message = format!(" Copy failed: {e}");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn cut_active(&mut self) {
+        let range = self.tabs[self.active].selection.range();
+        if range.is_empty() {
+            return;
+        }
+        let selected = self.tabs[self.active]
+            .document
+            .text
+            .byte_slice(range.clone())
+            .to_string();
+        if !self.copy_text(&selected) {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        tab.adjust_details_after_edit(&range, 0);
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &range,
+            "",
+            &tab.document.text,
+        );
+        tab.selection = Selection::at(tab.document.replace(tab.selection, range, "", None));
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+        self.message = " Cut".into();
+    }
+
+    pub(crate) fn paste_into_active(
+        &mut self,
+        value: &str,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        let normalized = value
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', tab.newline);
+        let range = tab.selection.range();
+        tab.adjust_details_after_edit(&range, normalized.len());
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &range,
+            &normalized,
+            &tab.document.text,
+        );
+        tab.selection =
+            Selection::at(
+                tab.document
+                    .replace(tab.selection, range, &normalized, None),
+            );
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+    }
+
+    pub(crate) fn apply_edit(
+        &mut self,
+        op: editing::EditOp,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        let deltas = op.deltas.unwrap_or_else(|| {
+            if op.range.is_empty() && op.replacement.is_empty() {
+                Vec::new()
+            } else {
+                vec![EditDelta {
+                    start: op.range.start,
+                    removed_len: op.range.len(),
+                    inserted_len: op.replacement.len(),
+                }]
+            }
+        });
+        for d in deltas.iter().rev() {
+            tab.adjust_details_after_edit(&(d.start..d.start + d.removed_len), d.inserted_len);
+        }
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &op.range,
+            &op.replacement,
+            &tab.document.text,
+        );
+        tab.selection = tab.document.replace_with_selection_and_deltas(
+            tab.selection,
+            op.range,
+            &op.replacement,
+            Some(op.selection),
+            deltas,
+        );
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+    }
+
+    pub(crate) fn toggle_task(
+        &mut self,
+        task: &markdown::Task,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        let check_range = task.range.start + 1..task.range.start + 2;
+        if check_range.end > tab.document.text.byte_len() {
+            return;
+        }
+        let replacement = if task.checked { " " } else { "x" };
+        tab.adjust_details_after_edit(&check_range, replacement.len());
+        update_stable_preview(
+            &mut tab.stable_image_preview,
+            &check_range,
+            replacement,
+            &tab.document.text,
+        );
+        tab.selection = tab.document.replace_with_selection(
+            tab.selection,
+            check_range,
+            replacement,
+            Some(Selection::at(task.range.start)),
+            None,
+        );
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+    }
+
+    pub(crate) fn follow_link(
+        &mut self,
+        target: markdown::Target,
+        new_tab: bool,
+    ) {
+        self.clicks.followed();
+        let base_dir = self.tabs[self.active]
+            .path
+            .as_deref()
+            .and_then(Path::parent);
+        if let markdown::Target::Url(ref url) = target
+            && let Some(open_target) = images::local_image_open_target(url, base_dir)
+        {
+            if let Err(e) = self.images.request_open(open_target) {
+                self.message = format!(" Cannot open image: {e}");
+            }
+            return;
+        }
+        self.first_visible = None;
+        if let Err(e) = tabs::follow(&mut self.tabs, &mut self.active, target, new_tab) {
+            self.message = format!(" Cannot follow link: {e}");
+        } else {
+            let tab = &mut self.tabs[self.active];
+            let cursor = tab.selection.cursor;
+            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+            tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send(
+        &mut self,
+        input: Event,
+        width: u16,
+        height: u16,
+        now: Instant,
+    ) -> bool {
+        // Keep image geometry and decode completions frozen while a mouse
+        // gesture is in progress so row heights and hit targets stay stationary
+        // until MouseUp resolves.
+        let dragging = self.is_dragging();
+        self.images.set_gesture_frozen(dragging);
+        if !dragging {
+            self.images.poll_finished();
+        }
+        let bar = render::TabBar::new(&self.tabs, self.active, self.first_visible, width, height);
+        let body_height =
+            height.saturating_sub(self.footer_height(height, bar.height()) + bar.height());
+        let view = layout::View {
+            width,
+            height: body_height,
+            kitty: self.kitty,
+        };
+        let window;
+        let mut page;
+        let top;
+        let dragging = self.is_dragging();
+        {
+            let tab = &mut self.tabs[self.active];
+            let index = tab.document.preview(&mut self.syntax);
+            let focus = if self.follow {
+                tab.selection.cursor
+            } else {
+                tab.top.offset
+            };
+            window = view.window_with_state(
+                &tab.document.text,
+                index,
+                focus,
+                tab.stable_image_preview.as_ref(),
+                &tab.details_open,
+            );
+            let mut img_ctx = layout::ImageContext {
+                store: &mut self.images,
+                base_dir: tab.path.as_deref().and_then(Path::parent),
+                cell: self.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: self.kitty_graphics,
+            };
+            let details_ctx = layout::DetailsContext {
+                open: &tab.details_open,
+                revealed: tab.revealed_details,
+            };
+            page = view.page_with_state(
+                &window,
+                index,
+                tab.selection,
+                active_highlights(&self.find, tab),
+                Some(&mut img_ctx),
+                Some(&details_ctx),
+            );
+            page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+            let mut resolved = page.resolve(tab.top);
+            if self.follow {
+                resolved = if self.find.is_open() {
+                    page.follow_match(resolved, body_height)
+                } else {
+                    page.follow(resolved, body_height)
+                };
+            } else if !dragging && page.start + page.source.len() == tab.document.text.byte_len() {
+                resolved = resolved.min(page.first_visible_above(page.rows.len() - 1, body_height));
+            }
+            page.prepare_visible_images(&mut self.images, resolved, body_height);
+            sync_tab_image_state(tab, &page);
+            tab.top = page.anchor(resolved);
+            top = resolved;
+        }
+        let quit = self.dispatch(input, &bar, view, page, top, now);
+        self.images.set_gesture_frozen(self.is_dragging());
+        quit
+    }
+}
+
+pub(crate) fn step_editor<D, P, R, N>(
+    editor: &mut Editor,
+    size: ratatui::layout::Size,
+    mut draw_fn: D,
+    mut poll_fn: P,
+    read_fn: R,
+    mut now_fn: N,
+) -> io::Result<bool>
+where
+    D: FnMut(&mut Editor, &layout::Page<'_>, usize, u16, u16, &render::TabBar) -> io::Result<()>,
+    P: FnMut(Duration) -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+    N: FnMut() -> Instant,
+{
+    // Preserve existing image geometry while a mouse drag is active or while
+    // additional terminal input is already queued so filesystem changes cannot
+    // shift click targets before queued input drains.
+    let freeze_images = editor.is_dragging() || poll_fn(Duration::ZERO)?;
+    editor.images.set_gesture_frozen(freeze_images);
+    // Surface already-polled open errors without draining worker completions
+    // here: decode completions wait until queued terminal input has been
+    // drained inside `poll_next_input_or_image`.
+    editor.apply_pending_open_error();
+    let bar = render::TabBar::new(
+        &editor.tabs,
+        editor.active,
+        editor.first_visible,
+        size.width,
+        size.height,
+    );
+    let height = size
+        .height
+        .saturating_sub(editor.footer_height(size.height, bar.height()) + bar.height());
+    let view = layout::View {
+        width: size.width,
+        height,
+        kitty: editor.kitty,
+    };
+    let window;
+    let mut page;
+    let top;
+    {
+        let dragging = editor.is_dragging();
+        let tab = &mut editor.tabs[editor.active];
+        let index = tab.document.preview(&mut editor.syntax);
+        let focus = if editor.follow {
+            tab.selection.cursor
+        } else {
+            tab.top.offset
+        };
+        window = view.window_with_state(
+            &tab.document.text,
+            index,
+            focus,
+            tab.stable_image_preview.as_ref(),
+            &tab.details_open,
+        );
+        let mut img_ctx = layout::ImageContext {
+            store: &mut editor.images,
+            base_dir: tab.path.as_deref().and_then(Path::parent),
+            cell: editor.cell,
+            revealed_inline: tab.revealed_inline_image,
+            stable_preview: tab.stable_image_preview.as_ref(),
+            kitty_graphics: editor.kitty_graphics,
+        };
+        let details_ctx = layout::DetailsContext {
+            open: &tab.details_open,
+            revealed: tab.revealed_details,
+        };
+        page = view.page_with_state(
+            &window,
+            index,
+            tab.selection,
+            active_highlights(&editor.find, tab),
+            Some(&mut img_ctx),
+            Some(&details_ctx),
+        );
+        page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+        let mut resolved = page.resolve(tab.top);
+        if editor.follow {
+            resolved = if editor.find.is_open() {
+                page.follow_match(resolved, height)
+            } else {
+                page.follow(resolved, height)
+            };
+        } else if !dragging && page.start + page.source.len() == tab.document.text.byte_len() {
+            resolved = resolved.min(page.first_visible_above(page.rows.len() - 1, height));
+        }
+        page.prepare_visible_images(&mut editor.images, resolved, height);
+        sync_tab_image_state(tab, &page);
+        tab.top = page.anchor(resolved);
+        top = resolved;
+    }
+    draw_fn(editor, &page, top, size.width, height, &bar)?;
+    let defer_images = editor.is_dragging();
+    let drag_scroll_at = editor.drag_scroll_deadline();
+    match poll_next_event(
+        &mut editor.images,
+        defer_images,
+        drag_scroll_at,
+        poll_fn,
+        read_fn,
+        &mut now_fn,
+    )? {
+        LoopEvent::ImageUpdate => Ok(false),
+        LoopEvent::DragScrollTick => {
+            editor.tick_drag_scroll(&page, top, height, now_fn());
+            Ok(false)
+        }
+        LoopEvent::Input(input) => {
+            if matches!(input, Event::Resize(..)) {
+                editor.cell = images::CellSize::detect();
+            }
+            let quit = editor.dispatch(input, &bar, view, page, top, now_fn());
+            Ok(quit)
+        }
+    }
+}
+
+pub fn edit(
+    terminal: &mut DefaultTerminal,
+    tabs: Vec<Tab>,
+    caps: TerminalCapabilities,
+    late_probe_filter: Option<LateProbeFilter>,
+) -> io::Result<()> {
+    let keyboard_enhancement = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
+    let _capture = Capture {
+        kitty_graphics: caps.graphics,
+        keyboard_enhancement,
+    };
+    execute!(
+        io::stdout(),
+        EnableMouseCapture,
+        EnableShiftClick,
+        EnableBracketedPaste
+    )?;
+    let mut editor = Editor::with_capabilities(tabs, caps);
+    editor.cell = images::CellSize::detect();
+    let late_filter = std::cell::RefCell::new(late_probe_filter);
+    loop {
+        let size = terminal.size()?;
+        let quit = step_editor(
+            &mut editor,
+            size,
+            |editor, page, top, width, height, bar| {
+                let kitty_graphics = editor.kitty_graphics;
+                let footer_rows = editor.footer_height(size.height, bar.height());
+                if editor.save_as.is_open() {
+                    let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
+                    render::draw(
+                        terminal,
+                        page,
+                        top,
+                        height,
+                        render::Footer::Save(&save_bar),
+                        bar,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
+                } else if editor.find.is_open() {
+                    let find_bar = render::FindBar::new(&editor.find.view(), width, footer_rows);
+                    render::draw(
+                        terminal,
+                        page,
+                        top,
+                        height,
+                        render::Footer::Find(&find_bar),
+                        bar,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
+                } else {
+                    let link = page.link_at_cursor(editor.tabs[editor.active].selection.cursor);
+                    let status = editor.status_for(link);
+                    render::draw(
+                        terminal,
+                        page,
+                        top,
+                        height,
+                        render::Footer::Status(&status),
+                        bar,
+                        kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                    )
+                }
+            },
+            |timeout| match late_filter.borrow().as_ref() {
+                Some(filter) => filter.poll(timeout, event::poll),
+                None => event::poll(timeout),
+            },
+            || match late_filter.borrow_mut().as_mut() {
+                Some(filter) => filter.read(event::poll, event::read),
+                None => event::read(),
+            },
+            Instant::now,
+        )?;
+        if quit {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::images::write_test_png;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn eof_scroll_clamp_prevents_upward_scroll_and_keeps_resize_clicks_fixed() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // When `editor.follow` is false and an image near EOF collapses after a
+        // failed decode, the resolved scroll position must clamp to the new
+        // viewport bottom so a subsequent ScrollDown never moves upward.
+        let trunc_path = dir.path().join("eof_trunc.png");
+        write_test_png(&trunc_path, 200, 200, [10, 20, 30, 255]);
+        let full = std::fs::read(&trunc_path).unwrap();
+        std::fs::write(&trunc_path, &full[..full.len() / 2]).unwrap();
+        let eof_note = dir.path().join("eof_scroll.md");
+        let mut eof_src = String::new();
+        for i in 1..=10 {
+            eof_src.push_str(&format!("Line {i}\n"));
+        }
+        eof_src.push_str("![bad](eof_trunc.png)\n");
+        let mut eof_ed =
+            crate::editor::Editor::new(vec![Tab::new(eof_note, Document::new(eof_src))], true);
+        let term_size = ratatui::layout::Size::new(60, 7); // 6 body rows + 1 status bar
+        // Frame 0 queues async decode (10 text lines + 4 loading rows = 14
+        // rows).
+        let scroll_events = std::cell::RefCell::new(std::collections::VecDeque::from([
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ]));
+        for _ in 0..4 {
+            let _ = crate::editor::step_editor(
+                &mut eof_ed,
+                term_size,
+                |_ed, _page, _top, _w, _h, _bar| Ok(()),
+                |_| Ok(!scroll_events.borrow().is_empty()),
+                || Ok(scroll_events.borrow_mut().pop_front().expect("scroll")),
+                Instant::now,
+            )
+            .unwrap();
+        }
+        assert!(!eof_ed.follow);
+        // Let the truncated PNG fail decode on the worker thread, then apply
+        // it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while eof_ed.images.has_pending() {
+            assert!(Instant::now() < deadline);
+            eof_ed.images.poll_finished();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut top_after_collapse = 0usize;
+        let mut top_after_scroll = 0usize;
+        let one_scroll = std::cell::RefCell::new(std::collections::VecDeque::from([
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )),
+        ]));
+        let _ = crate::editor::step_editor(
+            &mut eof_ed,
+            term_size,
+            |_ed, _page, top, _w, _h, _bar| {
+                top_after_collapse = top;
+                Ok(())
+            },
+            |_| Ok(!one_scroll.borrow().is_empty()),
+            || Ok(one_scroll.borrow_mut().pop_front().expect("scroll")),
+            Instant::now,
+        )
+        .unwrap();
+        let _ = crate::editor::step_editor(
+            &mut eof_ed,
+            term_size,
+            |_ed, _page, top, _w, _h, _bar| {
+                top_after_scroll = top;
+                Ok(())
+            },
+            |_| Ok(!one_scroll.borrow().is_empty()),
+            || Ok(one_scroll.borrow_mut().pop_front().expect("esc")),
+            Instant::now,
+        )
+        .unwrap();
+        assert!(
+            top_after_scroll >= top_after_collapse,
+            "ScrollDown after image collapse must not move viewport upward ({top_after_collapse} \
+             -> {top_after_scroll})"
+        );
+
+        // Clicking after resizing a scrolled-to-EOF viewport must keep the
+        // viewport fixed between MouseDown and MouseUp so the click lands on a
+        // single line instead of selecting across rows.
+        let click_note = dir.path().join("resize_click.md");
+        let click_src = (0..10)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut click_ed =
+            crate::editor::Editor::new(vec![Tab::new(click_note, Document::new(click_src))], false);
+        // Start at Ctrl-End in a 5-row terminal (4 body rows), render so top
+        // scrolls to line6, then resize to 12 rows.
+        click_ed.send(
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::End,
+                KeyModifiers::CONTROL,
+            )),
+            60,
+            5,
+            Instant::now(),
+        );
+        click_ed.send(
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )),
+            60,
+            5,
+            Instant::now(),
+        );
+        let click_seq = std::cell::RefCell::new(std::collections::VecDeque::from([
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('X'),
+                KeyModifiers::NONE,
+            )),
+        ]));
+        let big_size = ratatui::layout::Size::new(60, 12);
+        for _ in 0..3 {
+            let _ = crate::editor::step_editor(
+                &mut click_ed,
+                big_size,
+                |_ed, _page, _top, _w, _h, _bar| Ok(()),
+                |_| Ok(!click_seq.borrow().is_empty()),
+                || Ok(click_seq.borrow_mut().pop_front().expect("click")),
+                Instant::now,
+            )
+            .unwrap();
+        }
+        let after_click = click_ed.tabs[0].document.text.to_string();
+        assert!(
+            after_click.starts_with("line0\nline1\nline2\nline3\nline4\nline5\n"),
+            "click after resize must not select and replace lines 0..6: {after_click:?}"
+        );
+        assert!(
+            after_click.contains("liXne6"),
+            "click at column 2 on displayed line6 must insert X into line6: {after_click:?}"
+        );
+    }
+
+    #[test]
+    fn editor_stdin_ephemeral_quit_and_save_as_lifecycle() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let now = Instant::now();
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        // 1. Ephemeral view: unedited stdin quits immediately on Ctrl-Q and
+        //    Ctrl-W.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::from_stdin(Document::from_stdin("# Hello\n".into()))],
+            false,
+        );
+        assert!(editor.status().contains("[stdin]"));
+        assert!(!editor.status().contains('*'));
+        assert!(editor.send(ctrl('q'), 60, 10, now));
+        assert!(editor.send(ctrl('w'), 60, 10, now));
+
+        // 2. Edited stdin requires confirmation to quit or close; undo restores
+        //    clean state.
+        editor.send(key(KeyCode::Char('!')), 60, 10, now);
+        assert!(editor.tabs[0].document.dirty());
+        assert!(editor.status().contains("[stdin] *"));
+        assert!(!editor.send(ctrl('q'), 60, 10, now));
+        assert_eq!(editor.confirm, Some('q'));
+        assert!(editor.send(ctrl('q'), 60, 10, now));
+        editor.send(ctrl('z'), 60, 10, now);
+        assert!(!editor.tabs[0].document.dirty());
+        assert!(editor.send(ctrl('q'), 60, 10, now));
+
+        // 3. Save As from unedited stdin creates a new file and attaches the
+        //    tab to it.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("saved.md");
+        let existing = dir.path().join("existing.md");
+        let open_other = dir.path().join("other.md");
+        std::fs::write(&existing, "on disk").unwrap();
+        std::fs::write(&open_other, "other").unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![
+                Tab::from_stdin(Document::from_stdin("from stdin\n".into())),
+                Tab::new(open_other.clone(), Document::new("other".into())),
+            ],
+            false,
+        );
+
+        // Ctrl-S while Find is open closes Find and opens Save As.
+        editor.send(ctrl('f'), 60, 10, now);
+        assert!(editor.find.is_open());
+        editor.send(ctrl('s'), 60, 10, now);
+        assert!(!editor.find.is_open());
+        assert!(editor.save_as.is_open());
+        assert_eq!(editor.save_as.view().path, "untitled.md");
+
+        // Clicking on the Save As bar keeps it open; clicking in the document
+        // closes it.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 9,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            10,
+            now,
+        );
+        assert!(editor.save_as.is_open());
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            10,
+            now,
+        );
+        assert!(!editor.save_as.is_open());
+
+        // Saving to a path already open in another tab is rejected.
+        editor.send(ctrl('s'), 60, 10, now);
+        editor.send(
+            Event::Paste(open_other.to_string_lossy().into()),
+            60,
+            10,
+            now,
+        );
+        editor.send(key(KeyCode::Enter), 60, 10, now);
+        assert!(!editor.save_as.is_open());
+        assert_eq!(editor.tabs[0].path, None);
+        assert!(editor.status().contains("Already open in another tab"));
+        assert_eq!(std::fs::read_to_string(&open_other).unwrap(), "other");
+
+        // Saving to an existing file warns instead of overwriting; Esc cancels
+        // and keeps [stdin].
+        editor.send(ctrl('s'), 60, 10, now);
+        editor.send(Event::Paste(existing.to_string_lossy().into()), 60, 10, now);
+        editor.send(key(KeyCode::Enter), 60, 10, now);
+        assert!(editor.conflict.is_some());
+        assert_eq!(editor.tabs[0].path, None);
+        assert!(editor.status().contains("File already exists on disk"));
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "on disk");
+
+        editor.send(key(KeyCode::Esc), 60, 10, now);
+        assert!(editor.conflict.is_none());
+        assert_eq!(editor.tabs[0].path, None);
+
+        // Reopening Ctrl-S remembers the previous path; confirming with Ctrl-O
+        // overwrites if unchanged, or warns again if changed externally.
+        editor.send(ctrl('s'), 60, 10, now);
+        assert_eq!(editor.save_as.view().path, existing.to_string_lossy());
+        editor.send(key(KeyCode::Enter), 60, 10, now);
+        assert!(editor.conflict.is_some());
+        std::fs::write(&existing, "changed again").unwrap();
+        editor.send(ctrl('o'), 60, 10, now);
+        assert!(editor.conflict.is_some());
+        assert_eq!(editor.tabs[0].path, None);
+        assert!(editor.status().contains("File changed again on disk"));
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "changed again");
+
+        // Cancel and save to a fresh target path.
+        editor.send(key(KeyCode::Esc), 60, 10, now);
+        editor.send(ctrl('s'), 60, 10, now);
+        editor.send(Event::Paste(target.to_string_lossy().into()), 60, 10, now);
+        editor.send(key(KeyCode::Enter), 60, 10, now);
+        assert!(!editor.save_as.is_open());
+        assert_eq!(editor.tabs[0].path.as_deref(), Some(target.as_path()));
+        assert!(!editor.tabs[0].document.dirty());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "from stdin\n");
+        assert!(editor.status().contains("Saved"));
+
+        // Subsequent edits save directly to `target` without reopening Save As.
+        editor.send(key(KeyCode::Char('>')), 60, 10, now);
+        editor.send(ctrl('s'), 60, 10, now);
+        assert!(!editor.save_as.is_open());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "fr>om stdin\n");
+    }
+
+    #[test]
+    fn editor_save_as_ctrl_o_overwrites_and_attaches_path() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("overwrite.md");
+        std::fs::write(&existing, "old content").unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::from_stdin(Document::from_stdin("new content".into()))],
+            false,
+        );
+        let now = Instant::now();
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        editor.send(ctrl('s'), 60, 10, now);
+        editor.send(Event::Paste(existing.to_string_lossy().into()), 60, 10, now);
+        editor.send(key(KeyCode::Enter), 60, 10, now);
+        assert!(editor.conflict.is_some());
+        assert_eq!(editor.tabs[0].path, None);
+
+        editor.send(ctrl('o'), 60, 10, now);
+        assert!(editor.conflict.is_none());
+        assert_eq!(editor.tabs[0].path.as_deref(), Some(existing.as_path()));
+        assert!(!editor.tabs[0].document.dirty());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "new content");
+        assert!(editor.status().contains("Saved"));
+    }
+
+    #[test]
+    fn ctrl_r_reloads_document_confirms_dirty_edits_and_refreshes_images() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let note_path = dir.path().join("note.md");
+        std::fs::write(&note_path, "first version\nsecond line").unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                note_path.clone(),
+                Document::new("first version\nsecond line".into()),
+            )],
+            true,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        let now = Instant::now();
+
+        // Create a 2x2 PNG referenced by the note and render/transmit it.
+        let img_path = dir.path().join("dot.png");
+        let red = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        red.save(&img_path).unwrap();
+        let first_display = editor.images.resolve(
+            "dot.png",
+            "dot",
+            crate::markdown::ImageSizeHint::default(),
+            crate::images::ImageMode::Block,
+            Some(dir.path()),
+            (40, 20),
+            crate::images::CellSize::default(),
+            true,
+        );
+        let crate::images::ImageDisplay::Ready(first_img) = first_display else {
+            panic!("expected decoded image");
+        };
+        editor.images.mark_transmitted(first_img.id);
+
+        // Move cursor to end, update file on disk to shorter CRLF content, and
+        // reload cleanly with Ctrl-R.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        std::fs::write(&note_path, "short\r\nv2").unwrap();
+        let green = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));
+        green.save(&img_path).unwrap();
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "short\r\nv2");
+        assert_eq!(editor.tabs[0].newline, "\r\n");
+        assert_eq!(editor.tabs[0].selection, Selection::at("short\r\nv2".len()));
+        assert!(editor.status().contains("Reloaded"));
+        assert_eq!(editor.images.take_pending_deletes(), vec![first_img.id]);
+
+        // The refreshed image store decodes fresh pixels with a new Kitty ID.
+        let second_display = editor.images.resolve(
+            "dot.png",
+            "dot",
+            crate::markdown::ImageSizeHint::default(),
+            crate::images::ImageMode::Block,
+            Some(dir.path()),
+            (40, 20),
+            crate::images::CellSize::default(),
+            true,
+        );
+        let crate::images::ImageDisplay::Ready(second_img) = second_display else {
+            panic!("expected refreshed image");
+        };
+        assert_ne!(second_img.id, first_img.id);
+        let (_, _, rgba, transmitted) = editor.images.image_data(second_img.id).unwrap();
+        assert!(!transmitted);
+        assert_eq!(&rgba[0..4], &[0, 255, 0, 255]);
+
+        // Dirty edits require a second Ctrl-R to confirm discarding changes.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            40,
+            10,
+            now,
+        );
+        assert!(editor.tabs[0].document.dirty());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert!(editor.status().contains("Press Ctrl-R again"));
+        assert_eq!(editor.tabs[0].document.source(), "short\r\nv2!");
+
+        // Confirm reload with a second Ctrl-R.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert!(!editor.tabs[0].document.dirty());
+        assert_eq!(editor.tabs[0].document.source(), "short\r\nv2");
+
+        // Reloading a missing file reports an error and keeps the buffer
+        // intact.
+        std::fs::remove_file(&note_path).unwrap();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert!(editor.status().contains("Reload failed"));
+        assert_eq!(editor.tabs[0].document.source(), "short\r\nv2");
+
+        // Reloading a [stdin] tab refreshes images without losing text.
+        let mut stdin_editor = crate::editor::Editor::new(
+            vec![Tab::from_stdin(Document::from_stdin("piped".into()))],
+            true,
+        );
+        stdin_editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(stdin_editor.tabs[0].document.source(), "piped");
+        assert!(stdin_editor.status().contains("Refreshed images"));
+    }
+
+    #[test]
+    fn reload_normalizes_multibyte_cursor_and_scroll_offsets() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utf8.md");
+        let initial = "012345678901234567890123456789\nsecond\nthird\n";
+        std::fs::write(&path, initial).unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(path.clone(), Document::new(initial.into()))],
+            false,
+        );
+        let now = Instant::now();
+        // Place both cursor and scroll offset on byte offsets that will land
+        // inside 4-byte UTF-8 emoji characters after reloading.
+        editor.tabs[0].selection = Selection::at(22);
+        editor.tabs[0].top = crate::layout::Anchor::at_offset(22);
+        editor.follow = false;
+        editor.scrolled = true;
+
+        let replaced = format!("abc\n{}", "😀".repeat(15));
+        std::fs::write(&path, &replaced).unwrap();
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            30,
+            6,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), replaced);
+        assert!(replaced.is_char_boundary(editor.tabs[0].selection.cursor));
+        assert!(replaced.is_char_boundary(editor.tabs[0].top.offset));
+
+        // A subsequent layout/dispatch step must not panic on the reloaded
+        // offsets.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+            30,
+            6,
+            now,
+        );
+
+        // Reloading an unchanged wrapped paragraph preserves the scrolled row.
+        let wrapped = "word ".repeat(80);
+        std::fs::write(&path, &wrapped).unwrap();
+        let mut wrap_ed =
+            crate::editor::Editor::new(vec![Tab::new(path, Document::new(wrapped))], false);
+        for _ in 0..3 {
+            wrap_ed.send(
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: crossterm::event::MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                20,
+                6,
+                now,
+            );
+        }
+        let before_top = wrap_ed.tabs[0].top;
+        assert_ne!(before_top, crate::layout::Anchor::at_offset(0));
+        wrap_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            20,
+            6,
+            now,
+        );
+        assert_eq!(wrap_ed.tabs[0].top, before_top);
+    }
+
+    #[test]
+    fn in_editor_new_tab_open_file_tab_completion_and_save_as() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("alpha.md");
+        let second = dir.path().join("alpine.md");
+        let existing = dir.path().join("taken.md");
+        std::fs::write(&first, "first body").unwrap();
+        std::fs::write(&second, "second body").unwrap();
+        std::fs::write(&existing, "existing body").unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(first.clone(), Document::new("first body".into()))],
+            false,
+        );
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 80, 10, now);
+        };
+
+        // Ctrl-T creates a clean untitled tab.
+        press(&mut editor, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs.len(), 2);
+        assert_eq!(editor.active, 1);
+        assert_eq!(editor.tabs[1].label(), "untitled.md");
+        assert!(!editor.tabs[1].document.dirty());
+
+        // Ctrl-O opens the Open prompt; typing a prefix and pressing Tab
+        // completes the longest common prefix and then cycles candidates.
+        press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(editor.save_as.is_open());
+        let prefix = format!("{}/al", dir.path().display());
+        for c in prefix.chars() {
+            press(&mut editor, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            editor.save_as.view().path,
+            format!("{}/alp", dir.path().display())
+        );
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.save_as.view().path, first.display().to_string());
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(editor.save_as.view().path, second.display().to_string());
+
+        // Submitting replaces the empty untitled tab with second.md.
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs.len(), 2);
+        assert_eq!(editor.tabs[1].path.as_deref(), Some(second.as_path()));
+        assert_eq!(editor.tabs[1].document.source(), "second body");
+
+        // Opening an already-open file switches to its existing tab.
+        press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        press(&mut editor, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for c in first.display().to_string().chars() {
+            press(&mut editor, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs.len(), 2);
+        assert_eq!(editor.active, 0);
+
+        // Ctrl-Shift-S opens Save As for a named tab and warns if target exists
+        // on disk.
+        press(
+            &mut editor,
+            KeyCode::Char('S'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert!(editor.save_as.is_open());
+        assert_eq!(editor.save_as.view().path, first.display().to_string());
+        for c in existing.display().to_string().chars() {
+            press(&mut editor, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(editor.status().contains("File already exists on disk"));
+
+        // Confirm overwrite with Ctrl-O updates the file and retargets the tab.
+        press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(editor.status().contains("Saved"));
+        assert_eq!(editor.tabs[0].path.as_deref(), Some(existing.as_path()));
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "first body");
+    }
+}

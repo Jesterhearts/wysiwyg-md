@@ -1,0 +1,289 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::io::Read;
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::document::Document;
+use crate::tabs::Tab;
+
+pub const USAGE: &str = concat!(env!("CARGO_PKG_NAME"), " [--kitty|--plain] [FILE|- ...]");
+
+#[derive(Debug, PartialEq)]
+pub enum Input {
+    File(PathBuf),
+    Stdin,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CliAction {
+    Help,
+    Open {
+        kitty: Option<bool>,
+        inputs: Vec<Input>,
+    },
+}
+
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAction> {
+    let mut kitty = None;
+    let mut inputs = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            inputs.push(Input::File(PathBuf::from(arg)));
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => literal = true,
+            Some("-") => inputs.push(Input::Stdin),
+            Some("--kitty") => kitty = Some(true),
+            Some("--plain") => kitty = Some(false),
+            Some("-h" | "--help") => return Ok(CliAction::Help),
+            _ if arg.to_string_lossy().starts_with('-') => {
+                return Err(io::Error::other(format!("Usage: {USAGE}")));
+            }
+            _ => inputs.push(Input::File(PathBuf::from(arg))),
+        }
+    }
+    Ok(CliAction::Open { kitty, inputs })
+}
+
+pub fn read_stdin() -> io::Result<String> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub fn initial_tabs(
+    mut inputs: Vec<Input>,
+    stdin_is_terminal: bool,
+    read_stdin: impl FnOnce() -> io::Result<String>,
+) -> io::Result<Vec<Tab>> {
+    if inputs.is_empty() {
+        if stdin_is_terminal {
+            inputs.push(Input::File(PathBuf::from("untitled.md")));
+        } else {
+            inputs.push(Input::Stdin);
+        }
+    }
+    let mut seen_paths = HashSet::new();
+    let mut seen_stdin = false;
+    let mut read_stdin = Some(read_stdin);
+    let mut tabs = Vec::new();
+    for input in inputs {
+        match input {
+            Input::Stdin => {
+                if seen_stdin {
+                    continue;
+                }
+                seen_stdin = true;
+                let text = read_stdin.take().expect("stdin is read at most once")()
+                    .map_err(|e| io::Error::new(e.kind(), format!("stdin: {e}")))?;
+                tabs.push(Tab::from_stdin(Document::from_stdin(text)));
+            }
+            Input::File(path) => {
+                // Keep the first spelling for display and relative links.
+                let key = startup_path_key(&path);
+                if !seen_paths.insert(key) {
+                    continue;
+                }
+                let document = match fs::read_to_string(&path) {
+                    Ok(text) => Document::new(text),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
+                    Err(e) => {
+                        return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+                    }
+                };
+                tabs.push(Tab::new(path, document));
+            }
+        }
+    }
+    Ok(tabs)
+}
+
+pub fn startup_path_key(path: &Path) -> PathBuf {
+    if let Ok(existing) = path.canonicalize() {
+        return existing;
+    }
+    // A new file may have been named through two paths to the same directory.
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(directory) = directory.canonicalize() {
+            return directory.join(name);
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn startup_opens_distinct_files_in_order_and_defers_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("notes.md");
+        let new = dir.path().join("new file.md");
+        let last = dir.path().join("last.md");
+        std::fs::write(&first, "first\r\n").unwrap();
+        std::fs::write(&last, "last").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let tabs = crate::cli::initial_tabs(
+            vec![
+                crate::cli::Input::File(first.clone()),
+                crate::cli::Input::File(new.clone()),
+                crate::cli::Input::File(first.clone()),
+                crate::cli::Input::File(last.clone()),
+                crate::cli::Input::File(dir.path().join("sub/../new file.md")),
+            ],
+            true,
+            || panic!("stdin should not be read when files are given"),
+        )
+        .unwrap();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].path.as_deref(), Some(first.as_path()));
+        assert_eq!(tabs[0].document.source(), "first\r\n");
+        assert_eq!(tabs[0].newline, "\r\n");
+        assert_eq!(tabs[1].path.as_deref(), Some(new.as_path()));
+        assert!(tabs[1].document.saved.is_none());
+        assert!(!new.exists());
+        assert_eq!(tabs[2].path.as_deref(), Some(last.as_path()));
+        assert_eq!(tabs[2].document.source(), "last");
+    }
+
+    #[test]
+    fn startup_identifies_the_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = dir.path().join("invalid.md");
+        std::fs::write(&invalid, [0xff]).unwrap();
+        let result = crate::cli::initial_tabs(
+            vec![
+                crate::cli::Input::File(dir.path().join("new.md")),
+                crate::cli::Input::File(invalid),
+            ],
+            true,
+            || panic!("stdin should not be read"),
+        );
+        let error = result.err().expect("invalid UTF-8 should stop startup");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("invalid.md"));
+    }
+
+    #[test]
+    fn parse_args_handles_stdin_dash_double_dash_and_options() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+
+        use crate::cli::CliAction;
+        use crate::cli::Input;
+
+        let parse = |args: &[&str]| crate::cli::parse_args(args.iter().map(OsString::from));
+
+        assert_eq!(parse(&["-h"]).unwrap(), CliAction::Help);
+        assert_eq!(parse(&["--help"]).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse(&[]).unwrap(),
+            CliAction::Open {
+                kitty: None,
+                inputs: vec![],
+            }
+        );
+        assert_eq!(
+            parse(&["--kitty", "-", "notes.md"]).unwrap(),
+            CliAction::Open {
+                kitty: Some(true),
+                inputs: vec![Input::Stdin, Input::File(PathBuf::from("notes.md"))],
+            }
+        );
+        assert_eq!(
+            parse(&["--plain", "--", "-", "--kitty"]).unwrap(),
+            CliAction::Open {
+                kitty: Some(false),
+                inputs: vec![
+                    Input::File(PathBuf::from("-")),
+                    Input::File(PathBuf::from("--kitty")),
+                ],
+            }
+        );
+        assert!(parse(&["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn startup_reads_piped_stdin_explicit_dash_and_deduplicates_stdin() {
+        use std::path::Path;
+
+        use crate::cli::Input;
+
+        // Terminal stdin with no arguments opens untitled.md.
+        let tabs =
+            crate::cli::initial_tabs(vec![], true, || panic!("should not read terminal stdin"))
+                .unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].path.as_deref(), Some(Path::new("untitled.md")));
+        assert!(!tabs[0].document.dirty());
+
+        // Piped stdin with no arguments opens a single clean [stdin] tab.
+        let tabs =
+            crate::cli::initial_tabs(vec![], false, || Ok("# Piped\r\n**hi**".into())).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].path, None);
+        assert_eq!(tabs[0].label(), "[stdin]");
+        assert_eq!(tabs[0].display_path(), "[stdin]");
+        assert_eq!(tabs[0].document.source(), "# Piped\r\n**hi**");
+        assert_eq!(tabs[0].newline, "\r\n");
+        assert!(!tabs[0].document.dirty());
+        assert!(tabs[0].document.saved.is_none());
+
+        // Empty piped stdin is clean and empty.
+        let empty = crate::cli::initial_tabs(vec![], false, || Ok(String::new())).unwrap();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].path, None);
+        assert!(!empty[0].document.dirty());
+
+        // Explicit `-` opens alongside files and deduplicates repeated `-`.
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        std::fs::write(&note, "file body").unwrap();
+        let mut calls = 0;
+        let tabs = crate::cli::initial_tabs(
+            vec![Input::File(note.clone()), Input::Stdin, Input::Stdin],
+            true,
+            || {
+                calls += 1;
+                Ok("stdin body".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].path.as_deref(), Some(note.as_path()));
+        assert_eq!(tabs[1].path, None);
+        assert_eq!(tabs[1].document.source(), "stdin body");
+
+        // Passing file arguments with piped stdin does NOT read stdin unless
+        // `-` is given.
+        let tabs = crate::cli::initial_tabs(vec![Input::File(note.clone())], false, || {
+            panic!("stdin should not be read when paths are given without -")
+        })
+        .unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].path.as_deref(), Some(note.as_path()));
+
+        // Non-UTF-8 or I/O error on stdin reports "stdin" context.
+        let err = crate::cli::initial_tabs(vec![], false, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid utf-8",
+            ))
+        })
+        .err()
+        .expect("stdin error should fail startup");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("stdin:"));
+    }
+}

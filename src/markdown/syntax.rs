@@ -126,3 +126,75 @@ fn parse(
     }
     colors
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::layout::test_layout as layout;
+
+    #[test]
+    fn syntax_colors_follow_edits_to_prefixes_language_and_code() {
+        use ratatui::style::Color;
+
+        let mut cache = crate::markdown::SyntaxCache::default();
+        for (text, expected) in [
+            ("```rs\n// 42\n```", Color::DarkGray),
+            ("- ```rs\r\n\t// 42\r\n  ```", Color::DarkGray),
+            ("```rs\r\n// 42\r\n```", Color::DarkGray),
+            ("> ```rs\n> // 42\n> ```", Color::DarkGray),
+            ("```py\n// 42\n```", Color::Yellow),
+            ("```py\n#  42\n```", Color::DarkGray),
+            ("```xx\n#  42\n```", Color::Reset),
+        ] {
+            let markdown =
+                crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0, None);
+            let start = text.find("42").unwrap();
+            assert_eq!(markdown.formats[start].foreground, expected, "{text}");
+            for (i, _) in text.match_indices('\t') {
+                assert_eq!(markdown.formats[i].foreground, Color::Reset);
+            }
+            for (i, _) in text.match_indices('>') {
+                let expected_bar = if i == 0 {
+                    Color::Reset
+                } else {
+                    Color::DarkGray
+                };
+                assert_eq!(markdown.formats[i].foreground, expected_bar);
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_code_preserves_source_offsets_and_multiline_state() {
+        use ratatui::style::Color;
+
+        let text = "> ~~~rs\r\n> /*\r\n> 界 */ let x = 1;\r\n> ~~~";
+        let cursor = text.find("let").unwrap();
+        let page = layout(text, cursor, 9, 12, false);
+        assert_eq!(page.rows[2].glyphs[0].text, "\u{2502}");
+        assert_eq!(page.rows[2].glyphs[0].foreground, Color::DarkGray);
+        assert_eq!(page.rows[2].glyphs[2].foreground, Color::DarkGray);
+        let (row, x) = page.caret;
+        assert_eq!((row, x), (3, 0));
+        assert_eq!(page.rows[row].hit(x), cursor);
+        assert_eq!(page.rows[row].glyphs[0].foreground, Color::Magenta);
+    }
+
+    #[test]
+    fn only_recognized_fences_get_colors_even_while_typing() {
+        use ratatui::style::Color;
+
+        let text = "```\n42\n```\n```unknown-lang\n42\n```\n\n    42\n\n~~~py\n42";
+        let page = layout(text, text.len(), 32, 15, false);
+        let code = text.rfind("42").unwrap();
+        for glyph in page.rows.iter().flat_map(|row| &row.glyphs) {
+            assert_eq!(
+                glyph.foreground,
+                if glyph.offset >= code {
+                    Color::Yellow
+                } else {
+                    Color::Reset
+                }
+            );
+        }
+    }
+}

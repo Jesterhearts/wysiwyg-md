@@ -8,14 +8,14 @@ use std::path::PathBuf;
 
 use percent_encoding::percent_decode_str;
 
-use crate::Document;
-use crate::Selection;
+use crate::document::Document;
 use crate::find::MatchReveal;
 use crate::layout::Anchor;
 use crate::layout::CaretHint;
 use crate::layout::StableBlockPreview;
 use crate::markdown;
 use crate::markdown::Target;
+use crate::selection::Selection;
 
 pub struct Tab {
     pub path: Option<PathBuf>,
@@ -261,4 +261,182 @@ pub fn follow(
         tabs[*active] = tab;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::Tab;
+    use super::follow;
+    use crate::document::Document;
+    use crate::document::History;
+    use crate::layout::test_layout as layout;
+    use crate::layout::test_selected_layout as selected_layout;
+    use crate::markdown::Target;
+    use crate::selection::Selection;
+
+    #[test]
+    fn footnotes_jump_both_ways_and_leave_body_editable() {
+        let text = "see [^note]\n\n[^note]: body";
+        let page = layout(text, 0, 40, 10, false);
+        let mut tabs = vec![Tab::new("notes.md".into(), Document::new(text.into()))];
+        let mut active = 0;
+        for (row, column, expected) in [(0, 5, 13), (2, 2, 4)] {
+            let target = page
+                .link(column, page.hit(column, row, 0, 10).unwrap())
+                .unwrap();
+            follow(&mut tabs, &mut active, target.clone(), false).unwrap();
+            assert_eq!(tabs[0].selection.cursor, expected);
+        }
+        assert_eq!(page.link(9, page.hit(9, 2, 0, 10).unwrap()), None);
+    }
+
+    #[test]
+    fn file_links_replace_or_add_tabs_and_preserve_unsaved_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second file.md");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "intro\r\n# Next *step*\r\n").unwrap();
+        let mut tabs = vec![Tab::new(first.clone(), Document::new("first".into()))];
+        let mut active = 0;
+        let link = Target::Url("second%20file.md#next-step".into());
+        follow(&mut tabs, &mut active, link.clone(), false).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[active].path.as_deref(), Some(second.as_path()));
+        assert_eq!(tabs[active].newline, "\r\n");
+        assert_eq!(tabs[active].selection.cursor, 7);
+        follow(
+            &mut tabs,
+            &mut active,
+            Target::Url(format!("file://{}", first.display()).into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(active, 1);
+        assert_eq!(tabs[active].path.as_deref(), Some(first.as_path()));
+        tabs[active]
+            .document
+            .replace(Selection::at(0), 0..0, "edit ", None);
+        follow(&mut tabs, &mut active, link, true).unwrap();
+        assert_eq!(active, 0);
+        assert_eq!(tabs.len(), 2);
+        follow(
+            &mut tabs,
+            &mut active,
+            Target::Url("first.md".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tabs[active].document.source(), "edit first");
+        std::fs::write(dir.path().join("third.md"), "third").unwrap();
+        follow(
+            &mut tabs,
+            &mut active,
+            Target::Url("third.md".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(active, 2);
+        tabs[1].document.restore(History::Undo).unwrap();
+        assert_eq!(tabs[1].document.source(), "first");
+    }
+
+    #[test]
+    fn failed_navigation_keeps_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.md");
+        std::fs::write(dir.path().join("binary"), [255]).unwrap();
+        let mut tabs = vec![Tab::new(path.clone(), Document::new("# Title".into()))];
+        let mut active = 0;
+        for url in [
+            "missing.md",
+            "binary",
+            ".",
+            "file://remote/path",
+            "javascript:test",
+            "#missing",
+        ] {
+            assert!(follow(&mut tabs, &mut active, Target::Url(url.into()), false).is_err());
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[active].path.as_deref(), Some(path.as_path()));
+            assert_eq!(tabs[active].document.source(), "# Title");
+        }
+    }
+
+    #[test]
+    fn stdin_tab_navigation_and_tab_bar_label() {
+        use crate::render::TabBar;
+
+        let dir = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("linked.md");
+        std::fs::write(&linked, "linked body").unwrap();
+
+        // Unedited [stdin] follows internal anchors and replaces on file link.
+        let mut tabs = vec![Tab::from_stdin(Document::from_stdin(
+            "# Top\n\n## Section\n".into(),
+        ))];
+        let mut active = 0;
+        follow(
+            &mut tabs,
+            &mut active,
+            Target::Url("#section".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tabs[0].selection.cursor, 7);
+
+        // Absolute file link replaces unedited [stdin] tab.
+        follow(
+            &mut tabs,
+            &mut active,
+            Target::Url(format!("file://{}", linked.display()).into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].path.as_deref(), Some(linked.as_path()));
+
+        // Edited [stdin] opens a new tab instead of discarding edits.
+        let mut tabs = vec![
+            Tab::from_stdin(Document::from_stdin("from stdin".into())),
+            Tab::new(dir.path().join("other.md"), Document::new("other".into())),
+        ];
+        tabs[0]
+            .document
+            .replace(Selection::at(0), 0..0, "edit ", None);
+        let bar = TabBar::new(&tabs, 0, None, 30, 5);
+        let page = selected_layout("edit from stdin", Selection::default(), 30, 3, false);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::render::body(
+                    frame,
+                    &page,
+                    0,
+                    3,
+                    &crate::render::Footer::Status("status"),
+                    &bar,
+                )
+            })
+            .unwrap();
+        let row0: String = (0..30)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_owned())
+            .collect();
+        assert!(row0.starts_with("*[stdin] "));
+        assert!(row0.contains("other.md"));
+
+        let mut active = 0;
+        follow(
+            &mut tabs,
+            &mut active,
+            Target::Url(format!("file://{}", linked.display()).into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(active, 2);
+        assert_eq!(tabs[0].path, None);
+    }
 }

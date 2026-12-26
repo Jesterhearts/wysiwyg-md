@@ -1159,4 +1159,745 @@ mod tests {
         assert_eq!(found[0].src, "quoted.png");
         assert_eq!(found[0].alt, "a < b");
     }
+
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use crate::document::Document;
+    use crate::markdown::Target;
+    use crate::selection::Selection;
+    use crate::tabs::Tab;
+
+    #[test]
+    fn markdown_parse_preserves_raw_text_html_state_and_handles_quoted_multiline_img() {
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let script_doc = "Text <script>const x = '<img src=\"pic.png\">'; const y = \
+                          '![m](pic.png)';</script> end";
+        let parsed_script = crate::markdown::parse(script_doc, &mut cache);
+        let md_script = parsed_script.formats(script_doc, 0..script_doc.len(), 0, None);
+        assert!(md_script.images.is_empty());
+
+        // Pathological '&'-filled HTML attribute completes cleanly in linear
+        // time.
+        let amps = "&".repeat(20_000);
+        let big_html = format!("<img src=\"a.png\" alt=\"{amps}\" />");
+        let parsed_big = crate::markdown::parse(&big_html, &mut cache);
+        let md_big = parsed_big.formats(&big_html, 0..big_html.len(), 0, None);
+        assert_eq!(md_big.images.len(), 1);
+        assert_eq!(md_big.images[0].alt.len(), 20_000);
+
+        let quoted = "> Text <img\n> src=\"pic.png\" alt=\"Q\"> tail";
+        let parsed_quoted = crate::markdown::parse(quoted, &mut cache);
+        let md_quoted = parsed_quoted.formats(quoted, 0..quoted.len(), 0, None);
+        assert_eq!(md_quoted.images.len(), 1);
+        assert_eq!(md_quoted.images[0].src, "pic.png");
+        assert_eq!(md_quoted.images[0].alt, "Q");
+        assert_eq!(
+            &quoted[md_quoted.images[0].range.clone()],
+            "<img\n> src=\"pic.png\" alt=\"Q\">"
+        );
+    }
+
+    #[test]
+    fn blockquoted_html_block_strips_container_prefixes_and_maps_offsets() {
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let lf = "> <div>\n> <img\n> src=\"pic.png\" alt=\"Quoted\">\n> </div>";
+        let index = crate::markdown::parse(lf, &mut cache);
+        let md = index.formats(lf, 0..lf.len(), usize::MAX, None);
+        assert_eq!(md.images.len(), 1);
+        let img = &md.images[0];
+        assert_eq!(img.src, "pic.png");
+        assert_eq!(img.alt, "Quoted");
+        assert_eq!(
+            &lf[img.range.clone()],
+            "<img\n> src=\"pic.png\" alt=\"Quoted\">"
+        );
+
+        let crlf = "> <div>\r\n> <img\r\n> src=\"pic.png\">\r\n> </div>";
+        let crlf_index = crate::markdown::parse(crlf, &mut cache);
+        let crlf_md = crlf_index.formats(crlf, 0..crlf.len(), usize::MAX, None);
+        assert_eq!(crlf_md.images.len(), 1);
+        assert_eq!(crlf_md.images[0].src, "pic.png");
+        assert_eq!(
+            &crlf[crlf_md.images[0].range.clone()],
+            "<img\r\n> src=\"pic.png\">"
+        );
+    }
+
+    #[test]
+    fn html_anchor_wrapping_img_exposes_link_target_in_inline_and_block_html() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut store = crate::images::ImageStore::synchronous();
+
+        // 1. Inline HTML `<a href="#title"><img src="pic.png"></a>`.
+        let inline_doc = "Click <a href=\"#title\"><img src=\"pic.png\"></a> here\n\n# Title";
+        let title_offset = inline_doc.find("# Title").unwrap();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                std::path::PathBuf::from("note.md"),
+                Document::new(inline_doc.into()),
+            )],
+            false,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        editor.tabs[0].selection = Selection::at(0);
+        let now = Instant::now();
+        // Ctrl-click on the inline image placeholder must follow `#title`
+        // instead of trying to open `pic.png`.
+        let img_col = "Click <a href=\"#title\">".len() as u16;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: img_col,
+                    row: 0,
+                    modifiers: KeyModifiers::CONTROL,
+                }),
+                80,
+                10,
+                now,
+            );
+        }
+        assert_eq!(editor.tabs[0].selection, Selection::at(title_offset));
+
+        // 2. Block HTML `<div>\n<a href="#title">\n<img
+        //    src="pic.png">\n</a>\n</div>`.
+        let block_doc =
+            "<div>\n<a href=\"#title\">\n<img src=\"pic.png\">\n</a>\n</div>\n\n# Title";
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: None,
+            cell: crate::images::CellSize::default(),
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+        };
+        let page = crate::layout::layout_with_images(
+            block_doc,
+            Selection::at(block_doc.len()),
+            crate::find::Highlights::default(),
+            80,
+            15,
+            false,
+            &mut cache,
+            Some(&mut ctx),
+        );
+        let img_row = page
+            .rows
+            .iter()
+            .position(|r| r.block_image.is_some())
+            .expect("block image row");
+        let hit = page.hit(1, img_row as u16, 0, 15).expect("hit block image");
+        assert_eq!(page.link(1, hit), Some(&Target::Url("#title".into())));
+    }
+
+    #[test]
+    fn raw_html_script_excludes_images_across_blank_lines_and_incremental_edits() {
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let doc = concat!(
+            "Hello <script>\n\n",
+            "const s = '<img src=\"photo.png\">';\n\n",
+            "![md](photo.png)\n\n",
+            "</script>\n\n",
+            "![ok](real.png)"
+        );
+        let index = crate::markdown::parse(doc, &mut cache);
+        let md = index.formats(doc, 0..doc.len(), usize::MAX, None);
+        assert_eq!(md.images.len(), 1);
+        assert_eq!(md.images[0].src, "real.png");
+
+        // Incremental edit inserting an unclosed `<script>` in an earlier
+        // paragraph must force a full reparse and hide images in later
+        // paragraphs.
+        let mut document = Document::new("Intro\n\n<img src=\"photo.png\">\n\nTail".into());
+        let before = document.preview(&mut cache);
+        let before_full = document.source().to_owned();
+        let before_md = before.window(0..before_full.len()).formats(
+            &before_full,
+            0..before_full.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(before_md.images.len(), 1);
+
+        document.replace(Selection::at(5), 5..5, " <script>", None);
+        let after = document.preview(&mut cache);
+        let after_full = document.source().to_owned();
+        let after_md = after.window(0..after_full.len()).formats(
+            &after_full,
+            0..after_full.len(),
+            usize::MAX,
+            None,
+        );
+        assert!(after_md.images.is_empty());
+    }
+
+    #[test]
+    fn html_block_linked_images_preserve_source_order_and_share_link_targets() {
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut source = String::from("<div>\n<img src=\"first.png\" alt=\"First\">\n");
+        for i in 0..120 {
+            source.push_str(&format!("<p>filler line {i}</p>\n"));
+        }
+        source.push_str(
+            "<a href=\"https://example.com/shared-target\"><img src=\"second.png\" \
+             alt=\"Second\"><img src=\"third.png\" alt=\"Third\"></a>\n</div>\n",
+        );
+
+        let document = Document::new(source.clone());
+        let preview = document.preview(&mut cache);
+        // Querying only the top slice must still find `first.png` cleanly,
+        // which depends on `Index::spans` staying sorted in source order.
+        let top_end = source.find("<p>filler line 0").unwrap();
+        let top_md = preview
+            .window(0..top_end)
+            .formats(&source, 0..top_end, usize::MAX, None);
+        assert_eq!(top_md.images.len(), 1);
+        assert_eq!(top_md.images[0].src, "first.png");
+
+        // Both images wrapped by one `<a>` tag share the same Arc<str> URL
+        // target.
+        let full_md =
+            preview
+                .window(0..source.len())
+                .formats(&source, 0..source.len(), usize::MAX, None);
+        assert_eq!(full_md.images.len(), 3);
+        assert_eq!(full_md.links.len(), 2);
+        match (&full_md.links[0].target, &full_md.links[1].target) {
+            (Target::Url(first), Target::Url(second)) => {
+                assert_eq!(first.as_ref(), "https://example.com/shared-target");
+                assert!(
+                    std::sync::Arc::ptr_eq(first, second),
+                    "wrapped HTML images should share one Arc<str> link target"
+                );
+            }
+            other => panic!("expected shared URL targets, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_block_html_anchor_links_images_across_blank_lines_and_incremental_edits() {
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let doc = "<a href=\"#title\">\n\n<img src=\"photo.png\">\n\n</a>\n\n# Title";
+        let index = crate::markdown::parse(doc, &mut cache);
+        let md = index.formats(doc, 0..doc.len(), usize::MAX, None);
+        assert_eq!(md.images.len(), 1);
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(md.links[0].target, Target::Url("#title".into()));
+
+        // Incrementally closing `<a href="#title">` in an earlier block forces
+        // a full reparse and removes the inherited link from later blocks.
+        let mut document =
+            Document::new("<a href=\"#title\">\n\n<img src=\"photo.png\">\n\nTail".into());
+        let before = document.preview(&mut cache);
+        let before_src = document.source().to_owned();
+        let before_md = before.window(0..before_src.len()).formats(
+            &before_src,
+            0..before_src.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(before_md.links.len(), 1);
+        assert_eq!(before_md.links[0].target, Target::Url("#title".into()));
+
+        let open_end = "<a href=\"#title\">".len();
+        document.replace(Selection::at(open_end), open_end..open_end, "</a>", None);
+        let after = document.preview(&mut cache);
+        let after_src = document.source().to_owned();
+        let after_md = after.window(0..after_src.len()).formats(
+            &after_src,
+            0..after_src.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(after_md.images.len(), 1);
+        assert!(after_md.links.is_empty());
+    }
+
+    #[test]
+    fn html_comments_across_blocks_and_unquoted_trailing_slash_urls() {
+        let mut cache = crate::markdown::SyntaxCache::default();
+
+        // 1. HTML comment opened inside an HTML block suppresses images across
+        //    blank lines until `-->` closes it.
+        let doc = concat!(
+            "<div>\n<!--\n\n",
+            "<img src='x.png'>\n\n",
+            "![md](y.png)\n\n",
+            "-->\n</div>\n\n",
+            "![ok](real.png)"
+        );
+        let index = crate::markdown::parse(doc, &mut cache);
+        let md = index.formats(doc, 0..doc.len(), usize::MAX, None);
+        assert_eq!(md.images.len(), 1);
+        assert_eq!(md.images[0].src, "real.png");
+
+        // Incremental edit inserting `<!--` into an earlier HTML block forces a
+        // full reparse and hides the later image.
+        let mut document = Document::new("<div>\n\n<img src='x.png'>\n\n</div>".into());
+        let before = document.preview(&mut cache);
+        let before_src = document.source().to_owned();
+        let before_md = before.window(0..before_src.len()).formats(
+            &before_src,
+            0..before_src.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(before_md.images.len(), 1);
+
+        document.replace(Selection::at(5), 5..5, "\n<!--", None);
+        let after = document.preview(&mut cache);
+        let after_src = document.source().to_owned();
+        let after_md = after.window(0..after_src.len()).formats(
+            &after_src,
+            0..after_src.len(),
+            usize::MAX,
+            None,
+        );
+        assert!(after_md.images.is_empty());
+
+        // 2. Trailing `/` inside an unquoted HTML attribute belongs to the
+        //    value, not a self-closing tag delimiter.
+        let linked = "<a href=https://example.com/><img src=\"pic.png\"></a>";
+        let linked_index = crate::markdown::parse(linked, &mut cache);
+        let linked_md = linked_index.formats(linked, 0..linked.len(), usize::MAX, None);
+        assert_eq!(linked_md.images.len(), 1);
+        assert_eq!(linked_md.links.len(), 1);
+        assert_eq!(
+            linked_md.links[0].target,
+            Target::Url("https://example.com/".into())
+        );
+
+        // Apostrophe inside an unquoted value in an HTML block must not swallow
+        // the following href.
+        let quoted_in_unquoted = "<div>\n<a title=don't href=https://example.com/path/><img \
+                                  src=\"pic.png\"></a>\n</div>";
+        let q_index = crate::markdown::parse(quoted_in_unquoted, &mut cache);
+        let q_md = q_index.formats(
+            quoted_in_unquoted,
+            0..quoted_in_unquoted.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(q_md.images.len(), 1);
+        assert_eq!(q_md.links.len(), 1);
+        assert_eq!(
+            q_md.links[0].target,
+            Target::Url("https://example.com/path/".into())
+        );
+
+        // 3. Empty HTML comments (`<!-->` and `<!--->`) are self-contained and
+        //    do not suppress subsequent images or disable incremental parsing.
+        let empty_inline = "Before <!--> ![a](a.png) and <!---> ![b](b.png)";
+        let ei_index = crate::markdown::parse(empty_inline, &mut cache);
+        assert!(!ei_index.has_cross_block_html);
+        let ei_md = ei_index.formats(empty_inline, 0..empty_inline.len(), usize::MAX, None);
+        assert_eq!(ei_md.images.len(), 2);
+        assert_eq!(ei_md.images[0].src, "a.png");
+        assert_eq!(ei_md.images[1].src, "b.png");
+
+        let empty_block = "<div>\n<!--><img src=\"a.png\"><!---><img src=\"b.png\">\n</div>";
+        let eb_index = crate::markdown::parse(empty_block, &mut cache);
+        assert!(!eb_index.has_cross_block_html);
+        let eb_md = eb_index.formats(empty_block, 0..empty_block.len(), usize::MAX, None);
+        assert_eq!(eb_md.images.len(), 2);
+
+        // 4. Self-contained HTML comments (`<!-- toc -->`) preserve incremental
+        //    parsing for unrelated edits elsewhere in the document.
+        let mut long_doc = String::from("<!-- toc -->\n\n");
+        for i in 0..40 {
+            long_doc.push_str(&format!("Paragraph {i} body text.\n\n"));
+        }
+        let mut preview = crate::markdown::Preview::new(&long_doc, &mut cache);
+        let before = crop::Rope::from(long_doc.as_str());
+        let mut after = before.clone();
+        let edit_pos = long_doc.find("Paragraph 35").unwrap();
+        after.replace(edit_pos..edit_pos, "Updated ");
+        assert!(
+            preview.update(&before, &after, edit_pos..edit_pos, "Updated ".len()),
+            "self-contained HTML comment must not disable incremental parsing"
+        );
+
+        // 5. Standard HTML named character references are decoded in image
+        //    `src`, `alt`, and wrapping `<a href>` attributes.
+        let named = "<a href=\"https://example.com/caf&eacute;.html?a=1&copy=2\"><img \
+                     src=\"caf&eacute;.png\" alt=\"A&nbsp;B &mdash; C\"></a>";
+        let named_idx = crate::markdown::parse(named, &mut cache);
+        let named_md = named_idx.formats(named, 0..named.len(), usize::MAX, None);
+        assert_eq!(named_md.images.len(), 1);
+        assert_eq!(named_md.images[0].src, "café.png");
+        assert_eq!(named_md.images[0].alt, "A\u{00A0}B \u{2014} C");
+        assert_eq!(named_md.links.len(), 1);
+        assert_eq!(
+            named_md.links[0].target,
+            Target::Url("https://example.com/café.html?a=1&copy=2".into())
+        );
+    }
+
+    #[test]
+    fn excluded_image_descriptions_isolate_html_and_trailing_cr_keeps_caret_on_image_row() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        // 1. HTML tags inside Markdown image alt text in headings or tables
+        //    must not leak raw-text or anchor state to subsequent images.
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let heading_doc = "# ![<title> card](logo.png)\n\n![ok](real.png)";
+        let heading_idx = crate::markdown::parse(heading_doc, &mut cache);
+        let heading_md = heading_idx.formats(heading_doc, 0..heading_doc.len(), usize::MAX, None);
+        assert_eq!(heading_md.images.len(), 1);
+        assert_eq!(heading_md.images[0].src, "real.png");
+
+        let table_doc =
+            "| ![<a href=\"https://evil.example\">card](logo.png) |\n| --- |\n\n![ok](real.png)";
+        let table_idx = crate::markdown::parse(table_doc, &mut cache);
+        let table_md = table_idx.formats(table_doc, 0..table_doc.len(), usize::MAX, None);
+        assert_eq!(table_md.images.len(), 1);
+        assert_eq!(table_md.images[0].src, "real.png");
+        assert!(
+            table_md.links.is_empty(),
+            "anchor inside excluded table image description must not leak to later images"
+        );
+
+        // 2. Trailing lone `\r` at EOF keeps the image row and Ctrl-End / Home
+        //    caret consistent on the second line instead of falling back to row
+        //    0.
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([20, 120, 200, 255]))
+            .save(dir.path().join("photo.png"))
+            .unwrap();
+        let source = "first\n![x](photo.png)\r";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("note.md"),
+                Document::new(source.into()),
+            )],
+            true,
+        );
+        editor.images = crate::images::ImageStore::synchronous();
+        let now = Instant::now();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.cursor, source.len());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].selection.cursor,
+            "first\n".len(),
+            "Home after Ctrl-End on trailing lone CR must land at the start of line 2, not line 1"
+        );
+    }
+
+    #[test]
+    fn html_indented_closing_anchor_and_cross_block_cdata_boundaries() {
+        use crop::Rope;
+
+        use crate::markdown::Preview;
+        use crate::markdown::SyntaxCache;
+        use crate::markdown::Target;
+        use crate::markdown::parse;
+
+        // 1. An indented `</a>` after a blank line inside an HTML block
+        //    (emitted by pulldown-cmark as an indented code block) must close
+        //    the open wrapping anchor so later images do not inherit
+        //    `first.md`.
+        for src in [
+            "<div>\n    <a href='first.md'><img src='first.png'>\n\n    \
+             </a>\n</div>\n\n![other](second.png)",
+            "<div>\n    <a href='first.md'>\n    <img src='first.png'>\n\n    \
+             </a>\n</div>\n\n![other](second.png)",
+            "> <div>\n>     <a href='first.md'><img src='first.png'>\n>\n>     </a>\n> \
+             </div>\n>\n> ![other](second.png)",
+        ] {
+            let idx = parse(src, &mut SyntaxCache::default());
+            let md = idx.formats(src, 0..src.len(), usize::MAX, None);
+            let srcs: Vec<&str> = md.images.iter().map(|i| i.src.as_str()).collect();
+            assert_eq!(srcs, vec!["first.png", "second.png"], "src: {src:?}");
+            assert_eq!(
+                md.links.len(),
+                1,
+                "only first.png should be linked: {src:?}"
+            );
+            assert_eq!(md.links[0].range, md.images[0].range);
+            assert_eq!(md.links[0].target, Target::Url("first.md".into()));
+        }
+
+        // Indented code blocks must NOT open new links or collect images, and a
+        // commented-out `</a>` inside an indented block must NOT close an open
+        // anchor early.
+        let code_src = "    <a href='code.md'><img src='code.png'>\n\n![real](real.png)";
+        let code_idx = parse(code_src, &mut SyntaxCache::default());
+        let code_md = code_idx.formats(code_src, 0..code_src.len(), usize::MAX, None);
+        assert_eq!(
+            code_md
+                .images
+                .iter()
+                .map(|i| i.src.as_str())
+                .collect::<Vec<_>>(),
+            vec!["real.png"]
+        );
+        assert!(code_md.links.is_empty());
+
+        let commented_close = "<div>\n    <a href='still.md'>\n\n    <!-- </a> \
+                               -->\n\n![kept](kept.png)\n</a>\n</div>";
+        let commented_idx = parse(commented_close, &mut SyntaxCache::default());
+        let commented_md =
+            commented_idx.formats(commented_close, 0..commented_close.len(), usize::MAX, None);
+        assert_eq!(commented_md.images.len(), 1);
+        assert_eq!(commented_md.links.len(), 1);
+        assert_eq!(commented_md.links[0].target, Target::Url("still.md".into()));
+
+        // 2. Cross-block CDATA sections inside HTML blocks must suppress images
+        //    across blank lines, re-enable images after `]]>`, ignore HTML
+        //    entity escapes like `]]&gt;`, and mark `has_cross_block_html`.
+        let cdata_src = "<svg>\n<![CDATA[\n\n<img \
+                         src='hide.png'>\n\n]]&gt;\n\n![also_hidden](hide2.png)\n\n]]>\n</svg>\n\\
+                         n![other](second.png)";
+        let cdata_idx = parse(cdata_src, &mut SyntaxCache::default());
+        let cdata_md = cdata_idx.formats(cdata_src, 0..cdata_src.len(), usize::MAX, None);
+        assert_eq!(
+            cdata_md
+                .images
+                .iter()
+                .map(|i| i.src.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second.png"],
+            "images inside a cross-block CDATA section must be ignored"
+        );
+        assert!(
+            cdata_idx.has_cross_block_html,
+            "cross-block CDATA must disable unsafe local incremental reparsing"
+        );
+
+        // Incremental `Preview::update` must decline local reparsing when
+        // cross-block CDATA is present, and a full reparse after editing the
+        // trailing paragraph keeps `hide.png` suppressed.
+        let mut syntax = SyntaxCache::default();
+        let mut preview = Preview::new(cdata_src, &mut syntax);
+        let before = Rope::from(cdata_src);
+        let edit_pos = cdata_src.find("second.png").unwrap();
+        let mut after = before.clone();
+        after.replace(edit_pos..edit_pos + "second.png".len(), "third.png");
+        assert!(
+            !preview.update(
+                &before,
+                &after,
+                edit_pos..edit_pos + "second.png".len(),
+                "third.png".len(),
+            ),
+            "cross-block CDATA must fall back to full reparse on edit"
+        );
+        let updated_src = after.to_string();
+        let updated_idx = parse(&updated_src, &mut syntax);
+        let updated_md = updated_idx.formats(&updated_src, 0..updated_src.len(), usize::MAX, None);
+        assert_eq!(
+            updated_md
+                .images
+                .iter()
+                .map(|i| i.src.as_str())
+                .collect::<Vec<_>>(),
+            vec!["third.png"]
+        );
+
+        // 3. Closing HTML comment/CDATA/raw-text delimiters inside suppressed
+        //    Markdown image or link destinations/titles must close the active
+        //    suppression so following images still render, while entity-escaped
+        //    `--&gt;` does not close early and new wrappers inside suppressed
+        //    syntax are not opened.
+        for src in [
+            "<div>\n<!--\n\n![x](-->)\n\n![ok](ok.png)",
+            "<div>\n<!--\n\n![x](x.png \"-->\")\n\n![ok](ok.png)",
+            "<div>\n<!--\n\n![x](x.png \"-->\") ![ok](ok.png)",
+            "<div>\n<!--\n\n[x](x.md \"-->\")\n\n![ok](ok.png)",
+            "<svg>\n<![CDATA[\n\n![x](x.png \"]]>\")\n\n![ok](ok.png)",
+            "<script>\n\n![x](x.png \"</script>\")\n\n![ok](ok.png)",
+        ] {
+            let idx = parse(src, &mut syntax);
+            let md = idx.formats(src, 0..src.len(), usize::MAX, None);
+            assert_eq!(
+                md.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(),
+                vec!["ok.png"],
+                "closing delimiter in suppressed element must re-enable ok.png: {src:?}"
+            );
+        }
+
+        let escaped_title = "<div>\n<!--\n\n![x](x.png \"--&gt;\")\n\n![hidden](hidden.png)";
+        let escaped_idx = parse(escaped_title, &mut syntax);
+        let escaped_md =
+            escaped_idx.formats(escaped_title, 0..escaped_title.len(), usize::MAX, None);
+        assert!(
+            escaped_md.images.is_empty(),
+            "entity-escaped --&gt; in suppressed image title must not close HTML comment"
+        );
+    }
+
+    #[test]
+    fn html_closing_delimiters_in_reference_defs_inline_code_and_raw_text() {
+        // HTML closing delimiters inside source ranges consumed by
+        // pulldown-cmark without emitting events (such as link reference
+        // definitions `[hidden]:\n-->`, `</textarea>`, or `</a>`) must still
+        // close active HTML state.
+        let mut syntax = crate::markdown::SyntaxCache::default();
+        for doc in [
+            "<div>\n<!--\n\n[hidden]:\n-->\n\n![ok](ok.png)",
+            "<div>\n<textarea>\n\n[hidden]:\n</textarea>\n</div>\n\n![ok](ok.png)",
+            "<svg>\n<![CDATA[\n\n[hidden]:\n]]>\n</svg>\n\n![ok](ok.png)",
+        ] {
+            let idx = crate::markdown::parse(doc, &mut syntax);
+            let md = idx.formats(doc, 0..doc.len(), usize::MAX, None);
+            assert_eq!(
+                md.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(),
+                vec!["ok.png"],
+                "closing delimiter in consumed reference definition must re-enable ok.png: {doc:?}"
+            );
+        }
+
+        let ref_anchor = "<div>\n<a href='first.md'><img \
+                          src='first.png'>\n\n[hidden]:\n</a>\n</div>\n\n![ok](ok.png)";
+        let ref_idx = crate::markdown::parse(ref_anchor, &mut syntax);
+        let ref_md = ref_idx.formats(ref_anchor, 0..ref_anchor.len(), usize::MAX, None);
+        assert_eq!(ref_md.images.len(), 2);
+        assert_eq!(ref_md.links.len(), 1);
+        assert_eq!(ref_md.links[0].range, ref_md.images[0].range);
+
+        // Raw-text closing tag inside an inline HTML comment event must end
+        // raw-text suppression, process trailing HTML state, and propagate any
+        // images discovered in the remainder with accurate source offsets.
+        let inline_raw_close = "Use <textarea><!--</textarea> <!-- comment -->\n\n![pic](pic.png)";
+        let irc_idx = crate::markdown::parse(inline_raw_close, &mut syntax);
+        let irc_md = irc_idx.formats(
+            inline_raw_close,
+            0..inline_raw_close.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(
+            irc_md
+                .images
+                .iter()
+                .map(|i| i.src.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pic.png"],
+            "closing </textarea> inside inline HTML comment event must re-enable later images"
+        );
+
+        let inline_raw_then_close_anchor =
+            "<a href='leak.md'><textarea><!--</textarea></a><!-- ok -->\n\n![pic](pic.png)";
+        let irto_idx = crate::markdown::parse(inline_raw_then_close_anchor, &mut syntax);
+        let irto_md = irto_idx.formats(
+            inline_raw_then_close_anchor,
+            0..inline_raw_then_close_anchor.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(
+            irto_md
+                .images
+                .iter()
+                .map(|i| i.src.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pic.png"]
+        );
+        assert!(
+            irto_md.links.is_empty(),
+            "closing </a> after </textarea> in the same inline HTML event must close the open \
+             anchor"
+        );
+
+        let inline_raw_with_img = "text <textarea><!--</textarea> <img src=\"b.png\"> -->";
+        let irwi_idx = crate::markdown::parse(inline_raw_with_img, &mut syntax);
+        let irwi_md = irwi_idx.formats(
+            inline_raw_with_img,
+            0..inline_raw_with_img.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(irwi_md.images.len(), 1);
+        assert_eq!(irwi_md.images[0].src, "b.png");
+        assert_eq!(
+            &inline_raw_with_img[irwi_md.images[0].range.clone()],
+            "<img src=\"b.png\">"
+        );
+
+        let quoted_raw_with_img = "> text <textarea><!--</textarea>\n> <img src=\"b.png\"> -->";
+        let qrwi_idx = crate::markdown::parse(quoted_raw_with_img, &mut syntax);
+        let qrwi_md = qrwi_idx.formats(
+            quoted_raw_with_img,
+            0..quoted_raw_with_img.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(qrwi_md.images.len(), 1);
+        assert_eq!(qrwi_md.images[0].src, "b.png");
+        assert_eq!(
+            &quoted_raw_with_img[qrwi_md.images[0].range.clone()],
+            "<img src=\"b.png\">"
+        );
+
+        // Raw-text closing tag inside a Markdown inline code event closes the
+        // active raw-text wrapper so subsequent images render normally, while
+        // inline code `</a>` without active suppression does not close `<a>`.
+        let code_closes_raw = "Example <textarea>`syntax</textarea> and `other`\n\n![ok](ok.png)";
+        let ccr_idx = crate::markdown::parse(code_closes_raw, &mut syntax);
+        let ccr_md = ccr_idx.formats(code_closes_raw, 0..code_closes_raw.len(), usize::MAX, None);
+        assert_eq!(
+            ccr_md
+                .images
+                .iter()
+                .map(|i| i.src.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ok.png"],
+            "closing </textarea> inside a Markdown code event must re-enable later images"
+        );
+
+        let code_anchor_stays = "<a href='keep.md'>`</a>` <img src='pic.png'></a>";
+        let cas_idx = crate::markdown::parse(code_anchor_stays, &mut syntax);
+        let cas_md = cas_idx.formats(
+            code_anchor_stays,
+            0..code_anchor_stays.len(),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(cas_md.images.len(), 1);
+        assert_eq!(cas_md.links.len(), 1);
+
+        // Unmatched `<!--` and `<![CDATA[` inside an indented code block under
+        // an open anchor scan in linear time and still close the anchor on
+        // `</a>`.
+        let many_comments = format!(
+            "<a href='a.md'>\n\n    {}\n    </a>\n\n![ok](ok.png)",
+            "<!-- ".repeat(4000)
+        );
+        let mc_idx = crate::markdown::parse(&many_comments, &mut syntax);
+        let mc_md = mc_idx.formats(&many_comments, 0..many_comments.len(), usize::MAX, None);
+        assert_eq!(mc_md.images.len(), 1);
+        assert!(mc_md.links.is_empty());
+
+        let many_cdata = format!(
+            "<a href='a.md'>\n\n    {}\n    </a>\n\n![ok](ok.png)",
+            "<![CDATA[ ".repeat(4000)
+        );
+        let mcd_idx = crate::markdown::parse(&many_cdata, &mut syntax);
+        let mcd_md = mcd_idx.formats(&many_cdata, 0..many_cdata.len(), usize::MAX, None);
+        assert_eq!(mcd_md.images.len(), 1);
+        assert!(mcd_md.links.is_empty());
+    }
 }

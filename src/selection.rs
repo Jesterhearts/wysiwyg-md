@@ -9,256 +9,16 @@ use crossterm::event::MouseEventKind;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
-// Wait briefly before auto-scrolling when the pointer reaches row 0 with no tab
-// bar above it, so dragging onto the first visible line and releasing does not
-// shift the text away before MouseUp.
-pub const DRAG_EDGE_DELAY: Duration = Duration::from_millis(200);
+mod drag_scroll;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollDirection {
-    Up,
-    Down,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrollBounds {
-    pub can_up: bool,
-    pub can_down: bool,
-}
-
-impl ScrollBounds {
-    pub fn can_scroll(
-        self,
-        direction: ScrollDirection,
-    ) -> bool {
-        match direction {
-            ScrollDirection::Up => self.can_up,
-            ScrollDirection::Down => self.can_down,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DragScrollZone {
-    pub direction: ScrollDirection,
-    pub outside_body: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DragScrollStep {
-    pub direction: ScrollDirection,
-    pub column: u16,
-    pub outside_body: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragAction {
-    Body,
-    HoldOutside {
-        direction: ScrollDirection,
-        column: u16,
-    },
-    Step(DragScrollStep),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DragScroll {
-    #[default]
-    Idle,
-    Active {
-        saw_below_top: bool,
-    },
-    Scrolling {
-        direction: ScrollDirection,
-        column: u16,
-        outside_body: bool,
-        next_tick: Instant,
-        saw_below_top: bool,
-    },
-}
-
-pub fn drag_scroll_zone(
-    row: u16,
-    bar_height: u16,
-    body_height: u16,
-    saw_below_top: bool,
-) -> Option<DragScrollZone> {
-    if body_height == 0 {
-        return None;
-    }
-    if row < bar_height {
-        return Some(DragScrollZone {
-            direction: ScrollDirection::Up,
-            outside_body: true,
-        });
-    }
-    if row >= bar_height.saturating_add(body_height) {
-        return Some(DragScrollZone {
-            direction: ScrollDirection::Down,
-            outside_body: true,
-        });
-    }
-    if bar_height == 0 && row == 0 && saw_below_top {
-        return Some(DragScrollZone {
-            direction: ScrollDirection::Up,
-            outside_body: false,
-        });
-    }
-    None
-}
-
-impl DragScroll {
-    pub fn begin(down_row: u16) -> Self {
-        Self::Active {
-            saw_below_top: down_row > 0,
-        }
-    }
-
-    pub fn deadline(&self) -> Option<Instant> {
-        match *self {
-            Self::Scrolling { next_tick, .. } => Some(next_tick),
-            Self::Idle | Self::Active { .. } => None,
-        }
-    }
-
-    pub fn on_drag(
-        &mut self,
-        column: u16,
-        row: u16,
-        bar_height: u16,
-        body_height: u16,
-        bounds: ScrollBounds,
-        now: Instant,
-    ) -> DragAction {
-        let saw_below_top = self.saw_below_top() || row > 0;
-        let Some(zone) = drag_scroll_zone(row, bar_height, body_height, saw_below_top) else {
-            *self = Self::Active { saw_below_top };
-            return DragAction::Body;
-        };
-        if !bounds.can_scroll(zone.direction) {
-            *self = Self::Active { saw_below_top };
-            return if zone.outside_body {
-                DragAction::HoldOutside {
-                    direction: zone.direction,
-                    column,
-                }
-            } else {
-                DragAction::Body
-            };
-        }
-        match *self {
-            Self::Scrolling {
-                direction,
-                next_tick,
-                ..
-            } if direction == zone.direction => {
-                if now >= next_tick {
-                    *self = Self::Scrolling {
-                        direction: zone.direction,
-                        column,
-                        outside_body: zone.outside_body,
-                        next_tick: now + DRAG_SCROLL_INTERVAL,
-                        saw_below_top,
-                    };
-                    DragAction::Step(DragScrollStep {
-                        direction: zone.direction,
-                        column,
-                        outside_body: zone.outside_body,
-                    })
-                } else {
-                    *self = Self::Scrolling {
-                        direction: zone.direction,
-                        column,
-                        outside_body: zone.outside_body,
-                        next_tick,
-                        saw_below_top,
-                    };
-                    if zone.outside_body {
-                        DragAction::HoldOutside {
-                            direction: zone.direction,
-                            column,
-                        }
-                    } else {
-                        DragAction::Body
-                    }
-                }
-            }
-            _ if zone.outside_body => {
-                *self = Self::Scrolling {
-                    direction: zone.direction,
-                    column,
-                    outside_body: true,
-                    next_tick: now + DRAG_SCROLL_INTERVAL,
-                    saw_below_top,
-                };
-                DragAction::Step(DragScrollStep {
-                    direction: zone.direction,
-                    column,
-                    outside_body: true,
-                })
-            }
-            _ => {
-                *self = Self::Scrolling {
-                    direction: zone.direction,
-                    column,
-                    outside_body: false,
-                    next_tick: now + DRAG_EDGE_DELAY,
-                    saw_below_top,
-                };
-                DragAction::Body
-            }
-        }
-    }
-
-    pub fn on_tick(
-        &mut self,
-        now: Instant,
-    ) -> Option<DragScrollStep> {
-        let Self::Scrolling {
-            direction,
-            column,
-            outside_body,
-            next_tick,
-            saw_below_top,
-        } = *self
-        else {
-            return None;
-        };
-        if now < next_tick {
-            return None;
-        }
-        *self = Self::Scrolling {
-            direction,
-            column,
-            outside_body,
-            next_tick: now + DRAG_SCROLL_INTERVAL,
-            saw_below_top,
-        };
-        Some(DragScrollStep {
-            direction,
-            column,
-            outside_body,
-        })
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::Idle;
-    }
-
-    fn saw_below_top(&self) -> bool {
-        match *self {
-            Self::Idle => false,
-            Self::Active { saw_below_top } | Self::Scrolling { saw_below_top, .. } => saw_below_top,
-        }
-    }
-
-    pub fn stop_scrolling(&mut self) {
-        if let Self::Scrolling { saw_below_top, .. } = *self {
-            *self = Self::Active { saw_below_top };
-        }
-    }
-}
+#[cfg(test)]
+pub use drag_scroll::DRAG_EDGE_DELAY;
+#[cfg(test)]
+pub use drag_scroll::DRAG_SCROLL_INTERVAL;
+pub use drag_scroll::DragAction;
+pub use drag_scroll::DragScroll;
+pub use drag_scroll::ScrollBounds;
+pub use drag_scroll::ScrollDirection;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Selection {
@@ -545,18 +305,6 @@ fn paragraph(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-    use std::time::Instant;
-
-    use super::DRAG_EDGE_DELAY;
-    use super::DRAG_SCROLL_INTERVAL;
-    use super::DragAction;
-    use super::DragScroll;
-    use super::DragScrollStep;
-    use super::DragScrollZone;
-    use super::ScrollBounds;
-    use super::ScrollDirection;
-    use super::drag_scroll_zone;
     use super::paragraph;
 
     #[test]
@@ -574,133 +322,160 @@ mod tests {
         }
     }
 
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use super::Clicks;
+    use super::Selection;
+    use crate::editor::Action;
+    use crate::editor::key_action;
+    use crate::layout::test_layout as layout;
+    use crate::layout::test_selected_layout as selected_layout;
+
     #[test]
-    fn drag_scroll_state_machine_transitions_and_zones() {
-        assert_eq!(drag_scroll_zone(0, 0, 0, true), None);
-        assert_eq!(drag_scroll_zone(0, 0, 5, false), None);
-        assert_eq!(
-            drag_scroll_zone(0, 0, 5, true),
-            Some(DragScrollZone {
-                direction: ScrollDirection::Up,
-                outside_body: false,
-            })
-        );
-        assert_eq!(drag_scroll_zone(4, 0, 5, true), None);
-        assert_eq!(
-            drag_scroll_zone(5, 0, 5, true),
-            Some(DragScrollZone {
-                direction: ScrollDirection::Down,
-                outside_body: true,
-            })
-        );
-        assert_eq!(
-            drag_scroll_zone(0, 1, 5, false),
-            Some(DragScrollZone {
-                direction: ScrollDirection::Up,
-                outside_body: true,
-            })
-        );
-        assert_eq!(drag_scroll_zone(1, 1, 5, true), None);
-        assert_eq!(
-            drag_scroll_zone(6, 1, 5, false),
-            Some(DragScrollZone {
-                direction: ScrollDirection::Down,
-                outside_body: true,
-            })
-        );
+    fn repeated_click_after_navigation_ignores_the_new_document() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind::*;
 
-        let t0 = Instant::now();
-        let both = ScrollBounds {
-            can_up: true,
-            can_down: true,
+        let mut clicks = Clicks::default();
+        let start = Instant::now();
+        let mut mouse = MouseEvent {
+            kind: Down(Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
         };
-
-        // Starting on row 0 without a tab bar does not auto-scroll on
-        // horizontal drags along row 0.
-        let mut drag = DragScroll::begin(0);
-        assert_eq!(drag.deadline(), None);
-        assert_eq!(drag.on_drag(8, 0, 0, 5, both, t0), DragAction::Body);
-        assert_eq!(drag.deadline(), None);
-
-        // Moving below row 0 and returning to row 0 arms the edge delay without
-        // shifting immediately, preserves the deadline across horizontal moves,
-        // and fires on tick.
-        assert_eq!(drag.on_drag(8, 2, 0, 5, both, t0), DragAction::Body);
-        assert_eq!(drag.on_drag(4, 0, 0, 5, both, t0), DragAction::Body);
-        assert_eq!(drag.deadline(), Some(t0 + DRAG_EDGE_DELAY));
-        let t_mid = t0 + Duration::from_millis(50);
-        assert_eq!(drag.on_drag(9, 0, 0, 5, both, t_mid), DragAction::Body);
-        assert_eq!(drag.deadline(), Some(t0 + DRAG_EDGE_DELAY));
-        assert_eq!(drag.on_tick(t_mid), None);
-        let t_fire = t0 + DRAG_EDGE_DELAY;
-        assert_eq!(
-            drag.on_tick(t_fire),
-            Some(DragScrollStep {
-                direction: ScrollDirection::Up,
-                column: 9,
-                outside_body: false,
-            })
-        );
-        assert_eq!(drag.deadline(), Some(t_fire + DRAG_SCROLL_INTERVAL));
-
-        // Dragging onto the footer steps immediately, rate-limits rapid motion,
-        // and steps again once the interval elapses.
-        let t_down = t_fire + Duration::from_millis(10);
-        assert_eq!(
-            drag.on_drag(3, 5, 0, 5, both, t_down),
-            DragAction::Step(DragScrollStep {
-                direction: ScrollDirection::Down,
-                column: 3,
-                outside_body: true,
-            })
-        );
-        assert_eq!(drag.deadline(), Some(t_down + DRAG_SCROLL_INTERVAL));
-        assert_eq!(
-            drag.on_drag(7, 5, 0, 5, both, t_down + Duration::from_millis(10)),
-            DragAction::HoldOutside {
-                direction: ScrollDirection::Down,
-                column: 7,
+        let mut selection = Selection::default();
+        let original = "long first line\n[go](next.md)";
+        for kind in [Down(Left), Up(Left)] {
+            mouse.kind = kind;
+            selection.mouse(mouse, Some((1, 17)), original, &mut clicks, start);
+        }
+        clicks.followed();
+        let mut selection = Selection::default();
+        for (ms, expected) in [(100, None), (600, Some(KeyModifiers::NONE))] {
+            for kind in [Down(Left), Up(Left)] {
+                mouse.kind = kind;
+                selection.mouse(
+                    mouse,
+                    Some((0, 1)),
+                    "[x](y)",
+                    &mut clicks,
+                    start + Duration::from_millis(ms),
+                );
             }
-        );
-        assert_eq!(
-            drag.on_drag(11, 5, 0, 5, both, t_down + DRAG_SCROLL_INTERVAL),
-            DragAction::Step(DragScrollStep {
-                direction: ScrollDirection::Down,
-                column: 11,
-                outside_body: true,
-            })
-        );
+            assert_eq!(clicks.released(mouse, 1), expected);
+            assert_eq!(selection.cursor, usize::from(expected.is_some()));
+        }
+    }
 
-        // Clamping at EOF holds outside without arming a timer.
-        let at_eof = ScrollBounds {
-            can_up: true,
-            can_down: false,
-        };
-        assert_eq!(
-            drag.on_drag(2, 5, 0, 5, at_eof, t_down + Duration::from_secs(1)),
-            DragAction::HoldOutside {
-                direction: ScrollDirection::Down,
-                column: 2,
-            }
-        );
-        assert_eq!(drag.deadline(), None);
+    #[test]
+    fn ctrl_click_keeps_press_modifiers_and_drag_cancels_navigation() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind::*;
 
-        // stop_scrolling disarms while keeping saw_below_top; reset returns to
-        // Idle.
-        assert_eq!(
-            drag.on_drag(2, 0, 0, 5, both, t_down + Duration::from_secs(2)),
-            DragAction::Body
-        );
-        assert!(drag.deadline().is_some());
-        drag.stop_scrolling();
-        assert_eq!(drag.deadline(), None);
-        assert_eq!(
-            drag,
-            DragScroll::Active {
-                saw_below_top: true
+        let text = "[go](file.md)";
+        let page = layout(text, 0, 30, 3, false);
+        let hit = page.hit(1, 0, 0, 3);
+        let hit_offset = hit.unwrap().1;
+        for drag in [false, true] {
+            let mut selection = Selection::default();
+            let mut clicks = Clicks::default();
+            let mut mouse = MouseEvent {
+                kind: Down(Left),
+                column: 1,
+                row: 0,
+                modifiers: KeyModifiers::CONTROL,
+            };
+            selection.mouse(mouse, hit, text, &mut clicks, Instant::now());
+            assert_eq!(clicks.released(mouse, hit_offset), None);
+            if drag {
+                mouse.kind = Drag(Left);
+                mouse.column = 2;
+                selection.mouse(
+                    mouse,
+                    page.hit(2, 0, 0, 3),
+                    text,
+                    &mut clicks,
+                    Instant::now(),
+                );
             }
-        );
-        drag.reset();
-        assert_eq!(drag, DragScroll::Idle);
+            mouse.kind = Up(Left);
+            mouse.column = 1;
+            mouse.modifiers = KeyModifiers::NONE;
+            selection.mouse(mouse, hit, text, &mut clicks, Instant::now());
+            assert_eq!(
+                clicks.released(mouse, hit_offset),
+                (!drag).then_some(KeyModifiers::CONTROL)
+            );
+        }
+    }
+
+    #[test]
+    fn control_arrows_jump_between_unicode_word_starts() {
+        let text = "cafe\u{301},  don't\r\n界";
+        let second = text.find("don't").unwrap();
+        let third = text.find('界').unwrap();
+        for (start, key, expected) in [
+            (0, KeyCode::Left, 0),
+            (0, KeyCode::Right, second),
+            (second + 2, KeyCode::Left, second),
+            (second + 2, KeyCode::Right, third),
+            (third, KeyCode::Left, second),
+            (third, KeyCode::Right, text.len()),
+            (text.len(), KeyCode::Right, text.len()),
+        ] {
+            let page = layout(text, start, 30, 5, false);
+            let action = key_action(
+                key,
+                &page,
+                || text,
+                Selection::at(start),
+                "\n",
+                KeyModifiers::CONTROL,
+            );
+            assert!(matches!(action, Action::Move(i) if i == expected));
+        }
+    }
+
+    #[test]
+    fn repeated_clicks_keep_the_first_target_when_markers_appear() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind::*;
+        let source = "before\r\n \r\n**cafe\u{301}** here\r\nnext\r\n\r\nafter";
+        let mut selection = Selection::default();
+        let mut clicks = Clicks::default();
+        let start = Instant::now();
+        for (ms, expected) in [
+            (500, ""),
+            (600, "cafe\u{301}"),
+            (700, "**cafe\u{301}** here\r\nnext"),
+            (800, ""),
+            (1300, ""),
+        ] {
+            for kind in [Down(Left), Up(Left)] {
+                let page = selected_layout(source, selection, 40, 10, false);
+                let m = MouseEvent {
+                    kind,
+                    column: 1,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                };
+                selection.mouse(
+                    m,
+                    page.hit(1, 2, 0, 10),
+                    source,
+                    &mut clicks,
+                    start + Duration::from_millis(ms),
+                );
+            }
+            assert_eq!(&source[selection.range()], expected);
+        }
     }
 }

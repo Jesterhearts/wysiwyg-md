@@ -1,0 +1,745 @@
+use std::cell::OnceCell;
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::io::Write;
+use std::ops::Range;
+use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
+
+use crop::Rope;
+use unicode_segmentation::GraphemeCursor;
+
+use crate::editing::EditDelta;
+use crate::markdown;
+use crate::selection::Selection;
+
+pub const HISTORY_LIMIT: usize = 1000;
+pub const TYPING_PAUSE: Duration = Duration::from_millis(750);
+
+#[derive(Debug, PartialEq)]
+pub enum SaveOutcome {
+    Saved,
+    Conflict(String),
+}
+
+pub fn save(
+    path: &Path,
+    text: &Rope,
+    saved: Option<&Rope>,
+    confirmed: Option<&str>,
+) -> io::Result<SaveOutcome> {
+    let exists = path.try_exists()?;
+    let target = if exists {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let directory = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if !exists {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(directory)?;
+    for chunk in text.chunks() {
+        file.write_all(chunk.as_bytes())?;
+    }
+    if exists {
+        file.as_file()
+            .set_permissions(fs::metadata(&target)?.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    if !exists {
+        file.persist_noclobber(target)?;
+        return Ok(SaveOutcome::Saved);
+    }
+
+    // Check after syncing to minimize the time between comparison and rename.
+    let disk = fs::read_to_string(&target)?;
+    if !saved.is_some_and(|previous| previous == disk.as_str())
+        && confirmed != Some(disk.as_str())
+        && text != disk.as_str()
+    {
+        return Ok(SaveOutcome::Conflict(disk));
+    }
+    file.persist(target)?;
+    Ok(SaveOutcome::Saved)
+}
+
+struct Change {
+    before: Rope,
+    selection: Selection,
+    after: Rope,
+    after_selection: Selection,
+    deltas: Vec<EditDelta>,
+}
+
+pub enum History {
+    Undo,
+    Redo,
+}
+
+pub struct Document {
+    pub text: Rope,
+    pub(crate) saved: Option<Rope>,
+    clean: Rope,
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    pub last_typed: Option<Instant>,
+    pub(crate) source: OnceCell<String>,
+    markdown: OnceCell<markdown::Preview>,
+}
+
+impl Document {
+    pub fn untitled() -> Self {
+        Self::from_stdin(String::new())
+    }
+
+    pub fn from_stdin(source: String) -> Self {
+        Self {
+            saved: None,
+            ..Self::new(source)
+        }
+    }
+
+    pub fn new(source: String) -> Self {
+        let text = Rope::from(source.as_str());
+        Self {
+            saved: Some(text.clone()),
+            clean: text.clone(),
+            text,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            last_typed: None,
+            source: OnceCell::from(source),
+            markdown: OnceCell::new(),
+        }
+    }
+
+    pub fn source(&self) -> &str {
+        self.source.get_or_init(|| self.text.to_string())
+    }
+
+    pub fn preview(
+        &self,
+        syntax: &mut markdown::SyntaxCache,
+    ) -> &markdown::Preview {
+        self.markdown
+            .get_or_init(|| markdown::Preview::new(self.source(), syntax))
+    }
+
+    pub fn details_blocks_if_present(
+        &self,
+        syntax: &mut markdown::SyntaxCache,
+    ) -> Vec<markdown::DetailsBlock> {
+        if let Some(preview) = self.markdown.get() {
+            return preview.details_blocks();
+        }
+        let has_frontmatter = self
+            .text
+            .chunks()
+            .next()
+            .is_some_and(|c| c.starts_with("---"));
+        if has_frontmatter || self.text.chunks().any(|c| c.contains('<')) {
+            return self.preview(syntax).details_blocks();
+        }
+        Vec::new()
+    }
+
+    pub fn save(
+        &mut self,
+        path: &Path,
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
+        self.save_with_baseline(path, true, confirmed)
+    }
+
+    pub fn save_as(
+        &mut self,
+        path: &Path,
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
+        self.save_with_baseline(path, false, confirmed)
+    }
+
+    fn save_with_baseline(
+        &mut self,
+        path: &Path,
+        use_saved: bool,
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
+        self.last_typed = None;
+        let baseline = use_saved.then_some(self.saved.as_ref()).flatten();
+        let outcome = save(path, &self.text, baseline, confirmed)?;
+        if outcome == SaveOutcome::Saved {
+            self.saved = Some(self.text.clone());
+            self.clean = self.text.clone();
+        }
+        Ok(outcome)
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.text != self.clean
+    }
+
+    #[cfg(test)]
+    pub fn restore(
+        &mut self,
+        direction: History,
+    ) -> Option<Selection> {
+        self.restore_with_deltas(direction)
+            .map(|(selection, _)| selection)
+    }
+
+    pub fn restore_with_deltas(
+        &mut self,
+        direction: History,
+    ) -> Option<(Selection, Vec<EditDelta>)> {
+        self.last_typed = None;
+        let (selection, adjustments) = match direction {
+            History::Undo => {
+                let change = self.undo.pop_back()?;
+                self.text = change.before.clone();
+                let selection = change.selection;
+                let mut shift: isize = 0;
+                let mut adjustments = Vec::with_capacity(change.deltas.len());
+                for d in &change.deltas {
+                    let after_start = d.start.saturating_add_signed(shift);
+                    adjustments.push(EditDelta {
+                        start: after_start,
+                        removed_len: d.inserted_len,
+                        inserted_len: d.removed_len,
+                    });
+                    shift += d.inserted_len as isize - d.removed_len as isize;
+                }
+                adjustments.reverse();
+                self.redo.push(change);
+                (selection, adjustments)
+            }
+            History::Redo => {
+                let change = self.redo.pop()?;
+                self.text = change.after.clone();
+                let selection = change.after_selection;
+                let adjustments = change.deltas.iter().rev().cloned().collect();
+                self.undo.push_back(change);
+                (selection, adjustments)
+            }
+        };
+        self.source.take();
+        self.markdown.take();
+        Some((selection, adjustments))
+    }
+
+    pub fn replace(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        typed_at: Option<Instant>,
+    ) -> usize {
+        self.replace_with_selection(selection, range, insert, None, typed_at)
+            .cursor
+    }
+
+    pub fn replace_with_deltas(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        deltas: Vec<EditDelta>,
+    ) -> usize {
+        self.replace_inner(selection, range, insert, None, None, Some(deltas))
+            .cursor
+    }
+
+    pub fn replace_with_selection_and_deltas(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        after_selection: Option<Selection>,
+        deltas: Vec<EditDelta>,
+    ) -> Selection {
+        self.replace_inner(
+            selection,
+            range,
+            insert,
+            after_selection,
+            None,
+            Some(deltas),
+        )
+    }
+
+    fn snap_selection(
+        &self,
+        sel: Selection,
+    ) -> Selection {
+        let len = self.text.byte_len();
+        let a = sel.anchor.min(len);
+        let c = sel.cursor.min(len);
+        if a == c {
+            return Selection::at(self.snap_cursor(c));
+        }
+        if a < c {
+            Selection {
+                anchor: self.snap_boundary(a, false),
+                cursor: self.snap_boundary(c, true),
+                drag_reveal: None,
+            }
+        } else {
+            Selection {
+                anchor: self.snap_boundary(a, true),
+                cursor: self.snap_boundary(c, false),
+                drag_reveal: None,
+            }
+        }
+    }
+
+    pub fn replace_with_selection(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        after_selection: Option<Selection>,
+        typed_at: Option<Instant>,
+    ) -> Selection {
+        self.replace_inner(selection, range, insert, after_selection, typed_at, None)
+    }
+
+    fn replace_inner(
+        &mut self,
+        selection: Selection,
+        range: Range<usize>,
+        insert: &str,
+        after_selection: Option<Selection>,
+        typed_at: Option<Instant>,
+        explicit_deltas: Option<Vec<EditDelta>>,
+    ) -> Selection {
+        let previous = self.last_typed.take();
+        let end = range.start + insert.len();
+        if self.text.byte_slice(range.clone()) == insert {
+            return after_selection
+                .map(|s| self.snap_selection(s))
+                .unwrap_or_else(|| Selection::at(self.snap_cursor(end)));
+        }
+        let continuing = explicit_deltas.is_none()
+            && after_selection.is_none()
+            && range.is_empty()
+            && previous
+                .zip(typed_at)
+                .is_some_and(|(last, now)| now.duration_since(last) < TYPING_PAUSE);
+        self.last_typed = typed_at;
+        let before = self.text.clone();
+        self.text.replace(range.clone(), insert);
+        self.source.take();
+        if let Some(preview) = self.markdown.get_mut()
+            && !preview.update(&before, &self.text, range.clone(), insert.len())
+        {
+            self.markdown.take();
+        }
+        let cursor = self.snap_cursor(end);
+        let final_selection = after_selection
+            .map(|s| self.snap_selection(s))
+            .unwrap_or_else(|| Selection::at(cursor));
+        self.redo.clear();
+        if continuing
+            && let Some(change) = self.undo.back_mut()
+            && change.deltas.len() == 1
+            && change.after_selection == Selection::at(selection.cursor)
+            && range.start == change.deltas[0].start + change.deltas[0].inserted_len
+        {
+            change.after = self.text.clone();
+            change.after_selection = final_selection;
+            change.deltas[0].inserted_len += insert.len();
+            return final_selection;
+        }
+        if self.undo.len() == HISTORY_LIMIT {
+            self.undo.pop_front();
+        }
+        let deltas = explicit_deltas.unwrap_or_else(|| {
+            vec![EditDelta {
+                start: range.start,
+                removed_len: range.len(),
+                inserted_len: insert.len(),
+            }]
+        });
+        self.undo.push_back(Change {
+            before,
+            selection,
+            after: self.text.clone(),
+            after_selection: final_selection,
+            deltas,
+        });
+        final_selection
+    }
+
+    pub fn snap_cursor(
+        &self,
+        end: usize,
+    ) -> usize {
+        self.snap_boundary(end, true)
+    }
+
+    pub fn snap_boundary(
+        &self,
+        offset: usize,
+        forward: bool,
+    ) -> usize {
+        // An edit can join neighboring graphemes, for example around a ZWJ.
+        let line = self.text.line_of_byte(offset);
+        let start = self.text.byte_of_line(line);
+        let stop = self.text.byte_of_line((line + 1).min(self.text.line_len()));
+        let source = self.text.byte_slice(start..stop).to_string();
+        let mut cursor = GraphemeCursor::new(offset - start, source.len(), true);
+        if cursor.is_boundary(&source, 0).expect("complete source") {
+            offset
+        } else if forward {
+            start
+                + cursor
+                    .next_boundary(&source, 0)
+                    .expect("complete source")
+                    .unwrap_or(source.len())
+        } else {
+            start
+                + cursor
+                    .prev_boundary(&source, 0)
+                    .expect("complete source")
+                    .unwrap_or(0)
+        }
+    }
+
+    pub fn snap_range(
+        &self,
+        range: Range<usize>,
+    ) -> Range<usize> {
+        self.snap_boundary(range.start, false)..self.snap_boundary(range.end, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    use super::Document;
+    use super::History;
+    use super::SaveOutcome;
+    use crate::editor::Action;
+    use crate::editor::key_action;
+    use crate::selection::Selection;
+
+    #[test]
+    fn typing_and_backspacing_in_the_middle_use_only_local_text() {
+        let side = "A **paragraph** with some text.\r\n\r\n".repeat(5000);
+        let original = format!("{side}abc\r\n\r\n{side}");
+        let mut document = Document::new(original.clone());
+        let mut syntax = Default::default();
+        let view = crate::layout::View {
+            width: 72,
+            height: 12,
+            kitty: false,
+        };
+        let mut selection = Selection::at(side.len() + 1);
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('界'),
+            KeyCode::Backspace,
+            KeyCode::Backspace,
+        ] {
+            let index = document.preview(&mut syntax);
+            let window = view.window(&document.text, index, selection.cursor);
+            let page = view.page(&window, index, selection, Default::default());
+            assert_eq!(page.rows[page.caret.0].hit(page.caret.1), selection.cursor);
+            let Action::Replace(range, value) = key_action(
+                code,
+                &page,
+                || document.source(),
+                selection,
+                "\r\n",
+                KeyModifiers::NONE,
+            ) else {
+                panic!("expected an edit");
+            };
+            selection = Selection::at(document.replace(selection, range, &value, None));
+            document.preview(&mut syntax);
+            assert!(document.source.get().is_none(), "rebuilt the whole note");
+        }
+        assert_eq!(document.text, original.as_str());
+        assert!(!document.dirty());
+    }
+
+    #[test]
+    fn editing_a_distant_fence_and_restoring_history_updates_the_preview() {
+        let mut document = Document::new(format!("```\n{}**word**", "text\n".repeat(200)));
+        let mut syntax = Default::default();
+        let mut preview = |doc: &mut Document| {
+            let index = doc.preview(&mut syntax);
+            let view = crate::layout::View {
+                width: 30,
+                height: 8,
+                kitty: false,
+            };
+            let window = view.window(&doc.text, index, doc.text.byte_len());
+            let page = view.page(&window, index, Selection::default(), Default::default());
+            page.rows
+                .last()
+                .unwrap()
+                .glyphs
+                .iter()
+                .map(|g| g.text)
+                .collect::<String>()
+        };
+        assert_eq!(preview(&mut document), "**word**");
+        document.replace(Selection::default(), 0..3, "abc", None);
+        assert_eq!(preview(&mut document), "word");
+        document.restore(History::Undo).unwrap();
+        assert_eq!(preview(&mut document), "**word**");
+        document.restore(History::Redo).unwrap();
+        assert_eq!(preview(&mut document), "word");
+    }
+
+    #[test]
+    fn rope_edit_across_chunks_snaps_to_the_joined_grapheme() {
+        let mut document = Document::new(format!("a{}\n\u{301}b", "界".repeat(5000)));
+        assert!(document.text.chunks().count() > 1);
+        let cursor = document.replace(Selection::at(15002), 1..15002, "", None);
+        assert_eq!(document.source(), "a\u{301}b");
+        assert_eq!(document.text, document.source());
+        assert_eq!(cursor, "a\u{301}".len());
+        assert_eq!(document.restore(History::Undo).unwrap().cursor, 15002);
+        assert!(!document.dirty());
+        assert_eq!(document.restore(History::Redo).unwrap().cursor, cursor);
+        assert_eq!(document.source(), "a\u{301}b");
+    }
+
+    #[test]
+    fn typing_pause_is_measured_from_the_last_character() {
+        let mut doc = Document::new("old".into());
+        let start = Instant::now();
+        let mut selection = Selection {
+            anchor: 3,
+            cursor: 0,
+            drag_reveal: None,
+        };
+        for (ms, value) in [(0, "a"), (500, " "), (1000, "界"), (1750, "!")] {
+            let now = start + Duration::from_millis(ms);
+            let cursor = doc.replace(selection, selection.range(), value, Some(now));
+            selection = Selection::at(cursor);
+        }
+        assert_eq!(doc.source(), "a 界!");
+        assert_eq!(doc.restore(History::Undo).unwrap().cursor, "a 界".len());
+        assert_eq!(doc.source(), "a 界");
+        let restored = doc.restore(History::Undo).unwrap();
+        assert_eq!((restored.anchor, restored.cursor), (3, 0));
+        assert_eq!(doc.source(), "old");
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界".len());
+        assert_eq!(doc.source(), "a 界");
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界!".len());
+        assert_eq!(doc.source(), "a 界!");
+    }
+
+    #[test]
+    fn saving_pasting_and_restoring_end_typing_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = Document::new(String::new());
+        let now = Some(Instant::now());
+        doc.replace(Selection::at(0), 0..0, "a", now);
+        doc.save(&dir.path().join("notes.md"), None).unwrap();
+        doc.replace(Selection::at(1), 1..1, "b", now);
+        doc.replace(Selection::at(2), 2..2, "paste", None);
+        doc.replace(Selection::at(7), 7..7, "c", now);
+        assert!(doc.restore(History::Undo).is_some());
+        assert_eq!(doc.source(), "abpaste");
+        assert!(doc.restore(History::Undo).is_some());
+        assert_eq!(doc.source(), "ab");
+        assert!(doc.restore(History::Undo).is_some());
+        assert!(!doc.dirty());
+        assert!(doc.restore(History::Redo).is_some());
+        doc.replace(Selection::at(2), 2..2, "d", now);
+        assert!(doc.restore(History::Undo).is_some());
+        assert_eq!(doc.source(), "ab");
+    }
+
+    #[test]
+    fn history_tracks_saved_text_across_undo_redo_and_new_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let mut doc = Document::new(String::new());
+        assert!(doc.restore(History::Undo).is_none());
+        doc.replace(Selection::at(0), 0..0, "a", Some(Instant::now()));
+        doc.save(&path, None).unwrap();
+        doc.replace(Selection::at(1), 1..1, "\r\n**paste**", None);
+        assert!(doc.save(&dir.path().join("missing/file"), None).is_err());
+        assert!(doc.dirty());
+        assert_eq!(doc.restore(History::Undo).unwrap().cursor, 1);
+        assert_eq!(doc.source(), "a");
+        assert!(!doc.dirty());
+        assert_eq!(doc.restore(History::Undo).unwrap().cursor, 0);
+        assert!(doc.dirty());
+        doc.replace(Selection::at(0), 0..0, "", None);
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, 1);
+        assert!(!doc.dirty());
+        assert!(doc.restore(History::Redo).is_some());
+        assert_eq!(doc.source(), "a\r\n**paste**");
+        assert!(doc.restore(History::Undo).is_some());
+        assert!(doc.restore(History::Undo).is_some());
+        doc.replace(Selection::at(0), 0..0, "b", None);
+        assert!(doc.dirty());
+        assert!(doc.restore(History::Redo).is_none());
+        assert_eq!(doc.source(), "b");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "a");
+    }
+
+    #[test]
+    fn history_discards_the_oldest_edit_at_capacity() {
+        let mut doc = Document::new(String::new());
+        for i in 0..=crate::document::HISTORY_LIMIT {
+            doc.replace(Selection::at(i), i..i, "x", None);
+        }
+        while doc.restore(History::Undo).is_some() {}
+        assert_eq!(doc.source(), "x");
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn saving_keeps_source_markers_and_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.md");
+        let mut doc = Document::new("before".into());
+        assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
+        let source = "# Hello\r\n_**world**_\r\n";
+        doc.replace(Selection::at(0), 0..6, source, None);
+        assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn overwrite_confirmation_only_applies_to_the_version_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let mut doc = Document::new("old".into());
+        doc.replace(Selection::at(0), 0..3, "local", None);
+        std::fs::write(&path, "one").unwrap();
+        assert_eq!(
+            doc.save(&path, None).unwrap(),
+            SaveOutcome::Conflict("one".into())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+        assert!(doc.dirty());
+        std::fs::write(&path, "two").unwrap();
+        assert_eq!(
+            doc.save(&path, Some("one")).unwrap(),
+            SaveOutcome::Conflict("two".into())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        assert_eq!(doc.save(&path, Some("two")).unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "local");
+        assert!(!doc.dirty());
+        doc.restore(History::Undo).unwrap();
+        assert!(doc.dirty());
+        assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
+    }
+
+    #[test]
+    fn save_preserves_unreadable_text_and_accepts_matching_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let mut doc = Document::new("old".into());
+        doc.replace(Selection::at(0), 0..3, "local", None);
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = doc.save(&path, None).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        assert!(doc.dirty());
+
+        std::fs::write(&path, "local").unwrap();
+        assert_eq!(doc.save(&path, None).unwrap(), SaveOutcome::Saved);
+        assert!(!doc.dirty());
+    }
+
+    #[test]
+    fn first_save_protects_even_an_empty_file_created_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let mut doc = Document::untitled();
+        assert!(!doc.dirty());
+        doc.replace(Selection::at(0), 0..0, "local", None);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            doc.save(&path, None).unwrap(),
+            SaveOutcome::Conflict(String::new())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn stdin_document_stays_clean_until_edited_and_protects_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.md");
+        std::fs::write(&path, "piped").unwrap();
+
+        let mut doc = Document::from_stdin("piped".into());
+        assert!(!doc.dirty());
+
+        // Editing marks dirty; undoing back to piped text restores clean state.
+        doc.replace(Selection::at(5), 5..5, " edit", None);
+        assert!(doc.dirty());
+        // Existing file with original stdin text is still protected because it
+        // was not loaded from disk.
+        assert_eq!(
+            doc.save(&path, None).unwrap(),
+            SaveOutcome::Conflict("piped".into())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "piped");
+
+        doc.restore(History::Undo).unwrap();
+        assert!(!doc.dirty());
+
+        // Saving unedited stdin content to a brand-new file writes all piped
+        // text.
+        let fresh = dir.path().join("fresh.md");
+        assert_eq!(doc.save(&fresh, None).unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "piped");
+        assert!(!doc.dirty());
+        assert!(doc.saved.is_some());
+    }
+
+    use crate::tabs::Tab;
+
+    #[test]
+    fn redo_preserves_custom_post_edit_selection() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 6. Redo preserves custom post-edit selection (caret inside **** and
+        //    link placeholder).
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("redo.md".into(), Document::new(String::new()))],
+            false,
+        );
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "****");
+        assert_eq!(editor.tabs[0].selection, Selection::at(2));
+        press(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "");
+        press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "****");
+        assert_eq!(editor.tabs[0].selection, Selection::at(2));
+    }
+}

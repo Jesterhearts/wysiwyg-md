@@ -951,4 +951,153 @@ mod tests {
         assert!(preview.update(&before, &rope, 13..13, 1));
         compare(&preview, &rope, 14);
     }
+
+    use crate::document::Document;
+    use crate::selection::Selection;
+
+    #[test]
+    fn incremental_multiline_image_window_expansion_avoids_double_counting() {
+        use crop::Rope;
+
+        // Separate each multiline image with a blank line so each image forms
+        // its own paragraph checkpoint for incremental Preview updates.
+        let mut doc = String::new();
+        for i in 0..120 {
+            doc.push_str(&format!("![a{i}\nb{i}\nc{i}](pic.png)\n\n"));
+        }
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut rope = Rope::from(doc.as_str());
+        let mut preview = crate::markdown::Preview::new(&doc, &mut cache);
+
+        // Apply a length-changing local edit in the middle so Preview.edit
+        // produces three distinct segments (unchanged prefix, edited middle,
+        // and non-zero shifted suffix).
+        let mid = doc.find("a60").unwrap();
+        let replacement = "edited_longer_60";
+        let before = rope.clone();
+        rope.replace(mid..mid + 3, replacement);
+        assert!(preview.update(&before, &rope, mid..mid + 3, replacement.len()));
+
+        let view = crate::layout::View {
+            width: 40,
+            height: 10,
+            kitty: false,
+        };
+        let focus = rope.byte_of_line(240);
+        let window = view.window(&rope, &preview, focus);
+        let first_line = rope.line_of_byte(window.start);
+        let last_line = rope.line_of_byte(window.start + window.text.len());
+        // Each 4-line block (3-line image + blank line) displays as 2 rows, so
+        // margin = 14 displayed rows needs 28 source lines on each side.
+        assert!(first_line <= 240 - 28, "first_line={first_line}");
+        assert!(last_line >= 240 + 28, "last_line={last_line}");
+
+        // Verify incremental helpers across ranges crossing both edit
+        // boundaries as well as ranges strictly inside the shifted suffix.
+        let full_text = rope.to_string();
+        let fresh = crate::markdown::parse(&full_text, &mut cache);
+        let fresh_md = fresh.formats(&full_text, 0..full_text.len(), usize::MAX, None);
+        for range in [
+            rope.byte_of_line(50)..rope.byte_of_line(350),
+            rope.byte_of_line(280)..rope.byte_of_line(420),
+            rope.byte_of_line(10)..rope.byte_of_line(245),
+        ] {
+            let expected_start: usize = fresh_md
+                .images
+                .iter()
+                .filter(|img| range.start <= img.range.start && img.range.start < range.end)
+                .map(|img| {
+                    rope.line_of_byte(img.range.end)
+                        .saturating_sub(rope.line_of_byte(img.range.start))
+                })
+                .sum();
+            let expected_end: usize = fresh_md
+                .images
+                .iter()
+                .filter(|img| range.start < img.range.end && img.range.end <= range.end)
+                .map(|img| {
+                    rope.line_of_byte(img.range.end)
+                        .saturating_sub(rope.line_of_byte(img.range.start))
+                })
+                .sum();
+            assert_eq!(
+                preview.extra_image_lines_starting_in(&rope, range.clone()),
+                expected_start
+            );
+            assert_eq!(
+                preview.extra_image_lines_ending_in(&rope, range),
+                expected_end
+            );
+        }
+    }
+
+    #[test]
+    fn large_highlighted_code_fence_keeps_window_lookup_local_and_marks_no_image() {
+        use crop::Rope;
+
+        let mut doc = String::from("```rust\n");
+        for i in 0..200 {
+            doc.push_str(&format!("let value_{i}: usize = {i};\n"));
+        }
+        doc.push_str("```\n");
+
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let preview = crate::markdown::Preview::new(&doc, &mut cache);
+        let rope = Rope::from(doc.as_str());
+        let start = rope.byte_of_line(190);
+        let end = rope.byte_len();
+        let sub = preview.window(start..end);
+        let md = sub.formats(&doc[start..end], start..end, usize::MAX, None);
+        // All bytes inside the fence must be marked no_image.
+        assert!(md.formats[start].no_image);
+        // And syntax-color spans from lines 0..180 must not have been copied
+        // into the tail window (verifying `furthest_end` was not polluted by
+        // the fence).
+        let full = crate::markdown::parse(&doc, &mut cache);
+        assert!(
+            sub.span_count() * 5 < full.span_count(),
+            "tail window copied {} spans out of {}",
+            sub.span_count(),
+            full.span_count()
+        );
+        // Direct sanity check: formatting the tail window works cleanly and
+        // marks syntax colors on the tail line.
+        assert_ne!(md.formats[start].foreground, ratatui::style::Color::Reset);
+    }
+
+    #[test]
+    fn completing_unclosed_leading_yaml_frontmatter_after_blank_lines() {
+        // 5. Completing unclosed leading YAML frontmatter after blank lines
+        //    triggers a full reparse.
+        let unclosed = "---\na: 1\n\nb: 2\n\n";
+        let mut doc = Document::new(unclosed.into());
+        let mut syntax = Default::default();
+        assert!(doc.preview(&mut syntax).details_blocks().is_empty());
+        let end = doc.text.byte_len();
+        doc.replace(Selection::at(end), end..end, "---\n", None);
+        let blocks = doc.preview(&mut syntax).details_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].summary, "Frontmatter");
+    }
+
+    #[test]
+    fn editing_frontmatter_closing_fence_with_later_rule_forces_reparse() {
+        // 2. Editing a frontmatter closing fence when a later `---` exists
+        //    forces a full reparse so the cached preview matches a fresh parse.
+        let fm_with_rule = "---\ntitle: hi\n---\n\npara1\n\npara2\n\n---\n\nafter\n";
+        let mut doc = Document::new(fm_with_rule.into());
+        let mut syntax = Default::default();
+        let before_blocks = doc.preview(&mut syntax).details_blocks();
+        assert_eq!(before_blocks.len(), 1);
+        assert_eq!(before_blocks[0].range, 0..17);
+
+        // Break the first closing fence (`---` -> `-x--`), extending
+        // frontmatter to the later `---`.
+        doc.replace(Selection::at(15), 15..15, "x", None);
+        let after_blocks = doc.preview(&mut syntax).details_blocks();
+        let fresh = crate::markdown::parse(doc.source(), &mut Default::default());
+        assert_eq!(after_blocks.len(), 1);
+        assert_eq!(after_blocks[0].range, fresh.details[0].range);
+        assert!(after_blocks[0].range.end > 30);
+    }
 }

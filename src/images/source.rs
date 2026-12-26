@@ -511,3 +511,323 @@ pub(super) fn format_badge(
         _ => format!("[{short_prefix}: {caption}]"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use super::is_network_path;
+    use super::local_image_open_target;
+    use super::normalize_windows_drive_path;
+    use super::resolve_source;
+    use super::validate_local_open_target;
+    use crate::images::OpenTarget;
+    use crate::images::ResolvedSource;
+
+    #[test]
+    fn resolves_local_remote_and_file_urls() {
+        assert_eq!(
+            resolve_source("https://example.com/a.png", None),
+            ResolvedSource::Remote("https://example.com/a.png".into())
+        );
+        assert_eq!(
+            resolve_source("diagram.png", Some(Path::new("/notes"))),
+            ResolvedSource::Local(PathBuf::from("/notes/diagram.png"))
+        );
+        assert_eq!(
+            resolve_source("file:///tmp/pic%201.png", None),
+            ResolvedSource::Local(PathBuf::from("/tmp/pic 1.png"))
+        );
+        assert!(matches!(
+            resolve_source("", None),
+            ResolvedSource::Invalid(_)
+        ));
+        assert!(matches!(
+            resolve_source("ftp://example.com/a.png", None),
+            ResolvedSource::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn normalizes_windows_drive_paths_in_file_urls() {
+        assert_eq!(
+            normalize_windows_drive_path("/C:/images/photo.png"),
+            "C:/images/photo.png"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("/d|/images/photo.png"),
+            "d:/images/photo.png"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("/tmp/photo.png"),
+            "/tmp/photo.png"
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_source("file:///C:/images/photo.png", Some(Path::new(r"D:\notes")),),
+                ResolvedSource::Local(PathBuf::from("C:/images/photo.png"))
+            );
+            assert_eq!(
+                resolve_source(
+                    "file://localhost/C:/images/photo.png",
+                    Some(Path::new(r"D:\notes")),
+                ),
+                ResolvedSource::Local(PathBuf::from("C:/images/photo.png"))
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_query_fragment_colons_and_windows_verbatim_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let diagram = dir.path().join("diagram.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([1, 2, 3, 255]))
+            .save(&diagram)
+            .unwrap();
+        assert_eq!(
+            resolve_source("diagram.png?v=12:30", Some(dir.path())),
+            ResolvedSource::Local(diagram.clone())
+        );
+        assert_eq!(
+            resolve_source("diagram.png#fig:1", Some(dir.path())),
+            ResolvedSource::Local(diagram)
+        );
+        assert!(matches!(
+            resolve_source("data:image/png;base64,AA", Some(dir.path())),
+            ResolvedSource::Invalid(_)
+        ));
+
+        // Windows verbatim disk paths are allowed while UNC and device paths
+        // stay blocked.
+        assert!(!is_network_path(r"\\?\C:\notes\photo.png"));
+        assert!(!is_network_path(r"\\?\D:/notes/photo.png"));
+        assert!(!is_network_path(r"\\?\C:"));
+        assert!(is_network_path(r"\\?\UNC\server\share\photo.png"));
+        assert!(is_network_path(r"\\.\COM1"));
+        assert!(is_network_path(r"\\.\C:\notes\photo.png"));
+        assert!(is_network_path(r"\\server\share\photo.png"));
+        assert!(is_network_path("//server/share/photo.png"));
+        assert!(is_network_path("//?/C:/notes/photo.png"));
+        assert!(matches!(
+            resolve_source("photo.png", Some(Path::new(r"\\?\C:\notes"))),
+            ResolvedSource::Local(_)
+        ));
+        assert!(matches!(
+            resolve_source("photo.png", Some(Path::new(r"\\?\UNC\server\share"))),
+            ResolvedSource::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn preserves_leading_spaces_in_markdown_and_trims_html_src() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_source(" photo.png", Some(dir.path())),
+            ResolvedSource::Local(dir.path().join(" photo.png"))
+        );
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let md_doc = "![spaced](< photo.png>)\n\n<img src=\"  photo.png  \" alt=\"html\" />\n";
+        let idx = crate::markdown::parse(md_doc, &mut cache);
+        let md = idx.formats(md_doc, 0..md_doc.len(), usize::MAX, None);
+        assert_eq!(md.images.len(), 2);
+        assert_eq!(md.images[0].src, " photo.png");
+        assert_eq!(
+            resolve_source(&md.images[0].src, Some(dir.path())),
+            ResolvedSource::Local(dir.path().join(" photo.png"))
+        );
+        assert_eq!(md.images[1].src, "photo.png");
+        assert_eq!(
+            resolve_source(&md.images[1].src, Some(dir.path())),
+            ResolvedSource::Local(dir.path().join("photo.png"))
+        );
+    }
+
+    #[test]
+    fn validates_local_open_target_extensions_truncation_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Real PNG with `.png` extension passes; non-image extension or
+        // mismatched format/extension is rejected before OS handoff.
+        let good_png = dir.path().join("good.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&good_png)
+            .unwrap();
+        assert!(validate_local_open_target(&good_png).is_ok());
+
+        let polyglot_sh = dir.path().join("evil.sh");
+        fs::copy(&good_png, &polyglot_sh).unwrap();
+        assert!(validate_local_open_target(&polyglot_sh).is_err());
+
+        let real_gif = dir.path().join("real.gif");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&real_gif)
+            .unwrap();
+        let disguised_png = dir.path().join("disguised.png");
+        fs::copy(&real_gif, &disguised_png).unwrap();
+        assert!(validate_local_open_target(&disguised_png).is_err());
+
+        #[cfg(unix)]
+        {
+            let symlink_to_sh = dir.path().join("symlink.png");
+            std::os::unix::fs::symlink(&polyglot_sh, &symlink_to_sh).unwrap();
+            assert!(validate_local_open_target(&symlink_to_sh).is_err());
+        }
+
+        // Truncated PNG, BMP, and GIF files are rejected.
+        let trunc_png = dir.path().join("trunc.png");
+        let full_png = fs::read(&good_png).unwrap();
+        fs::write(&trunc_png, &full_png[..full_png.len() / 2]).unwrap();
+        assert!(
+            validate_local_open_target(&trunc_png).is_err(),
+            "truncated PNG must be rejected before handing to external viewer"
+        );
+
+        let valid_bmp = dir.path().join("valid.bmp");
+        image::RgbImage::from_pixel(24, 24, image::Rgb([40, 120, 200]))
+            .save(&valid_bmp)
+            .unwrap();
+        let valid_bytes = fs::read(&valid_bmp).unwrap();
+        let trunc_bmp = dir.path().join("trunc.bmp");
+        fs::write(&trunc_bmp, &valid_bytes[..60]).unwrap();
+        assert!(
+            validate_local_open_target(&trunc_bmp).is_err(),
+            "truncated BMP must be rejected before handing to external viewer"
+        );
+
+        let valid_gif = dir.path().join("valid.gif");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 180, 90, 255]))
+            .save(&valid_gif)
+            .unwrap();
+        let full_gif = fs::read(&valid_gif).unwrap();
+        let trunc_gif = dir.path().join("trunc.gif");
+        fs::write(&trunc_gif, &full_gif[..full_gif.len() / 2]).unwrap();
+        assert!(
+            validate_local_open_target(&trunc_gif).is_err(),
+            "truncated GIF must be rejected before handing to external viewer"
+        );
+
+        // Supported JPEG and PNG extension aliases (`.jfif`, `.apng`) match
+        // their file formats, while mismatched content is rejected.
+        let jfif_path = dir.path().join("photo.jfif");
+        image::RgbImage::from_pixel(20, 20, image::Rgb([10, 40, 90]))
+            .save(&jfif_path)
+            .unwrap();
+        assert!(validate_local_open_target(&jfif_path).is_ok());
+        assert_eq!(
+            local_image_open_target("photo.jfif", Some(dir.path())),
+            Some(OpenTarget::Local(jfif_path))
+        );
+
+        let apng_path = dir.path().join("anim.apng");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([90, 40, 10, 255]))
+            .save(&apng_path)
+            .unwrap();
+        assert!(validate_local_open_target(&apng_path).is_ok());
+        assert_eq!(
+            local_image_open_target("anim.apng", Some(dir.path())),
+            Some(OpenTarget::Local(apng_path))
+        );
+
+        let spoofed_jfif = dir.path().join("spoof.jfif");
+        fs::copy(&good_png, &spoofed_jfif).unwrap();
+        assert!(validate_local_open_target(&spoofed_jfif).is_err());
+
+        // Truncated JPEG scans (including with an embedded APP1 thumbnail EOI)
+        // must be rejected.
+        let mut grad_rgb = image::RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                grad_rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([(x * 2) as u8, (y * 2) as u8, (x ^ y) as u8]),
+                );
+            }
+        }
+        let full_jpg_path = dir.path().join("full128.jpg");
+        grad_rgb.save(&full_jpg_path).unwrap();
+        let full_jpg = fs::read(&full_jpg_path).unwrap();
+        assert!(validate_local_open_target(&full_jpg_path).is_ok());
+
+        let trunc_jpg_path = dir.path().join("trunc128.jpg");
+        fs::write(&trunc_jpg_path, &full_jpg[..full_jpg.len() / 2]).unwrap();
+        assert!(
+            validate_local_open_target(&trunc_jpg_path).is_err(),
+            "truncated JPEG scan must be rejected by validate_local_open_target"
+        );
+
+        let fake_thumb = [0xFFu8, 0xD8, 0x00, 0xFF, 0xD9];
+        let mut with_thumb = Vec::new();
+        with_thumb.extend_from_slice(&full_jpg[..2]);
+        with_thumb.extend_from_slice(&[0xFF, 0xE1]);
+        with_thumb.extend_from_slice(&((2 + fake_thumb.len()) as u16).to_be_bytes());
+        with_thumb.extend_from_slice(&fake_thumb);
+        with_thumb.extend_from_slice(&full_jpg[2..]);
+        let with_thumb_ok = dir.path().join("thumb_ok.jpg");
+        fs::write(&with_thumb_ok, &with_thumb).unwrap();
+        assert!(validate_local_open_target(&with_thumb_ok).is_ok());
+        let with_thumb_trunc = dir.path().join("thumb_trunc.jpg");
+        fs::write(&with_thumb_trunc, &with_thumb[..with_thumb.len() / 2]).unwrap();
+        assert!(
+            validate_local_open_target(&with_thumb_trunc).is_err(),
+            "embedded APP1 thumbnail EOI must not hide a truncated main scan"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_open_target_preserves_non_utf8_unix_directory_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let base = PathBuf::from(OsStr::from_bytes(b"/tmp/dir_\xff_notes"));
+        let mut store = crate::images::ImageStore::default();
+        let display = store.resolve(
+            "pic.png",
+            "Pic",
+            Default::default(),
+            crate::images::ImageMode::Block,
+            Some(&base),
+            (60, 20),
+            crate::images::CellSize::default(),
+            false,
+        );
+        let crate::images::ImageDisplay::Fallback(fb) = display else {
+            panic!("expected Fallback in plain mode");
+        };
+        assert_eq!(
+            fb.open_target,
+            Some(crate::images::OpenTarget::Local(base.join("pic.png")))
+        );
+    }
+
+    #[test]
+    fn network_paths_and_non_image_open_targets_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+
+        assert!(matches!(
+            crate::images::resolve_source("//server/share/photo.png", None),
+            crate::images::ResolvedSource::Invalid(_)
+        ));
+        assert!(matches!(
+            crate::images::resolve_source(r"\\server\share\photo.png", None),
+            crate::images::ResolvedSource::Invalid(_)
+        ));
+        assert!(
+            crate::images::OpenTarget::Local(script)
+                .open_detached()
+                .is_err()
+        );
+        assert!(
+            crate::images::OpenTarget::Remote("file:///etc/passwd".into())
+                .open_detached()
+                .is_err()
+        );
+    }
+}

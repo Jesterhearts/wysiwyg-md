@@ -597,4 +597,27 @@ mod tests {
         );
         assert!(prompt.view().path.len() <= MAX_PATH_BYTES);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_completion_follows_directory_symlinks_and_appends_slash() {
+        use crossterm::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_dir");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("note.md"), "hi").unwrap();
+        let link = dir.path().join("link_dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut prompt = crate::save_as::SavePrompt::default();
+        prompt.open_file(Some(dir.path()));
+        prompt.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        prompt.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        prompt.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let expected_dir = format!("{}/", link.display());
+        assert_eq!(prompt.view().path, expected_dir);
+        prompt.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(prompt.view().path, format!("{expected_dir}note.md"));
+    }
 }
