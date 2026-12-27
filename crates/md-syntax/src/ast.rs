@@ -185,6 +185,31 @@ pub enum CodeBlockKind {
     Indented,
 }
 
+/// One source line inside a paragraph or heading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextLine {
+    /// Byte range of the text on this line (excluding trailing line ending).
+    ///
+    /// Leading block indentation is stripped on the first line; continuation
+    /// lines retain post-container whitespace so inline code spans and raw HTML
+    /// see literal spaces while soft breaks strip surrounding spaces.
+    pub range: TextRange,
+    /// Extra leading spaces produced when a tab stop was partially consumed by
+    /// enclosing container prefixes on a continuation line.
+    pub synthesized_spaces: usize,
+}
+
+/// One source line inside an HTML block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HtmlLine {
+    /// Byte range of the HTML text on this line (excluding trailing line
+    /// ending).
+    pub range: TextRange,
+    /// Extra leading spaces produced when a tab stop was partially consumed by
+    /// enclosing container prefixes.
+    pub synthesized_spaces: usize,
+}
+
 /// CommonMark HTML block classification (types 1 through 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -229,6 +254,8 @@ pub struct TableCell {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRow {
     pub range: TextRange,
+    /// Parsed cells present in this source row, truncated to the table's column
+    /// count. Any missing trailing cells are implicitly empty.
     pub cells: Vec<TableCell>,
 }
 
@@ -295,8 +322,12 @@ pub enum BlockKind {
         style: HeadingStyle,
         /// Leading `#` marker for ATX headings, or underline span for Setext.
         marker: TextRange,
-        /// Source span of the heading text content.
+        /// Bounding source span of the heading text content.
         content: TextRange,
+        /// Content lines (stripped of enclosing container prefixes, preserving
+        /// continuation whitespace and virtual spaces from partially consumed
+        /// tabs) used for inline parsing.
+        lines: Vec<TextLine>,
         /// Optional trailing closing `#` sequence on ATX headings.
         closing_marker: Option<TextRange>,
         /// Optional `{#id .class k=v}` attributes on ATX headings.
@@ -304,8 +335,9 @@ pub enum BlockKind {
         inlines: Vec<Inline>,
     },
     Paragraph {
-        /// Individual line content ranges belonging to this paragraph.
-        lines: Vec<TextRange>,
+        /// Individual line segments belonging to this paragraph, preserving
+        /// continuation whitespace and partial-tab virtual spaces.
+        lines: Vec<TextLine>,
         inlines: Vec<Inline>,
     },
     BlockQuote {
@@ -326,8 +358,9 @@ pub enum BlockKind {
     },
     HtmlBlock {
         kind: HtmlBlockKind,
-        /// Content line ranges (after stripping enclosing container prefixes).
-        lines: Vec<TextRange>,
+        /// Content lines (after stripping enclosing container prefixes,
+        /// preserving virtual spaces from partially consumed tabs).
+        lines: Vec<HtmlLine>,
     },
     Table {
         alignments: Vec<Alignment>,
@@ -463,6 +496,7 @@ mod tests {
     use super::InlineKind;
     use super::ListItem;
     use super::ListKind;
+    use super::TextLine;
     use super::shift_block;
     use crate::span::TextRange;
 
@@ -498,6 +532,10 @@ mod tests {
                 style: HeadingStyle::Atx,
                 marker: TextRange::new(0, 2),
                 content: TextRange::new(3, 12),
+                lines: vec![TextLine {
+                    range: TextRange::new(3, 12),
+                    synthesized_spaces: 0,
+                }],
                 closing_marker: None,
                 attributes: None,
                 inlines: vec![Inline {
@@ -551,7 +589,10 @@ mod tests {
         let mut block = Block {
             range: TextRange::new(0, 1),
             kind: BlockKind::Paragraph {
-                lines: vec![TextRange::new(0, 1)],
+                lines: vec![TextLine {
+                    range: TextRange::new(0, 1),
+                    synthesized_spaces: 0,
+                }],
                 inlines: vec![inline],
             },
         };

@@ -48,6 +48,7 @@ pub fn shift_block(
             BlockKind::Heading {
                 marker,
                 content,
+                lines,
                 closing_marker,
                 attributes,
                 inlines,
@@ -55,6 +56,9 @@ pub fn shift_block(
             } => {
                 *marker = marker.shift(delta);
                 *content = content.shift(delta);
+                for line in lines {
+                    line.range = line.range.shift(delta);
+                }
                 if let Some(cm) = closing_marker {
                     *cm = cm.shift(delta);
                 }
@@ -65,7 +69,7 @@ pub fn shift_block(
             }
             BlockKind::Paragraph { lines, inlines } => {
                 for line in lines {
-                    *line = line.shift(delta);
+                    line.range = line.range.shift(delta);
                 }
                 shift_inlines(inlines, delta);
             }
@@ -114,7 +118,7 @@ pub fn shift_block(
             }
             BlockKind::HtmlBlock { lines, .. } => {
                 for line in lines {
-                    *line = line.shift(delta);
+                    line.range = line.range.shift(delta);
                 }
             }
             BlockKind::Table {
@@ -597,6 +601,7 @@ fn block_kind_eq_step<'a>(
                 style: s1,
                 marker: m1,
                 content: c1,
+                lines: ln1,
                 closing_marker: cm1,
                 attributes: a1,
                 inlines: i1,
@@ -606,11 +611,21 @@ fn block_kind_eq_step<'a>(
                 style: s2,
                 marker: m2,
                 content: c2,
+                lines: ln2,
                 closing_marker: cm2,
                 attributes: a2,
                 inlines: i2,
             },
-        ) => l1 == l2 && s1 == s2 && m1 == m2 && c1 == c2 && cm1 == cm2 && a1 == a2 && i1 == i2,
+        ) => {
+            l1 == l2
+                && s1 == s2
+                && m1 == m2
+                && c1 == c2
+                && ln1 == ln2
+                && cm1 == cm2
+                && a1 == a2
+                && i1 == i2
+        }
         (
             BlockKind::Paragraph {
                 lines: l1,
@@ -1146,6 +1161,7 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
             style,
             marker,
             content,
+            lines,
             closing_marker,
             attributes,
             inlines,
@@ -1156,6 +1172,7 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
                 style: *style,
                 marker: *marker,
                 content: *content,
+                lines: lines.clone(),
                 closing_marker: *closing_marker,
                 attributes: attributes.clone(),
                 inlines: inlines.clone(),
@@ -1668,14 +1685,15 @@ fn fmt_block_steps(
                     style,
                     marker,
                     content,
+                    lines,
                     closing_marker,
                     attributes,
                     inlines,
                 } => write!(
                     f,
                     "Heading {{ level: {level:?}, style: {style:?}, marker: {marker:?}, content: \
-                     {content:?}, closing_marker: {closing_marker:?}, attributes: {attributes:?}, \
-                     inlines: {inlines:?} }}"
+                     {content:?}, lines: {lines:?}, closing_marker: {closing_marker:?}, \
+                     attributes: {attributes:?}, inlines: {inlines:?} }}"
                 )?,
                 BlockKind::Paragraph { lines, inlines } => {
                     write!(f, "Paragraph {{ lines: {lines:?}, inlines: {inlines:?} }}")?;

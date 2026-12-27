@@ -128,7 +128,7 @@ impl LabelKey {
                 }
             } else {
                 in_ws = false;
-                collapsed.push(ch);
+                collapsed.push(if ch == '\0' { '\u{FFFD}' } else { ch });
             }
         }
         if collapsed.ends_with(' ') {
@@ -250,10 +250,19 @@ pub fn unescape_and_decode(input: &str) -> String {
             continue;
         }
         let ch = input[i..].chars().next().expect("valid utf-8 boundary");
-        out.push(ch);
+        out.push(if ch == '\0' { '\u{FFFD}' } else { ch });
         i += ch.len_utf8();
     }
     out
+}
+
+/// Replaces U+0000 NUL characters with U+FFFD per CommonMark 2.3.
+pub fn replace_nul(input: &str) -> String {
+    if input.as_bytes().contains(&0) {
+        input.replace('\0', "\u{FFFD}")
+    } else {
+        input.to_owned()
+    }
 }
 
 #[cfg(test)]

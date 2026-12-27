@@ -2,6 +2,7 @@
 
 pub mod ast;
 mod ast_ops;
+pub mod block;
 pub mod options;
 pub mod span;
 pub mod text;
@@ -18,6 +19,7 @@ pub use ast::HeadingAttributes;
 pub use ast::HeadingLevel;
 pub use ast::HeadingStyle;
 pub use ast::HtmlBlockKind;
+pub use ast::HtmlLine;
 pub use ast::Inline;
 pub use ast::InlineKind;
 pub use ast::LinkDef;
@@ -28,6 +30,7 @@ pub use ast::SyntaxTree;
 pub use ast::TableCell;
 pub use ast::TableRow;
 pub use ast::TaskMarker;
+pub use ast::TextLine;
 pub use ast_ops::shift_block;
 pub use ast_ops::shift_inlines;
 pub use ast_ops::shift_link_def;
