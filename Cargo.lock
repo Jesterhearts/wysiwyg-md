@@ -3560,6 +3560,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-syntax"
+version = "0.1.0"
+dependencies = [
+ "html-escape",
+ "icu_properties",
+ "unicase",
+]
+
+[[package]]
 name = "md5"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

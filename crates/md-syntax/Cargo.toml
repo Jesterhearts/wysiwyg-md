@@ -1,0 +1,10 @@
+[package]
+name = "md-syntax"
+version = "0.1.0"
+edition = "2024"
+description = "Incremental GitHub Flavored Markdown parser with on-demand syntax trees."
+
+[dependencies]
+html-escape = "0.3.1"
+icu_properties = "2.4.0"
+unicase = "2.10.0"
