@@ -309,6 +309,7 @@ pub struct Index {
     links: Vec<Link>,
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
+    no_spell: Vec<Range<usize>>,
     pub(crate) suppressed_blocks: Vec<BlockSpan>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
@@ -323,6 +324,10 @@ impl Index {
         self.spans.len()
     }
 
+    pub fn no_spell(&self) -> &[Range<usize>] {
+        &self.no_spell
+    }
+
     fn no_image(
         &mut self,
         range: Range<usize>,
@@ -333,6 +338,73 @@ impl Index {
             last.end = last.end.max(range.end);
         } else {
             self.no_images.push(range);
+        }
+    }
+
+    fn push_no_spell(
+        &mut self,
+        range: Range<usize>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = self.no_spell.last_mut()
+            && range.start >= last.start
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            self.no_spell.push(range);
+        }
+    }
+
+    fn finalize_no_spell(&mut self) {
+        if self.no_spell.len() <= 1 {
+            return;
+        }
+        self.no_spell.sort_unstable_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(self.no_spell.len());
+        for range in self.no_spell.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        self.no_spell = merged;
+    }
+
+    /// Sets `no_spell` to the complement of `spellable` within `0..total_len`.
+    pub(super) fn set_no_spell_from_spellable(
+        &mut self,
+        total_len: usize,
+        mut spellable: Vec<Range<usize>>,
+    ) {
+        self.no_spell.clear();
+        if total_len == 0 {
+            return;
+        }
+        if spellable.is_empty() {
+            self.no_spell.push(0..total_len);
+            return;
+        }
+        spellable.sort_unstable_by_key(|r| (r.start, r.end));
+        let mut covered = 0usize;
+        for range in spellable {
+            let start = range.start.min(total_len);
+            let end = range.end.min(total_len);
+            if start >= end {
+                continue;
+            }
+            if start > covered {
+                self.no_spell.push(covered..start);
+            }
+            covered = covered.max(end);
+        }
+        if covered < total_len {
+            self.no_spell.push(covered..total_len);
         }
     }
 

@@ -513,6 +513,7 @@ pub fn detect_kitty_capabilities() -> (TerminalCapabilities, Option<LateProbeFil
         TerminalCapabilities {
             sizing: actor.sizing,
             graphics: actor.graphics,
+            curly_underlines: true,
             theme,
         },
         late_filter,
@@ -545,6 +546,7 @@ fn detect_text_sizing_only() -> TerminalCapabilities {
     TerminalCapabilities {
         sizing,
         graphics: false,
+        curly_underlines: true,
         theme,
     }
 }
@@ -630,6 +632,7 @@ mod tests {
             crate::terminal::TerminalCapabilities {
                 sizing: true,
                 graphics: false,
+                curly_underlines: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             },
         );
@@ -1016,6 +1019,7 @@ mod tests {
                 crate::terminal::TerminalCapabilities {
                     sizing: true,
                     graphics: true,
+                    curly_underlines: true,
                     theme: initial_theme,
                 },
             );

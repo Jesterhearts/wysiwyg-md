@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use crate::save_as;
 use crate::selection::Clicks;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
+use crate::spell;
 use crate::tabs;
 use crate::tabs::Tab;
 use crate::terminal::Capture;
@@ -77,6 +79,8 @@ pub struct Editor {
     pub find: find::Find,
     pub save_as: save_as::SavePrompt,
     pub help: help::HelpPane,
+    pub spell: spell::SpellChecker,
+    pub spell_menu: spell::SpellMenu,
     pub history: NavigationHistory,
     pub syntax: markdown::SyntaxCache,
     pub images: images::ImageStore,
@@ -84,6 +88,7 @@ pub struct Editor {
     pub cell: images::CellSize,
     pub kitty: bool,
     pub kitty_graphics: bool,
+    pub curly_underlines: bool,
     pub theme: TerminalTheme,
 }
 
@@ -98,14 +103,29 @@ impl Editor {
             TerminalCapabilities {
                 sizing: kitty,
                 graphics: kitty,
+                curly_underlines: kitty,
                 theme: TerminalTheme::Dark,
             },
         )
     }
 
+    #[cfg(test)]
     pub fn with_capabilities(
         tabs: Vec<Tab>,
         caps: TerminalCapabilities,
+    ) -> Self {
+        let spell = spell::SpellChecker::lazy(spell::SpellConfig {
+            enabled: false,
+            lang: None,
+            personal_dict_path: None,
+        });
+        Self::with_spell(tabs, caps, spell)
+    }
+
+    pub fn with_spell(
+        tabs: Vec<Tab>,
+        caps: TerminalCapabilities,
+        spell: spell::SpellChecker,
     ) -> Self {
         let history = tabs
             .first()
@@ -126,6 +146,8 @@ impl Editor {
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
             help: help::HelpPane::default(),
+            spell,
+            spell_menu: spell::SpellMenu::default(),
             history,
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
@@ -136,7 +158,88 @@ impl Editor {
             cell: images::CellSize::default(),
             kitty: caps.sizing,
             kitty_graphics: caps.graphics,
+            curly_underlines: caps.curly_underlines,
             theme: caps.theme,
+        }
+    }
+
+    pub(crate) fn toggle_spellcheck(&mut self) {
+        self.spell_menu.close();
+        match self.spell.toggle() {
+            Ok(true) => {
+                self.message = format!(" Spellcheck on ({})", self.spell.source_label());
+            }
+            Ok(false) => {
+                self.message = " Spellcheck off".into();
+            }
+            Err(e) => {
+                self.message = format!(" Spellcheck error: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn open_spell_menu_for_word(
+        &mut self,
+        range: Range<usize>,
+        anchor: (u16, u16),
+    ) {
+        let tab = &self.tabs[self.active];
+        if range.start >= range.end || range.end > tab.document.text.byte_len() {
+            return;
+        }
+        let word = tab.document.text.byte_slice(range.clone()).to_string();
+        let suggestions = self.spell.suggest(&word, spell::MAX_SUGGESTIONS);
+        self.spell_menu.open(range, word, suggestions, anchor);
+    }
+
+    pub(crate) fn apply_spell_menu_action(
+        &mut self,
+        action: spell::SpellMenuAction,
+        was_scrolled: bool,
+    ) {
+        match action {
+            spell::SpellMenuAction::Stay | spell::SpellMenuAction::Closed => {
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+            }
+            spell::SpellMenuAction::Replace { range, replacement } => {
+                if self.find.is_open() {
+                    self.find.close();
+                    self.history.pin_current();
+                }
+                if self.save_as.is_open() {
+                    self.save_as.close();
+                }
+                let len = self.tabs[self.active].document.text.byte_len();
+                if range.start <= range.end && range.end <= len {
+                    let op = spell::replace_edit(
+                        self.tabs[self.active].document.source(),
+                        range,
+                        replacement,
+                    );
+                    self.apply_edit(op);
+                    self.follow = true;
+                    self.scrolled = false;
+                }
+            }
+            spell::SpellMenuAction::AddToDictionary { word } => {
+                match self.spell.add_to_dictionary(&word) {
+                    Ok(()) => {
+                        self.message = format!(" Added \"{word}\" to dictionary");
+                    }
+                    Err(e) => {
+                        self.message = format!(" Added \"{word}\" for session (save failed: {e})");
+                    }
+                }
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+            }
+            spell::SpellMenuAction::IgnoreSession { word } => {
+                self.spell.ignore_in_session(&word);
+                self.message = format!(" Ignored \"{word}\" for this session");
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+            }
         }
     }
 
@@ -660,6 +763,7 @@ impl Editor {
                 active_highlights(&self.find, tab),
                 Some(&mut img_ctx),
                 Some(&details_ctx),
+                Some(&mut self.spell),
             );
             page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
@@ -788,6 +892,7 @@ where
             active_highlights(&editor.find, tab),
             Some(&mut img_ctx),
             Some(&details_ctx),
+            Some(&mut editor.spell),
         );
         page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
         let mut resolved = page.resolve(tab.top);
@@ -841,6 +946,7 @@ pub fn edit(
     tabs: Vec<Tab>,
     caps: TerminalCapabilities,
     late_probe_filter: Option<LateProbeFilter>,
+    spell: spell::SpellChecker,
 ) -> io::Result<()> {
     let keyboard_enhancement = execute!(
         io::stdout(),
@@ -857,7 +963,7 @@ pub fn edit(
         EnableShiftClick,
         EnableBracketedPaste
     )?;
-    let mut editor = Editor::with_capabilities(tabs, caps);
+    let mut editor = Editor::with_spell(tabs, caps, spell);
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
     loop {
@@ -867,7 +973,9 @@ pub fn edit(
             size,
             |editor, page, top, width, height, bar| {
                 let kitty_graphics = editor.kitty_graphics;
+                let curly_underlines = editor.curly_underlines;
                 let footer_rows = editor.footer_height(size.height, bar.height());
+                let spell_menu = editor.spell_menu.view(size.width, size.height);
                 if editor.help.is_open() {
                     let help_view = editor.help.view(size.width, size.height);
                     render::draw_help(
@@ -879,39 +987,51 @@ pub fn edit(
                     )
                 } else if editor.save_as.is_open() {
                     let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
-                    render::draw(
+                    render::draw_with_options(
                         terminal,
                         page,
                         top,
                         height,
                         render::Footer::Save(&save_bar),
                         bar,
-                        kitty_graphics,
+                        render::DrawOptions {
+                            kitty_graphics,
+                            curly_underlines,
+                            spell_menu: spell_menu.as_ref(),
+                        },
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else if editor.find.is_open() {
                     let find_bar = render::FindBar::new(&editor.find.view(), width, footer_rows);
-                    render::draw(
+                    render::draw_with_options(
                         terminal,
                         page,
                         top,
                         height,
                         render::Footer::Find(&find_bar),
                         bar,
-                        kitty_graphics,
+                        render::DrawOptions {
+                            kitty_graphics,
+                            curly_underlines,
+                            spell_menu: spell_menu.as_ref(),
+                        },
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else {
                     let link = page.link_at_cursor(editor.tabs[editor.active].selection.cursor);
                     let status = editor.status_for(link);
-                    render::draw(
+                    render::draw_with_options(
                         terminal,
                         page,
                         top,
                         height,
                         render::Footer::Status(&status),
                         bar,
-                        kitty_graphics,
+                        render::DrawOptions {
+                            kitty_graphics,
+                            curly_underlines,
+                            spell_menu: spell_menu.as_ref(),
+                        },
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 }

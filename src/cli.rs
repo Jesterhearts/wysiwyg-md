@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use crate::document::Document;
 use crate::tabs::Tab;
 
-pub const USAGE: &str = concat!(env!("CARGO_PKG_NAME"), " [--kitty|--plain] [FILE|- ...]");
+pub const USAGE: &str = concat!(
+    env!("CARGO_PKG_NAME"),
+    " [--kitty|--plain] [--no-spell] [--lang LANG] [FILE|- ...]"
+);
 
 #[derive(Debug, PartialEq)]
 pub enum Input {
@@ -22,15 +25,20 @@ pub enum CliAction {
     Help,
     Open {
         kitty: Option<bool>,
+        no_spell: bool,
+        lang: Option<String>,
         inputs: Vec<Input>,
     },
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAction> {
     let mut kitty = None;
+    let mut no_spell = false;
+    let mut lang = None;
     let mut inputs = Vec::new();
     let mut literal = false;
-    for arg in args {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         if literal {
             inputs.push(Input::File(PathBuf::from(arg)));
             continue;
@@ -40,6 +48,22 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("-") => inputs.push(Input::Stdin),
             Some("--kitty") => kitty = Some(true),
             Some("--plain") => kitty = Some(false),
+            Some("--no-spell") => no_spell = true,
+            Some("--lang") => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or_else(|| io::Error::other(format!("Usage: {USAGE}")))?;
+                lang = Some(value);
+            }
+            Some(s) if s.starts_with("--lang=") => {
+                let value = &s["--lang=".len()..];
+                if value.is_empty() {
+                    return Err(io::Error::other(format!("Usage: {USAGE}")));
+                }
+                lang = Some(value.to_string());
+            }
             Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(io::Error::other(format!("Usage: {USAGE}")));
@@ -47,7 +71,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             _ => inputs.push(Input::File(PathBuf::from(arg))),
         }
     }
-    Ok(CliAction::Open { kitty, inputs })
+    Ok(CliAction::Open {
+        kitty,
+        no_spell,
+        lang,
+        inputs,
+    })
 }
 
 pub fn read_stdin() -> io::Result<String> {
@@ -190,6 +219,8 @@ mod tests {
             parse(&[]).unwrap(),
             CliAction::Open {
                 kitty: None,
+                no_spell: false,
+                lang: None,
                 inputs: vec![],
             }
         );
@@ -197,19 +228,43 @@ mod tests {
             parse(&["--kitty", "-", "notes.md"]).unwrap(),
             CliAction::Open {
                 kitty: Some(true),
+                no_spell: false,
+                lang: None,
                 inputs: vec![Input::Stdin, Input::File(PathBuf::from("notes.md"))],
+            }
+        );
+        assert_eq!(
+            parse(&["--no-spell", "--lang", "en_GB", "notes.md"]).unwrap(),
+            CliAction::Open {
+                kitty: None,
+                no_spell: true,
+                lang: Some("en_GB".into()),
+                inputs: vec![Input::File(PathBuf::from("notes.md"))],
+            }
+        );
+        assert_eq!(
+            parse(&["--lang=de_DE"]).unwrap(),
+            CliAction::Open {
+                kitty: None,
+                no_spell: false,
+                lang: Some("de_DE".into()),
+                inputs: vec![],
             }
         );
         assert_eq!(
             parse(&["--plain", "--", "-", "--kitty"]).unwrap(),
             CliAction::Open {
                 kitty: Some(false),
+                no_spell: false,
+                lang: None,
                 inputs: vec![
                     Input::File(PathBuf::from("-")),
                     Input::File(PathBuf::from("--kitty")),
                 ],
             }
         );
+        assert!(parse(&["--lang"]).is_err());
+        assert!(parse(&["--lang="]).is_err());
         assert!(parse(&["--unknown"]).is_err());
     }
 

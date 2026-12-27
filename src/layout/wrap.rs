@@ -23,6 +23,8 @@ use crate::find::Highlights;
 use crate::markdown::Index;
 use crate::markdown::Visibility;
 use crate::selection::Selection;
+use crate::spell::SpellChecker;
+use crate::spell::misspellings_in_window;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum BreakKind {
@@ -459,6 +461,7 @@ pub(super) fn rows<'a>(
     window: Range<usize>,
     images: Option<&mut ImageContext<'_>>,
     details: Option<&DetailsContext<'_>>,
+    spell: Option<&mut SpellChecker>,
 ) -> Page<'a> {
     let cursor = selection.cursor;
     let reveal_cursor = selection.drag_reveal.unwrap_or(cursor);
@@ -485,6 +488,17 @@ pub(super) fn rows<'a>(
         highlights.active,
         limit,
     );
+    let misspellings = match spell {
+        Some(checker) if checker.is_enabled() => {
+            if planned_details.hidden_ranges.is_empty() {
+                misspellings_in_window(text, window.start, index.no_spell(), checker)
+            } else {
+                let merged = merge_sorted_ranges(index.no_spell(), &planned_details.hidden_ranges);
+                misspellings_in_window(text, window.start, &merged, checker)
+            }
+        }
+        _ => Vec::new(),
+    };
     let revealed_details_headers = planned_details.revealed_headers;
     let planned = plan_images(
         text,
@@ -560,6 +574,7 @@ pub(super) fn rows<'a>(
                 &formats,
                 selection,
                 window_matches,
+                &misspellings,
                 highlights.active,
                 limit,
             )
@@ -681,6 +696,7 @@ pub(super) fn rows<'a>(
                             foreground: format.foreground,
                             selected: selected.contains(&i),
                             matched,
+                            misspelled: false,
                         },
                         end_offset,
                         cells,
@@ -709,6 +725,9 @@ pub(super) fn rows<'a>(
             .is_none()
             .then_some(format.replacement.unwrap_or(raw));
         let matched = has_match(window_matches, i..end_offset);
+        let misspelled = number.is_none()
+            && format.replacement.is_none()
+            && has_match(&misspellings, i..end_offset);
         for (position, symbol) in original.into_iter().chain(digits).enumerate() {
             let mut symbol = printable(symbol);
             let mut cells = symbol.width() as u16 * line.scale;
@@ -731,6 +750,7 @@ pub(super) fn rows<'a>(
                         foreground: format.foreground,
                         selected: selected.contains(&i),
                         matched,
+                        misspelled,
                     },
                     end_offset,
                     cells,
@@ -788,7 +808,32 @@ pub(super) fn rows<'a>(
         groups,
         contains_cursor: (window.start..=window.end).contains(&cursor),
         active_block_preview,
+        misspellings,
     }
+}
+
+fn merge_sorted_ranges(
+    a: &[Range<usize>],
+    b: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let mut all = Vec::with_capacity(a.len() + b.len());
+    all.extend(a.iter().cloned());
+    all.extend(b.iter().cloned());
+    all.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(all.len());
+    for range in all {
+        if range.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]

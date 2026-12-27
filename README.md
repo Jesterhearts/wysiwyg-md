@@ -128,6 +128,17 @@ renders equation text to match.
   Find and Replace, Enter in the Replace field to replace the current match, or Ctrl-L to replace
   all matches in one undoable step. Press Ctrl-T to toggle case sensitivity, Ctrl-U to clear the
   active field, or Esc to close the bar. Press F3 or Shift-F3 after closing to repeat the search.
+- **Spellcheck**: Misspelled words in prose, headings, lists, blockquotes, tables, and link text
+  appear with a red curly underline (or a red underline in `--plain` mode). Code blocks, inline
+  code, YAML frontmatter, math equations, HTML tags, URLs, emails, and technical identifiers are
+  skipped.
+  - Right-click a misspelled word, or press Alt-. with the cursor on it, to open the suggestions
+    menu. Choose a suggestion to replace the word (undoable with Ctrl-Z), add the word to your
+    personal dictionary (`md-edit/dictionary.txt` in your config directory), or ignore it for the
+    current session.
+  - Press F7 to toggle spellchecking on or off, or start with `--no-spell` to disable it on startup.
+  - Uses a system Hunspell dictionary matching your locale (or `--lang LANG`) when installed, and
+    falls back to a built-in English dictionary.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 - **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
   arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to

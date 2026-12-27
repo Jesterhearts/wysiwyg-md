@@ -904,6 +904,7 @@ fn push_ready_block_rows<'a>(
             foreground: Color::Reset,
             selected,
             matched,
+            misspelled: false,
         });
         row.block_image = Some(BlockImageRow::Slice {
             image_id: Some(ready.id),
@@ -973,6 +974,7 @@ fn push_loading_block_rows<'a>(
             foreground: Color::Reset,
             selected,
             matched,
+            misspelled: false,
         });
         row.block_image = Some(BlockImageRow::Slice {
             image_id: None,
@@ -1032,6 +1034,7 @@ fn build_label_row<'a>(
         foreground: Color::Reset,
         selected,
         matched,
+        misspelled: false,
     });
     row.block_image = Some(BlockImageRow::Label {
         text: truncated,
@@ -1094,6 +1097,7 @@ pub(super) fn build_inline_item<'a>(
             foreground: Color::Reset,
             selected: planned.selected,
             matched: planned.matched,
+            misspelled: false,
         },
         end_offset,
         cells: cols,

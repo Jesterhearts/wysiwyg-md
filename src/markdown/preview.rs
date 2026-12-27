@@ -502,6 +502,7 @@ impl Preview {
         } else {
             self.original.copy_into(range, 0, &mut result);
         }
+        result.finalize_no_spell();
         result
     }
 }
@@ -590,6 +591,16 @@ impl Index {
             .take_while(|r| r.start < range.end)
         {
             result.no_image(shifted(r.clone(), shift));
+        }
+        let first_no_spell = self.no_spell.partition_point(|r| r.end <= range.start);
+        for r in self.no_spell[first_no_spell..]
+            .iter()
+            .take_while(|r| r.start < range.end)
+        {
+            let clipped = r.start.max(range.start)..r.end.min(range.end);
+            if !clipped.is_empty() {
+                result.push_no_spell(shifted(clipped, shift));
+            }
         }
         let first_block = self
             .suppressed_blocks

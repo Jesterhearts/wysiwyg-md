@@ -546,6 +546,70 @@ impl Page<'_> {
             .find(|task| !task.revealed && task.range.start == cursor)
     }
 
+    pub fn misspelling_at(
+        &self,
+        column: u16,
+        (row_index, offset): (usize, usize),
+    ) -> Option<&Range<usize>> {
+        let row = self.rows.get(row_index)?;
+        if column >= row.width
+            || row.preview_only
+            || row.block_image.is_some()
+            || row.details_row.is_some()
+        {
+            return None;
+        }
+        let glyph = row.glyphs.iter().find(|g| {
+            let width = (g.text.width() as u16).saturating_mul(row.scale).max(1);
+            g.offset == offset && (g.x..g.x + width).contains(&column)
+        })?;
+        if !glyph.misspelled {
+            return None;
+        }
+        let idx = self.misspellings.partition_point(|r| r.end <= offset);
+        self.misspellings
+            .get(idx)
+            .filter(|r| r.start <= offset && offset < r.end)
+    }
+
+    pub fn misspelling_at_cursor(
+        &self,
+        cursor: usize,
+    ) -> Option<&Range<usize>> {
+        let idx = self.misspellings.partition_point(|r| r.end < cursor);
+        self.misspellings
+            .get(idx)
+            .filter(|r| r.start <= cursor && cursor <= r.end)
+    }
+
+    /// Computes a screen anchor `(column, row)` at the bottom edge of the
+    /// visible misspelling so keyboard-opened suggestion menus open right below
+    /// the misspelled word.
+    pub fn misspelling_anchor(
+        &self,
+        range: &Range<usize>,
+        top: usize,
+        height: u16,
+        y_offset: u16,
+    ) -> Option<(u16, u16)> {
+        for (_, y, row) in self.visible(top, height) {
+            if row.preview_only || row.block_image.is_some() || row.details_row.is_some() {
+                continue;
+            }
+            if let Some(glyph) = row
+                .glyphs
+                .iter()
+                .find(|g| g.misspelled && range.start <= g.offset && g.offset < range.end)
+            {
+                let anchor_y = y_offset
+                    .saturating_add(y)
+                    .saturating_add(row.scale.saturating_sub(1));
+                return Some((glyph.x, anchor_y));
+            }
+        }
+        None
+    }
+
     pub fn link_at_cursor(
         &self,
         cursor: usize,

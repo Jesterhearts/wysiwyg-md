@@ -33,6 +33,7 @@ use crate::selection::Clicks;
 use crate::selection::DragAction;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
+use crate::spell;
 
 pub fn is_selection_event(kind: MouseEventKind) -> bool {
     matches!(
@@ -124,6 +125,7 @@ impl Editor {
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
         if !self.help.is_open()
+            && !self.spell_menu.is_open()
             && let Event::Mouse(m) = input
             && m.row < bar.height()
         {
@@ -144,6 +146,7 @@ impl Editor {
         }
         if matches!(input, Event::Resize(..)) {
             self.first_visible = None;
+            self.spell_menu.close();
         }
         // Scrolling leaves the editing cursor in place, possibly far outside
         // the displayed window. Keyboard movement needs its neighboring rows.
@@ -151,6 +154,7 @@ impl Editor {
         let caret_page;
         let page = if !self.follow
             && !self.help.is_open()
+            && !self.spell_menu.is_open()
             && !self.find.is_open()
             && !self.save_as.is_open()
             && matches!(input, Event::Key(_))
@@ -184,6 +188,7 @@ impl Editor {
                 active_highlights(&self.find, tab),
                 Some(&mut img_ctx),
                 Some(&details_ctx),
+                Some(&mut self.spell),
             );
             next.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             caret_page = next;
@@ -194,6 +199,7 @@ impl Editor {
         let typed_at = match input {
             Event::Key(k)
                 if !self.help.is_open()
+                    && !self.spell_menu.is_open()
                     && !self.find.is_open()
                     && !self.save_as.is_open()
                     && matches!(k.code, KeyCode::Char(_))
@@ -233,10 +239,42 @@ impl Editor {
             }
             return false;
         }
+        let was_scrolled = self.scrolled;
+        if self.spell_menu.is_absorbing_release()
+            && let Event::Mouse(m) = input
+            && matches!(
+                m.kind,
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+            )
+        {
+            if m.kind == MouseEventKind::Up(MouseButton::Left) {
+                self.spell_menu.close();
+            }
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            return false;
+        }
         let quitting = self.confirm.take();
         let pending = self.conflict.take();
         self.message.clear();
         if self.help.is_open() && self.dispatch_help_pane(&input, view.width, screen_height) {
+            return false;
+        }
+        if self.spell_menu.is_absorbing_release() {
+            self.spell_menu.close();
+        }
+        if self.spell_menu.is_open()
+            && self.dispatch_spell_menu(
+                &input,
+                bar,
+                page,
+                top,
+                height,
+                view.width,
+                screen_height,
+                was_scrolled,
+            )
+        {
             return false;
         }
         if matches!(
@@ -255,12 +293,23 @@ impl Editor {
         if self.find.is_open() && self.dispatch_find_prompt(&input, bar, height) {
             return false;
         }
-        let was_scrolled = self.scrolled;
+        if matches!(
+            input,
+            Event::Key(k)
+                if k.code == KeyCode::F(7)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+        ) {
+            self.toggle_spellcheck();
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            return false;
+        }
         self.follow = true;
         self.scrolled = false;
         match input {
             Event::Mouse(m) => {
-                self.dispatch_mouse(m, bar, page, top, height, now);
+                self.dispatch_mouse(m, bar, page, top, height, now, was_scrolled);
             }
             Event::Paste(value) => {
                 self.paste_into_active(&value);
@@ -312,7 +361,7 @@ impl Editor {
                 if k.modifiers.contains(KeyModifiers::ALT)
                     && !k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.dispatch_alt_key(k, was_scrolled);
+                self.dispatch_alt_key(k, bar, page, top, height, was_scrolled);
             }
             Event::Key(k)
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
@@ -329,6 +378,113 @@ impl Editor {
             _ => {}
         }
         false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_spell_menu(
+        &mut self,
+        input: &Event,
+        bar: &render::TabBar,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
+        width: u16,
+        screen_height: u16,
+        was_scrolled: bool,
+    ) -> bool {
+        match input {
+            Event::Key(k) => match self.spell_menu.handle_key(*k, screen_height) {
+                spell::SpellMenuKey::Handled(action) => {
+                    self.apply_spell_menu_action(action, was_scrolled);
+                    true
+                }
+                spell::SpellMenuKey::PassThrough => false,
+            },
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let action = if let Some(view) = self.spell_menu.view(width, screen_height)
+                        && view.rect.contains(m.column, m.row)
+                    {
+                        if let Some(row_index) = view.item_at(m.column, m.row) {
+                            let action = self.spell_menu.activate_row(row_index);
+                            self.spell_menu.mark_awaiting_release();
+                            action
+                        } else {
+                            spell::SpellMenuAction::Stay
+                        }
+                    } else {
+                        self.spell_menu.mark_awaiting_release();
+                        spell::SpellMenuAction::Closed
+                    };
+                    self.apply_spell_menu_action(action, was_scrolled);
+                    true
+                }
+                MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
+                    self.follow = !was_scrolled;
+                    self.scrolled = was_scrolled;
+                    true
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.spell_menu.close();
+                    self.try_open_spell_menu_at_mouse(*m, bar, page, top, height);
+                    self.follow = !was_scrolled;
+                    self.scrolled = was_scrolled;
+                    true
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let inside = self
+                        .spell_menu
+                        .view(width, screen_height)
+                        .is_some_and(|view| view.rect.contains(m.column, m.row));
+                    let delta = if m.kind == MouseEventKind::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    };
+                    if inside && self.spell_menu.scroll_by(delta, screen_height) {
+                        self.follow = !was_scrolled;
+                        self.scrolled = was_scrolled;
+                        true
+                    } else {
+                        self.spell_menu.close();
+                        false
+                    }
+                }
+                _ => true,
+            },
+            Event::Paste(_) => {
+                self.spell_menu.close();
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn try_open_spell_menu_at_mouse(
+        &mut self,
+        m: MouseEvent,
+        bar: &render::TabBar,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
+    ) {
+        if !self.spell.is_enabled() {
+            return;
+        }
+        let Some(body_row) = m.row.checked_sub(bar.height()) else {
+            return;
+        };
+        let on_row = page.hit_row(body_row, top, height);
+        let hit = page
+            .hit(m.column, body_row, top, height)
+            .filter(|(r, _)| on_row == Some(*r));
+        if let Some(h) = hit
+            && let Some(range) = page.misspelling_at(m.column, h).cloned()
+        {
+            self.open_spell_menu_for_word(range, (m.column, m.row));
+        }
     }
 
     fn dispatch_help_pane(
@@ -422,7 +578,14 @@ impl Editor {
                 }
             }
             Event::Mouse(m)
-                if is_selection_event(m.kind)
+                if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Right) =>
+            {
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
+                if (is_selection_event(m.kind)
+                    || m.kind == MouseEventKind::Down(MouseButton::Right))
                     && (m.row >= bar.height() + height
                         || (m.row >= bar.height()
                             && matches!(
@@ -435,7 +598,12 @@ impl Editor {
                 return true;
             }
             Event::Mouse(m)
-                if m.row >= bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+                if m.row >= bar.height()
+                    && m.row < bar.height() + height
+                    && matches!(
+                        m.kind,
+                        MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                    ) =>
             {
                 self.save_as.close();
             }
@@ -514,7 +682,8 @@ impl Editor {
                 return true;
             }
             Event::Mouse(m)
-                if is_selection_event(m.kind)
+                if (is_selection_event(m.kind)
+                    || m.kind == MouseEventKind::Down(MouseButton::Right))
                     && (m.row >= bar.height() + height
                         || (m.row >= bar.height()
                             && matches!(
@@ -527,7 +696,12 @@ impl Editor {
                 return true;
             }
             Event::Mouse(m)
-                if m.row >= bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+                if m.row >= bar.height()
+                    && m.row < bar.height() + height
+                    && matches!(
+                        m.kind,
+                        MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                    ) =>
             {
                 self.find.close();
                 self.history.pin_current();
@@ -537,6 +711,7 @@ impl Editor {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_mouse(
         &mut self,
         m: MouseEvent,
@@ -545,9 +720,15 @@ impl Editor {
         top: usize,
         height: u16,
         now: Instant,
+        was_scrolled: bool,
     ) {
         let active = self.active;
         match m.kind {
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.try_open_spell_menu_at_mouse(m, bar, page, top, height);
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+            }
             kind if is_selection_event(kind) => {
                 if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
                     self.clicks = Clicks::default();
@@ -1039,6 +1220,10 @@ impl Editor {
     fn dispatch_alt_key(
         &mut self,
         k: KeyEvent,
+        bar: &render::TabBar,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
         was_scrolled: bool,
     ) {
         let active = self.active;
@@ -1048,6 +1233,23 @@ impl Editor {
             }
             KeyCode::Right if !k.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.navigate_history(Direction::Forward, was_scrolled);
+            }
+            KeyCode::Char('.') => {
+                if !self.spell.is_enabled() {
+                    self.message = " Spellcheck is off (press F7 to enable)".into();
+                } else if let Some(range) = page
+                    .misspelling_at_cursor(self.tabs[active].selection.cursor)
+                    .cloned()
+                {
+                    let anchor = page
+                        .misspelling_anchor(&range, top, height, bar.height())
+                        .unwrap_or((page.caret.1, bar.height()));
+                    self.open_spell_menu_for_word(range, anchor);
+                } else {
+                    self.message = " No misspelled word at cursor".into();
+                }
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
             }
             KeyCode::Char('i' | 'I') => {
                 let tab = &self.tabs[active];

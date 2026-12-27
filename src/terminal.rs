@@ -7,6 +7,7 @@ use crossterm::event::DisableMouseCapture;
 use crossterm::event::Event;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::execute;
@@ -95,6 +96,7 @@ pub enum TerminalTheme {
 pub struct TerminalCapabilities {
     pub sizing: bool,
     pub graphics: bool,
+    pub curly_underlines: bool,
     pub theme: TerminalTheme,
 }
 
@@ -102,6 +104,7 @@ impl TerminalCapabilities {
     pub const PLAIN: Self = Self {
         sizing: false,
         graphics: false,
+        curly_underlines: false,
         theme: TerminalTheme::Dark,
     };
 }
@@ -210,7 +213,9 @@ where
                 if !is_selection_event(m.kind)
                     && !matches!(
                         m.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                            | MouseEventKind::Down(MouseButton::Right)
                     ) =>
             {
                 continue;
@@ -251,5 +256,26 @@ mod tests {
             observed_timeouts.iter().all(|d| d.is_zero()),
             "expired retry deadline must wake immediately even while has_pending() is true"
         );
+    }
+
+    #[test]
+    fn poll_next_input_passes_right_click_events() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyModifiers;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let mut store = ImageStore::default();
+        let right = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        let received =
+            poll_next_input_or_image(&mut store, false, |_| Ok(true), || Ok(right.clone()))
+                .unwrap();
+        assert_eq!(received, Some(right));
     }
 }

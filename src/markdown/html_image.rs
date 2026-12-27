@@ -21,6 +21,10 @@ const RAW_TEXT_TAGS: &[&[u8]] = &[
     b"plaintext",
 ];
 
+fn is_code_tag(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"code") || name.eq_ignore_ascii_case(b"pre")
+}
+
 pub(super) struct ScannedImage {
     pub image: Image,
     pub link_target: Option<Target>,
@@ -30,6 +34,7 @@ pub(super) struct ScannedImage {
 pub(super) struct ScannedHtml {
     pub images: Vec<ScannedImage>,
     pub details_tags: Vec<DetailsTag>,
+    pub summary_text: Vec<Range<usize>>,
 }
 
 /// Cross-block HTML state preserved across `pulldown-cmark` events so raw-text
@@ -45,11 +50,17 @@ pub(super) struct HtmlScanState {
     pub in_cdata: bool,
     cdata_brackets: u8,
     pub details_depth: usize,
+    pub code_depth: usize,
+    pub summary_depth: usize,
 }
 
 impl HtmlScanState {
     pub(super) fn suppresses_images(&self) -> bool {
         self.raw_text_tag.is_some() || self.in_comment || self.in_cdata
+    }
+
+    pub(super) fn suppresses_spell(&self) -> bool {
+        self.suppresses_images() || self.code_depth > 0
     }
 
     pub(super) fn has_open_state(&self) -> bool {
@@ -58,6 +69,8 @@ impl HtmlScanState {
             || self.in_cdata
             || self.html_link.is_some()
             || self.details_depth > 0
+            || self.code_depth > 0
+            || self.summary_depth > 0
     }
 
     pub(super) fn advance_suppression_text(
@@ -129,7 +142,7 @@ impl HtmlScanState {
             self.raw_text_tag = None;
             i = next;
         }
-        if self.html_link.is_some() {
+        if self.html_link.is_some() || self.code_depth > 0 || self.summary_depth > 0 {
             let mut no_comment_end = false;
             let mut no_cdata_end = false;
             while i < bytes.len() {
@@ -165,14 +178,25 @@ impl HtmlScanState {
                         .iter()
                         .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-' || **b == b':')
                         .count();
-                    if name_len == 1
-                        && after[..1].eq_ignore_ascii_case(b"a")
+                    if name_len > 0
                         && after
-                            .get(1)
+                            .get(name_len)
                             .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
                     {
-                        self.html_link = None;
-                        break;
+                        let close_name = &after[..name_len];
+                        if close_name.eq_ignore_ascii_case(b"a") {
+                            self.html_link = None;
+                        } else if is_code_tag(close_name) {
+                            self.code_depth = self.code_depth.saturating_sub(1);
+                        } else if close_name.eq_ignore_ascii_case(b"summary") {
+                            self.summary_depth = self.summary_depth.saturating_sub(1);
+                        }
+                        if self.html_link.is_none()
+                            && self.code_depth == 0
+                            && self.summary_depth == 0
+                        {
+                            break;
+                        }
                     }
                     i = skip_tag_end(bytes, i + 2);
                     continue;
@@ -261,6 +285,8 @@ pub(super) fn scan_inline_html(
             let close_name = &after[..name_len];
             if close_name.eq_ignore_ascii_case(b"a") {
                 state.html_link = None;
+            } else if is_code_tag(close_name) {
+                state.code_depth = state.code_depth.saturating_sub(1);
             } else if close_name.eq_ignore_ascii_case(b"details") {
                 state.details_depth = state.details_depth.saturating_sub(1);
                 return ScannedHtml {
@@ -268,13 +294,16 @@ pub(super) fn scan_inline_html(
                     details_tags: vec![DetailsTag::CloseDetails {
                         range: source_range,
                     }],
+                    summary_text: Vec::new(),
                 };
             } else if close_name.eq_ignore_ascii_case(b"summary") {
+                state.summary_depth = state.summary_depth.saturating_sub(1);
                 return ScannedHtml {
                     images: Vec::new(),
                     details_tags: vec![DetailsTag::CloseSummary {
                         range: source_range,
                     }],
+                    summary_text: Vec::new(),
                 };
             }
         }
@@ -305,17 +334,22 @@ pub(super) fn scan_inline_html(
                     range: source_range,
                     default_open,
                 }],
+                summary_text: Vec::new(),
             };
         }
         return ScannedHtml::default();
     }
     if name.eq_ignore_ascii_case(b"summary") {
         if !tag.self_closing {
+            if !state.suppresses_spell() {
+                state.summary_depth = state.summary_depth.saturating_add(1);
+            }
             return ScannedHtml {
                 images: Vec::new(),
                 details_tags: vec![DetailsTag::OpenSummary {
                     range: source_range,
                 }],
+                summary_text: Vec::new(),
             };
         }
         return ScannedHtml::default();
@@ -330,7 +364,12 @@ pub(super) fn scan_inline_html(
                 link_target: state.html_link.clone(),
             }],
             details_tags: Vec::new(),
+            summary_text: Vec::new(),
         };
+    }
+    if !tag.self_closing && is_code_tag(name) {
+        state.code_depth = state.code_depth.saturating_add(1);
+        return ScannedHtml::default();
     }
     if !tag.self_closing && is_raw_text_tag(name) {
         let lower = std::str::from_utf8(name)
@@ -474,7 +513,13 @@ pub(super) fn scan_images_with_state(
     }
     while i < bytes.len() {
         if bytes[i] != b'<' {
-            i += 1;
+            let text_start = i;
+            while i < bytes.len() && bytes[i] != b'<' {
+                i += 1;
+            }
+            if state.summary_depth > 0 && !state.suppresses_spell() {
+                out.summary_text.push(base + text_start..base + i);
+            }
             continue;
         }
         if bytes[i..].starts_with(b"<!--") {
@@ -520,12 +565,15 @@ pub(super) fn scan_images_with_state(
                 let close_name = &after[..name_len];
                 if close_name.eq_ignore_ascii_case(b"a") {
                     state.html_link = None;
+                } else if is_code_tag(close_name) {
+                    state.code_depth = state.code_depth.saturating_sub(1);
                 } else if close_name.eq_ignore_ascii_case(b"details") {
                     state.details_depth = state.details_depth.saturating_sub(1);
                     out.details_tags.push(DetailsTag::CloseDetails {
                         range: base + i..base + end,
                     });
                 } else if close_name.eq_ignore_ascii_case(b"summary") {
+                    state.summary_depth = state.summary_depth.saturating_sub(1);
                     out.details_tags.push(DetailsTag::CloseSummary {
                         range: base + i..base + end,
                     });
@@ -562,6 +610,9 @@ pub(super) fn scan_images_with_state(
             i = tag.end;
         } else if name.eq_ignore_ascii_case(b"summary") {
             if !tag.self_closing {
+                if !state.suppresses_spell() {
+                    state.summary_depth = state.summary_depth.saturating_add(1);
+                }
                 out.details_tags.push(DetailsTag::OpenSummary {
                     range: base + i..base + tag.end,
                 });
@@ -575,6 +626,9 @@ pub(super) fn scan_images_with_state(
                     link_target: state.html_link.clone(),
                 });
             }
+            i = tag.end;
+        } else if !tag.self_closing && is_code_tag(name) {
+            state.code_depth = state.code_depth.saturating_add(1);
             i = tag.end;
         } else if !tag.self_closing && is_raw_text_tag(name) {
             let (next, closed) = skip_raw_text_element(bytes, tag.end, name);

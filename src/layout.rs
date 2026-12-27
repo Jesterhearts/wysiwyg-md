@@ -11,6 +11,7 @@ use crate::markdown::Link;
 use crate::markdown::Preview;
 use crate::markdown::Task;
 use crate::selection::Selection;
+use crate::spell::SpellChecker;
 
 mod details;
 mod image;
@@ -41,6 +42,7 @@ pub struct Glyph<'a> {
     pub foreground: Color,
     pub selected: bool,
     pub matched: bool,
+    pub misspelled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,6 +161,7 @@ pub struct Page<'a> {
     groups: Vec<(usize, usize)>,
     pub contains_cursor: bool,
     pub active_block_preview: Option<StableBlockPreview>,
+    pub misspellings: Vec<Range<usize>>,
 }
 
 // A line or reflowed table can occupy several rows. Local row numbers
@@ -375,9 +378,10 @@ impl View {
         highlights: Highlights<'_>,
         images: Option<&mut ImageContext<'_>>,
     ) -> Page<'a> {
-        self.page_with_state(window, index, selection, highlights, images, None)
+        self.page_with_state(window, index, selection, highlights, images, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn page_with_state<'a>(
         self,
         window: &'a Window,
@@ -386,6 +390,7 @@ impl View {
         highlights: Highlights<'_>,
         images: Option<&mut ImageContext<'_>>,
         details: Option<&DetailsContext<'_>>,
+        spell: Option<&mut SpellChecker>,
     ) -> Page<'a> {
         let range = window.start..window.start + window.text.len();
         rows(
@@ -397,6 +402,7 @@ impl View {
             range,
             images,
             details,
+            spell,
         )
     }
 }
@@ -441,6 +447,7 @@ pub fn layout_with_images<'a>(
         &index,
         0..text.len(),
         images.as_deref_mut(),
+        None,
         None,
     );
     if let Some(ctx) = images {

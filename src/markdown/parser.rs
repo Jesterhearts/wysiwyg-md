@@ -83,6 +83,7 @@ pub(super) fn parse_fragment(
     let mut quote_depth = 0u8;
     let mut html_state = html_image::HtmlScanState::default();
     let mut details_tags: Vec<details::DetailsTag> = Vec::new();
+    let mut spellable: Vec<Range<usize>> = Vec::new();
     let mut has_cross_block_html = false;
     let mut scanned_end = body_start;
     let depth = Cell::new(0usize);
@@ -177,10 +178,14 @@ pub(super) fn parse_fragment(
                 });
                 result.no_image(range);
                 html_state.advance_suppression_text(source);
-                let body = input
+                let mut body = input
                     .by_ref()
                     .take_while(|(event, _)| !matches!(event, Event::End(TagEnd::CodeBlock)));
-                syntax::highlight(&info, body, &mut result, cache, &mut current);
+                syntax::highlight(&info, &mut body, &mut result, cache, &mut current);
+                // Drain remaining code events when highlighting is skipped
+                // (unlabeled fence, unknown language, or NO_COLOR) so code text
+                // never falls through into prose spellchecking.
+                for _ in body {}
                 html_state.break_delimiter_run();
                 if depth.get() == 0 && html_state.has_open_state() {
                     has_cross_block_html = true;
@@ -281,6 +286,7 @@ pub(super) fn parse_fragment(
                     _ => (None, false),
                 };
                 let idx = result.links.len();
+                let is_autolink = matches!(link_type, LinkType::Autolink | LinkType::Email);
                 result.link(Link {
                     range: link_range.clone(),
                     label,
@@ -291,6 +297,7 @@ pub(super) fn parse_fragment(
                     range: link_range.clone(),
                     child_end: link_range.start.saturating_add(1),
                     needs_label,
+                    is_autolink,
                 });
                 continue;
             }
@@ -386,9 +393,16 @@ pub(super) fn parse_fragment(
                 }
                 continue;
             }
-            Event::Text(s) | Event::Code(s) | Event::InlineMath(s) | Event::DisplayMath(s)
+            Event::Text(ref s)
+            | Event::Code(ref s)
+            | Event::InlineMath(ref s)
+            | Event::DisplayMath(ref s)
                 if !image_stack.is_empty() =>
             {
+                let is_text = matches!(event, Event::Text(_));
+                if is_text && !html_state.suppresses_spell() {
+                    push_spellable_text(text, range.clone(), &mut spellable);
+                }
                 // Scan raw source bytes so character references such as
                 // `--&gt;` or `]]&gt;` cannot prematurely close an open HTML
                 // comment or CDATA section.
@@ -397,7 +411,7 @@ pub(super) fn parse_fragment(
                     && idx != usize::MAX
                     && let ImageKind::File { alt, .. } = &mut result.images[idx].kind
                 {
-                    alt.push_str(&s);
+                    alt.push_str(s);
                 }
                 continue;
             }
@@ -465,6 +479,9 @@ pub(super) fn parse_fragment(
                         if let Some(mapped) = map_details_tag(&segments, tag) {
                             details_tags.push(mapped);
                         }
+                    }
+                    for summary_range in scanned.summary_text {
+                        push_mapped_html_block_ranges(&segments, summary_range, &mut spellable);
                     }
                     if html_state.has_open_state() {
                         has_cross_block_html = true;
@@ -618,6 +635,9 @@ pub(super) fn parse_fragment(
                 continue;
             }
             Event::Text(_) => {
+                if !html_state.suppresses_spell() && !link_stack.iter().any(|l| l.is_autolink) {
+                    push_spellable_text(text, range, &mut spellable);
+                }
                 html_state.advance_suppression_text(source);
                 continue;
             }
@@ -642,7 +662,28 @@ pub(super) fn parse_fragment(
     result.checkpoints = checkpoints;
     result.unresolved_link = unresolved_link;
     result.has_cross_block_html = has_cross_block_html;
+    result.set_no_spell_from_spellable(text.len(), spellable);
     result
+}
+
+fn push_spellable_text(
+    text: &str,
+    mut range: Range<usize>,
+    spellable: &mut Vec<Range<usize>>,
+) {
+    let bytes = text.as_bytes();
+    // `pulldown-cmark` omits the backslash from `Event::Text` ranges for
+    // escaped ASCII punctuation (such as `isn\'t` or `well\-known`). Keep
+    // that escape byte in `spellable` so word scanning does not see a
+    // `no_spell` gap inside the token.
+    if range.start > 0
+        && !range.is_empty()
+        && bytes[range.start - 1] == b'\\'
+        && bytes[range.start].is_ascii_punctuation()
+    {
+        range.start -= 1;
+    }
+    spellable.push(range);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -704,6 +745,7 @@ struct ActiveLink {
     range: Range<usize>,
     child_end: usize,
     needs_label: bool,
+    is_autolink: bool,
 }
 
 fn fixed_link_label(
@@ -831,6 +873,32 @@ fn map_html_block_range(
     (start < end).then_some(start..end)
 }
 
+fn push_mapped_html_block_ranges(
+    segments: &[(usize, Range<usize>)],
+    norm_range: Range<usize>,
+    out: &mut Vec<Range<usize>>,
+) {
+    if segments.is_empty() || norm_range.is_empty() {
+        return;
+    }
+    let first = segments
+        .partition_point(|(norm_start, _)| *norm_start <= norm_range.start)
+        .saturating_sub(1);
+    for (norm_start, src) in &segments[first..] {
+        if *norm_start >= norm_range.end {
+            break;
+        }
+        let seg_norm_end = norm_start + src.len();
+        let overlap_start = norm_range.start.max(*norm_start);
+        let overlap_end = norm_range.end.min(seg_norm_end);
+        if overlap_start < overlap_end {
+            let raw_start = src.start + (overlap_start - norm_start);
+            let raw_end = src.start + (overlap_end - norm_start);
+            out.push(raw_start..raw_end);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -879,6 +947,7 @@ mod tests {
                 Default::default(),
                 None,
                 Some(&details_ctx),
+                None,
             );
             let backend = ratatui::backend::TestBackend::new(40, 10);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();

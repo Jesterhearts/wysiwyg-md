@@ -107,6 +107,14 @@ pub const SECTIONS: &[Section] = &[
                 keys: "Tab / Shift-Tab",
                 action: "Indent or outdent list items",
             },
+            Shortcut {
+                keys: "F7",
+                action: "Toggle spellcheck",
+            },
+            Shortcut {
+                keys: "Alt-.",
+                action: "Spelling suggestions at cursor",
+            },
         ],
     },
     Section {
@@ -222,6 +230,10 @@ pub const SECTIONS: &[Section] = &[
             Shortcut {
                 keys: "Click",
                 action: "Place cursor, follow link, toggle item",
+            },
+            Shortcut {
+                keys: "Right-Click",
+                action: "Spelling suggestions menu",
             },
             Shortcut {
                 keys: "Shift-Click",

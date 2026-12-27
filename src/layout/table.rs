@@ -75,6 +75,7 @@ fn parse_line<'a>(
     formats: &Formats,
     selected: &Range<usize>,
     matches: &[Range<usize>],
+    misspellings: &[Range<usize>],
     active_match: Option<&Range<usize>>,
 ) -> Line<'a> {
     let end = start + source.len();
@@ -115,6 +116,7 @@ fn parse_line<'a>(
                     foreground: formats[offset].foreground,
                     selected: selected.contains(&offset),
                     matched: has_match(matches, span.clone()),
+                    misspelled: has_match(misspellings, span.clone()),
                 },
                 active: active_match.is_some_and(|m| m.start < span.end && span.start < m.end),
             });
@@ -131,12 +133,14 @@ fn parse_line<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reflow<'a>(
     text: &'a str,
     mut start: usize,
     formats: &Formats,
     selection: Selection,
     matches: &[Range<usize>],
+    misspellings: &[Range<usize>],
     active_match: Option<&Range<usize>>,
     limit: u16,
 ) -> Option<Table<'a>> {
@@ -152,6 +156,7 @@ pub(super) fn reflow<'a>(
             formats,
             &selected,
             matches,
+            misspellings,
             active_match,
         ));
         start += raw.len();
@@ -247,6 +252,7 @@ pub(super) fn reflow<'a>(
                         foreground: Default::default(),
                         selected: false,
                         matched: false,
+                        misspelled: false,
                     });
                 }
                 while cells.next_if(|g| g.x < start + width).is_some() {}
@@ -272,6 +278,7 @@ pub(super) fn reflow<'a>(
                     foreground: Default::default(),
                     selected: selected.contains(&offset) && offset < line.end,
                     matched: offset < line.end && has_match(matches, offset..offset + 1),
+                    misspelled: false,
                 });
             }
             row.glyphs.sort_by_key(|g| g.x);
@@ -446,6 +453,7 @@ fn place_cell<'a>(
                 foreground: Default::default(),
                 selected: false,
                 matched: false,
+                misspelled: false,
             });
         }
         if glyphs.is_empty() {
@@ -479,6 +487,7 @@ fn delimiter_glyphs(
                 foreground: Default::default(),
                 selected: marker.is_some_and(|g| g.glyph.selected),
                 matched: marker.is_some_and(|g| g.glyph.matched),
+                misspelled: false,
             },
             marker.is_some_and(|g| g.active),
         )

@@ -11,7 +11,10 @@ use ratatui::Frame;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
+use unicode_width::UnicodeWidthStr;
 
+use super::spell::CURLY_RED_UNDERLINE;
+use super::spell::RESET_UNDERLINE_COLOR;
 use crate::images::ImageStore;
 use crate::images::KittyPlacement;
 use crate::images::write_place_image;
@@ -20,6 +23,7 @@ use crate::layout::BlockImageRow;
 use crate::layout::ImageLabelKind;
 use crate::layout::Page;
 use crate::layout::Row;
+use crate::spell::MenuRect;
 
 pub(super) fn clear_screen_preserving_images(
     out: &mut impl Write,
@@ -32,11 +36,22 @@ pub(super) fn clear_screen_preserving_images(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn collect_kitty_placements(
     page: &Page,
     top: usize,
     height: u16,
     y_offset: u16,
+) -> Vec<KittyPlacement> {
+    collect_kitty_placements_excluding(page, top, height, y_offset, None)
+}
+
+pub(crate) fn collect_kitty_placements_excluding(
+    page: &Page,
+    top: usize,
+    height: u16,
+    y_offset: u16,
+    excluded: Option<MenuRect>,
 ) -> Vec<KittyPlacement> {
     struct ActiveRun {
         instance: usize,
@@ -147,6 +162,9 @@ pub(crate) fn collect_kitty_placements(
         }
     }
     flush(&mut active, &mut placements, &mut next_pid);
+    if let Some(rect) = excluded {
+        placements.retain(|p| !rect.intersects(p.screen_x, p.screen_y, p.cols, p.rows));
+    }
     placements
 }
 
@@ -268,10 +286,20 @@ fn placeholder_box_row(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn scaled(
     out: &mut impl Write,
     row: &Row,
     y: u16,
+) -> io::Result<()> {
+    scaled_excluding(out, row, y, None)
+}
+
+pub(crate) fn scaled_excluding(
+    out: &mut impl Write,
+    row: &Row,
+    y: u16,
+    excluded: Option<MenuRect>,
 ) -> io::Result<()> {
     let fraction = match row.heading {
         Some(3) => ":n=7:d=8:v=2:h=2",
@@ -281,9 +309,22 @@ pub(crate) fn scaled(
         _ => "",
     };
     let mut previous = None;
+    let mut emitted_misspelled = false;
     for glyph in &row.glyphs {
-        let style = (glyph.modifiers, glyph.selected, glyph.matched);
+        let glyph_cols = (glyph.text.width() as u16).max(1).saturating_mul(row.scale);
+        if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, row.scale)) {
+            continue;
+        }
+        let style = (
+            glyph.modifiers,
+            glyph.selected,
+            glyph.matched,
+            glyph.misspelled,
+        );
         if previous != Some(style) {
+            if emitted_misspelled {
+                write!(out, "{RESET_UNDERLINE_COLOR}")?;
+            }
             queue!(
                 out,
                 SetAttribute(Attribute::Reset),
@@ -306,6 +347,10 @@ pub(crate) fn scaled(
             } else if glyph.matched {
                 write!(out, "\x1b[30;43m")?;
             }
+            if glyph.misspelled {
+                write!(out, "{CURLY_RED_UNDERLINE}")?;
+                emitted_misspelled = true;
+            }
             previous = Some(style);
         }
         queue!(out, MoveTo(glyph.x, y))?;
@@ -314,6 +359,9 @@ pub(crate) fn scaled(
             "\x1b]66;s={}{};{}\x1b\\",
             row.scale, fraction, glyph.text
         )?;
+    }
+    if emitted_misspelled {
+        write!(out, "{RESET_UNDERLINE_COLOR}")?;
     }
     queue!(out, SetAttribute(Attribute::Reset))
 }

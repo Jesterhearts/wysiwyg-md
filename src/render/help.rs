@@ -188,10 +188,10 @@ mod tests {
         assert_eq!(buf[(1, 1)].fg, Color::Cyan);
         assert!(buf[(1, 1)].modifier.contains(Modifier::BOLD));
 
-        // Wide 120x45 terminal renders two-column separator and "All"
+        // Wide 120x48 terminal renders two-column separator and "All"
         // indicator.
-        let wide_view = pane.view(120, 45);
-        let mut wide_term = Terminal::new(TestBackend::new(120, 45)).unwrap();
+        let wide_view = pane.view(120, 48);
+        let mut wide_term = Terminal::new(TestBackend::new(120, 48)).unwrap();
         wide_term
             .draw(|frame| super::draw_help_pane(frame, &wide_view))
             .unwrap();

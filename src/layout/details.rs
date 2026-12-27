@@ -227,6 +227,7 @@ fn build_header_row<'a>(
         foreground: Color::Reset,
         selected,
         matched,
+        misspelled: false,
     });
     row.details_row = Some(DetailsRow::Header {
         open_tag_start,
@@ -259,6 +260,7 @@ fn build_footer_row<'a>(
         foreground: Color::Reset,
         selected,
         matched,
+        misspelled: false,
     });
     row.details_row = Some(DetailsRow::Footer {
         open_tag_start,
@@ -343,6 +345,7 @@ mod tests {
                     crate::editor::active_highlights(&editor.find, tab),
                     None,
                     Some(&details_ctx),
+                    None,
                 );
                 let top = page.follow(page.resolve(tab.top), height);
                 let mut terminal = Terminal::new(TestBackend::new(width, height + 1)).unwrap();
@@ -582,6 +585,7 @@ mod tests {
             Default::default(),
             None,
             Some(&ctx),
+            None,
         );
         assert_eq!(page.rows.len(), 5);
         assert!(matches!(

@@ -17,44 +17,49 @@ use crate::images::write_free_image;
 use crate::layout::BreakHighlight;
 use crate::layout::DetailsRow;
 use crate::layout::Page;
+use crate::spell::SpellMenuView;
 
 mod bars;
 mod help;
 mod kitty;
+mod spell;
 
 pub(crate) use bars::FindBar;
 pub(crate) use bars::Footer;
 pub(crate) use bars::SaveBar;
 pub(crate) use bars::TabBar;
 use kitty::clear_screen_preserving_images;
+#[cfg(test)]
 pub(crate) use kitty::collect_kitty_placements;
+use kitty::collect_kitty_placements_excluding;
 use kitty::draw_block_image_row;
 pub(crate) use kitty::emit_kitty_placements;
 use kitty::image_label_style;
+#[cfg(test)]
 pub(crate) use kitty::scaled;
+use kitty::scaled_excluding;
+
+#[derive(Clone, Copy, Default)]
+pub struct DrawOptions<'a> {
+    pub kitty_graphics: bool,
+    pub curly_underlines: bool,
+    pub spell_menu: Option<&'a SpellMenuView>,
+}
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw(
+pub fn draw_with_options(
     terminal: &mut DefaultTerminal,
     page: &Page,
     top: usize,
     height: u16,
     footer: Footer<'_>,
     bar: &TabBar,
-    kitty_graphics: bool,
+    options: DrawOptions<'_>,
     images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
     io::stdout().sync_update(|out| {
-        draw_frame(
-            terminal,
-            out,
-            page,
-            top,
-            height,
-            footer,
-            bar,
-            kitty_graphics,
-            images,
+        draw_frame_with_options(
+            terminal, out, page, top, height, footer, bar, options, images,
         )
     })?
 }
@@ -136,6 +141,7 @@ where
     out.flush()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_frame<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -146,6 +152,38 @@ pub(crate) fn draw_frame<B: Backend>(
     footer: Footer<'_>,
     bar: &TabBar,
     kitty_graphics: bool,
+    images: Option<&mut ImageStore>,
+) -> io::Result<()>
+where
+    B::Error: Into<io::Error>,
+{
+    draw_frame_with_options(
+        terminal,
+        out,
+        page,
+        top,
+        height,
+        footer,
+        bar,
+        DrawOptions {
+            kitty_graphics,
+            curly_underlines: false,
+            spell_menu: None,
+        },
+        images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_frame_with_options<B: Backend>(
+    terminal: &mut Terminal<B>,
+    out: &mut impl Write,
+    page: &Page,
+    top: usize,
+    height: u16,
+    footer: Footer<'_>,
+    bar: &TabBar,
+    options: DrawOptions<'_>,
     mut images: Option<&mut ImageStore>,
 ) -> io::Result<()>
 where
@@ -159,34 +197,46 @@ where
         terminal,
         out,
         min_clear_rows,
-        kitty_graphics,
+        options.kitty_graphics,
         images.as_deref_mut(),
     )?;
+    let mut area_width = 0u16;
     let mut area_height = 0u16;
     terminal
         .draw(|frame| {
+            area_width = frame.area().width;
             area_height = frame.area().height;
             body(frame, page, top, height, &footer, bar);
+            if let Some(menu) = options.spell_menu {
+                spell::draw_spell_menu(frame, menu);
+            }
         })
         .map_err(Into::into)?;
     let resized = terminal.current_buffer_mut().area != prev_area;
+    let excluded = options.spell_menu.map(|m| m.rect);
     let mut cursor = None;
     for (index, y, row) in page.visible(top, height) {
         let y = y + bar.height();
         if row.scale > 1 {
-            scaled(out, row, y)?;
+            scaled_excluding(out, row, y, excluded)?;
         }
         if page.contains_cursor && page.caret.0 == index {
             cursor = Some((page.caret.1, y));
         }
     }
-    if kitty_graphics && let Some(store) = images {
+    if options.curly_underlines {
+        spell::emit_curly_underlines(out, page, top, height, bar.height(), area_width, excluded)?;
+    }
+    if options.kitty_graphics
+        && let Some(store) = images
+    {
         if resized {
             // Ratatui's fullscreen autoresize clears via CSI 2J, which frees
             // stored Kitty image data in terminal memory.
             store.invalidate_transmitted();
         }
-        let placements = collect_kitty_placements(page, top, height, bar.height());
+        let placements =
+            collect_kitty_placements_excluding(page, top, height, bar.height(), excluded);
         emit_kitty_placements(out, &placements, store)?;
     }
     let bottom = area_height.checked_sub(1);
@@ -203,7 +253,9 @@ where
         Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
         Footer::Status(_) => {}
     }
-    if let Some((x, y)) = cursor {
+    if options.spell_menu.is_none()
+        && let Some((x, y)) = cursor
+    {
         queue!(out, MoveTo(x, y), Show)?;
     }
     out.flush()
@@ -265,6 +317,11 @@ pub(crate) fn body(
                         .remove_modifier(Modifier::REVERSED)
                         .black()
                         .on_yellow();
+                }
+                if glyph.misspelled {
+                    style = style
+                        .add_modifier(Modifier::UNDERLINED)
+                        .underline_color(Color::Red);
                 }
                 frame.buffer_mut().set_string(glyph.x, y, glyph.text, style);
             }
