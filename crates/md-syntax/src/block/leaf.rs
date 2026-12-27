@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::ast::HeadingAttributes;
 use crate::ast::HeadingLevel;
 use crate::ast::HtmlBlockKind;
@@ -1023,7 +1025,7 @@ fn parse_one_link_def(
 
     // Destination: `<...>` or bare destination with balanced parens.
     let (dest_raw, dest_buf_start, dest_buf_end, after_dest) = parse_link_destination(buf, i)?;
-    let destination = unescape_and_decode(dest_raw);
+    let destination: Arc<str> = Arc::from(unescape_and_decode(dest_raw));
 
     // Remember end-of-line position right after destination in case an optional
     // title on the next line is malformed.
@@ -1042,7 +1044,12 @@ fn parse_one_link_def(
         let destination_range = map_buf_range(line_table, dest_buf_start, dest_buf_end, source);
         let title_range = Some(map_buf_range(line_table, title_start, title_end, source));
         let label = extract_raw_label(line_table, label_start, label_end, source);
-        let title = decode_link_def_title(buf, line_table, title_start + 1, title_end - 1);
+        let title = Arc::from(decode_link_def_title(
+            buf,
+            line_table,
+            title_start + 1,
+            title_end - 1,
+        ));
         return Some((
             LinkDef {
                 range,

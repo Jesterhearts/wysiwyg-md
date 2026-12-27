@@ -10,6 +10,7 @@ mod leaf;
 mod table;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use container::LineCursor;
 use container::extract_task_marker;
@@ -26,6 +27,8 @@ use leaf::html_block_ends_on_line;
 use leaf::parse_atx_heading;
 use leaf::parse_code_fence_close;
 use leaf::parse_code_fence_open;
+pub(crate) use leaf::parse_link_destination;
+pub(crate) use leaf::parse_link_title;
 use leaf::parse_setext_underline;
 use leaf::parse_thematic_break;
 use table::count_row_cells;
@@ -62,6 +65,8 @@ pub(crate) const MAX_CONTAINER_DEPTH: usize = 128;
 pub struct BlockDocument {
     pub blocks: Vec<Block>,
     pub link_defs: BTreeMap<LabelKey, LinkDef>,
+    /// Document-wide defined footnote labels (normalized via `LabelKey`).
+    pub footnote_defs: BTreeSet<LabelKey>,
 }
 
 /// Parses `source` into its block structure and link reference definitions
@@ -203,6 +208,7 @@ struct BlockParser<'a> {
     options: Options,
     stack: Vec<OpenBlock>,
     link_defs: BTreeMap<LabelKey, LinkDef>,
+    footnote_defs: BTreeSet<LabelKey>,
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +236,7 @@ impl<'a> BlockParser<'a> {
                 children: Vec::new(),
             }],
             link_defs: BTreeMap::new(),
+            footnote_defs: BTreeSet::new(),
         }
     }
 
@@ -1329,6 +1336,7 @@ impl<'a> BlockParser<'a> {
                 children,
                 ..
             } => {
+                self.footnote_defs.insert(LabelKey::new(&label));
                 let end = children
                     .last()
                     .map(|c| c.range.end())
@@ -1455,6 +1463,7 @@ impl<'a> BlockParser<'a> {
         BlockDocument {
             blocks: children,
             link_defs: self.link_defs,
+            footnote_defs: self.footnote_defs,
         }
     }
 }
@@ -1766,7 +1775,8 @@ mod tests {
             doc.link_defs
                 .get(&LabelKey::new("foo"))
                 .unwrap()
-                .destination,
+                .destination
+                .as_ref(),
             "/bar"
         );
 
@@ -1963,7 +1973,11 @@ mod tests {
             BlockKind::ThematicBreak { .. }
         ));
         assert_eq!(
-            doc.link_defs.get(&LabelKey::new("a")).unwrap().destination,
+            doc.link_defs
+                .get(&LabelKey::new("a"))
+                .unwrap()
+                .destination
+                .as_ref(),
             "/url"
         );
     }
@@ -2174,13 +2188,13 @@ mod tests {
             .link_defs
             .get(&LabelKey::new("a\u{FFFD}b"))
             .expect("bare nul def");
-        assert_eq!(d1.destination, "path\u{FFFD}name");
+        assert_eq!(d1.destination.as_ref(), "path\u{FFFD}name");
         assert_eq!(d1.label, "a\u{FFFD}b");
         let d2 = doc
             .link_defs
             .get(&LabelKey::new("c"))
             .expect("angle nul def");
-        assert_eq!(d2.destination, "angle\u{FFFD}url");
+        assert_eq!(d2.destination.as_ref(), "angle\u{FFFD}url");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub use crate::ast_ops::shift_block;
 pub use crate::ast_ops::shift_inlines;
@@ -268,11 +269,12 @@ pub struct LinkDef {
     /// CommonMark-normalized lookup key for `label`.
     pub normalized_label: LabelKey,
     pub label_range: TextRange,
-    /// Unescaped and entity-decoded destination URL.
-    pub destination: String,
+    /// Unescaped and entity-decoded destination URL (shared across references).
+    pub destination: Arc<str>,
     pub destination_range: TextRange,
-    /// Optional unescaped and entity-decoded link title.
-    pub title: Option<String>,
+    /// Optional unescaped and entity-decoded link title (shared across
+    /// references).
+    pub title: Option<Arc<str>>,
     pub title_range: Option<TextRange>,
 }
 
@@ -436,8 +438,8 @@ pub enum InlineKind {
         /// Byte range of the explicit reference label inside `[...]` for full
         /// reference links.
         ref_label_range: Option<TextRange>,
-        destination: String,
-        title: Option<String>,
+        destination: Arc<str>,
+        title: Option<Arc<str>>,
         children: Vec<Inline>,
     },
     /// Inline or reference image.
@@ -445,8 +447,8 @@ pub enum InlineKind {
         kind: LinkKind,
         label_range: Option<TextRange>,
         ref_label_range: Option<TextRange>,
-        destination: String,
-        title: Option<String>,
+        destination: Arc<str>,
+        title: Option<Arc<str>>,
         children: Vec<Inline>,
     },
     /// Footnote reference (`[^label]`).

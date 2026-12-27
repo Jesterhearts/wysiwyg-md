@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::slice;
+use std::sync::Arc;
 use std::vec;
 
 use crate::ast::Alert;
@@ -766,15 +767,15 @@ enum InlineCloneShell {
         kind: LinkKind,
         label_range: Option<TextRange>,
         ref_label_range: Option<TextRange>,
-        destination: String,
-        title: Option<String>,
+        destination: Arc<str>,
+        title: Option<Arc<str>>,
     },
     Image {
         kind: LinkKind,
         label_range: Option<TextRange>,
         ref_label_range: Option<TextRange>,
-        destination: String,
-        title: Option<String>,
+        destination: Arc<str>,
+        title: Option<Arc<str>>,
     },
 }
 

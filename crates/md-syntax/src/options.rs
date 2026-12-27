@@ -9,7 +9,11 @@ pub struct Options {
     /// `subscript` is disabled).
     pub strikethrough: bool,
     /// GitHub Flavored Markdown extended autolink literals (`www.`, `http://`,
-    /// `https://`, and email addresses).
+    /// `https://`, `ftp://`, `mailto:`, `xmpp:`, and bare email addresses).
+    ///
+    /// Runs strictly post-emphasis per GFM Section 6.9 (matching `comrak` and
+    /// standard post-processing autolink parsers): bare URLs containing
+    /// emphasis-flanking punctuation should use `<...>` angle autolinks.
     pub autolinks: bool,
     /// GitHub callout alerts inside blockquotes (`> [!NOTE]`, `TIP`,
     /// `IMPORTANT`, `WARNING`, `CAUTION`).

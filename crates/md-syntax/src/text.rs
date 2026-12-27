@@ -175,6 +175,13 @@ pub fn is_unicode_punctuation(ch: char) -> bool {
         || GeneralCategoryGroup::Symbol.contains(category)
 }
 
+/// Returns true if `ch` is a Unicode combining mark (general category `Mn`,
+/// `Mc`, or `Me`).
+pub fn is_unicode_mark(ch: char) -> bool {
+    !ch.is_ascii()
+        && GeneralCategoryGroup::Mark.contains(CodePointMapData::<GeneralCategory>::new().get(ch))
+}
+
 /// Parses a CommonMark HTML character reference at the start of `input`.
 ///
 /// Returns `(decoded_string, consumed_bytes)` when `input` starts with a valid
