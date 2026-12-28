@@ -3658,3 +3658,147 @@ fn frontmatter_and_structure_queries_avoid_inline_parsing_and_match_boundaries()
         );
     }
 }
+
+#[test]
+fn large_code_block_queries_share_code_lines_and_slice_by_range() {
+    let options = Options::extended();
+    let prefix = "Intro paragraph.\n\n";
+    let mut fence = String::from("```rust\n");
+    for i in 0..10_000 {
+        fence.push_str(&format!("let v{i} = {i};\n"));
+    }
+    fence.push_str("```\n");
+    let mut doc = format!("{prefix}{fence}");
+    let mut parser = IncrementalParser::new(&doc, options);
+
+    let extract_lines = |blocks: &[crate::ast::Block]| -> crate::ast::CodeLines {
+        blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::CodeBlock { lines, .. } => Some(lines.clone()),
+                _ => None,
+            })
+            .expect("expected code block")
+    };
+
+    // Repeated overlapping window and structure queries reuse the same
+    // underlying `Arc<[CodeLine]>` without cloning the 10,000-line buffer.
+    let q1 = parser.blocks_in_range(&doc, TextRange::new(0, prefix.len() + 64));
+    let q2 = parser.blocks_in_range(&doc, TextRange::new(prefix.len() + 32, prefix.len() + 128));
+    let qs = parser.block_structure_in_range(TextRange::new(prefix.len(), prefix.len() + 64));
+    let l1 = extract_lines(&q1);
+    let l2 = extract_lines(&q2);
+    let ls = extract_lines(&qs);
+    assert!(l1.ptr_eq(&l2));
+    assert!(l1.ptr_eq(&ls));
+    assert_eq!(l1.len(), 10_000);
+    assert_eq!(l1, l2);
+
+    // Editing before the fence shifts its byte offset in O(1) while still
+    // sharing the same backing `CodeLine` allocation and matching a fresh
+    // parse.
+    apply_string_edit(&mut doc, &mut parser, 0..0, "Added heading\n\n");
+    let shifted_start = doc.find("```rust").unwrap();
+    let q_shifted = parser.blocks_in_range(&doc, TextRange::new(shifted_start, shifted_start + 80));
+    let l_shifted = extract_lines(&q_shifted);
+    assert!(l1.ptr_eq(&l_shifted));
+
+    let fresh = crate::parse(&doc, options);
+    let l_fresh = extract_lines(&fresh.blocks);
+    assert_eq!(l_shifted, l_fresh);
+    assert_eq!(format!("{l_shifted:?}"), format!("{l_fresh:?}"));
+    assert_eq!(l_shifted.first(), l_fresh.first());
+    assert_eq!(l_shifted.last(), l_fresh.last());
+    assert_eq!(l_shifted.get(5000), l_fresh.get(5000));
+    assert_eq!(l_shifted.get(10_000), None);
+    assert_eq!(
+        l_shifted.get(5000).unwrap().range.slice(&doc),
+        "let v5000 = 5000;\n"
+    );
+
+    // `lines_in_range` returns the exact overlapping subset via binary search.
+    let mid = l_shifted.get(5000).unwrap().range;
+    let window = TextRange::new(mid.start() + 3, mid.end() + 25);
+    let sliced: Vec<_> = l_shifted.lines_in_range(window).collect();
+    let expected: Vec<_> = l_fresh
+        .iter()
+        .filter(|l| l.range.overlaps(window))
+        .collect();
+    assert_eq!(sliced, expected);
+    assert!(sliced.len() >= 2);
+    assert_eq!(
+        l_shifted.lines_in_range(window).rev().collect::<Vec<_>>(),
+        expected.into_iter().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        l_shifted
+            .lines_in_range(TextRange::new(mid.start(), mid.start()))
+            .count(),
+        0
+    );
+
+    // Empty `CodeLine` ranges remain visible in full iteration but are
+    // excluded from `lines_in_range` to match `TextRange::overlaps`.
+    let with_empty = crate::ast::CodeLines::new(vec![
+        crate::ast::CodeLine {
+            range: TextRange::new(0, 2),
+            synthesized_spaces: 0,
+        },
+        crate::ast::CodeLine {
+            range: TextRange::new(2, 2),
+            synthesized_spaces: 0,
+        },
+        crate::ast::CodeLine {
+            range: TextRange::new(2, 5),
+            synthesized_spaces: 0,
+        },
+    ]);
+    assert_eq!(with_empty.len(), 3);
+    for q in [
+        TextRange::new(1, 3),
+        TextRange::new(0, 5),
+        TextRange::new(2, 2),
+    ] {
+        let got: Vec<_> = with_empty.lines_in_range(q).collect();
+        let exp: Vec<_> = with_empty.iter().filter(|l| l.range.overlaps(q)).collect();
+        assert_eq!(got, exp, "overlap mismatch for {q:?}");
+    }
+
+    // Cumulative shifts beyond `isize::MAX` remain valid whenever the shifted
+    // `usize` endpoints fit in `usize`.
+    let mut tree = crate::parse("    x\n", options);
+    crate::shift_block(&mut tree.blocks[0], isize::MAX);
+    crate::shift_block(&mut tree.blocks[0], 1);
+    let expected_start = (isize::MAX as usize) + 1;
+    let BlockKind::CodeBlock { lines, .. } = &tree.blocks[0].kind else {
+        panic!("expected indented code block");
+    };
+    let shifted_line = lines.first().expect("code line");
+    assert_eq!(shifted_line.range.start(), expected_start + 4);
+    assert_eq!(shifted_line.range.end(), expected_start + 6);
+}
+
+#[test]
+#[should_panic(expected = "non-decreasing source order")]
+fn code_lines_new_rejects_unsorted_ranges() {
+    let _ = crate::ast::CodeLines::new(vec![
+        crate::ast::CodeLine {
+            range: TextRange::new(10, 15),
+            synthesized_spaces: 0,
+        },
+        crate::ast::CodeLine {
+            range: TextRange::new(5, 8),
+            synthesized_spaces: 0,
+        },
+    ]);
+}
+
+#[test]
+#[should_panic]
+fn code_lines_shift_rejects_underflow_eagerly() {
+    let mut lines = crate::ast::CodeLines::new(vec![crate::ast::CodeLine {
+        range: TextRange::new(2, 5),
+        synthesized_spaces: 0,
+    }]);
+    lines.shift(-3);
+}

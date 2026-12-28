@@ -151,8 +151,8 @@ block html
             lines,
         } => {
             assert_eq!(lines.len(), 2);
-            assert_eq!(lines[0].range.slice(src), "indented\n");
-            assert_eq!(lines[1].range.slice(src), "code\n");
+            assert_eq!(lines.get(0).unwrap().range.slice(src), "indented\n");
+            assert_eq!(lines.get(1).unwrap().range.slice(src), "code\n");
         }
         other => panic!("expected indented code block, got {other:?}"),
     }
@@ -176,7 +176,7 @@ block html
             assert_eq!(info, "rust title=\"demo\"");
             assert!(close_fence.is_some());
             assert_eq!(lines.len(), 1);
-            assert_eq!(lines[0].range.slice(src), "fn main() {}\n");
+            assert_eq!(lines.get(0).unwrap().range.slice(src), "fn main() {}\n");
         }
         other => panic!("expected backtick fenced code, got {other:?}"),
     }
@@ -187,7 +187,7 @@ block html
             lines,
         } => {
             assert_eq!(*fence_char, b'~');
-            assert_eq!(lines[0].range.slice(src), "inner ```\n");
+            assert_eq!(lines.get(0).unwrap().range.slice(src), "inner ```\n");
         }
         other => panic!("expected tilde fenced code, got {other:?}"),
     }

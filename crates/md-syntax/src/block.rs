@@ -48,6 +48,7 @@ use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
 use crate::ast::CodeLine;
+use crate::ast::CodeLines;
 use crate::ast::HeadingLevel;
 use crate::ast::HeadingStyle;
 use crate::ast::HtmlBlockKind;
@@ -1592,7 +1593,7 @@ impl<'a> BlockParser<'a> {
                                 language,
                                 close_fence,
                             },
-                            lines,
+                            lines: CodeLines::new(lines),
                         },
                     },
                     None,
@@ -1610,7 +1611,7 @@ impl<'a> BlockParser<'a> {
                         range: TextRange::new(start, end),
                         kind: BlockKind::CodeBlock {
                             kind: CodeBlockKind::Indented,
-                            lines,
+                            lines: CodeLines::new(lines),
                         },
                     },
                     first_trailing_blank_start,
@@ -1927,15 +1928,15 @@ mod tests {
         assert_eq!(language.as_deref(), Some("rust"));
         assert!(close_fence.is_some());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].range.slice(src), "fn main() {}\n");
+        assert_eq!(lines.get(0).unwrap().range.slice(src), "fn main() {}\n");
 
         let BlockKind::CodeBlock { kind, lines } = &doc.blocks[1].kind else {
             panic!("expected indented code");
         };
         assert_eq!(*kind, CodeBlockKind::Indented);
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].range.slice(src), "indented\n");
-        assert_eq!(lines[2].range.slice(src), "line2\n");
+        assert_eq!(lines.get(0).unwrap().range.slice(src), "indented\n");
+        assert_eq!(lines.get(2).unwrap().range.slice(src), "line2\n");
     }
 
     #[test]
@@ -2334,7 +2335,7 @@ mod tests {
         let BlockKind::CodeBlock { lines, .. } = &doc.blocks[0].kind else {
             panic!("expected fenced code");
         };
-        assert_eq!(lines[0].range.end(), 5);
+        assert_eq!(lines.get(0).unwrap().range.end(), 5);
 
         // Indented fenced code preserves leading indent in block and fence
         // spans.
@@ -2355,7 +2356,7 @@ mod tests {
         };
         assert_eq!(open_fence.slice(indented_fence), "  ~~~");
         assert_eq!(close_fence.unwrap().slice(indented_fence), "  ~~~");
-        assert_eq!(lines[0].range.slice(indented_fence), "a\n");
+        assert_eq!(lines.get(0).unwrap().range.slice(indented_fence), "a\n");
 
         // Indented code block range covers its last line including newline.
         let indented = "    a\r\n";

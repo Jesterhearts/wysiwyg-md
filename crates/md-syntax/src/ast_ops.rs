@@ -115,9 +115,7 @@ pub fn shift_block(
                         *cf = cf.shift(delta);
                     }
                 }
-                for line in lines {
-                    line.range = line.range.shift(delta);
-                }
+                lines.shift(delta);
             }
             BlockKind::HtmlBlock { lines, .. } => {
                 for line in lines {

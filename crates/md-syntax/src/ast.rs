@@ -187,6 +187,268 @@ pub struct CodeLine {
     pub synthesized_spaces: usize,
 }
 
+#[inline]
+fn apply_code_line_offset(
+    value: usize,
+    offset: i128,
+) -> usize {
+    let shifted = (value as i128)
+        .checked_add(offset)
+        .expect("CodeLines byte offset overflow");
+    usize::try_from(shifted).expect("CodeLines byte offset out of usize range")
+}
+
+#[inline]
+fn shift_code_line_range(
+    range: TextRange,
+    offset: i128,
+) -> TextRange {
+    if offset == 0 {
+        range
+    } else {
+        TextRange::new(
+            apply_code_line_offset(range.start(), offset),
+            apply_code_line_offset(range.end(), offset),
+        )
+    }
+}
+
+impl CodeLine {
+    #[inline]
+    fn shift(
+        self,
+        offset: i128,
+    ) -> Self {
+        if offset == 0 {
+            self
+        } else {
+            Self {
+                range: shift_code_line_range(self.range, offset),
+                synthesized_spaces: self.synthesized_spaces,
+            }
+        }
+    }
+}
+
+/// Shared, lazily shifted sequence of [`CodeLine`] entries inside a fenced or
+/// indented code block.
+///
+/// Cloning and shifting are `O(1)` because line spans share an
+/// `Arc<[CodeLine]>` and apply an accumulated byte offset on access. Querying
+/// an incremental range that overlaps a large code block therefore never clones
+/// or scans its full line list.
+#[derive(Clone)]
+pub struct CodeLines {
+    lines: Arc<[CodeLine]>,
+    offset: i128,
+}
+
+impl CodeLines {
+    /// Builds a `CodeLines` sequence from lines in non-decreasing source order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any adjacent pair violates `prev.range.end() <=
+    /// next.range.start()`.
+    #[track_caller]
+    pub fn new(lines: Vec<CodeLine>) -> Self {
+        assert!(
+            lines
+                .windows(2)
+                .all(|w| w[0].range.end() <= w[1].range.start()),
+            "CodeLines must be in non-decreasing source order"
+        );
+        Self {
+            lines: Arc::from(lines),
+            offset: 0,
+        }
+    }
+
+    /// Returns the number of code lines in the block.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Returns `true` when the code block has no content lines.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Returns the `index`-th [`CodeLine`] with its absolute byte range, if in
+    /// bounds.
+    #[inline]
+    pub fn get(
+        &self,
+        index: usize,
+    ) -> Option<CodeLine> {
+        self.lines.get(index).map(|l| l.shift(self.offset))
+    }
+
+    /// Returns the first [`CodeLine`] with its absolute byte range, if any.
+    #[inline]
+    pub fn first(&self) -> Option<CodeLine> {
+        self.lines.first().map(|l| l.shift(self.offset))
+    }
+
+    /// Returns the last [`CodeLine`] with its absolute byte range, if any.
+    #[inline]
+    pub fn last(&self) -> Option<CodeLine> {
+        self.lines.last().map(|l| l.shift(self.offset))
+    }
+
+    /// Iterates over all [`CodeLine`]s in source order.
+    #[inline]
+    pub fn iter(&self) -> CodeLinesIter<'_> {
+        CodeLinesIter {
+            lines: &self.lines,
+            offset: self.offset,
+        }
+    }
+
+    /// Returns an iterator over the [`CodeLine`]s whose byte ranges overlap
+    /// `range` (matching [`TextRange::overlaps`], so empty ranges are
+    /// excluded), located in `O(log L)` via binary search.
+    pub fn lines_in_range(
+        &self,
+        range: TextRange,
+    ) -> impl DoubleEndedIterator<Item = CodeLine> + std::iter::FusedIterator + Clone + '_ {
+        let slice = if range.is_empty() || self.lines.is_empty() {
+            &[][..]
+        } else {
+            let lo = self.lines.partition_point(|l| {
+                shift_code_line_range(l.range, self.offset).end() <= range.start()
+            });
+            let hi = self.lines.partition_point(|l| {
+                shift_code_line_range(l.range, self.offset).start() < range.end()
+            });
+            &self.lines[lo..hi.max(lo)]
+        };
+        CodeLinesIter {
+            lines: slice,
+            offset: self.offset,
+        }
+        .filter(|l| !l.range.is_empty())
+    }
+
+    /// Copies all shifted [`CodeLine`]s into an owned `Vec`.
+    pub fn to_vec(&self) -> Vec<CodeLine> {
+        self.iter().collect()
+    }
+
+    pub(crate) fn shift(
+        &mut self,
+        delta: isize,
+    ) {
+        if self.lines.is_empty() || delta == 0 {
+            return;
+        }
+        let next = self.offset + delta as i128;
+        // Validate both endpoints in O(1) so underflow or overflow panics
+        // eagerly just like `TextRange::shift`.
+        let _ = shift_code_line_range(self.lines[0].range, next);
+        let _ = shift_code_line_range(self.lines[self.lines.len() - 1].range, next);
+        self.offset = next;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        Arc::ptr_eq(&self.lines, &other.lines)
+    }
+}
+
+impl Default for CodeLines {
+    fn default() -> Self {
+        Self {
+            lines: Arc::from([]),
+            offset: 0,
+        }
+    }
+}
+
+impl From<Vec<CodeLine>> for CodeLines {
+    fn from(lines: Vec<CodeLine>) -> Self {
+        Self::new(lines)
+    }
+}
+
+impl PartialEq for CodeLines {
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        if Arc::ptr_eq(&self.lines, &other.lines) && self.offset == other.offset {
+            return true;
+        }
+        if self.lines.len() != other.lines.len() {
+            return false;
+        }
+        if self.offset == other.offset {
+            return *self.lines == *other.lines;
+        }
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for CodeLines {}
+
+impl std::fmt::Debug for CodeLines {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> IntoIterator for &'a CodeLines {
+    type IntoIter = CodeLinesIter<'a>;
+    type Item = CodeLine;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over shifted [`CodeLine`] entries yielded by [`CodeLines`].
+#[derive(Clone, Debug)]
+pub struct CodeLinesIter<'a> {
+    lines: &'a [CodeLine],
+    offset: i128,
+}
+
+impl Iterator for CodeLinesIter<'_> {
+    type Item = CodeLine;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&first, rest) = self.lines.split_first()?;
+        self.lines = rest;
+        Some(first.shift(self.offset))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.lines.len(), Some(self.lines.len()))
+    }
+}
+
+impl DoubleEndedIterator for CodeLinesIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (&last, rest) = self.lines.split_last()?;
+        self.lines = rest;
+        Some(last.shift(self.offset))
+    }
+}
+
+impl ExactSizeIterator for CodeLinesIter<'_> {}
+impl std::iter::FusedIterator for CodeLinesIter<'_> {}
+
 /// Fenced versus indented code block metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodeBlockKind {
@@ -381,7 +643,7 @@ pub enum BlockKind {
     },
     CodeBlock {
         kind: CodeBlockKind,
-        lines: Vec<CodeLine>,
+        lines: CodeLines,
     },
     HtmlBlock {
         kind: HtmlBlockKind,
