@@ -154,6 +154,24 @@ pub fn shift_block(
     }
 }
 
+/// Shifts every byte range inside `item` by `delta`.
+pub(crate) fn shift_list_item(
+    item: &mut ListItem,
+    delta: isize,
+) {
+    if delta == 0 {
+        return;
+    }
+    item.range = item.range.shift(delta);
+    item.marker = item.marker.shift(delta);
+    if let Some(task) = &mut item.task {
+        task.range = task.range.shift(delta);
+    }
+    for child in &mut item.children {
+        shift_block(child, delta);
+    }
+}
+
 /// Shifts every byte range inside `def` by `delta`.
 pub fn shift_link_def(
     def: &mut LinkDef,

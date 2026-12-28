@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub use crate::ast_ops::shift_block;
@@ -468,7 +469,9 @@ pub struct SyntaxTree {
     pub range: TextRange,
     pub blocks: Vec<Block>,
     /// Document-wide link reference definitions keyed by normalized label.
-    pub link_defs: BTreeMap<LabelKey, LinkDef>,
+    pub link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
+    /// Document-wide defined footnote labels keyed by normalized label.
+    pub footnote_defs: Arc<BTreeSet<LabelKey>>,
 }
 
 impl SyntaxTree {
@@ -477,7 +480,8 @@ impl SyntaxTree {
         Self {
             range,
             blocks: Vec::new(),
-            link_defs: BTreeMap::new(),
+            link_defs: Arc::new(BTreeMap::new()),
+            footnote_defs: Arc::new(BTreeSet::new()),
         }
     }
 

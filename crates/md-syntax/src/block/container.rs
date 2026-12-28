@@ -13,6 +13,7 @@ use crate::text::replace_nul;
 #[derive(Clone, Copy)]
 pub(crate) struct LineCursor<'a> {
     pub source: &'a str,
+    pub line_start: usize,
     pub byte: usize,
     pub content_end: usize,
     pub full_end: usize,
@@ -29,6 +30,7 @@ impl<'a> LineCursor<'a> {
     ) -> Self {
         Self {
             source,
+            line_start: start,
             byte: start,
             content_end,
             full_end,

@@ -19,6 +19,9 @@ use container::try_consume_blockquote;
 use container::try_consume_footnote_def;
 use container::try_consume_list_marker;
 use container::try_parse_blockquote_alert;
+use frontmatter::FrontmatterMatch;
+pub(crate) use frontmatter::UnclosedFrontmatter;
+pub(crate) use frontmatter::is_frontmatter_close_line;
 use frontmatter::parse_leading_frontmatter;
 use leaf::ParagraphLine;
 use leaf::detect_html_block_start;
@@ -32,7 +35,7 @@ pub(crate) use leaf::parse_link_title;
 use leaf::parse_setext_underline;
 use leaf::parse_thematic_break;
 use table::count_row_cells;
-use table::parse_delimiter_row;
+pub(crate) use table::parse_delimiter_row;
 use table::try_parse_table_row;
 
 use crate::ast::Alert;
@@ -69,6 +72,88 @@ pub struct BlockDocument {
     pub footnote_defs: BTreeSet<LabelKey>,
 }
 
+/// Parser-stack boundary state for checking whether an untouched top-level
+/// list item can close preceding open blocks and open as a top-level item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListBoundary {
+    /// Inside an unclosed fenced code or HTML block: no list item can resync.
+    Blocked,
+    /// Top-level `OpenBlock::Paragraph`: only paragraph-interrupting list
+    /// items with `leading_indent < 4` can resync.
+    OpenParagraph,
+    /// Open container/leaf (`List`, `BlockQuote`, `Table`, `FootnoteDef`,
+    /// `IndentedCode`): any top-level list item with
+    /// `leading_indent < indent_limit` can resync.
+    Open { indent_limit: u8 },
+}
+
+/// Per-item block metadata recorded for every finalized top-level `ListItem`
+/// so `IncrementalParser` can store individual `ListItem` leaves while
+/// deriving list tightness and `ListKind::Ordered::start` exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TopListItemMeta {
+    /// Byte offset of `ListItem::marker.start()`.
+    pub marker_start: usize,
+    /// The item's own parsed marker kind (including its own `start` number for
+    /// ordered markers, so deleting earlier items preserves the exact `start`).
+    pub item_kind: ListKind,
+    /// True iff two structural children inside this item were separated by a
+    /// blank line (`saw_blank_between_children`).
+    pub has_internal_blank: bool,
+    /// Earliest blank line start offset that left `saw_blank_line` active on
+    /// this item (either directly or propagated from a nested child), or `None`
+    /// if the item did not end with a blank line. `build_chunks` compares this
+    /// offset against the item chunk's end to distinguish internal trailing
+    /// blanks (such as CommonMark 317 or nested lists with trailing link defs)
+    /// from external `BlankChunk`s following the item.
+    pub trailing_blank_start: Option<usize>,
+}
+
+/// Output of Phase 1 block parsing with exact root and top-level list boundary
+/// metadata used by `IncrementalParser` for provable resynchronization.
+pub(crate) struct BlockParseOutput {
+    pub doc: BlockDocument,
+    /// Sorted byte offsets (line starts, plus `source.len()` when clean at end)
+    /// where `BlockParser` was at root (`stack.len() == 1`, zero open blocks).
+    pub root_clean_offsets: Vec<usize>,
+    /// Sorted `(offset, boundary)` pairs for non-root line boundaries (plus
+    /// `source.len()`) where a top-level list item may resynchronize.
+    pub list_boundaries: Vec<(usize, ListBoundary)>,
+    /// Document-order metadata for every top-level `ListItem` in `doc.blocks`.
+    pub top_list_item_meta: Vec<TopListItemMeta>,
+    /// Present iff `allow_frontmatter` was enabled, line 0 matched a
+    /// frontmatter opening fence (and line 1 was not blank for YAML), and no
+    /// closing fence appeared in the slice.
+    pub unclosed_frontmatter: Option<UnclosedFrontmatter>,
+}
+
+impl BlockParseOutput {
+    /// Returns true iff an untouched top-level list item at `offset` with
+    /// `leading_indent` (`0..=3`) is guaranteed to close any preceding open
+    /// block down to a top-level list position and parse identically.
+    pub(crate) fn allows_list_item_at(
+        &self,
+        offset: usize,
+        leading_indent: u8,
+        can_interrupt_paragraph: bool,
+    ) -> bool {
+        if leading_indent >= 4 {
+            return false;
+        }
+        if self.root_clean_offsets.binary_search(&offset).is_ok() {
+            return true;
+        }
+        self.list_boundaries
+            .binary_search_by_key(&offset, |&(off, _)| off)
+            .ok()
+            .is_some_and(|idx| match self.list_boundaries[idx].1 {
+                ListBoundary::Blocked => false,
+                ListBoundary::OpenParagraph => can_interrupt_paragraph,
+                ListBoundary::Open { indent_limit } => leading_indent < indent_limit,
+            })
+    }
+}
+
 /// Parses `source` into its block structure and link reference definitions
 /// (leaving inline vectors empty for Phase 2 / on-demand inline parsing).
 pub fn parse_blocks(
@@ -76,30 +161,84 @@ pub fn parse_blocks(
     options: Options,
 ) -> BlockDocument {
     let lines = split_lines(source);
-    parse_blocks_from_lines(source, &lines, options, true)
+    parse_blocks_internal(source, &lines, options, true, false).doc
 }
 
 /// Internal entry point that allows incremental callers to parse a slice of
-/// pre-split lines with optional leading frontmatter recognition.
-#[allow(dead_code)]
-pub(crate) fn parse_blocks_from_lines(
+/// pre-split lines with optional leading frontmatter recognition and exact
+/// root-boundary status.
+pub(crate) fn parse_blocks_from_lines_with_status(
     source: &str,
     lines: &[LineSpan],
     options: Options,
     allow_frontmatter: bool,
-) -> BlockDocument {
-    let mut state = BlockParser::new(source, options);
+) -> BlockParseOutput {
+    parse_blocks_internal(source, lines, options, allow_frontmatter, true)
+}
+
+fn parse_blocks_internal(
+    source: &str,
+    lines: &[LineSpan],
+    options: Options,
+    allow_frontmatter: bool,
+    collect_boundaries: bool,
+) -> BlockParseOutput {
+    let mut state = BlockParser::new(source, options, collect_boundaries);
+    let mut root_clean_offsets = Vec::new();
+    let mut list_boundaries = Vec::new();
     let mut start_idx = 0;
-    if allow_frontmatter
-        && let Some((fm, next_idx)) = parse_leading_frontmatter(source, lines, options)
-    {
-        state.push_block_to_tip(fm, false);
-        start_idx = next_idx;
+    let mut unclosed_frontmatter = None;
+    let mut skip_clean_offset = None;
+
+    if allow_frontmatter {
+        match parse_leading_frontmatter(source, lines, options) {
+            FrontmatterMatch::Closed { block, next_line } => {
+                state.push_block_to_tip(*block, None);
+                start_idx = next_line;
+            }
+            FrontmatterMatch::UnclosedOpener(fm) => {
+                unclosed_frontmatter = Some(fm);
+            }
+            FrontmatterMatch::RejectedByBlankSecondLine => {
+                // Line 0's interpretation as a thematic break depends on line 1
+                // staying blank, so do not allow incremental resynchronization
+                // between line 0 and line 1.
+                skip_clean_offset = Some(lines[1].full.start());
+            }
+            FrontmatterMatch::None => {}
+        }
     }
     for &line in &lines[start_idx..] {
+        if collect_boundaries && Some(line.full.start()) != skip_clean_offset {
+            if state.stack.len() == 1 {
+                root_clean_offsets.push(line.full.start());
+            } else {
+                let boundary = state.list_boundary_state();
+                if boundary != ListBoundary::Blocked {
+                    list_boundaries.push((line.full.start(), boundary));
+                }
+            }
+        }
         state.process_line(line);
     }
-    state.finish()
+    if collect_boundaries {
+        if state.stack.len() == 1 {
+            root_clean_offsets.push(source.len());
+        } else {
+            let boundary = state.list_boundary_state();
+            if boundary != ListBoundary::Blocked {
+                list_boundaries.push((source.len(), boundary));
+            }
+        }
+    }
+    let (doc, top_list_item_meta) = state.finish();
+    BlockParseOutput {
+        doc,
+        root_clean_offsets,
+        list_boundaries,
+        top_list_item_meta,
+        unclosed_frontmatter,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,18 +267,19 @@ enum OpenBlock {
         last_end: usize,
         kind: ListKind,
         tight: bool,
-        saw_blank_between_items: bool,
+        saw_blank_between_items: Option<usize>,
         items: Vec<ListItem>,
     },
     ListItem {
         start: usize,
         last_end: usize,
         marker: TextRange,
+        item_kind: ListKind,
         content_col: usize,
         /// Required indentation relative to the enclosing container.
         indent_cols: usize,
         has_structural_child: bool,
-        saw_blank_line: bool,
+        saw_blank_line: Option<usize>,
         ended_by_blank_on_empty: bool,
         saw_blank_between_children: bool,
         children: Vec<Block>,
@@ -152,7 +292,7 @@ enum OpenBlock {
         marker_range: TextRange,
         /// Required indentation relative to the enclosing container.
         indent_cols: usize,
-        ended_with_blank: bool,
+        ended_with_blank: Option<usize>,
         children: Vec<Block>,
     },
     Paragraph {
@@ -174,12 +314,13 @@ enum OpenBlock {
         start: usize,
         lines: Vec<CodeLine>,
         trailing_blanks: Vec<CodeLine>,
+        first_trailing_blank_start: Option<usize>,
     },
     HtmlBlock {
         start: usize,
         kind: HtmlBlockKind,
         lines: Vec<HtmlLine>,
-        last_line_blank: bool,
+        last_line_blank: Option<usize>,
     },
     Table {
         start: usize,
@@ -206,9 +347,11 @@ impl OpenBlock {
 struct BlockParser<'a> {
     source: &'a str,
     options: Options,
+    collect_boundaries: bool,
     stack: Vec<OpenBlock>,
     link_defs: BTreeMap<LabelKey, LinkDef>,
     footnote_defs: BTreeSet<LabelKey>,
+    top_list_item_meta: Vec<TopListItemMeta>,
 }
 
 #[derive(Clone, Copy)]
@@ -228,15 +371,48 @@ impl<'a> BlockParser<'a> {
     fn new(
         source: &'a str,
         options: Options,
+        collect_boundaries: bool,
     ) -> Self {
         Self {
             source,
             options,
+            collect_boundaries,
             stack: vec![OpenBlock::Document {
                 children: Vec::new(),
             }],
             link_defs: BTreeMap::new(),
             footnote_defs: BTreeSet::new(),
+            top_list_item_meta: Vec::new(),
+        }
+    }
+
+    /// Captures the exact stack boundary state for top-level list-item
+    /// resynchronization at a non-root line start.
+    fn list_boundary_state(&self) -> ListBoundary {
+        match self.stack.get(1) {
+            None => ListBoundary::Open { indent_limit: 4 },
+            Some(OpenBlock::FencedCode { .. } | OpenBlock::HtmlBlock { .. }) => {
+                ListBoundary::Blocked
+            }
+            Some(OpenBlock::Paragraph { .. }) => ListBoundary::OpenParagraph,
+            Some(OpenBlock::List { .. }) => {
+                let indent_limit = match self.stack.get(2) {
+                    Some(OpenBlock::ListItem {
+                        indent_cols,
+                        ended_by_blank_on_empty,
+                        ..
+                    }) if !ended_by_blank_on_empty => (*indent_cols).min(4) as u8,
+                    _ => 4,
+                };
+                ListBoundary::Open { indent_limit }
+            }
+            Some(
+                OpenBlock::BlockQuote { .. }
+                | OpenBlock::Table { .. }
+                | OpenBlock::FootnoteDef { .. }
+                | OpenBlock::IndentedCode { .. },
+            ) => ListBoundary::Open { indent_limit: 4 },
+            Some(OpenBlock::Document { .. } | OpenBlock::ListItem { .. }) => ListBoundary::Blocked,
         }
     }
 
@@ -325,7 +501,7 @@ impl<'a> BlockParser<'a> {
 
         if cursor.is_blank() {
             self.close_to(matched.matched_count);
-            self.record_blank_line_on_tip();
+            self.record_blank_line_on_tip(cursor.line_start);
             return;
         }
 
@@ -386,7 +562,7 @@ impl<'a> BlockParser<'a> {
                             // while the blank line still separates sibling
                             // items (CommonMark 5.3).
                             *ended_by_blank_on_empty = true;
-                            *saw_blank_line = true;
+                            saw_blank_line.get_or_insert(cursor.line_start);
                         }
                         cursor.consume_columns(*indent_cols);
                         matched_count = idx + 1;
@@ -540,6 +716,7 @@ impl<'a> BlockParser<'a> {
                         synthesized_spaces: cursor.virtual_spaces,
                     }],
                     trailing_blanks: Vec::new(),
+                    first_trailing_blank_start: None,
                 });
                 return OpenBlocksOutcome::Handled;
             }
@@ -603,7 +780,7 @@ impl<'a> BlockParser<'a> {
                         inlines: Vec::new(),
                     },
                 };
-                self.push_block_to_tip(block, false);
+                self.push_block_to_tip(block, None);
                 return OpenBlocksOutcome::Handled;
             }
 
@@ -647,7 +824,7 @@ impl<'a> BlockParser<'a> {
                     start: cursor.byte,
                     kind: html_kind,
                     lines: vec![line],
-                    last_line_blank: false,
+                    last_line_blank: None,
                 });
                 if ends_immediately {
                     self.close_to(self.stack.len() - 1);
@@ -665,7 +842,7 @@ impl<'a> BlockParser<'a> {
                     range: marker,
                     kind: BlockKind::ThematicBreak { marker },
                 };
-                self.push_block_to_tip(block, false);
+                self.push_block_to_tip(block, None);
                 return OpenBlocksOutcome::Handled;
             }
 
@@ -692,7 +869,7 @@ impl<'a> BlockParser<'a> {
                         label_range: fmatch.label_range,
                         marker_range: fmatch.marker_range,
                         indent_cols: fmatch.indent_cols,
-                        ended_with_blank: false,
+                        ended_with_blank: None,
                         children: Vec::new(),
                     });
                     if cursor.is_blank() {
@@ -720,10 +897,11 @@ impl<'a> BlockParser<'a> {
                         start: lmatch.marker.start(),
                         last_end: cursor.content_end,
                         marker: lmatch.marker,
+                        item_kind: lmatch.kind,
                         content_col: lmatch.content_col,
                         indent_cols: lmatch.indent_cols,
                         has_structural_child: false,
-                        saw_blank_line: false,
+                        saw_blank_line: None,
                         ended_by_blank_on_empty: false,
                         saw_blank_between_children: false,
                         children: Vec::new(),
@@ -832,10 +1010,14 @@ impl<'a> BlockParser<'a> {
         let k = *kind;
         if cursor.is_blank() && matches!(k, HtmlBlockKind::BlockTag | HtmlBlockKind::CompleteTag) {
             self.close_to(tip_idx);
-            self.record_blank_line_on_tip();
+            self.record_blank_line_on_tip(cursor.line_start);
             return;
         }
-        *last_line_blank = cursor.is_blank();
+        if cursor.is_blank() {
+            last_line_blank.get_or_insert(cursor.line_start);
+        } else {
+            *last_line_blank = None;
+        }
         let line = HtmlLine {
             range: TextRange::new(cursor.byte, cursor.content_end),
             synthesized_spaces: cursor.virtual_spaces,
@@ -855,12 +1037,14 @@ impl<'a> BlockParser<'a> {
         let OpenBlock::IndentedCode {
             lines,
             trailing_blanks,
+            first_trailing_blank_start,
             ..
         } = &mut self.stack[tip_idx]
         else {
             return false;
         };
         if cursor.is_blank() {
+            first_trailing_blank_start.get_or_insert(cursor.line_start);
             cursor.consume_columns(4);
             trailing_blanks.push(CodeLine {
                 range: TextRange::new(cursor.byte, cursor.full_end),
@@ -872,6 +1056,7 @@ impl<'a> BlockParser<'a> {
         if indent >= 4 {
             cursor.consume_columns(4);
             lines.append(trailing_blanks);
+            *first_trailing_blank_start = None;
             lines.push(CodeLine {
                 range: TextRange::new(cursor.byte, cursor.full_end),
                 synthesized_spaces: cursor.virtual_spaces,
@@ -891,7 +1076,7 @@ impl<'a> BlockParser<'a> {
     ) -> bool {
         if cursor.is_blank() {
             self.close_to(tip_idx);
-            self.record_blank_line_on_tip();
+            self.record_blank_line_on_tip(cursor.line_start);
             return true;
         }
         if !self.line_interrupts_table(cursor, can_open_container, can_open_footnote) {
@@ -1033,7 +1218,7 @@ impl<'a> BlockParser<'a> {
                 inlines: Vec::new(),
             },
         };
-        self.push_block_to_tip(heading, false);
+        self.push_block_to_tip(heading, None);
         true
     }
 
@@ -1056,7 +1241,7 @@ impl<'a> BlockParser<'a> {
                     inlines: Vec::new(),
                 },
             },
-            false,
+            None,
         );
     }
 
@@ -1073,9 +1258,9 @@ impl<'a> BlockParser<'a> {
         }) = self.stack.last_mut()
         {
             if lists_compatible(*existing, kind) {
-                if *saw_blank_between_items {
+                if saw_blank_between_items.is_some() {
                     *tight = false;
-                    *saw_blank_between_items = false;
+                    *saw_blank_between_items = None;
                 }
                 return;
             }
@@ -1086,31 +1271,34 @@ impl<'a> BlockParser<'a> {
             last_end: start,
             kind,
             tight: true,
-            saw_blank_between_items: false,
+            saw_blank_between_items: None,
             items: Vec::new(),
         });
     }
 
-    fn record_blank_line_on_tip(&mut self) {
+    fn record_blank_line_on_tip(
+        &mut self,
+        line_start: usize,
+    ) {
         match self.stack.last_mut() {
             Some(OpenBlock::ListItem {
                 saw_blank_line,
                 children,
                 ..
             }) if !children.is_empty() => {
-                *saw_blank_line = true;
+                saw_blank_line.get_or_insert(line_start);
             }
             Some(OpenBlock::List {
                 saw_blank_between_items,
                 items,
                 ..
             }) if !items.is_empty() => {
-                *saw_blank_between_items = true;
+                saw_blank_between_items.get_or_insert(line_start);
             }
             Some(OpenBlock::FootnoteDef {
                 ended_with_blank, ..
             }) => {
-                *ended_with_blank = true;
+                ended_with_blank.get_or_insert(line_start);
             }
             _ => {}
         }
@@ -1145,14 +1333,14 @@ impl<'a> BlockParser<'a> {
                 range: def.range,
                 kind: BlockKind::LinkDefinition(def),
             },
-            false,
+            None,
         );
     }
 
     fn push_block_to_tip(
         &mut self,
         block: Block,
-        ended_with_blank: bool,
+        ended_with_blank: Option<usize>,
     ) {
         let block_end = block.range.end();
         match self.stack.last_mut().expect("document on stack") {
@@ -1175,7 +1363,7 @@ impl<'a> BlockParser<'a> {
                 // `saw_blank_line` and `has_structural_child` unchanged across
                 // them per CommonMark 4.7 and 5.3 (example 317).
                 if !matches!(block.kind, BlockKind::LinkDefinition(_)) {
-                    if *saw_blank_line && *has_structural_child {
+                    if saw_blank_line.is_some() && *has_structural_child {
                         *saw_blank_between_children = true;
                     }
                     *has_structural_child = true;
@@ -1253,13 +1441,14 @@ impl<'a> BlockParser<'a> {
                             children,
                         },
                     },
-                    false,
+                    None,
                 );
             }
             OpenBlock::ListItem {
                 start,
                 last_end,
                 marker,
+                item_kind,
                 content_col,
                 saw_blank_line,
                 saw_blank_between_children,
@@ -1287,6 +1476,14 @@ impl<'a> BlockParser<'a> {
                     task,
                     children,
                 };
+                if self.collect_boundaries && self.stack.len() == 2 {
+                    self.top_list_item_meta.push(TopListItemMeta {
+                        marker_start: marker.start(),
+                        item_kind,
+                        has_internal_blank: saw_blank_between_children,
+                        trailing_blank_start: saw_blank_line,
+                    });
+                }
                 if let Some(OpenBlock::List {
                     items,
                     tight,
@@ -1298,8 +1495,8 @@ impl<'a> BlockParser<'a> {
                     if saw_blank_between_children {
                         *tight = false;
                     }
-                    if saw_blank_line {
-                        *saw_blank_between_items = true;
+                    if let Some(blank_start) = saw_blank_line {
+                        saw_blank_between_items.get_or_insert(blank_start);
                     }
                     *list_end = (*list_end).max(item.range.end());
                     items.push(item);
@@ -1391,15 +1588,15 @@ impl<'a> BlockParser<'a> {
                             lines,
                         },
                     },
-                    false,
+                    None,
                 );
             }
             OpenBlock::IndentedCode {
                 start,
                 lines,
-                trailing_blanks,
+                first_trailing_blank_start,
+                ..
             } => {
-                let ended_with_blank = !trailing_blanks.is_empty();
                 let end = lines.last().map_or(start, |l| l.range.end()).max(start);
                 self.push_block_to_tip(
                     Block {
@@ -1409,7 +1606,7 @@ impl<'a> BlockParser<'a> {
                             lines,
                         },
                     },
-                    ended_with_blank,
+                    first_trailing_blank_start,
                 );
             }
             OpenBlock::HtmlBlock {
@@ -1449,22 +1646,25 @@ impl<'a> BlockParser<'a> {
                             rows,
                         },
                     },
-                    false,
+                    None,
                 );
             }
         }
     }
 
-    fn finish(mut self) -> BlockDocument {
+    fn finish(mut self) -> (BlockDocument, Vec<TopListItemMeta>) {
         self.close_to(1);
         let Some(OpenBlock::Document { children }) = self.stack.pop() else {
             unreachable!("document frame missing");
         };
-        BlockDocument {
-            blocks: children,
-            link_defs: self.link_defs,
-            footnote_defs: self.footnote_defs,
-        }
+        (
+            BlockDocument {
+                blocks: children,
+                link_defs: self.link_defs,
+                footnote_defs: self.footnote_defs,
+            },
+            self.top_list_item_meta,
+        )
     }
 }
 
