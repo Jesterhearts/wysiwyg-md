@@ -17,6 +17,24 @@ pub enum FrontmatterKind {
     Toml,
 }
 
+/// Exact byte spans for a leading YAML or TOML frontmatter block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrontmatterSpan {
+    pub kind: FrontmatterKind,
+    /// Range covering `0..close_fence.end()` (excluding the closing line
+    /// ending).
+    pub range: TextRange,
+    /// Full range covering `0..body_start` (including the closing line ending
+    /// when present).
+    pub full_range: TextRange,
+    /// Opening fence line (`---` or `+++`), excluding line ending.
+    pub open_fence: TextRange,
+    /// Body byte range between opening and closing fences.
+    pub body: TextRange,
+    /// Closing fence line (`---`, `...`, or `+++`), excluding line ending.
+    pub close_fence: TextRange,
+}
+
 /// Heading level from 1 (`#`) to 6 (`######`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -150,6 +168,9 @@ pub struct ListItem {
     pub marker: TextRange,
     /// Starting column of the item's content area after its marker.
     pub content_col: usize,
+    /// Required indentation in columns (relative to the enclosing container)
+    /// for continuation lines belonging to this list item.
+    pub indent_cols: usize,
     /// Optional GFM task list checkbox at the start of the first paragraph.
     pub task: Option<TaskMarker>,
     pub children: Vec<Block>,
@@ -319,6 +340,9 @@ pub enum BlockKind {
         body: TextRange,
         /// Closing fence line (`---`, `...`, or `+++`), excluding line ending.
         close_fence: TextRange,
+        /// Full byte range covering `0..body_start` (inclusive of the closing
+        /// fence line's trailing line ending when present).
+        full_range: TextRange,
     },
     Heading {
         level: HeadingLevel,
@@ -434,10 +458,15 @@ pub enum InlineKind {
     /// Hyperlink.
     Link {
         kind: LinkKind,
-        /// Byte range of the visible label inside `[...]` or `<...>`.
+        /// Exact source byte range strictly between the opening and closing
+        /// label delimiters (`[`..`]` for bracketed links, `<`..`>` for angle
+        /// autolinks, `None` for bare extended autolinks).
+        ///
+        /// For multiline bracketed links inside containers, `label_range.end()`
+        /// is always the exact byte offset of the closing `]` in the source.
         label_range: Option<TextRange>,
-        /// Byte range of the explicit reference label inside `[...]` for full
-        /// reference links.
+        /// Exact source byte range strictly between `[` and `]` for the
+        /// explicit reference label in full reference links (`[text][ref]`).
         ref_label_range: Option<TextRange>,
         destination: Arc<str>,
         title: Option<Arc<str>>,
@@ -446,7 +475,10 @@ pub enum InlineKind {
     /// Inline or reference image.
     Image {
         kind: LinkKind,
+        /// Exact source byte range strictly between `![` and the closing `]`.
         label_range: Option<TextRange>,
+        /// Exact source byte range strictly between `[` and `]` for the
+        /// explicit reference label in full reference images (`![alt][ref]`).
         ref_label_range: Option<TextRange>,
         destination: Arc<str>,
         title: Option<Arc<str>>,
@@ -461,6 +493,139 @@ pub enum InlineKind {
     InlineMath { latex: String },
     /// Display LaTeX math (`$$...$$`).
     DisplayMath { latex: String },
+}
+
+impl Block {
+    /// Returns exact frontmatter spans when this block is a
+    /// [`BlockKind::Frontmatter`].
+    pub fn as_frontmatter(&self) -> Option<FrontmatterSpan> {
+        let BlockKind::Frontmatter {
+            kind,
+            open_fence,
+            body,
+            close_fence,
+            full_range,
+        } = self.kind
+        else {
+            return None;
+        };
+        Some(FrontmatterSpan {
+            kind,
+            range: self.range,
+            full_range,
+            open_fence,
+            body,
+            close_fence,
+        })
+    }
+
+    /// Returns the opening prefix range (`#` markers plus following horizontal
+    /// whitespace) for an ATX heading, or `None` for non-ATX blocks.
+    pub fn atx_opening_range(&self) -> Option<TextRange> {
+        let BlockKind::Heading {
+            style: HeadingStyle::Atx,
+            marker,
+            content,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        Some(TextRange::new(
+            marker.start(),
+            content.start().max(marker.end()),
+        ))
+    }
+
+    /// Returns the full closing `#` sequence range (including preceding
+    /// horizontal whitespace, plus trailing whitespace when no heading
+    /// attributes follow the closing `#` markers) for an ATX heading.
+    pub fn atx_closing_range(&self) -> Option<TextRange> {
+        let BlockKind::Heading {
+            style: HeadingStyle::Atx,
+            content,
+            closing_marker: Some(closing),
+            attributes,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let (start, end) = match attributes {
+            Some(attr) if attr.range.start() >= closing.end() => {
+                // `# Title   ###   {#id}`: keep `{#id}` and the spaces before
+                // it.
+                (content.end().min(closing.start()), closing.end())
+            }
+            Some(attr) => {
+                // `# Title  {#id}   ###  `: include spaces between `{#id}` and
+                // `###` plus any trailing spaces up to line content end.
+                (
+                    attr.range.end().min(closing.start()),
+                    self.range.end().max(closing.end()),
+                )
+            }
+            None => {
+                // `# Title   ###  `: include preceding and trailing spaces.
+                (
+                    content.end().min(closing.start()),
+                    self.range.end().max(closing.end()),
+                )
+            }
+        };
+        Some(TextRange::new(start, end))
+    }
+}
+
+impl Inline {
+    /// Returns the exact opening and closing syntax delimiter ranges for
+    /// delimited inline nodes, or `None` for undelimited nodes (`Text`,
+    /// `Escape`, `Entity`, `SoftBreak`, `HardBreak`, `ExtendedAutolink`,
+    /// `FootnoteReference`, `InlineHtml`).
+    pub fn delimiter_ranges(&self) -> Option<(TextRange, TextRange)> {
+        let start = self.range.start();
+        let end = self.range.end();
+        let symmetric = |width: usize| -> Option<(TextRange, TextRange)> {
+            if width == 0 || self.range.len() < 2 * width {
+                return None;
+            }
+            Some((
+                TextRange::new(start, start + width),
+                TextRange::new(end - width, end),
+            ))
+        };
+        match &self.kind {
+            InlineKind::Emphasis { .. }
+            | InlineKind::Superscript { .. }
+            | InlineKind::Subscript { .. }
+            | InlineKind::InlineMath { .. } => symmetric(1),
+            InlineKind::Strong { .. }
+            | InlineKind::Insert { .. }
+            | InlineKind::Highlight { .. }
+            | InlineKind::DisplayMath { .. } => symmetric(2),
+            InlineKind::Strikethrough { marker_len, .. } => symmetric(*marker_len),
+            InlineKind::CodeSpan { ticks, .. } => symmetric(*ticks),
+            InlineKind::Link {
+                label_range: Some(label),
+                ..
+            }
+            | InlineKind::Image {
+                label_range: Some(label),
+                ..
+            } => Some((
+                TextRange::new(start, label.start().max(start)),
+                TextRange::new(label.end().min(end), end),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns the exact inner content range strictly between the opening and
+    /// closing delimiters of a delimited inline node.
+    pub fn content_range(&self) -> Option<TextRange> {
+        let (open, close) = self.delimiter_ranges()?;
+        Some(TextRange::new(open.end(), close.start().max(open.end())))
+    }
 }
 
 /// Complete or windowed syntax tree produced on demand from a document.
@@ -622,6 +787,7 @@ mod tests {
                             range: TextRange::new(0, 1),
                             marker: TextRange::new(0, 1),
                             content_col: 2,
+                            indent_cols: 2,
                             task: None,
                             children: vec![block],
                         }],
@@ -644,5 +810,139 @@ mod tests {
 
         drop(block);
         drop(shifted);
+    }
+
+    #[test]
+    fn block_and_inline_cst_span_helpers_match_source_exactly() {
+        use crate::options::Options;
+        use crate::tree::parse;
+
+        let cases = [
+            ("##   Title   ###  ", "##   ", Some("   ###  ")),
+            ("## Title  ###  {#id}  ", "## ", Some("  ###")),
+            ("## Title  {#id}  ###  ", "## ", Some("  ###  ")),
+            ("##   ###  ", "##   ", Some("###  ")),
+            ("##   ", "##   ", None),
+            ("##", "##", None),
+        ];
+        for (src, exp_open, exp_close) in cases {
+            let tree = parse(src, Options::extended());
+            let block = &tree.blocks[0];
+            assert_eq!(
+                block.atx_opening_range().map(|r| r.slice(src)),
+                Some(exp_open),
+                "opening mismatch for {src:?}"
+            );
+            assert_eq!(
+                block.atx_closing_range().map(|r| r.slice(src)),
+                exp_close,
+                "closing mismatch for {src:?}"
+            );
+        }
+
+        // Trailing spaces on Setext underlines and thematic breaks stay inside
+        // `block.range` while `marker` stays exact.
+        let setext = "Title\n===   \n\n---   \n";
+        let tree = parse(setext, Options::extended());
+        assert_eq!(tree.blocks[0].range.slice(setext), "Title\n===   ");
+        let BlockKind::Heading { marker, .. } = &tree.blocks[0].kind else {
+            panic!("expected setext heading");
+        };
+        assert_eq!(marker.slice(setext), "===");
+        assert_eq!(tree.blocks[1].range.slice(setext), "---   ");
+        let BlockKind::ThematicBreak { marker } = &tree.blocks[1].kind else {
+            panic!("expected thematic break");
+        };
+        assert_eq!(marker.slice(setext), "---");
+
+        // ListItem exposes exact `indent_cols`.
+        let list = "  10.  item\n";
+        let tree = parse(list, Options::extended());
+        let BlockKind::List { items, .. } = &tree.blocks[0].kind else {
+            panic!("expected list");
+        };
+        assert_eq!(items[0].marker.slice(list), "10.");
+        assert_eq!(items[0].indent_cols, 7);
+
+        // Inline delimiter ranges and inner content ranges.
+        let inl_src =
+            "*a* **b** ~~c~~ ^d^ ~e~ ++f++ ==g== ``h`` $i$ $$j$$ [k](u) ![m](v) <https://x.y>";
+        let tree = parse(inl_src, Options::extended());
+        let BlockKind::Paragraph { inlines, .. } = &tree.blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        let delims: Vec<(&str, &str, &str)> = inlines
+            .iter()
+            .filter_map(|inl| {
+                let (open, close) = inl.delimiter_ranges()?;
+                let content = inl.content_range()?;
+                Some((
+                    open.slice(inl_src),
+                    content.slice(inl_src),
+                    close.slice(inl_src),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            delims,
+            vec![
+                ("*", "a", "*"),
+                ("**", "b", "**"),
+                ("~~", "c", "~~"),
+                ("^", "d", "^"),
+                ("~", "e", "~"),
+                ("++", "f", "++"),
+                ("==", "g", "=="),
+                ("``", "h", "``"),
+                ("$", "i", "$"),
+                ("$$", "j", "$$"),
+                ("[", "k", "](u)"),
+                ("![", "m", "](v)"),
+                ("<", "https://x.y", ">"),
+            ]
+        );
+
+        // Bare extended autolinks have no delimiters on both the single-`Text`
+        // fast path and the multi-item entity/escape path.
+        for (bare_src, expected) in [
+            ("https://example.com www.example.com user@example.com", 3),
+            ("https://a.test/x&amp;y user@b.test/\\*", 2),
+        ] {
+            let bare_tree = parse(bare_src, Options::extended());
+            let BlockKind::Paragraph { inlines, .. } = &bare_tree.blocks[0].kind else {
+                panic!("expected paragraph");
+            };
+            let mut bare_count = 0usize;
+            for inl in inlines {
+                if let InlineKind::Link {
+                    kind: crate::ast::LinkKind::ExtendedAutolink,
+                    label_range,
+                    ..
+                } = &inl.kind
+                {
+                    bare_count += 1;
+                    assert_eq!(*label_range, None);
+                    assert_eq!(inl.delimiter_ranges(), None);
+                    assert_eq!(inl.content_range(), None);
+                }
+            }
+            assert_eq!(bare_count, expected, "mismatch for {bare_src:?}");
+        }
+
+        // Multiline code span inside a blockquote keeps
+        // `CodeSpan::content_range` identical to `Inline::content_range()`.
+        let quoted_code = "> `a\n> `\n";
+        let quoted_tree = parse(quoted_code, Options::extended());
+        let BlockKind::BlockQuote { children, .. } = &quoted_tree.blocks[0].kind else {
+            panic!("expected blockquote");
+        };
+        let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
+            panic!("expected paragraph");
+        };
+        let InlineKind::CodeSpan { content_range, .. } = &inlines[0].kind else {
+            panic!("expected code span");
+        };
+        assert_eq!(Some(*content_range), inlines[0].content_range());
+        assert_eq!(content_range.slice(quoted_code), "a\n> ");
     }
 }

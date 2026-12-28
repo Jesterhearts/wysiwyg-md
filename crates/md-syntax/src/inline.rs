@@ -2495,4 +2495,64 @@ mod tests {
         assert!(matches!(inlines[0].kind, InlineKind::CodeSpan { .. }));
         assert!(matches!(inlines[1].kind, InlineKind::Text));
     }
+
+    #[test]
+    fn multiline_container_links_and_table_autolinks_preserve_exact_bracket_spans() {
+        use crate::tree::parse;
+
+        let quoted = "> [hello\n> ](https://example.com)\n\n> [\n> ](https://empty.test)\n";
+        let tree = parse(quoted, Options::extended());
+        assert_eq!(tree.blocks.len(), 2);
+        for (idx, expected_label) in [(0, "hello\n> "), (1, "\n> ")] {
+            let BlockKind::BlockQuote { children, .. } = &tree.blocks[idx].kind else {
+                panic!("expected blockquote");
+            };
+            let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
+                panic!("expected paragraph");
+            };
+            let InlineKind::Link { label_range, .. } = &inlines[0].kind else {
+                panic!("expected link");
+            };
+            let label = label_range.expect("label range");
+            assert_eq!(label.slice(quoted), expected_label);
+            assert_eq!(quoted.as_bytes()[label.start() - 1], b'[');
+            assert_eq!(quoted.as_bytes()[label.end()], b']');
+        }
+
+        let full_ref = "> [label\n> ][ref\n> ]\n\n[ref]: https://ref.test\n";
+        let tree = parse(full_ref, Options::extended());
+        let BlockKind::BlockQuote { children, .. } = &tree.blocks[0].kind else {
+            panic!("expected blockquote");
+        };
+        let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
+            panic!("expected paragraph");
+        };
+        let InlineKind::Link {
+            label_range,
+            ref_label_range,
+            ..
+        } = &inlines[0].kind
+        else {
+            panic!("expected full ref link");
+        };
+        let label = label_range.expect("label range");
+        let rlabel = ref_label_range.expect("ref label range");
+        assert_eq!(label.slice(full_ref), "label\n> ");
+        assert_eq!(rlabel.slice(full_ref), "ref\n> ");
+        assert_eq!(full_ref.as_bytes()[rlabel.start() - 1], b'[');
+        assert_eq!(full_ref.as_bytes()[rlabel.end()], b']');
+
+        let table = "| <https://a.test/\\|b> |\n| --- |\n";
+        let tree = parse(table, Options::extended());
+        let BlockKind::Table { header, .. } = &tree.blocks[0].kind else {
+            panic!("expected table");
+        };
+        let InlineKind::Link { label_range, .. } = &header.cells[0].inlines[0].kind else {
+            panic!("expected angle autolink");
+        };
+        let label = label_range.expect("autolink label range");
+        assert_eq!(label.slice(table), "https://a.test/\\|b");
+        assert_eq!(table.as_bytes()[label.start() - 1], b'<');
+        assert_eq!(table.as_bytes()[label.end()], b'>');
+    }
 }

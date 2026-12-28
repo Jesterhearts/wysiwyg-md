@@ -40,11 +40,13 @@ pub fn shift_block(
                 open_fence,
                 body,
                 close_fence,
+                full_range,
                 ..
             } => {
                 *open_fence = open_fence.shift(delta);
                 *body = body.shift(delta);
                 *close_fence = close_fence.shift(delta);
+                *full_range = full_range.shift(delta);
             }
             BlockKind::Heading {
                 marker,
@@ -557,6 +559,7 @@ impl PartialEq for ListItem {
         if self.range != other.range
             || self.marker != other.marker
             || self.content_col != other.content_col
+            || self.indent_cols != other.indent_cols
             || self.task != other.task
             || self.children.len() != other.children.len()
         {
@@ -606,14 +609,16 @@ fn block_kind_eq_step<'a>(
                 open_fence: o1,
                 body: b1,
                 close_fence: c1,
+                full_range: f1,
             },
             BlockKind::Frontmatter {
                 kind: k2,
                 open_fence: o2,
                 body: b2,
                 close_fence: c2,
+                full_range: f2,
             },
-        ) => k1 == k2 && o1 == o2 && b1 == b2 && c1 == c2,
+        ) => k1 == k2 && o1 == o2 && b1 == b2 && c1 == c2 && f1 == f2,
         (
             BlockKind::Heading {
                 level: l1,
@@ -692,6 +697,7 @@ fn block_kind_eq_step<'a>(
                 if x.range != y.range
                     || x.marker != y.marker
                     || x.content_col != y.content_col
+                    || x.indent_cols != y.indent_cols
                     || x.task != y.task
                     || x.children.len() != y.children.len()
                 {
@@ -1087,6 +1093,7 @@ struct ListItemCloneState<'a> {
     range: TextRange,
     marker: TextRange,
     content_col: usize,
+    indent_cols: usize,
     task: Option<TaskMarker>,
     remaining: slice::Iter<'a, Block>,
     built: Vec<Block>,
@@ -1141,6 +1148,7 @@ impl Clone for Block {
                             range: done_item.range,
                             marker: done_item.marker,
                             content_col: done_item.content_col,
+                            indent_cols: done_item.indent_cols,
                             task: done_item.task,
                             children: done_item.built,
                         });
@@ -1166,6 +1174,7 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
             open_fence,
             body,
             close_fence,
+            full_range,
         } => CloneStep::Leaf(Block {
             range,
             kind: BlockKind::Frontmatter {
@@ -1173,6 +1182,7 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
                 open_fence: *open_fence,
                 body: *body,
                 close_fence: *close_fence,
+                full_range: *full_range,
             },
         }),
         BlockKind::Heading {
@@ -1343,6 +1353,7 @@ fn advance_list_clone_items<'a>(
                 range: item.range,
                 marker: item.marker,
                 content_col: item.content_col,
+                indent_cols: item.indent_cols,
                 task: item.task,
                 remaining,
                 built: Vec::with_capacity(item.children.len()),
@@ -1353,6 +1364,7 @@ fn advance_list_clone_items<'a>(
             range: item.range,
             marker: item.marker,
             content_col: item.content_col,
+            indent_cols: item.indent_cols,
             task: item.task,
             children: Vec::new(),
         });
@@ -1656,9 +1668,9 @@ fn fmt_block_steps(
             BlockDebugStep::ListItem(item) => {
                 write!(
                     f,
-                    "ListItem {{ range: {:?}, marker: {:?}, content_col: {:?}, task: {:?}, \
-                     children: [",
-                    item.range, item.marker, item.content_col, item.task
+                    "ListItem {{ range: {:?}, marker: {:?}, content_col: {:?}, indent_cols: {:?}, \
+                     task: {:?}, children: [",
+                    item.range, item.marker, item.content_col, item.indent_cols, item.task
                 )?;
                 stack.push(BlockDebugStep::Text(" }"));
                 stack.push(BlockDebugStep::Blocks {
@@ -1694,10 +1706,11 @@ fn fmt_block_steps(
                     open_fence,
                     body,
                     close_fence,
+                    full_range,
                 } => write!(
                     f,
                     "Frontmatter {{ kind: {kind:?}, open_fence: {open_fence:?}, body: {body:?}, \
-                     close_fence: {close_fence:?} }}"
+                     close_fence: {close_fence:?}, full_range: {full_range:?} }}"
                 )?,
                 BlockKind::Heading {
                     level,

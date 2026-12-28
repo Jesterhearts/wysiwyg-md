@@ -667,7 +667,7 @@ impl<'a> BlockParser<'a> {
             return true;
         }
         if let Some((level, underline)) = parse_setext_underline(probe.rest(), probe.byte)
-            && self.try_convert_paragraph_to_setext(level, underline)
+            && self.try_convert_paragraph_to_setext(level, underline, cursor.content_end)
         {
             return true;
         }
@@ -839,7 +839,7 @@ impl<'a> BlockParser<'a> {
                     self.close_unmatched_for_block(matched.matched_count, false);
                 }
                 let block = Block {
-                    range: marker,
+                    range: TextRange::new(marker.start(), cursor.content_end.max(marker.end())),
                     kind: BlockKind::ThematicBreak { marker },
                 };
                 self.push_block_to_tip(block, None);
@@ -1186,6 +1186,7 @@ impl<'a> BlockParser<'a> {
         &mut self,
         level: HeadingLevel,
         underline: TextRange,
+        underline_line_end: usize,
     ) -> bool {
         let Some(OpenBlock::Paragraph { lines }) = self.stack.last() else {
             return false;
@@ -1206,7 +1207,7 @@ impl<'a> BlockParser<'a> {
         let content_start = heading_lines.first().expect("non-empty").range.start();
         let content_end = heading_lines.last().expect("non-empty").range.end();
         let heading = Block {
-            range: TextRange::new(content_start, underline.end()),
+            range: TextRange::new(content_start, underline_line_end.max(underline.end())),
             kind: BlockKind::Heading {
                 level,
                 style: HeadingStyle::Setext,
@@ -1450,6 +1451,7 @@ impl<'a> BlockParser<'a> {
                 marker,
                 item_kind,
                 content_col,
+                indent_cols,
                 saw_blank_line,
                 saw_blank_between_children,
                 mut children,
@@ -1473,6 +1475,7 @@ impl<'a> BlockParser<'a> {
                     range: TextRange::new(start, end.max(start)),
                     marker,
                     content_col,
+                    indent_cols,
                     task,
                     children,
                 };
@@ -1729,6 +1732,7 @@ mod tests {
     use crate::ast::HtmlBlockKind;
     use crate::ast::ListKind;
     use crate::options::Options;
+    use crate::span::TextRange;
     use crate::text::LabelKey;
 
     #[test]
@@ -1741,6 +1745,7 @@ mod tests {
             open_fence,
             body,
             close_fence,
+            full_range,
         } = &doc.blocks[0].kind
         else {
             panic!("expected yaml frontmatter");
@@ -1749,6 +1754,7 @@ mod tests {
         assert_eq!(open_fence.slice(yaml), "---");
         assert_eq!(body.slice(yaml), "title: Hello\n");
         assert_eq!(close_fence.slice(yaml), "---");
+        assert_eq!(full_range.slice(yaml), "---\ntitle: Hello\n---\n");
 
         let toml = "+++\ntitle = \"Hello\"\n+++\n\nParagraph\n";
         let doc = parse_blocks(toml, Options::extended());
@@ -1758,6 +1764,7 @@ mod tests {
             open_fence,
             body,
             close_fence,
+            full_range,
         } = &doc.blocks[0].kind
         else {
             panic!("expected toml frontmatter");
@@ -1766,6 +1773,13 @@ mod tests {
         assert_eq!(open_fence.slice(toml), "+++");
         assert_eq!(body.slice(toml), "title = \"Hello\"\n");
         assert_eq!(close_fence.slice(toml), "+++");
+        assert_eq!(full_range.slice(toml), "+++\ntitle = \"Hello\"\n+++\n");
+
+        let crlf_eof = "---\r\na: 1\r\n---";
+        let doc = parse_blocks(crlf_eof, Options::extended());
+        let fm = doc.blocks[0].as_frontmatter().expect("frontmatter span");
+        assert_eq!(fm.range, TextRange::new(0, crlf_eof.len()));
+        assert_eq!(fm.full_range, TextRange::new(0, crlf_eof.len()));
 
         let rules = "---\n\n---\n";
         let doc = parse_blocks(rules, Options::extended());

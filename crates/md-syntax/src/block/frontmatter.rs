@@ -115,6 +115,7 @@ pub(crate) fn parse_leading_frontmatter(
                     open_fence: first.content,
                     body: TextRange::new(body_start, line.full.start()),
                     close_fence: line.content,
+                    full_range: TextRange::new(0, line.full.end()),
                 },
             };
             return FrontmatterMatch::Closed {

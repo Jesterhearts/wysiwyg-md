@@ -300,7 +300,15 @@ pub(crate) fn close_bracket(
         process_emphasis(arena, delims, input, opener.delim_bottom, ctx.options);
 
         let full_range = input.map_range(opener.buf_pos, matched.end_pos);
-        let label_range = Some(input.map_range(opener.label_buf_start, close_pos));
+        // Map the opening `[` and closing `]` directly so multiline labels
+        // inside containers (e.g. `> [hi\n> ](u)`) end at the actual `]` byte.
+        let open_bracket_src =
+            input.map_offset(opener.buf_pos, false) + usize::from(opener.is_image);
+        let close_bracket_src = input.map_offset(close_pos, false);
+        let label_range = Some(TextRange::new(
+            open_bracket_src + 1,
+            close_bracket_src.max(open_bracket_src + 1),
+        ));
         arena.wrap_bracket_to_tail(
             opener.node_idx,
             full_range,
@@ -375,9 +383,14 @@ fn try_match_link_or_image(
         let ref_slice = &buf[ref_start..ref_end];
         if is_valid_link_label(ref_slice) {
             if let Some(def) = ctx.link_defs.get(&LabelKey::new(ref_slice)) {
+                let ref_open_src = input.map_offset(after_close, false);
+                let ref_close_src = input.map_offset(ref_end, false);
                 return Some(MatchedLink {
                     kind: LinkKind::FullReference,
-                    ref_label_range: Some(input.map_range(ref_start, ref_end)),
+                    ref_label_range: Some(TextRange::new(
+                        ref_open_src + 1,
+                        ref_close_src.max(ref_open_src + 1),
+                    )),
                     destination: Arc::clone(&def.destination),
                     title: def.title.as_ref().map(Arc::clone),
                     end_pos: after_ref,

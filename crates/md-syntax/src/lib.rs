@@ -19,6 +19,7 @@ pub use ast::BlockKind;
 pub use ast::CodeBlockKind;
 pub use ast::CodeLine;
 pub use ast::FrontmatterKind;
+pub use ast::FrontmatterSpan;
 pub use ast::HeadingAttributes;
 pub use ast::HeadingLevel;
 pub use ast::HeadingStyle;

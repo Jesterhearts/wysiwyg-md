@@ -418,7 +418,9 @@ pub(crate) fn scan_code_span(
         value.pop();
         value.remove(0);
     }
-    let content_range = input.map_range(end, close_start);
+    let open_end = input.map_offset(pos, false) + ticks;
+    let close_start_src = input.map_offset(close_start, false);
+    let content_range = TextRange::new(open_end, close_start_src.max(open_end));
     (
         ticks,
         Some(CodeSpanMatch {
@@ -562,7 +564,9 @@ pub(crate) fn scan_angle_autolink(
         return None;
     }
     let inner = &buf[pos + 1..i];
-    let inner_range = input.map_range(pos + 1, i);
+    let open_lt = input.map_offset(pos, false);
+    let close_gt = input.map_offset(i, false);
+    let inner_range = TextRange::new(open_lt + 1, close_gt.max(open_lt + 1));
 
     if is_valid_uri_autolink(inner) {
         let (destination, children) = decode_uri_autolink(input, pos + 1, i);

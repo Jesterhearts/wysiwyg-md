@@ -657,7 +657,7 @@ fn flush_autolink_run(
                 range: link_range,
                 kind: InlineKind::Link {
                     kind: LinkKind::ExtendedAutolink,
-                    label_range: Some(link_range),
+                    label_range: None,
                     ref_label_range: None,
                     destination: Arc::from(dest),
                     title: None,
@@ -759,7 +759,7 @@ fn flush_autolink_run(
             range: link_range,
             kind: InlineKind::Link {
                 kind: LinkKind::ExtendedAutolink,
-                label_range: Some(link_range),
+                label_range: None,
                 ref_label_range: None,
                 destination: Arc::from(dest),
                 title: None,
