@@ -25,7 +25,51 @@ use crate::text::unescape_and_decode;
 pub(crate) struct LinkContext<'a> {
     pub link_defs: &'a BTreeMap<LabelKey, LinkDef>,
     pub footnote_defs: &'a BTreeSet<LabelKey>,
+    pub extra_link_defs: Option<&'a BTreeMap<LabelKey, LinkDef>>,
+    pub extra_footnote_defs: Option<&'a BTreeSet<LabelKey>>,
     pub options: Options,
+}
+
+impl<'a> LinkContext<'a> {
+    #[inline]
+    pub(crate) fn get_link_def(
+        &self,
+        key: &LabelKey,
+    ) -> Option<&'a LinkDef> {
+        self.link_defs
+            .get(key)
+            .or_else(|| self.extra_link_defs.and_then(|extra| extra.get(key)))
+    }
+
+    #[inline]
+    pub(crate) fn contains_link_def(
+        &self,
+        key: &LabelKey,
+    ) -> bool {
+        self.link_defs.contains_key(key)
+            || self
+                .extra_link_defs
+                .is_some_and(|extra| extra.contains_key(key))
+    }
+
+    #[inline]
+    pub(crate) fn has_footnote_defs(&self) -> bool {
+        !self.footnote_defs.is_empty()
+            || self
+                .extra_footnote_defs
+                .is_some_and(|extra| !extra.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn contains_footnote_def(
+        &self,
+        key: &LabelKey,
+    ) -> bool {
+        self.footnote_defs.contains(key)
+            || self
+                .extra_footnote_defs
+                .is_some_and(|extra| extra.contains(key))
+    }
 }
 
 /// An open `[` or `![` bracket waiting for a matching `]`.
@@ -114,7 +158,7 @@ fn is_defined_footnote_bracket(
     ctx: LinkContext<'_>,
     caches: &mut RawCaches,
 ) -> bool {
-    if ctx.footnote_defs.is_empty() {
+    if !ctx.has_footnote_defs() {
         return false;
     }
     let bytes = buf.as_bytes();
@@ -138,7 +182,7 @@ fn is_defined_footnote_bracket(
         i += 1;
     }
     let label = replace_nul(&buf[open_bracket + 2..close_bracket]);
-    if !ctx.footnote_defs.contains(&LabelKey::new(&label)) {
+    if !ctx.contains_footnote_def(&LabelKey::new(&label)) {
         return false;
     }
     // Check whether a viable inline or reference link shadows this `[^label]`
@@ -166,12 +210,11 @@ fn is_shadowed_by_link(
         && let Some((ref_start, ref_end)) = scan_bracket_label(buf, after_close)
     {
         if ref_start == ref_end {
-            is_valid_link_label(label_slice)
-                && ctx.link_defs.contains_key(&LabelKey::new(label_slice))
+            is_valid_link_label(label_slice) && ctx.contains_link_def(&LabelKey::new(label_slice))
         } else {
             let ref_slice = &buf[ref_start..ref_end];
             if is_valid_link_label(ref_slice) {
-                if ctx.link_defs.contains_key(&LabelKey::new(ref_slice)) {
+                if ctx.contains_link_def(&LabelKey::new(ref_slice)) {
                     true
                 } else {
                     // Match `try_match_link_or_image`: allow shortcut fallback
@@ -183,7 +226,7 @@ fn is_shadowed_by_link(
                     // cannot enter this branch again (max depth 1).
                     ctx.options.footnotes
                         && is_valid_link_label(label_slice)
-                        && ctx.link_defs.contains_key(&LabelKey::new(label_slice))
+                        && ctx.contains_link_def(&LabelKey::new(label_slice))
                         && is_defined_footnote_bracket(
                             input,
                             buf,
@@ -195,11 +238,11 @@ fn is_shadowed_by_link(
                 }
             } else {
                 is_valid_link_label(label_slice)
-                    && ctx.link_defs.contains_key(&LabelKey::new(label_slice))
+                    && ctx.contains_link_def(&LabelKey::new(label_slice))
             }
         }
     } else {
-        is_valid_link_label(label_slice) && ctx.link_defs.contains_key(&LabelKey::new(label_slice))
+        is_valid_link_label(label_slice) && ctx.contains_link_def(&LabelKey::new(label_slice))
     };
 
     if !has_link_tail {
@@ -233,7 +276,7 @@ pub(crate) fn try_scan_defined_footnote_ref(
     ctx: LinkContext<'_>,
     caches: &mut RawCaches,
 ) -> Option<(String, usize)> {
-    if ctx.footnote_defs.is_empty() {
+    if !ctx.has_footnote_defs() {
         return None;
     }
     let buf = input.as_str();
@@ -260,7 +303,7 @@ pub(crate) fn try_scan_defined_footnote_ref(
         return None;
     }
     let label = replace_nul(&buf[open_bracket + 2..i]);
-    if !ctx.footnote_defs.contains(&LabelKey::new(&label)) {
+    if !ctx.contains_footnote_def(&LabelKey::new(&label)) {
         return None;
     }
     // Viable inline or reference links/images take precedence over footnote
@@ -371,7 +414,7 @@ fn try_match_link_or_image(
             if !is_valid_link_label(label_slice) {
                 return None;
             }
-            let def = ctx.link_defs.get(&LabelKey::new(label_slice))?;
+            let def = ctx.get_link_def(&LabelKey::new(label_slice))?;
             return Some(MatchedLink {
                 kind: LinkKind::CollapsedReference,
                 ref_label_range: None,
@@ -382,7 +425,7 @@ fn try_match_link_or_image(
         }
         let ref_slice = &buf[ref_start..ref_end];
         if is_valid_link_label(ref_slice) {
-            if let Some(def) = ctx.link_defs.get(&LabelKey::new(ref_slice)) {
+            if let Some(def) = ctx.get_link_def(&LabelKey::new(ref_slice)) {
                 let ref_open_src = input.map_offset(after_close, false);
                 let ref_close_src = input.map_offset(ref_end, false);
                 return Some(MatchedLink {
@@ -412,7 +455,7 @@ fn try_match_link_or_image(
     if !is_valid_link_label(label_slice) {
         return None;
     }
-    let def = ctx.link_defs.get(&LabelKey::new(label_slice))?;
+    let def = ctx.get_link_def(&LabelKey::new(label_slice))?;
     Some(MatchedLink {
         kind: LinkKind::ShortcutReference,
         ref_label_range: None,

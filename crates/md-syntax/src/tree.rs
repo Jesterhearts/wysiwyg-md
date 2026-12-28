@@ -1,16 +1,21 @@
 //! One-shot full parsing and iterative syntax-tree query helpers.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::Inline;
 use crate::ast::InlineKind;
+use crate::ast::LinkDef;
 use crate::ast::SyntaxTree;
 use crate::block::parse_blocks;
 use crate::inline::populate_block_inlines;
+use crate::inline::populate_block_inlines_with_fallback;
 use crate::options::Options;
 use crate::span::TextRange;
+use crate::text::LabelKey;
 use crate::text::is_unicode_mark;
 use crate::text::replace_nul;
 
@@ -26,6 +31,37 @@ pub fn parse(
         &mut doc.blocks,
         &doc.link_defs,
         &doc.footnote_defs,
+        options,
+    );
+    SyntaxTree {
+        range: TextRange::new(0, source.len()),
+        blocks: doc.blocks,
+        link_defs: Arc::new(doc.link_defs),
+        footnote_defs: Arc::new(doc.footnote_defs),
+    }
+}
+
+/// Parses `source` in full while also resolving reference links and footnote
+/// references against fallback `extra_link_defs` and `extra_footnote_defs`
+/// from an enclosing document without cloning either collection.
+///
+/// Link definitions parsed directly from `source` take precedence over
+/// `extra_link_defs`. The returned [`SyntaxTree`]'s `link_defs` and
+/// `footnote_defs` fields contain only the definitions parsed from `source`.
+pub fn parse_with_defs(
+    source: &str,
+    options: Options,
+    extra_link_defs: &BTreeMap<LabelKey, LinkDef>,
+    extra_footnote_defs: &BTreeSet<LabelKey>,
+) -> SyntaxTree {
+    let mut doc = parse_blocks(source, options);
+    populate_block_inlines_with_fallback(
+        source,
+        &mut doc.blocks,
+        &doc.link_defs,
+        &doc.footnote_defs,
+        extra_link_defs,
+        extra_footnote_defs,
         options,
     );
     SyntaxTree {
@@ -168,6 +204,7 @@ pub fn heading_anchor(
 mod tests {
     use super::heading_anchor;
     use super::parse;
+    use super::parse_with_defs;
     use super::plain_text;
     use super::walk_blocks;
     use super::walk_inlines;
@@ -218,5 +255,42 @@ mod tests {
             panic!("expected heading");
         };
         assert_eq!(heading_anchor(accented, inlines), "cafe\u{0301}");
+    }
+
+    #[test]
+    fn parse_with_defs_resolves_fallback_links_and_footnotes_without_overriding_local() {
+        let doc = parse(
+            "[ext]: https://example.com/ext\n[shared]: https://example.com/outer\n\n[^fn1]: note\n",
+            Options::extended(),
+        );
+        let snippet = "[ext] [shared][^fn1]\n\n[shared]: https://example.com/local\n";
+        let tree = parse_with_defs(
+            snippet,
+            Options::extended(),
+            &doc.link_defs,
+            &doc.footnote_defs,
+        );
+        // Only local definitions are stored on the returned tree.
+        assert_eq!(tree.link_defs.len(), 1);
+        assert!(tree.footnote_defs.is_empty());
+
+        let BlockKind::Paragraph { inlines, .. } = &tree.blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        let mut urls = Vec::new();
+        let mut footnotes = Vec::new();
+        walk_inlines(inlines, |inl| match &inl.kind {
+            InlineKind::Link { destination, .. } => urls.push(destination.as_ref().to_owned()),
+            InlineKind::FootnoteReference { label } => footnotes.push(label.clone()),
+            _ => {}
+        });
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/ext".to_owned(),
+                "https://example.com/local".to_owned(),
+            ]
+        );
+        assert_eq!(footnotes, vec!["fn1".to_owned()]);
     }
 }

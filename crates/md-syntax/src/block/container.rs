@@ -150,6 +150,131 @@ pub(crate) fn try_consume_blockquote(cursor: &mut LineCursor<'_>) -> Option<Text
     Some(marker)
 }
 
+/// Parsed bullet or ordered list item marker at the start of a line slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedListMarker {
+    pub kind: ListKind,
+    /// Leading horizontal whitespace bytes before the marker token.
+    pub indent_bytes: usize,
+    /// Leading indentation in columns (using CommonMark 4-column tab stops).
+    pub indent_cols: usize,
+    /// Byte length of the marker token itself (e.g. `1` for `-`, `2` for `1.`).
+    pub marker_bytes: usize,
+    /// Byte length of horizontal whitespace immediately after the marker.
+    pub ws_bytes: usize,
+    /// Visual column width of the horizontal whitespace after the marker.
+    pub pad_cols: usize,
+    /// Effective column width of the marker plus its CommonMark 5.2 separating
+    /// padding (`1` for empty items or `>= 5` padding columns).
+    pub marker_width: usize,
+    /// True when no non-whitespace content follows the marker on this line.
+    pub is_empty_item: bool,
+}
+
+/// Parses a bullet (`-`, `*`, `+`) or ordered (`1.`, `1)`) list item marker at
+/// the start of `line`, starting at visual column `start_col`.
+///
+/// Any trailing `\r` or `\n` inside `line` ends the scanned line. When
+/// `max_indent` is `Some(limit)`, leading indentation exceeding `limit` columns
+/// returns `None` (CommonMark uses `Some(3)`).
+pub fn parse_list_marker(
+    line: &str,
+    start_col: usize,
+    max_indent: Option<usize>,
+) -> Option<ParsedListMarker> {
+    let content = strip_at_line_end(line);
+    let indent_bytes = content
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let indent_cols = advance_columns(start_col, &content[..indent_bytes]) - start_col;
+    if max_indent.is_some_and(|limit| indent_cols > limit) || indent_bytes >= content.len() {
+        return None;
+    }
+    let token = scan_list_marker_token(&content[indent_bytes..], start_col + indent_cols)?;
+    Some(ParsedListMarker {
+        kind: token.kind,
+        indent_bytes,
+        indent_cols,
+        marker_bytes: token.marker_bytes,
+        ws_bytes: token.ws_bytes,
+        pad_cols: token.pad_cols,
+        marker_width: token.marker_bytes + token.effective_pad,
+        is_empty_item: token.is_empty_item,
+    })
+}
+
+struct ListMarkerToken {
+    kind: ListKind,
+    marker_bytes: usize,
+    ws_bytes: usize,
+    pad_cols: usize,
+    effective_pad: usize,
+    is_empty_item: bool,
+}
+
+fn scan_list_marker_token(
+    rest: &str,
+    marker_start_col: usize,
+) -> Option<ListMarkerToken> {
+    let bytes = rest.as_bytes();
+    let &first = bytes.first()?;
+    let (kind, marker_bytes) = match first {
+        b'-' | b'*' | b'+' => (ListKind::Bullet { marker: first }, 1),
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits == 0 || digits > 9 {
+                return None;
+            }
+            let delim = *bytes.get(digits)?;
+            if delim != b'.' && delim != b')' {
+                return None;
+            }
+            let start = rest[..digits].parse::<u64>().ok()?;
+            (
+                ListKind::Ordered {
+                    start,
+                    delimiter: delim,
+                },
+                digits + 1,
+            )
+        }
+        _ => return None,
+    };
+
+    // Marker must be followed by space, tab, or end of line.
+    if let Some(&after) = bytes.get(marker_bytes)
+        && !matches!(after, b' ' | b'\t')
+    {
+        return None;
+    }
+
+    let after_marker = &rest[marker_bytes..];
+    let ws_bytes = after_marker
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let is_empty_item = ws_bytes == after_marker.len();
+    let after_marker_col = marker_start_col + marker_bytes;
+    let pad_cols = advance_columns(after_marker_col, &after_marker[..ws_bytes]) - after_marker_col;
+    // CommonMark 5.2: if the item starts with an empty line or has >= 5 columns
+    // of spaces after the marker (indented code), the required indentation is
+    // 1 column past the marker.
+    let effective_pad = if is_empty_item || pad_cols >= 5 {
+        1
+    } else {
+        pad_cols.max(1)
+    };
+    Some(ListMarkerToken {
+        kind,
+        marker_bytes,
+        ws_bytes,
+        pad_cols,
+        effective_pad,
+        is_empty_item,
+    })
+}
+
 pub(crate) struct ListMatch {
     pub kind: ListKind,
     pub marker: TextRange,
@@ -174,73 +299,32 @@ pub(crate) fn try_consume_list_marker(
         return None;
     }
     let rest = &cursor.source[non_ws..cursor.content_end];
-    let bytes = rest.as_bytes();
-    let (kind, marker_len) = match bytes[0] {
-        b'-' | b'*' | b'+' => (ListKind::Bullet { marker: bytes[0] }, 1),
-        b'0'..=b'9' => {
-            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits == 0 || digits > 9 {
-                return None;
-            }
-            let delim = *bytes.get(digits)?;
-            if delim != b'.' && delim != b')' {
-                return None;
-            }
-            let start = rest[..digits].parse::<u64>().ok()?;
-            if interrupting_paragraph && start != 1 {
-                return None;
-            }
-            (
-                ListKind::Ordered {
-                    start,
-                    delimiter: delim,
-                },
-                digits + 1,
-            )
-        }
-        _ => return None,
-    };
-
-    // Marker must be followed by space, tab, or end of line.
-    if let Some(&after) = bytes.get(marker_len)
-        && !matches!(after, b' ' | b'\t')
-    {
-        return None;
-    }
-
-    let after_marker = &rest[marker_len..];
-    let is_empty_item = after_marker.bytes().all(|b| matches!(b, b' ' | b'\t'));
-    // Empty list items cannot interrupt a paragraph (CommonMark 5.2).
-    if interrupting_paragraph && is_empty_item {
-        return None;
-    }
-
     let marker_start_col = cursor.col + indent;
-    cursor.skip_ws();
-    let marker = TextRange::new(cursor.byte, cursor.byte + marker_len);
-    cursor.byte += marker_len;
-    cursor.col = marker_start_col + marker_len;
+    let token = scan_list_marker_token(rest, marker_start_col)?;
+    if interrupting_paragraph {
+        if token.is_empty_item {
+            return None;
+        }
+        if matches!(token.kind, ListKind::Ordered { start, .. } if start != 1) {
+            return None;
+        }
+    }
 
-    let after_col = cursor.col;
-    let (_next_non_ws, pad_cols) = cursor.peek_indent();
-    // CommonMark 5.2: if the item starts with an empty line or has >= 5 columns
-    // of spaces after the marker (indented code), the required indentation is
-    // 1 column past the marker.
-    let effective_pad = if is_empty_item || pad_cols >= 5 {
-        1
-    } else {
-        pad_cols.max(1)
-    };
-    let content_col = after_col + effective_pad;
-    let indent_cols = indent + marker_len + effective_pad;
-    if !is_empty_item {
-        cursor.consume_columns(effective_pad);
+    cursor.skip_ws();
+    let marker = TextRange::new(cursor.byte, cursor.byte + token.marker_bytes);
+    cursor.byte += token.marker_bytes;
+    cursor.col = marker_start_col + token.marker_bytes;
+
+    let content_col = cursor.col + token.effective_pad;
+    let indent_cols = indent + token.marker_bytes + token.effective_pad;
+    if !token.is_empty_item {
+        cursor.consume_columns(token.effective_pad);
     } else {
         cursor.consume_columns(1);
     }
 
     Some(ListMatch {
-        kind,
+        kind: token.kind,
         marker,
         content_col,
         indent_cols,
@@ -317,6 +401,54 @@ fn is_task_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\x0B' | b'\x0C')
 }
 
+fn strip_at_line_end(text: &str) -> &str {
+    match text.bytes().position(|b| b == b'\n' || b == b'\r') {
+        Some(pos) => &text[..pos],
+        None => text,
+    }
+}
+
+/// Parsed GFM task list checkbox (`[ ]`, `[x]`, `[X]`) at the start of a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedTaskMarker {
+    pub checked: bool,
+    /// Byte length of the checkbox token itself (always `3`).
+    pub marker_bytes: usize,
+    /// Byte length of GFM task whitespace immediately following the checkbox.
+    pub trailing_ws_bytes: usize,
+}
+
+/// Parses a GFM task list checkbox at the start of `text` (stopping at `\r` or
+/// `\n`).
+pub fn parse_task_marker(text: &str) -> Option<ParsedTaskMarker> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'[' || bytes[2] != b']' {
+        return None;
+    }
+    let checked = if matches!(bytes[1], b'x' | b'X') {
+        true
+    } else if is_task_ascii_ws(bytes[1]) {
+        false
+    } else {
+        return None;
+    };
+    if let Some(&after) = bytes.get(3)
+        && !is_task_ascii_ws(after)
+        && !matches!(after, b'\r' | b'\n')
+    {
+        return None;
+    }
+    let trailing_ws_bytes = bytes[3..]
+        .iter()
+        .take_while(|&&b| is_task_ascii_ws(b))
+        .count();
+    Some(ParsedTaskMarker {
+        checked,
+        marker_bytes: 3,
+        trailing_ws_bytes,
+    })
+}
+
 /// Extracts a 3-byte GFM task list marker (`[ ]`, `[\t]`, `[\x0B]`, `[\x0C]`,
 /// `[x]`, `[X]`) from the start of a list item's first paragraph, updating or
 /// removing the paragraph when only the checkbox occupied the first line.
@@ -333,27 +465,12 @@ pub(crate) fn extract_task_marker(
     };
     let first_line = lines.first_mut()?;
     let slice = first_line.range.slice(source);
-    let bytes = slice.as_bytes();
-    if bytes.len() < 3 || bytes[0] != b'[' || bytes[2] != b']' {
-        return None;
-    }
-    let checked = if matches!(bytes[1], b'x' | b'X') {
-        true
-    } else if is_task_ascii_ws(bytes[1]) {
-        false
-    } else {
-        return None;
-    };
-    if let Some(&after) = bytes.get(3)
-        && !is_task_ascii_ws(after)
-    {
-        return None;
-    }
-    let task_range = TextRange::new(first_line.range.start(), first_line.range.start() + 3);
-    let mut new_start = first_line.range.start() + 3;
-    while new_start < first_line.range.end() && is_task_ascii_ws(source.as_bytes()[new_start]) {
-        new_start += 1;
-    }
+    let parsed = parse_task_marker(slice)?;
+    let task_range = TextRange::new(
+        first_line.range.start(),
+        first_line.range.start() + parsed.marker_bytes,
+    );
+    let new_start = first_line.range.start() + parsed.marker_bytes + parsed.trailing_ws_bytes;
     if new_start < first_line.range.end() {
         first_line.range = TextRange::new(new_start, first_line.range.end());
         let new_para_end = first.range.end().max(new_start);
@@ -383,7 +500,7 @@ pub(crate) fn extract_task_marker(
     }
     Some(TaskMarker {
         range: task_range,
-        checked,
+        checked: parsed.checked,
     })
 }
 
@@ -423,7 +540,9 @@ pub struct LineContainerPrefix {
 /// using the parsed `blocks` AST and CommonMark container continuation rules.
 ///
 /// `line` should begin at the first byte of a line in `source`. Any trailing
-/// `\r` or `\n` inside `line` is ignored.
+/// `\r` or `\n` inside `line` is ignored. Only containers whose parsed range
+/// encloses `line` are matched, so windowed queries and full-document queries
+/// agree.
 ///
 /// # Panics
 ///
@@ -433,6 +552,57 @@ pub fn line_container_prefix(
     source: &str,
     blocks: &[Block],
     line: TextRange,
+) -> LineContainerPrefix {
+    resolve_line_container_prefix(source, blocks, line, false)
+}
+
+/// Resolves container prefixes on `line` like [`line_container_prefix`], and
+/// when `line` is blank (after any active blockquote markers) also continues
+/// into an immediately preceding list item or footnote definition whose
+/// indentation requirement is satisfied on `line`.
+///
+/// Respects CommonMark 5.2's single-blank-line rule for empty list items.
+/// Because continuation inspects the block preceding `line`, pass the full
+/// document's `blocks` (or a prefix containing preceding blocks).
+///
+/// # Panics
+///
+/// Panics if `line` is out of bounds or not on UTF-8 char boundaries of
+/// `source`.
+pub fn line_continuation_prefix(
+    source: &str,
+    blocks: &[Block],
+    line: TextRange,
+) -> LineContainerPrefix {
+    resolve_line_container_prefix(source, blocks, line, true)
+}
+
+fn empty_list_item_allows_next_line(
+    source: &str,
+    item_range: TextRange,
+    line_start: usize,
+) -> bool {
+    let bytes = source.as_bytes();
+    let mut p = item_range.end();
+    let ended_with_nl = p > item_range.start() && matches!(bytes[p - 1], b'\r' | b'\n');
+    if !ended_with_nl {
+        while p < line_start && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if bytes.get(p) == Some(&b'\r') && bytes.get(p + 1) == Some(&b'\n') {
+            p += 2;
+        } else if p < line_start && matches!(bytes[p], b'\n' | b'\r') {
+            p += 1;
+        }
+    }
+    p >= line_start
+}
+
+fn resolve_line_container_prefix(
+    source: &str,
+    blocks: &[Block],
+    line: TextRange,
+    continue_trailing_blank: bool,
 ) -> LineContainerPrefix {
     let raw = line.slice(source);
     let line_start = line.start();
@@ -446,18 +616,17 @@ pub fn line_container_prefix(
 
     loop {
         let idx = cur_blocks.partition_point(|b| b.range.start() <= content_end);
-        let Some(block) = idx.checked_sub(1).map(|i| &cur_blocks[i]).filter(|b| {
-            b.range.end() > line_start
-                && (b.range.start() < content_end || b.range.start() < line_start)
-        }) else {
+        let Some(block) = idx.checked_sub(1).map(|i| &cur_blocks[i]) else {
             break;
         };
+        let covers_line = block.range.end() > line_start
+            && (block.range.start() < content_end || block.range.start() < line_start);
         match &block.kind {
             BlockKind::BlockQuote {
                 marker_ranges,
                 children,
                 ..
-            } => {
+            } if covers_line => {
                 let saved = cursor;
                 let Some(consumed) = try_consume_blockquote(&mut cursor) else {
                     break;
@@ -472,28 +641,50 @@ pub fn line_container_prefix(
                 quote_depth += 1;
                 cur_blocks = children;
             }
-            BlockKind::List { items, .. } => {
+            BlockKind::List { items, .. }
+                if covers_line
+                    || (continue_trailing_blank
+                        && cursor.is_blank()
+                        && block.range.start() < line_start) =>
+            {
                 let item_idx = items.partition_point(|it| it.range.start() <= content_end);
-                let Some(item) = item_idx.checked_sub(1).map(|i| &items[i]).filter(|it| {
-                    it.range.end() > line_start
-                        && (it.range.start() < content_end || it.range.start() < line_start)
-                }) else {
+                let Some(item) = item_idx.checked_sub(1).map(|i| &items[i]) else {
                     break;
                 };
-                if item.marker.start() >= cursor.byte && item.marker.end() <= content_end {
-                    cursor.col += cursor.virtual_spaces;
-                    cursor.virtual_spaces = 0;
-                    cursor.col =
-                        advance_columns(cursor.col, &source[cursor.byte..item.marker.end()]);
-                    cursor.byte = item.marker.end();
-                    let pad = item.content_col.saturating_sub(cursor.col);
-                    cursor.consume_columns(pad);
-                } else if item.marker.start() < line_start {
-                    if cursor.is_blank() || cursor.peek_indent().1 >= item.indent_cols {
-                        cursor.consume_columns(item.indent_cols);
+                let item_covers_line = item.range.end() > line_start
+                    && (item.range.start() < content_end || item.range.start() < line_start);
+                if item_covers_line {
+                    if item.marker.start() >= cursor.byte && item.marker.end() <= content_end {
+                        cursor.col += cursor.virtual_spaces;
+                        cursor.virtual_spaces = 0;
+                        cursor.col =
+                            advance_columns(cursor.col, &source[cursor.byte..item.marker.end()]);
+                        cursor.byte = item.marker.end();
+                        let pad = item.content_col.saturating_sub(cursor.col);
+                        cursor.consume_columns(pad);
+                    } else if item.marker.start() < line_start {
+                        if cursor.is_blank() || cursor.peek_indent().1 >= item.indent_cols {
+                            cursor.consume_columns(item.indent_cols);
+                        } else {
+                            break;
+                        }
                     } else {
                         break;
                     }
+                } else if continue_trailing_blank
+                    && cursor.is_blank()
+                    && item.range.start() < line_start
+                {
+                    if item.children.is_empty()
+                        && item.task.is_none()
+                        && !empty_list_item_allows_next_line(source, item.range, line_start)
+                    {
+                        break;
+                    }
+                    if cursor.peek_indent().1 < item.indent_cols {
+                        break;
+                    }
+                    cursor.consume_columns(item.indent_cols);
                 } else {
                     break;
                 }
@@ -503,22 +694,33 @@ pub fn line_container_prefix(
                 marker_range,
                 children,
                 ..
-            } => {
-                if marker_range.start() >= cursor.byte && marker_range.end() <= content_end {
-                    cursor.col += cursor.virtual_spaces;
-                    cursor.virtual_spaces = 0;
-                    cursor.col =
-                        advance_columns(cursor.col, &source[cursor.byte..marker_range.end()]);
-                    cursor.byte = marker_range.end();
-                    cursor.skip_ws();
-                } else if marker_range.start() < line_start {
-                    if cursor.is_blank() || cursor.peek_indent().1 >= 4 {
-                        cursor.consume_columns(4);
+            } if covers_line
+                || (continue_trailing_blank
+                    && cursor.is_blank()
+                    && block.range.start() < line_start) =>
+            {
+                if covers_line {
+                    if marker_range.start() >= cursor.byte && marker_range.end() <= content_end {
+                        cursor.col += cursor.virtual_spaces;
+                        cursor.virtual_spaces = 0;
+                        cursor.col =
+                            advance_columns(cursor.col, &source[cursor.byte..marker_range.end()]);
+                        cursor.byte = marker_range.end();
+                        cursor.skip_ws();
+                    } else if marker_range.start() < line_start {
+                        if cursor.is_blank() || cursor.peek_indent().1 >= 4 {
+                            cursor.consume_columns(4);
+                        } else {
+                            break;
+                        }
                     } else {
                         break;
                     }
                 } else {
-                    break;
+                    if cursor.peek_indent().1 < 4 {
+                        break;
+                    }
+                    cursor.consume_columns(4);
                 }
                 cur_blocks = children;
             }

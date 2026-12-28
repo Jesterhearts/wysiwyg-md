@@ -539,6 +539,9 @@ pub struct TableCell {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRow {
     pub range: TextRange,
+    /// Whether this row starts with an unescaped leading `|` (after optional
+    /// horizontal whitespace).
+    pub has_leading_pipe: bool,
     /// Parsed cells present in this source row, truncated to the table's column
     /// count. Any missing trailing cells are implicitly empty.
     pub cells: Vec<TableCell>,

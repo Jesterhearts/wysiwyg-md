@@ -14,9 +14,14 @@ use std::collections::BTreeSet;
 
 pub use container::LineContainerPrefix;
 use container::LineCursor;
+pub use container::ParsedListMarker;
+pub use container::ParsedTaskMarker;
 use container::extract_task_marker;
 pub use container::line_container_prefix;
+pub use container::line_continuation_prefix;
 use container::lists_compatible;
+pub use container::parse_list_marker;
+pub use container::parse_task_marker;
 use container::try_consume_blockquote;
 use container::try_consume_footnote_def;
 use container::try_consume_list_marker;
@@ -1729,7 +1734,10 @@ mod tests {
     use super::frontmatter_end;
     use super::leading_frontmatter;
     use super::line_container_prefix;
+    use super::line_continuation_prefix;
     use super::parse_blocks;
+    use super::parse_list_marker;
+    use super::parse_task_marker;
     use crate::ast::AlertKind;
     use crate::ast::Alignment;
     use crate::ast::Block;
@@ -2970,5 +2978,106 @@ mod tests {
         assert_eq!(full_pfx, win_pfx);
         assert_eq!(full_pfx.content_start, blank_line.start());
         assert_eq!(full_pfx.content_col, 0);
+
+        // `line_continuation_prefix` resolves trailing blank lines continuing
+        // into open list items and footnotes (respecting CommonMark 5.2).
+        let cont_pfx = line_continuation_prefix(ended_list, &full_doc.blocks, blank_line);
+        assert_eq!(cont_pfx.content_start, blank_line.start() + 2);
+        assert_eq!(cont_pfx.content_col, 2);
+
+        let quote_list_blank = "> - item\n>   \n";
+        let qdoc = parse_blocks(quote_list_blank, Options::extended());
+        let qline = split_lines(quote_list_blank)[1].full;
+        let qpfx = line_continuation_prefix(quote_list_blank, &qdoc.blocks, qline);
+        assert_eq!(qpfx.quote_depth, 1);
+        assert_eq!(qpfx.content_col, 4);
+
+        // Empty list item allows continuation on the immediately following
+        // line, but not after an intervening blank line (CommonMark 5.2).
+        let empty_ok = "-\n  \n";
+        let eok_doc = parse_blocks(empty_ok, Options::extended());
+        let eok_line = split_lines(empty_ok)[1].full;
+        assert_eq!(
+            line_continuation_prefix(empty_ok, &eok_doc.blocks, eok_line).content_col,
+            2
+        );
+
+        let empty_stopped = "-\n\n  \n";
+        let est_doc = parse_blocks(empty_stopped, Options::extended());
+        let est_line = split_lines(empty_stopped)[2].full;
+        assert_eq!(
+            line_continuation_prefix(empty_stopped, &est_doc.blocks, est_line).content_col,
+            0
+        );
+
+        // Checkbox-only task items are non-empty even though
+        // `extract_task_marker` consumes their first paragraph, so they still
+        // continue after a blank line.
+        let task_only = "- [x]\n\n  \n";
+        let task_doc = parse_blocks(task_only, Options::extended());
+        let task_line = split_lines(task_only)[2].full;
+        assert_eq!(
+            line_continuation_prefix(task_only, &task_doc.blocks, task_line).content_col,
+            2
+        );
+
+        let footnote_blank = "[^a]: body\n    \n";
+        let fdoc = parse_blocks(footnote_blank, Options::extended());
+        let fline = split_lines(footnote_blank)[1].full;
+        assert_eq!(
+            line_continuation_prefix(footnote_blank, &fdoc.blocks, fline).content_col,
+            4
+        );
+    }
+
+    #[test]
+    fn parse_list_and_task_markers_and_table_leading_pipe() {
+        let bullet = parse_list_marker("  -   item\n", 0, Some(3)).expect("bullet");
+        assert_eq!(bullet.kind, ListKind::Bullet { marker: b'-' });
+        assert_eq!(bullet.indent_bytes, 2);
+        assert_eq!(bullet.indent_cols, 2);
+        assert_eq!(bullet.marker_bytes, 1);
+        assert_eq!(bullet.ws_bytes, 3);
+        assert_eq!(bullet.pad_cols, 3);
+        assert_eq!(bullet.marker_width, 4);
+        assert!(!bullet.is_empty_item);
+
+        // >= 5 spaces of padding after marker uses CommonMark 5.2 width 1.
+        let wide = parse_list_marker("-     code", 0, Some(3)).expect("wide bullet");
+        assert_eq!(wide.pad_cols, 5);
+        assert_eq!(wide.marker_width, 2);
+
+        // Indentation beyond max_indent is rejected unless unrestricted.
+        assert!(parse_list_marker("    - item", 0, Some(3)).is_none());
+        let deep = parse_list_marker("    - item", 0, None).expect("unrestricted");
+        assert_eq!(deep.indent_cols, 4);
+
+        let ordered = parse_list_marker("10) item", 0, Some(3)).expect("ordered");
+        assert_eq!(
+            ordered.kind,
+            ListKind::Ordered {
+                start: 10,
+                delimiter: b')',
+            }
+        );
+        assert_eq!(ordered.marker_bytes, 3);
+        assert_eq!(ordered.marker_width, 4);
+
+        let task = parse_task_marker("[x]  done\n").expect("task");
+        assert!(task.checked);
+        assert_eq!(task.marker_bytes, 3);
+        assert_eq!(task.trailing_ws_bytes, 2);
+        assert!(parse_task_marker("[x]tight").is_none());
+        assert_eq!(
+            parse_task_marker("[ ]").map(|t| t.trailing_ws_bytes),
+            Some(0)
+        );
+
+        let tbl = parse_blocks("| a | b |\n| - | - |\nc | d\n", Options::gfm());
+        let BlockKind::Table { header, rows, .. } = &tbl.blocks[0].kind else {
+            panic!("expected table");
+        };
+        assert!(header.has_leading_pipe);
+        assert!(!rows[0].has_leading_pipe);
     }
 }

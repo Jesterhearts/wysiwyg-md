@@ -56,7 +56,14 @@ pub fn parse_inlines(
     options: Options,
 ) -> Vec<Inline> {
     let input = SegmentInput::from_lines(source, lines);
-    parse_segment(&input, link_defs, footnote_defs, options)
+    let link_ctx = LinkContext {
+        link_defs,
+        footnote_defs,
+        extra_link_defs: None,
+        extra_footnote_defs: None,
+        options,
+    };
+    parse_segment(&input, link_ctx)
 }
 
 /// Parses inline elements for a single GFM table cell content range, applying
@@ -70,7 +77,14 @@ pub fn parse_table_cell_inlines(
     options: Options,
 ) -> Vec<Inline> {
     let input = SegmentInput::from_table_cell(source, content);
-    parse_segment(&input, link_defs, footnote_defs, options)
+    let link_ctx = LinkContext {
+        link_defs,
+        footnote_defs,
+        extra_link_defs: None,
+        extra_footnote_defs: None,
+        options,
+    };
+    parse_segment(&input, link_ctx)
 }
 
 /// Populates inline syntax trees for all paragraphs, headings, and table cells
@@ -82,34 +96,60 @@ pub fn populate_block_inlines(
     footnote_defs: &BTreeSet<LabelKey>,
     options: Options,
 ) {
+    let link_ctx = LinkContext {
+        link_defs,
+        footnote_defs,
+        extra_link_defs: None,
+        extra_footnote_defs: None,
+        options,
+    };
+    populate_block_inlines_with_ctx(source, blocks, link_ctx);
+}
+
+pub(crate) fn populate_block_inlines_with_fallback(
+    source: &str,
+    blocks: &mut [Block],
+    link_defs: &BTreeMap<LabelKey, LinkDef>,
+    footnote_defs: &BTreeSet<LabelKey>,
+    extra_link_defs: &BTreeMap<LabelKey, LinkDef>,
+    extra_footnote_defs: &BTreeSet<LabelKey>,
+    options: Options,
+) {
+    let link_ctx = LinkContext {
+        link_defs,
+        footnote_defs,
+        extra_link_defs: (!extra_link_defs.is_empty()).then_some(extra_link_defs),
+        extra_footnote_defs: (!extra_footnote_defs.is_empty()).then_some(extra_footnote_defs),
+        options,
+    };
+    populate_block_inlines_with_ctx(source, blocks, link_ctx);
+}
+
+fn populate_block_inlines_with_ctx(
+    source: &str,
+    blocks: &mut [Block],
+    link_ctx: LinkContext<'_>,
+) {
     let mut stack: Vec<&mut Block> = blocks.iter_mut().rev().collect();
     while let Some(block) = stack.pop() {
         match &mut block.kind {
             BlockKind::Paragraph { lines, inlines } => {
-                *inlines = parse_inlines(source, lines, link_defs, footnote_defs, options);
+                let input = SegmentInput::from_lines(source, lines);
+                *inlines = parse_segment(&input, link_ctx);
             }
             BlockKind::Heading { lines, inlines, .. } => {
-                *inlines = parse_inlines(source, lines, link_defs, footnote_defs, options);
+                let input = SegmentInput::from_lines(source, lines);
+                *inlines = parse_segment(&input, link_ctx);
             }
             BlockKind::Table { header, rows, .. } => {
                 for cell in &mut header.cells {
-                    cell.inlines = parse_table_cell_inlines(
-                        source,
-                        cell.content,
-                        link_defs,
-                        footnote_defs,
-                        options,
-                    );
+                    let input = SegmentInput::from_table_cell(source, cell.content);
+                    cell.inlines = parse_segment(&input, link_ctx);
                 }
                 for row in rows {
                     for cell in &mut row.cells {
-                        cell.inlines = parse_table_cell_inlines(
-                            source,
-                            cell.content,
-                            link_defs,
-                            footnote_defs,
-                            options,
-                        );
+                        let input = SegmentInput::from_table_cell(source, cell.content);
+                        cell.inlines = parse_segment(&input, link_ctx);
                     }
                 }
             }
@@ -133,25 +173,19 @@ pub fn populate_block_inlines(
 
 fn parse_segment(
     input: &SegmentInput<'_>,
-    link_defs: &BTreeMap<LabelKey, LinkDef>,
-    footnote_defs: &BTreeSet<LabelKey>,
-    options: Options,
+    link_ctx: LinkContext<'_>,
 ) -> Vec<Inline> {
     let buf = input.as_str();
     if buf.is_empty() {
         return Vec::new();
     }
 
+    let options = link_ctx.options;
     let mut arena = InlineArena::new();
     let mut delims = DelimiterStack::new();
     let mut brackets = BracketStack::new();
     let mut caches = RawCaches::new();
     let mut text_pieces = Vec::new();
-    let link_ctx = LinkContext {
-        link_defs,
-        footnote_defs,
-        options,
-    };
 
     let bytes = buf.as_bytes();
     let last_close_bracket = bytes.iter().rposition(|&b| b == b']');

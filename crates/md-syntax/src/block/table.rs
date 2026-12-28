@@ -115,6 +115,7 @@ pub(crate) fn try_parse_table_row(
     let row_range = TextRange::new(base, base + rest.len());
     Some(TableRow {
         range: row_range,
+        has_leading_pipe: bounds.had_leading_pipe,
         cells,
     })
 }
