@@ -3556,3 +3556,105 @@ fn blocks_in_range_windowed_interior_and_boundary_list_runs() {
         assert_eq!(got, expected, "window mismatch for {win:?}");
     }
 }
+
+#[test]
+fn frontmatter_and_structure_queries_avoid_inline_parsing_and_match_boundaries() {
+    let options = Options::extended();
+    let mut doc = String::from(
+        "+++\ntitle = \"Demo\"\n+++\n\n# Heading **bold**\n\n1. one\n2. two\n\n[^a]: [^b]: hi\n",
+    );
+    let mut parser = IncrementalParser::new(&doc, options);
+
+    // `frontmatter()` matches `leading_frontmatter()` in O(log N).
+    assert_eq!(
+        parser.frontmatter(),
+        crate::leading_frontmatter(&doc, options)
+    );
+    let fm = parser.frontmatter().expect("frontmatter");
+    assert_eq!(fm.full_range.slice(&doc), "+++\ntitle = \"Demo\"\n+++\n");
+
+    // `block_structure_in_range` and `block_structure_at` leave inlines empty
+    // and never populate inline caches.
+    let h_start = doc.find("# Heading").unwrap();
+    let h_end = doc.find("\n\n1. one").unwrap();
+    let h_blocks = parser.block_structure_in_range(TextRange::new(h_start, h_end));
+    assert_eq!(h_blocks.len(), 1);
+    let BlockKind::Heading { inlines, .. } = &h_blocks[0].kind else {
+        panic!("expected heading");
+    };
+    assert!(inlines.is_empty());
+    assert!(parser.populated_caches.lock().unwrap().is_empty());
+
+    // `block_structure_at` is inclusive on both `start` and `end`, shifts
+    // ordered list `start` for interior items, and isolates same-line sibling
+    // footnotes.
+    assert!(matches!(
+        parser.block_structure_at(fm.range.end())[0].kind,
+        BlockKind::Frontmatter { .. }
+    ));
+    assert!(parser.block_structure_at(fm.full_range.end()).is_empty());
+
+    let two_start = doc.find("2. two").unwrap();
+    let list_at = parser.block_structure_at(two_start + 6);
+    assert_eq!(list_at.len(), 1);
+    let BlockKind::List { kind, items, .. } = &list_at[0].kind else {
+        panic!("expected list");
+    };
+    assert_eq!(
+        *kind,
+        crate::ast::ListKind::Ordered {
+            start: 2,
+            delimiter: b'.'
+        }
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].range.slice(&doc), "2. two");
+
+    let fn_b = doc.find("[^b]:").unwrap();
+    let fn_at = parser.block_structure_at(fn_b);
+    assert_eq!(fn_at.len(), 1);
+    let BlockKind::FootnoteDefinition { label, .. } = &fn_at[0].kind else {
+        panic!("expected footnote b");
+    };
+    assert_eq!(label, "b");
+
+    // Removing the frontmatter closing fence clears `parser.frontmatter()`.
+    let close_pos = fm.close_fence.start();
+    apply_string_edit(&mut doc, &mut parser, close_pos..close_pos + 3, "xxx");
+    assert_eq!(parser.frontmatter(), None);
+
+    // `block_structure_at` preserves the enclosing list at blank lines, CRLF
+    // line endings, and leading indentation between items of the same list,
+    // while returning empty between incompatible lists or outside list bounds.
+    for (src, offset, exp_tight) in [
+        ("- a\n\n- b", 4, false),
+        ("- a\n - b", 4, true),
+        ("- a\r\n- b", 4, true),
+    ] {
+        let p = IncrementalParser::new(src, options);
+        let res = p.block_structure_at(offset);
+        assert_eq!(
+            res.len(),
+            1,
+            "expected enclosing list for {src:?} at {offset}"
+        );
+        assert_eq!(res[0].range, p.block_range(0).unwrap());
+        let BlockKind::List { tight, items, .. } = &res[0].kind else {
+            panic!("expected list for {src:?}");
+        };
+        assert_eq!(*tight, exp_tight);
+        assert!(items.is_empty());
+    }
+    for (src, offset) in [
+        ("- a\n\n* b", 4),
+        (" - a\n", 0),
+        ("- a\r\n", 4),
+        ("- a\n\npara", 4),
+    ] {
+        let p = IncrementalParser::new(src, options);
+        assert!(
+            p.block_structure_at(offset).is_empty(),
+            "expected empty for {src:?} at {offset}"
+        );
+    }
+}

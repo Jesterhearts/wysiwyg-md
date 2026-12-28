@@ -401,3 +401,135 @@ pub(crate) fn try_parse_blockquote_alert(cursor: &LineCursor<'_>) -> Option<Aler
     let marker = TextRange::new(non_ws, non_ws + trimmed.len());
     Some(Alert { kind, marker })
 }
+
+/// Byte offset and column state after stripping active enclosing container
+/// prefixes (`>`, list markers, `[^label]:`, and continuation indentation) on a
+/// single source line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineContainerPrefix {
+    /// Byte offset in `source` immediately after all matched container prefixes
+    /// on this line.
+    pub content_start: usize,
+    /// Visual column at `content_start` using CommonMark 4-column tab stops.
+    pub content_col: usize,
+    /// Remaining virtual spaces from a partially consumed tab stop at
+    /// `content_start`.
+    pub virtual_spaces: usize,
+    /// Number of active blockquote `>` markers consumed on this line.
+    pub quote_depth: usize,
+}
+
+/// Resolves the active enclosing container prefixes on a single line `line`
+/// using the parsed `blocks` AST and CommonMark container continuation rules.
+///
+/// `line` should begin at the first byte of a line in `source`. Any trailing
+/// `\r` or `\n` inside `line` is ignored.
+///
+/// # Panics
+///
+/// Panics if `line` is out of bounds or not on UTF-8 char boundaries of
+/// `source`.
+pub fn line_container_prefix(
+    source: &str,
+    blocks: &[Block],
+    line: TextRange,
+) -> LineContainerPrefix {
+    let raw = line.slice(source);
+    let line_start = line.start();
+    let content_end = raw
+        .bytes()
+        .position(|b| b == b'\n' || b == b'\r')
+        .map_or(line.end(), |rel| line_start + rel);
+    let mut cursor = LineCursor::new(source, line_start, content_end, content_end);
+    let mut quote_depth = 0usize;
+    let mut cur_blocks = blocks;
+
+    loop {
+        let idx = cur_blocks.partition_point(|b| b.range.start() <= content_end);
+        let Some(block) = idx.checked_sub(1).map(|i| &cur_blocks[i]).filter(|b| {
+            b.range.end() > line_start
+                && (b.range.start() < content_end || b.range.start() < line_start)
+        }) else {
+            break;
+        };
+        match &block.kind {
+            BlockKind::BlockQuote {
+                marker_ranges,
+                children,
+                ..
+            } => {
+                let saved = cursor;
+                let Some(consumed) = try_consume_blockquote(&mut cursor) else {
+                    break;
+                };
+                if marker_ranges
+                    .binary_search_by_key(&consumed.start(), |m| m.start())
+                    .is_err()
+                {
+                    cursor = saved;
+                    break;
+                }
+                quote_depth += 1;
+                cur_blocks = children;
+            }
+            BlockKind::List { items, .. } => {
+                let item_idx = items.partition_point(|it| it.range.start() <= content_end);
+                let Some(item) = item_idx.checked_sub(1).map(|i| &items[i]).filter(|it| {
+                    it.range.end() > line_start
+                        && (it.range.start() < content_end || it.range.start() < line_start)
+                }) else {
+                    break;
+                };
+                if item.marker.start() >= cursor.byte && item.marker.end() <= content_end {
+                    cursor.col += cursor.virtual_spaces;
+                    cursor.virtual_spaces = 0;
+                    cursor.col =
+                        advance_columns(cursor.col, &source[cursor.byte..item.marker.end()]);
+                    cursor.byte = item.marker.end();
+                    let pad = item.content_col.saturating_sub(cursor.col);
+                    cursor.consume_columns(pad);
+                } else if item.marker.start() < line_start {
+                    if cursor.is_blank() || cursor.peek_indent().1 >= item.indent_cols {
+                        cursor.consume_columns(item.indent_cols);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                cur_blocks = &item.children;
+            }
+            BlockKind::FootnoteDefinition {
+                marker_range,
+                children,
+                ..
+            } => {
+                if marker_range.start() >= cursor.byte && marker_range.end() <= content_end {
+                    cursor.col += cursor.virtual_spaces;
+                    cursor.virtual_spaces = 0;
+                    cursor.col =
+                        advance_columns(cursor.col, &source[cursor.byte..marker_range.end()]);
+                    cursor.byte = marker_range.end();
+                    cursor.skip_ws();
+                } else if marker_range.start() < line_start {
+                    if cursor.is_blank() || cursor.peek_indent().1 >= 4 {
+                        cursor.consume_columns(4);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                cur_blocks = children;
+            }
+            _ => break,
+        }
+    }
+
+    LineContainerPrefix {
+        content_start: cursor.byte,
+        content_col: cursor.col,
+        virtual_spaces: cursor.virtual_spaces,
+        quote_depth,
+    }
+}

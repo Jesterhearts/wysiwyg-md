@@ -346,6 +346,93 @@ impl GreenChunk {
     }
 }
 
+/// Range filter used when materializing Phase-1 block structure without inline
+/// parsing.
+#[derive(Clone, Copy)]
+pub(super) enum StructureFilter {
+    Overlaps(TextRange),
+    Touches(usize),
+}
+
+impl StructureFilter {
+    pub(super) fn matches(
+        self,
+        range: TextRange,
+    ) -> bool {
+        match self {
+            Self::Overlaps(q) => range.overlaps(q),
+            Self::Touches(offset) => range.start() <= offset && offset <= range.end(),
+        }
+    }
+}
+
+impl GreenChunk {
+    /// Materializes Phase-1 blocks matching `filter` shifted by `chunk_start`
+    /// without slicing source text or populating inline caches.
+    pub(super) fn materialize_structure_into(
+        &self,
+        chunk_start: usize,
+        filter: StructureFilter,
+        out: &mut Vec<Block>,
+    ) {
+        let (lo, hi) = match filter {
+            StructureFilter::Overlaps(q) => {
+                if q.is_empty() || q.end() <= chunk_start {
+                    return;
+                }
+                let lo = self
+                    .blocks
+                    .partition_point(|b| b.range.end() + chunk_start <= q.start());
+                let hi = self
+                    .blocks
+                    .partition_point(|b| b.range.start() + chunk_start < q.end());
+                (lo, hi)
+            }
+            StructureFilter::Touches(offset) => {
+                if offset < chunk_start {
+                    return;
+                }
+                let lo = self
+                    .blocks
+                    .partition_point(|b| b.range.end() + chunk_start < offset);
+                let hi = self
+                    .blocks
+                    .partition_point(|b| b.range.start() + chunk_start <= offset);
+                (lo, hi)
+            }
+        };
+        if lo >= hi {
+            return;
+        }
+        let delta = chunk_start as isize;
+        for block in &self.blocks[lo..hi] {
+            if !filter.matches(block.range.offset_by(chunk_start)) {
+                continue;
+            }
+            let mut shifted = block.clone();
+            if delta != 0 {
+                shift_block(&mut shifted, delta);
+            }
+            out.push(shifted);
+        }
+    }
+}
+
+impl GreenListItem {
+    /// Materializes this Phase-1 list item shifted by `chunk_start` without
+    /// slicing source text or populating its inline cache.
+    pub(super) fn materialize_structure(
+        &self,
+        chunk_start: usize,
+    ) -> ListItem {
+        let mut shifted = self.item.clone();
+        if chunk_start != 0 {
+            shift_list_item(&mut shifted, chunk_start as isize);
+        }
+        shifted
+    }
+}
+
 impl GreenListItem {
     pub(super) fn new(
         item: ListItem,

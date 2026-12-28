@@ -1,9 +1,104 @@
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::FrontmatterKind;
+use crate::ast::FrontmatterSpan;
 use crate::options::Options;
 use crate::span::TextRange;
 use crate::text::LineSpan;
+
+/// Parses leading YAML (`---`) or TOML (`+++`) frontmatter directly from
+/// `source` without splitting the rest of the document into lines.
+///
+/// Returns `None` if line 0 is not an enabled frontmatter opener, if line 1 is
+/// blank for YAML frontmatter, or if no closing fence appears before end of
+/// input.
+pub fn leading_frontmatter(
+    source: &str,
+    options: Options,
+) -> Option<FrontmatterSpan> {
+    if !options.yaml_frontmatter && !options.toml_frontmatter {
+        return None;
+    }
+    let first = next_line_span(source, 0)?;
+    let kind = frontmatter_opener_kind(first.content.slice(source), options)?;
+    let second = next_line_span(source, first.full.end())?;
+    if kind == FrontmatterKind::Yaml
+        && second
+            .content
+            .slice(source)
+            .trim_end_matches([' ', '\t'])
+            .is_empty()
+    {
+        return None;
+    }
+    let body_start = second.full.start();
+    let mut cur = second;
+    loop {
+        if is_frontmatter_close_line(cur.content.slice(source), kind) {
+            return Some(FrontmatterSpan {
+                kind,
+                range: TextRange::new(0, cur.content.end()),
+                full_range: TextRange::new(0, cur.full.end()),
+                open_fence: first.content,
+                body: TextRange::new(body_start, cur.full.start()),
+                close_fence: cur.content,
+            });
+        }
+        cur = next_line_span(source, cur.full.end())?;
+    }
+}
+
+/// Returns the byte offset where document body content starts after any
+/// leading YAML (`---`) or TOML (`+++`) frontmatter, or `0` when none is
+/// present.
+pub fn frontmatter_end(
+    source: &str,
+    options: Options,
+) -> usize {
+    leading_frontmatter(source, options).map_or(0, |fm| fm.full_range.end())
+}
+
+fn frontmatter_opener_kind(
+    line_content: &str,
+    options: Options,
+) -> Option<FrontmatterKind> {
+    let trimmed = line_content.trim_end_matches([' ', '\t']);
+    if options.yaml_frontmatter && trimmed == "---" {
+        Some(FrontmatterKind::Yaml)
+    } else if options.toml_frontmatter && trimmed == "+++" {
+        Some(FrontmatterKind::Toml)
+    } else {
+        None
+    }
+}
+
+fn next_line_span(
+    source: &str,
+    start: usize,
+) -> Option<LineSpan> {
+    let bytes = source.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    let (content_end, full_end) = match bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+    {
+        Some(rel) => {
+            let pos = start + rel;
+            if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                (pos, pos + 2)
+            } else {
+                (pos, pos + 1)
+            }
+        }
+        None => (bytes.len(), bytes.len()),
+    };
+    Some(LineSpan {
+        full: TextRange::new(start, full_end),
+        content: TextRange::new(start, content_end),
+    })
+}
 
 /// Metadata for an unclosed YAML (`---`) or TOML (`+++`) frontmatter opener at
 /// line 0.
@@ -77,13 +172,9 @@ pub(crate) fn parse_leading_frontmatter(
     if first.full.start() != 0 {
         return FrontmatterMatch::None;
     }
-    let open_trimmed = first.content.slice(source).trim_end_matches([' ', '\t']);
-    let kind = if options.yaml_frontmatter && open_trimmed == "---" {
-        FrontmatterKind::Yaml
-    } else if options.toml_frontmatter && open_trimmed == "+++" {
-        FrontmatterKind::Toml
-    } else {
-        return FrontmatterMatch::None;
+    let kind = match frontmatter_opener_kind(first.content.slice(source), options) {
+        Some(k) => k,
+        None => return FrontmatterMatch::None,
     };
 
     let Some(second) = lines.get(1) else {

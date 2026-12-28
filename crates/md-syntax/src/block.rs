@@ -12,8 +12,10 @@ mod table;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+pub use container::LineContainerPrefix;
 use container::LineCursor;
 use container::extract_task_marker;
+pub use container::line_container_prefix;
 use container::lists_compatible;
 use container::try_consume_blockquote;
 use container::try_consume_footnote_def;
@@ -21,7 +23,9 @@ use container::try_consume_list_marker;
 use container::try_parse_blockquote_alert;
 use frontmatter::FrontmatterMatch;
 pub(crate) use frontmatter::UnclosedFrontmatter;
+pub use frontmatter::frontmatter_end;
 pub(crate) use frontmatter::is_frontmatter_close_line;
+pub use frontmatter::leading_frontmatter;
 use frontmatter::parse_leading_frontmatter;
 use leaf::ParagraphLine;
 use leaf::detect_html_block_start;
@@ -1721,9 +1725,13 @@ fn build_text_lines(
 
 #[cfg(test)]
 mod tests {
+    use super::frontmatter_end;
+    use super::leading_frontmatter;
+    use super::line_container_prefix;
     use super::parse_blocks;
     use crate::ast::AlertKind;
     use crate::ast::Alignment;
+    use crate::ast::Block;
     use crate::ast::BlockKind;
     use crate::ast::CodeBlockKind;
     use crate::ast::FrontmatterKind;
@@ -1734,6 +1742,7 @@ mod tests {
     use crate::options::Options;
     use crate::span::TextRange;
     use crate::text::LabelKey;
+    use crate::text::split_lines;
 
     #[test]
     fn parses_yaml_and_toml_frontmatter() {
@@ -1780,6 +1789,31 @@ mod tests {
         let fm = doc.blocks[0].as_frontmatter().expect("frontmatter span");
         assert_eq!(fm.range, TextRange::new(0, crlf_eof.len()));
         assert_eq!(fm.full_range, TextRange::new(0, crlf_eof.len()));
+
+        // Streaming `leading_frontmatter` and `frontmatter_end` match
+        // `parse_blocks` across YAML, TOML, CRLF/CR/EOF, and rejections.
+        for (src, opts) in [
+            (yaml, Options::extended()),
+            (toml, Options::extended()),
+            (crlf_eof, Options::extended()),
+            ("---\r\na: 1\r\n...\r\nbody", Options::extended()),
+            ("+++\n\n+++\nbody", Options::extended()),
+            ("---\n\n---\nbody", Options::extended()),
+            ("---\r\na: 1\r\n---", Options::gfm()),
+            ("", Options::extended()),
+            ("---\nunclosed\n", Options::extended()),
+        ] {
+            let parsed_fm = parse_blocks(src, opts)
+                .blocks
+                .first()
+                .and_then(Block::as_frontmatter);
+            assert_eq!(leading_frontmatter(src, opts), parsed_fm, "src={src:?}");
+            assert_eq!(
+                frontmatter_end(src, opts),
+                parsed_fm.map_or(0, |f| f.full_range.end()),
+                "end src={src:?}"
+            );
+        }
 
         let rules = "---\n\n---\n";
         let doc = parse_blocks(rules, Options::extended());
@@ -2870,5 +2904,70 @@ mod tests {
         assert_eq!(rows[0].cells[0].content.slice(open_cells), "1");
         assert_eq!(rows[0].cells[1].range.slice(open_cells), " 2  ");
         assert_eq!(rows[0].cells[1].content.slice(open_cells), "2");
+    }
+
+    #[test]
+    fn line_container_prefix_resolves_nested_containers_tabs_and_lazy_lines() {
+        let cases: &[(&str, usize, &str, usize, usize)] = &[
+            ("> > ## Title\n", 0, "## Title", 4, 2),
+            ("10. Parent\n    - > ## Deep\n", 1, "## Deep", 8, 1),
+            ("[^n]:    > quoted\n", 0, "quoted", 11, 1),
+            ("[^n]:Note\n", 0, "Note", 5, 0),
+            ("[^n]: First\n\n    Second\n", 2, "Second", 4, 0),
+            ("[^a]: [^b]: hi\n", 0, "hi", 12, 0),
+            (">\t- item\n", 0, "item", 6, 1),
+            ("> line 1\nlazy\n", 1, "lazy", 0, 0),
+            ("> - a\n> lazy\n", 1, "lazy", 2, 1),
+            (">     > indented\n", 0, "    > indented", 2, 1),
+            ("- a\n  \n  b\n", 1, "", 2, 0),
+            ("- a\n\n  b\n", 1, "", 0, 0),
+        ];
+
+        for &(src, line_idx, exp_rest, exp_col, exp_quotes) in cases {
+            let doc = parse_blocks(src, Options::extended());
+            let lines = split_lines(src);
+            let line = lines[line_idx];
+            let pfx = line_container_prefix(src, &doc.blocks, line.full);
+            assert_eq!(
+                &src[pfx.content_start..line.content.end()],
+                exp_rest,
+                "rest mismatch for {src:?} line {line_idx}"
+            );
+            assert_eq!(
+                pfx.content_col, exp_col,
+                "col mismatch for {src:?} line {line_idx}"
+            );
+            assert_eq!(
+                pfx.quote_depth, exp_quotes,
+                "quote depth mismatch for {src:?} line {line_idx}"
+            );
+        }
+
+        // Partial tab inside an indented code line of a list item preserves
+        // remaining `virtual_spaces`.
+        let tab_code = "-\t  code\n";
+        let doc = parse_blocks(tab_code, Options::extended());
+        let line = split_lines(tab_code)[0];
+        let pfx = line_container_prefix(tab_code, &doc.blocks, line.content);
+        assert_eq!(&tab_code[pfx.content_start..line.content.end()], "  code");
+        assert_eq!(pfx.content_col, 2);
+        assert_eq!(pfx.virtual_spaces, 2);
+
+        // A container whose half-open range ends right at `line.start()` (such
+        // as an indented code line inside a list item ending with `\n`) does
+        // not enclose the following blank line, matching windowed AST queries.
+        let ended_list = "-     x\n  \nout\n";
+        let full_doc = parse_blocks(ended_list, Options::extended());
+        let inc = crate::IncrementalParser::new(ended_list, Options::extended());
+        let blank_line = split_lines(ended_list)[1].full;
+        let full_pfx = line_container_prefix(ended_list, &full_doc.blocks, blank_line);
+        let win_pfx = line_container_prefix(
+            ended_list,
+            &inc.block_structure_in_range(blank_line),
+            blank_line,
+        );
+        assert_eq!(full_pfx, win_pfx);
+        assert_eq!(full_pfx.content_start, blank_line.start());
+        assert_eq!(full_pfx.content_col, 0);
     }
 }

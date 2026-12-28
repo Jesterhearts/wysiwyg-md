@@ -71,6 +71,7 @@ use self::chunk::GreenListItem;
 use self::chunk::ListFamily;
 use self::chunk::MaterializeCtx;
 use self::chunk::RootState;
+use self::chunk::StructureFilter;
 use self::chunk::abs_link_def_equal;
 use self::chunk::assign_initial_def_order_keys;
 use self::chunk::build_chunks;
@@ -89,6 +90,7 @@ use self::chunk::utf8_char_width;
 use self::sum_tree::SumTree;
 use crate::ast::Block;
 use crate::ast::BlockKind;
+use crate::ast::FrontmatterSpan;
 use crate::ast::LinkDef;
 use crate::ast::ListItem;
 use crate::ast::ListKind;
@@ -294,6 +296,15 @@ impl IncrementalParser {
     /// Returns the total byte length of the currently parsed document.
     pub const fn doc_len(&self) -> usize {
         self.doc_len
+    }
+
+    /// Returns the leading YAML or TOML frontmatter block spans in `O(log N)`,
+    /// or `None` when the document does not start with closed frontmatter.
+    pub fn frontmatter(&self) -> Option<FrontmatterSpan> {
+        let Chunk::Block(block_chunk) = self.chunks.get(0)? else {
+            return None;
+        };
+        block_chunk.green.blocks.first()?.as_frontmatter()
     }
 
     /// Returns the number of top-level blocks currently parsed (counting each
@@ -860,6 +871,124 @@ impl IncrementalParser {
             return Vec::new();
         }
 
+        let ctx = self.materialize_ctx();
+        let (first, _) = self.chunks.partition_point(|s| s.byte_len <= range.start());
+        self.query_chunks(
+            first,
+            range.end(),
+            false,
+            StructureFilter::Overlaps(range),
+            |green, start, out| {
+                GreenChunk::materialize_into(green, source, start, ctx, Some(range), out);
+            },
+            |green, start| GreenListItem::materialize(green, source, start, ctx),
+        )
+    }
+
+    /// Materializes Phase-1 top-level [`Block`]s (and overlapping top-level
+    /// [`ListItem`]s) whose source ranges overlap `range` without reading
+    /// source text or running inline parsing.
+    ///
+    /// Inline vectors on returned paragraphs, headings, and table cells remain
+    /// empty. Use [`Self::blocks_in_range`] when parsed inlines are needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range.end() > self.doc_len()`.
+    #[track_caller]
+    pub fn block_structure_in_range(
+        &self,
+        range: TextRange,
+    ) -> Vec<Block> {
+        assert!(
+            range.end() <= self.doc_len,
+            "query range end ({}) exceeds document length ({})",
+            range.end(),
+            self.doc_len
+        );
+        if range.is_empty() || self.chunks.is_empty() {
+            return Vec::new();
+        }
+        let (first, _) = self.chunks.partition_point(|s| s.byte_len <= range.start());
+        let filter = StructureFilter::Overlaps(range);
+        self.query_chunks(
+            first,
+            range.end(),
+            false,
+            filter,
+            |green, start, out| green.materialize_structure_into(start, filter, out),
+            |green, start| green.materialize_structure(start),
+        )
+    }
+
+    /// Materializes Phase-1 top-level [`Block`]s (and top-level [`ListItem`]s)
+    /// touching `offset` (`block.range.start() <= offset <= block.range.end()`)
+    /// without reading source text or running inline parsing.
+    ///
+    /// When `offset` falls in a blank line or leading indentation between two
+    /// items of the same top-level list, the returned [`BlockKind::List`]
+    /// carries the full enclosing list's `range`, `kind`, and `tight` flag with
+    /// an empty `items` list because no individual item touches `offset`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset > self.doc_len()`.
+    #[track_caller]
+    pub fn block_structure_at(
+        &self,
+        offset: usize,
+    ) -> Vec<Block> {
+        assert!(
+            offset <= self.doc_len,
+            "query offset ({offset}) exceeds document length ({})",
+            self.doc_len
+        );
+        if self.chunks.is_empty() {
+            return Vec::new();
+        }
+        let (first, _) = self.chunks.partition_point(|s| s.byte_len < offset);
+        let filter = StructureFilter::Touches(offset);
+        let mut blocks = self.query_chunks(
+            first,
+            offset,
+            true,
+            filter,
+            |green, start, out| green.materialize_structure_into(start, filter, out),
+            |green, start| green.materialize_structure(start),
+        );
+        if blocks.is_empty() {
+            let (at_idx, _) = self.chunks.partition_point(|s| s.byte_len <= offset);
+            if let Some((next_idx, _, chunk)) = self.chunks.find_first_from(
+                at_idx,
+                |s| s.non_list_block_count > 0 || s.list_item_count > 0,
+                |c| !matches!(c, Chunk::Blank(_)),
+            ) && chunk.is_list_item()
+                && let Some(info) = self.list_run_info(next_idx)
+                && info.list_range.start() <= offset
+                && offset <= info.list_range.end()
+            {
+                blocks.push(Block {
+                    range: info.list_range,
+                    kind: BlockKind::List {
+                        kind: info.list_kind,
+                        tight: info.tight,
+                        items: Vec::new(),
+                    },
+                });
+            }
+        }
+        blocks
+    }
+
+    fn query_chunks(
+        &self,
+        first: usize,
+        stop_offset: usize,
+        inclusive_stop: bool,
+        filter: StructureFilter,
+        mut materialize_block: impl FnMut(&Arc<GreenChunk>, usize, &mut Vec<Block>),
+        mut materialize_item: impl FnMut(&Arc<GreenListItem>, usize) -> ListItem,
+    ) -> Vec<Block> {
         struct WindowedListBuilder {
             first_vis_idx: usize,
             family: ListFamily,
@@ -902,15 +1031,18 @@ impl IncrementalParser {
             }
         };
 
-        let ctx = self.materialize_ctx();
-        let (first, _) = self.chunks.partition_point(|s| s.byte_len <= range.start());
         let mut blocks = Vec::new();
         let mut open_list: Option<WindowedListBuilder> = None;
         let mut seen_structural_boundary = false;
         let mut prev_list_family: Option<ListFamily> = None;
 
         for (idx, prefix, chunk) in self.chunks.iter_range(first..self.chunks.len()) {
-            if prefix.byte_len >= range.end() {
+            let past_end = if inclusive_stop {
+                prefix.byte_len > stop_offset
+            } else {
+                prefix.byte_len >= stop_offset
+            };
+            if past_end {
                 break;
             }
             match chunk {
@@ -918,19 +1050,12 @@ impl IncrementalParser {
                     flush_list(&mut open_list, true, &mut blocks);
                     seen_structural_boundary = true;
                     prev_list_family = None;
-                    GreenChunk::materialize_into(
-                        &block_chunk.green,
-                        source,
-                        prefix.byte_len,
-                        ctx,
-                        Some(range),
-                        &mut blocks,
-                    );
+                    materialize_block(&block_chunk.green, prefix.byte_len, &mut blocks);
                 }
                 Chunk::ListItem(item_chunk) => {
                     let fam = item_chunk.family();
                     let abs_range = item_chunk.green.item.range.offset_by(prefix.byte_len);
-                    if !abs_range.overlaps(range) {
+                    if !filter.matches(abs_range) {
                         if let Some(open) = open_list.as_ref()
                             && open.family != fam
                         {
@@ -942,8 +1067,7 @@ impl IncrementalParser {
                         prev_list_family = Some(fam);
                         continue;
                     }
-                    let item =
-                        GreenListItem::materialize(&item_chunk.green, source, prefix.byte_len, ctx);
+                    let item = materialize_item(&item_chunk.green, prefix.byte_len);
                     if let Some(open) = open_list.as_mut()
                         && open.family == fam
                     {
