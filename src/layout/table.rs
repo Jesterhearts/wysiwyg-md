@@ -523,7 +523,6 @@ fn wrap_at(
 mod tests {
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers;
-    use ratatui::style::Modifier;
 
     use crate::editor::Action;
     use crate::editor::key_action;
@@ -531,6 +530,7 @@ mod tests {
     use crate::layout::test_selected_layout as selected_layout;
     use crate::markdown::Target;
     use crate::selection::Selection;
+    use crate::style::Effects;
 
     #[test]
     fn table_alignment_positions_headers_and_body_by_display_width() {
@@ -623,7 +623,7 @@ mod tests {
                 assert!(g.x as usize + g.text.width() <= 11);
                 if g.text == "界" {
                     wide += 1;
-                    assert!(g.modifiers.contains(Modifier::BOLD));
+                    assert!(g.modifiers.contains(Effects::BOLD));
                     assert_eq!(row.hit(g.x + 1), g.offset);
                 }
                 if g.text == "k" {

@@ -1,65 +1,42 @@
-use std::io;
-use std::io::Write;
-
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::Attribute;
-use crossterm::style::SetAttribute;
-use ratatui::Frame;
-use ratatui::style::Color;
-use ratatui::style::Modifier;
-use ratatui::style::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::layout::Page;
-use crate::spell::MenuRect;
+use super::Screen;
 use crate::spell::SpellMenuRow;
 use crate::spell::SpellMenuView;
-
-/// Standard underline followed by curly underline (`SGR 4:3`) and red
-/// underline color (`SGR 58:5:1`). Terminals that support extended underline
-/// subparameters render a red curly underline; older terminals ignore colon
-/// subparameters and keep a standard underline.
-pub(crate) const CURLY_RED_UNDERLINE: &str = "\x1b[4m\x1b[4:3m\x1b[58:5:1m";
-pub(crate) const RESET_UNDERLINE_COLOR: &str = "\x1b[59m";
+use crate::style::AnsiColor;
+use crate::style::Style;
 
 pub(crate) fn draw_spell_menu(
-    frame: &mut Frame,
+    screen: &mut Screen,
     menu: &SpellMenuView,
 ) {
-    let area = frame.area();
+    let area_width = screen.width();
+    let area_height = screen.height();
     let rect = menu.rect;
-    if rect.width < 4 || rect.height < 3 || rect.x >= area.width || rect.y >= area.height {
+    if rect.width < 4 || rect.height < 3 || rect.x >= area_width || rect.y >= area_height {
         return;
     }
-    let width = rect.width.min(area.width.saturating_sub(rect.x));
-    let height = rect.height.min(area.height.saturating_sub(rect.y));
+    let width = rect.width.min(area_width.saturating_sub(rect.x));
+    let height = rect.height.min(area_height.saturating_sub(rect.y));
     if width < 4 || height < 3 {
         return;
     }
 
     let inner_width = usize::from(width - 2);
     let label_budget = inner_width.saturating_sub(2);
-    let border_style = Style::new().fg(Color::Cyan).bg(Color::Reset);
-    let base_style = Style::new().fg(Color::Reset).bg(Color::Reset);
-    let selected_style = Style::new()
-        .fg(Color::Reset)
-        .bg(Color::Reset)
-        .add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let empty_style = Style::new()
-        .fg(Color::Reset)
-        .bg(Color::Reset)
-        .add_modifier(Modifier::DIM | Modifier::ITALIC);
+    let border_style = AnsiColor::Cyan.on_default();
+    let base_style = Style::new();
+    let selected_style = Style::new().invert().bold();
+    let empty_style = Style::new().dimmed().italic();
 
-    let buf = frame.buffer_mut();
-    clear_popup_region(buf, rect.x, rect.y, width, height, area.width);
+    screen.clear_rect(rect.x, rect.y, width, height);
     let top_border = if menu.scroll > 0 && inner_width >= 2 {
         format!("┌{}▲┐", "─".repeat(inner_width - 1))
     } else {
         format!("┌{}┐", "─".repeat(inner_width))
     };
-    buf.set_stringn(
+    screen.set_stringn(
         rect.x,
         rect.y,
         &top_border,
@@ -73,13 +50,13 @@ pub(crate) fn draw_spell_menu(
         match row {
             SpellMenuRow::Separator => {
                 let line = format!("├{}┤", "─".repeat(inner_width));
-                buf.set_stringn(rect.x, y, &line, usize::from(width), border_style);
+                screen.set_stringn(rect.x, y, &line, usize::from(width), border_style);
             }
             SpellMenuRow::Empty(label) => {
                 let content = pad_label(label, label_budget);
-                buf.set_string(rect.x, y, "│", border_style);
-                buf.set_stringn(rect.x + 1, y, &content, inner_width, empty_style);
-                buf.set_string(rect.x + width - 1, y, "│", border_style);
+                screen.set_string(rect.x, y, "│", border_style);
+                screen.set_stringn(rect.x + 1, y, &content, inner_width, empty_style);
+                screen.set_string(rect.x + width - 1, y, "│", border_style);
             }
             SpellMenuRow::Item { label, .. } => {
                 let content = pad_label(label, label_budget);
@@ -88,9 +65,9 @@ pub(crate) fn draw_spell_menu(
                 } else {
                     base_style
                 };
-                buf.set_string(rect.x, y, "│", border_style);
-                buf.set_stringn(rect.x + 1, y, &content, inner_width, style);
-                buf.set_string(rect.x + width - 1, y, "│", border_style);
+                screen.set_string(rect.x, y, "│", border_style);
+                screen.set_stringn(rect.x + 1, y, &content, inner_width, style);
+                screen.set_string(rect.x + width - 1, y, "│", border_style);
             }
         }
     }
@@ -102,60 +79,13 @@ pub(crate) fn draw_spell_menu(
     } else {
         format!("└{}┘", "─".repeat(inner_width))
     };
-    buf.set_stringn(
+    screen.set_stringn(
         rect.x,
         bottom_y,
         &bottom_border,
         usize::from(width),
         border_style,
     );
-}
-
-fn clear_popup_region(
-    buf: &mut ratatui::buffer::Buffer,
-    rect_x: u16,
-    rect_y: u16,
-    width: u16,
-    height: u16,
-    area_width: u16,
-) {
-    let rect_right = rect_x.saturating_add(width);
-    for y in rect_y..rect_y.saturating_add(height) {
-        // Clear any wide glyph starting left of the popup whose trailing cells
-        // cross into `rect_x`, otherwise Ratatui skips the popup's left border.
-        if rect_x > 0 {
-            let scan_start = rect_x.saturating_sub(7);
-            for px in (scan_start..rect_x).rev() {
-                let sym_w = buf[(px, y)].symbol().width() as u16;
-                if sym_w > 1 && px.saturating_add(sym_w) > rect_x {
-                    for cx in px..rect_x {
-                        buf[(cx, y)].reset();
-                    }
-                    break;
-                }
-            }
-        }
-        // Clear any trailing cells of a wide glyph that started inside the
-        // popup and extended past `rect_right`.
-        if rect_right < area_width {
-            let scan_start = rect_right.saturating_sub(7).max(rect_x);
-            for px in (scan_start..rect_right).rev() {
-                let sym_w = buf[(px, y)].symbol().width() as u16;
-                let end = px.saturating_add(sym_w).min(area_width);
-                if sym_w > 1 && end > rect_right {
-                    for cx in rect_right..end {
-                        buf[(cx, y)].reset();
-                    }
-                    break;
-                }
-            }
-        }
-        // Reset every cell inside the popup rectangle so underlying document
-        // modifiers, underline colors, and backgrounds cannot bleed through.
-        for x in rect_x..rect_right {
-            buf[(x, y)].reset();
-        }
-    }
 }
 
 fn pad_label(
@@ -176,112 +106,9 @@ fn pad_label(
     format!(" {clipped}{} ", " ".repeat(trailing))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_curly_underlines(
-    out: &mut impl Write,
-    page: &Page,
-    top: usize,
-    height: u16,
-    y_offset: u16,
-    width: u16,
-    excluded: Option<MenuRect>,
-) -> io::Result<()> {
-    let mut emitted = false;
-    let mut previous = None;
-    for (_, row_y, row) in page.visible(top, height) {
-        if row.scale > 1 || row.block_image.is_some() || row.details_row.is_some() {
-            continue;
-        }
-        let y = row_y.saturating_add(y_offset);
-        for glyph in &row.glyphs {
-            if !glyph.misspelled || glyph.text.is_empty() || glyph.x >= width {
-                continue;
-            }
-            let glyph_width = (glyph.text.width() as u16).max(1);
-            if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_width, 1)) {
-                continue;
-            }
-            let style = (
-                glyph.foreground,
-                glyph.modifiers,
-                glyph.selected,
-                glyph.matched,
-            );
-            if previous != Some(style) {
-                queue!(out, SetAttribute(Attribute::Reset))?;
-                for (flag, attribute) in [
-                    (Modifier::BOLD, Attribute::Bold),
-                    (Modifier::DIM, Attribute::Dim),
-                    (Modifier::ITALIC, Attribute::Italic),
-                    (Modifier::REVERSED, Attribute::Reverse),
-                    (Modifier::CROSSED_OUT, Attribute::CrossedOut),
-                ] {
-                    if glyph.modifiers.contains(flag)
-                        && !((glyph.selected || glyph.matched) && flag == Modifier::REVERSED)
-                    {
-                        queue!(out, SetAttribute(attribute))?;
-                    }
-                }
-                if glyph.selected {
-                    write!(out, "\x1b[97;44m")?;
-                } else if glyph.matched {
-                    write!(out, "\x1b[30;43m")?;
-                } else {
-                    write_ansi_fg(out, glyph.foreground)?;
-                }
-                write!(out, "{CURLY_RED_UNDERLINE}")?;
-                previous = Some(style);
-            }
-            queue!(out, MoveTo(glyph.x, y))?;
-            write!(out, "{}", glyph.text)?;
-            emitted = true;
-        }
-    }
-    if emitted {
-        write!(out, "{RESET_UNDERLINE_COLOR}")?;
-        queue!(out, SetAttribute(Attribute::Reset))?;
-    }
-    Ok(())
-}
-
-fn write_ansi_fg(
-    out: &mut impl Write,
-    color: Color,
-) -> io::Result<()> {
-    let code = match color {
-        Color::Reset => return Ok(()),
-        Color::Black => "30",
-        Color::Red => "31",
-        Color::Green => "32",
-        Color::Yellow => "33",
-        Color::Blue => "34",
-        Color::Magenta => "35",
-        Color::Cyan => "36",
-        Color::Gray => "37",
-        Color::DarkGray => "90",
-        Color::LightRed => "91",
-        Color::LightGreen => "92",
-        Color::LightYellow => "93",
-        Color::LightBlue => "94",
-        Color::LightMagenta => "95",
-        Color::LightCyan => "96",
-        Color::White => "97",
-        Color::Indexed(n) => return write!(out, "\x1b[38;5;{n}m"),
-        Color::Rgb(r, g, b) => return write!(out, "\x1b[38;2;{r};{g};{b}m"),
-    };
-    write!(out, "\x1b[{code}m")
-}
-
 #[cfg(test)]
 mod tests {
-    use ratatui::Terminal;
-    use ratatui::backend::CrosstermBackend;
-    use ratatui::backend::TestBackend;
-    use ratatui::style::Color;
-    use ratatui::style::Modifier;
-
-    use super::CURLY_RED_UNDERLINE;
-    use super::RESET_UNDERLINE_COLOR;
+    use super::Screen;
     use crate::layout::View;
     use crate::markdown;
     use crate::render::DrawOptions;
@@ -291,6 +118,10 @@ mod tests {
     use crate::selection::Selection;
     use crate::spell::SpellChecker;
     use crate::spell::SpellMenu;
+    use crate::style::AnsiColor;
+    use crate::style::Effects;
+    use crate::style::RESET_UNDERLINE_COLOR;
+    use crate::style::Size;
 
     #[test]
     fn misspelled_words_render_red_underline_curly_escapes_and_popup_menu() {
@@ -315,59 +146,27 @@ mod tests {
             Some(&mut checker),
         );
 
-        // Verify Ratatui buffer marks misspelled cells with red underline and
-        // leaves valid words untouched.
-        let mut test_term = Terminal::new(TestBackend::new(50, 13)).unwrap();
+        // Verify screen marks misspelled cells with red underline and leaves
+        // valid words untouched.
+        let mut buf = Screen::new(50, 13);
         let bar = TabBar::default();
-        test_term
-            .draw(|frame| {
-                crate::render::body(frame, &page, 0, 12, &Footer::Status(""), &bar);
-            })
-            .unwrap();
-        let buf = test_term.backend().buffer();
+        crate::render::body(&mut buf, &page, 0, 12, &Footer::Status(""), &bar);
         // Row 3 is "wrld ok" (rows 0..3 are scaled H1 "# Helo").
-        assert!(buf[(0, 3)].modifier.contains(Modifier::UNDERLINED));
-        assert_eq!(buf[(0, 3)].underline_color, Color::Red);
-        assert!(!buf[(5, 3)].modifier.contains(Modifier::UNDERLINED));
+        assert!(buf[(0, 3)].style.get_effects().contains(Effects::UNDERLINE));
+        assert_eq!(
+            buf[(0, 3)].style.get_underline_color(),
+            Some(AnsiColor::Red.into())
+        );
+        assert!(!buf[(5, 3)].style.get_effects().contains(Effects::UNDERLINE));
 
-        // Verify draw_frame_with_options emits curly red underlines for both
-        // scaled headings and normal text, and draws the popup menu cleanly.
-        #[derive(Clone, Default)]
-        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuf {
-            fn write(
-                &mut self,
-                buf: &[u8],
-            ) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut shared = SharedBuf::default();
-        let backend = CrosstermBackend::new(shared.clone());
-        let mut wire_term = Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 50, 13)),
-            },
-        )
-        .unwrap();
         let mut menu = SpellMenu::default();
         menu.open(7..11, "wrld".into(), vec!["world".into()], (0, 3));
         let menu_view = menu.view(50, 13).unwrap();
 
-        // Verify popup menu renders cleanly into the Ratatui buffer.
-        test_term
-            .draw(|frame| {
-                crate::render::body(frame, &page, 0, 12, &Footer::Status(""), &bar);
-                super::draw_spell_menu(frame, &menu_view);
-            })
-            .unwrap();
-        let menu_buf = test_term.backend().buffer();
+        // Verify popup menu renders cleanly into the screen buffer.
+        let mut menu_buf = Screen::new(50, 13);
+        crate::render::body(&mut menu_buf, &page, 0, 12, &Footer::Status(""), &bar);
+        super::draw_spell_menu(&mut menu_buf, &menu_view);
         let menu_row_text = |y: u16| -> String {
             (menu_view.rect.x..menu_view.rect.x + menu_view.rect.width)
                 .map(|x| menu_buf[(x, y)].symbol())
@@ -377,17 +176,21 @@ mod tests {
         assert!(menu_row_text(menu_view.rect.y + 1).contains("world"));
         assert!(
             menu_buf[(menu_view.rect.x + 1, menu_view.rect.y + 1)]
-                .modifier
-                .contains(Modifier::REVERSED)
+                .style
+                .get_effects()
+                .contains(Effects::INVERT)
         );
         assert!(menu_row_text(menu_view.rect.y + 2).starts_with('├'));
         assert!(menu_row_text(menu_view.rect.y + 3).contains("Add to dictionary"));
         assert!(menu_row_text(menu_view.rect.y + 4).contains("Ignore in session"));
         assert!(menu_row_text(menu_view.rect.y + 5).starts_with('└'));
 
+        let mut wire_buf = Vec::new();
+        let mut wire_screen = Screen::new(0, 0);
         draw_frame_with_options(
-            &mut wire_term,
-            &mut shared,
+            &mut wire_screen,
+            &mut wire_buf,
+            Size::new(50, 13),
             &page,
             0,
             12,
@@ -401,12 +204,41 @@ mod tests {
             None,
         )
         .unwrap();
-        let wire = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
-        assert!(wire.contains(CURLY_RED_UNDERLINE));
+        let wire = String::from_utf8(wire_buf).unwrap();
+        assert!(wire.contains("\x1b[4m\x1b[4:3m"));
+        assert!(wire.contains("\x1b[58:5:1m"));
+        assert!(!wire.contains("\x1b[58;"));
         assert!(wire.contains(RESET_UNDERLINE_COLOR));
         assert!(wire.contains("world"));
         assert!(wire.contains("dictionary"));
         assert!(wire.contains("session"));
+
+        // Plain mode (`curly_underlines: false`) emits standard underline with
+        // colon-separated underline color and never curly SGR 4:3 or semicolon
+        // SGR 58;5.
+        let mut plain_buf = Vec::new();
+        draw_frame_with_options(
+            &mut wire_screen,
+            &mut plain_buf,
+            Size::new(50, 13),
+            &page,
+            0,
+            12,
+            Footer::Status(""),
+            &bar,
+            DrawOptions {
+                kitty_graphics: false,
+                curly_underlines: false,
+                spell_menu: None,
+            },
+            None,
+        )
+        .unwrap();
+        let plain_wire = String::from_utf8(plain_buf).unwrap();
+        assert!(plain_wire.contains("\x1b[4m"));
+        assert!(!plain_wire.contains("\x1b[4:3m"));
+        assert!(plain_wire.contains("\x1b[58:5:1m"));
+        assert!(!plain_wire.contains("\x1b[58;"));
     }
 
     #[test]
@@ -443,6 +275,7 @@ mod tests {
             &mut out,
             &page.rows[0],
             0,
+            true,
             Some(right_half_overlap),
         )
         .unwrap();
@@ -464,6 +297,7 @@ mod tests {
             &mut out_after,
             &page.rows[0],
             0,
+            true,
             Some(strictly_after),
         )
         .unwrap();
@@ -500,27 +334,23 @@ mod tests {
         menu.open(0..4, "wrdx".into(), vec!["word".into()], (0, 0));
         let menu_view = menu.view(40, 10).unwrap();
         let bar = TabBar::default();
-        let mut term = Terminal::new(TestBackend::new(40, 11)).unwrap();
-        term.draw(|frame| {
-            crate::render::body(frame, &page, 0, 10, &Footer::Status(""), &bar);
-            super::draw_spell_menu(frame, &menu_view);
-        })
-        .unwrap();
-        let buf = term.backend().buffer();
+        let mut buf = Screen::new(40, 11);
+        crate::render::body(&mut buf, &page, 0, 10, &Footer::Status(""), &bar);
+        super::draw_spell_menu(&mut buf, &menu_view);
         for y in menu_view.rect.y..menu_view.rect.y + menu_view.rect.height {
             for x in menu_view.rect.x..menu_view.rect.x + menu_view.rect.width {
                 let cell = &buf[(x, y)];
                 assert!(
-                    !cell.modifier.contains(Modifier::UNDERLINED),
-                    "cell ({x}, {y}) leaked UNDERLINED"
+                    !cell.style.get_effects().contains(Effects::UNDERLINE),
+                    "cell ({x}, {y}) leaked UNDERLINE"
                 );
                 assert!(
-                    !cell.modifier.contains(Modifier::CROSSED_OUT),
-                    "cell ({x}, {y}) leaked CROSSED_OUT"
+                    !cell.style.get_effects().contains(Effects::STRIKETHROUGH),
+                    "cell ({x}, {y}) leaked STRIKETHROUGH"
                 );
                 assert_ne!(
-                    cell.underline_color,
-                    Color::Red,
+                    cell.style.get_underline_color(),
+                    Some(AnsiColor::Red.into()),
                     "cell ({x}, {y}) leaked red underline color"
                 );
             }
@@ -557,13 +387,9 @@ mod tests {
         assert_eq!(menu_view.rect.y, 1);
 
         let bar = TabBar::default();
-        let mut term = Terminal::new(TestBackend::new(30, 9)).unwrap();
-        term.draw(|frame| {
-            crate::render::body(frame, &page, 0, 8, &Footer::Status(""), &bar);
-            super::draw_spell_menu(frame, &menu_view);
-        })
-        .unwrap();
-        let buf = term.backend().buffer();
+        let mut buf = Screen::new(30, 9);
+        crate::render::body(&mut buf, &page, 0, 8, &Footer::Status(""), &bar);
+        super::draw_spell_menu(&mut buf, &menu_view);
         assert_eq!(buf[(0, 1)].symbol(), " ");
         assert_eq!(buf[(1, 1)].symbol(), "┌");
     }

@@ -2036,8 +2036,8 @@ mod tests {
         let end_offset = text.find("End").unwrap() + 2;
         assert_eq!(editor.tabs[0].selection.range(), 0..end_offset);
 
-        // Render body into a Ratatui test buffer and confirm selection
-        // highlight on image & caption.
+        // Render body into a screen buffer and confirm selection highlight on
+        // image and caption.
         let view = crate::layout::View {
             width: 40,
             height: 9,
@@ -2062,17 +2062,24 @@ mod tests {
             Default::default(),
             Some(&mut ctx),
         );
-        let backend = ratatui::backend::TestBackend::new(40, 10);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut buf = crate::render::Screen::new(40, 10);
         let bar = crate::render::TabBar::default();
-        terminal
-            .draw(|frame| {
-                crate::render::body(frame, &page, 0, 9, &crate::render::Footer::Status(""), &bar);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        assert_eq!(buf[(10, 1)].bg, ratatui::style::Color::Blue);
-        assert_eq!(buf[(0, 4)].bg, ratatui::style::Color::Blue);
+        crate::render::body(
+            &mut buf,
+            &page,
+            0,
+            9,
+            &crate::render::Footer::Status(""),
+            &bar,
+        );
+        assert_eq!(
+            buf[(10, 1)].style.get_bg_color(),
+            Some(crate::style::AnsiColor::Blue.into())
+        );
+        assert_eq!(
+            buf[(0, 4)].style.get_bg_color(),
+            Some(crate::style::AnsiColor::Blue.into())
+        );
     }
 
     #[test]

@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use ratatui::style::Color;
-use ratatui::style::Modifier;
-
 use super::Glyph;
 use super::Row;
 use super::has_match;
@@ -11,6 +8,7 @@ use super::image::truncate_to_width;
 use super::overlaps_active;
 use crate::markdown::DetailsBlock;
 use crate::markdown::is_details_open;
+use crate::style::Effects;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailsRow {
@@ -223,8 +221,8 @@ fn build_header_row<'a>(
         text: "",
         x: 0,
         offset: start,
-        modifiers: Modifier::empty(),
-        foreground: Color::Reset,
+        modifiers: Effects::new(),
+        foreground: None,
         selected,
         matched,
         misspelled: false,
@@ -256,8 +254,8 @@ fn build_footer_row<'a>(
         text: "",
         x: 0,
         offset: start,
-        modifiers: Modifier::empty(),
-        foreground: Color::Reset,
+        modifiers: Effects::new(),
+        foreground: None,
         selected,
         matched,
         misspelled: false,
@@ -288,8 +286,6 @@ mod tests {
         use crossterm::event::MouseButton;
         use crossterm::event::MouseEvent;
         use crossterm::event::MouseEventKind;
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
 
         let text = concat!(
             "intro [jump](#secret)\n",
@@ -348,20 +344,15 @@ mod tests {
                     None,
                 );
                 let top = page.follow(page.resolve(tab.top), height);
-                let mut terminal = Terminal::new(TestBackend::new(width, height + 1)).unwrap();
-                terminal
-                    .draw(|frame| {
-                        crate::render::body(
-                            frame,
-                            &page,
-                            top,
-                            height,
-                            &crate::render::Footer::Status(""),
-                            &Default::default(),
-                        )
-                    })
-                    .unwrap();
-                let buf = terminal.backend().buffer();
+                let mut buf = crate::render::Screen::new(width, height + 1);
+                crate::render::body(
+                    &mut buf,
+                    &page,
+                    top,
+                    height,
+                    &crate::render::Footer::Status(""),
+                    &Default::default(),
+                );
                 (0..height)
                     .map(|y| {
                         (0..width)

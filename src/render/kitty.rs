@@ -3,18 +3,14 @@ use std::io::Write;
 
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
-use crossterm::style::Attribute;
-use crossterm::style::SetAttribute;
 use crossterm::terminal::Clear;
 use crossterm::terminal::ClearType;
-use ratatui::Frame;
-use ratatui::style::Color;
-use ratatui::style::Modifier;
-use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
 
-use super::spell::CURLY_RED_UNDERLINE;
-use super::spell::RESET_UNDERLINE_COLOR;
+use super::Screen;
+use super::glyph_style;
+use super::screen::reset_style;
+use super::screen::write_style_transition;
 use crate::images::ImageStore;
 use crate::images::KittyPlacement;
 use crate::images::write_place_image;
@@ -24,12 +20,17 @@ use crate::layout::ImageLabelKind;
 use crate::layout::Page;
 use crate::layout::Row;
 use crate::spell::MenuRect;
+use crate::style::AnsiColor;
+use crate::style::MATCH_STYLE;
+use crate::style::Reset;
+use crate::style::SELECTION_STYLE;
+use crate::style::Style;
 
 pub(super) fn clear_screen_preserving_images(
     out: &mut impl Write,
     rows: u16,
 ) -> io::Result<()> {
-    queue!(out, SetAttribute(Attribute::Reset))?;
+    write!(out, "{Reset}")?;
     for y in 0..rows {
         queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
     }
@@ -199,24 +200,22 @@ pub(super) fn image_label_style(
     matched: bool,
 ) -> Style {
     if selected {
-        return Style::new().white().on_blue();
+        return SELECTION_STYLE;
     }
     if matched {
-        return Style::new().black().on_yellow();
+        return MATCH_STYLE;
     }
     match kind {
-        ImageLabelKind::Caption => Style::new().add_modifier(Modifier::DIM | Modifier::ITALIC),
-        ImageLabelKind::Loading => Style::new().add_modifier(Modifier::DIM),
-        ImageLabelKind::Plain => Style::new().fg(Color::Cyan),
-        ImageLabelKind::Remote => Style::new()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::UNDERLINED),
-        ImageLabelKind::Missing | ImageLabelKind::Error => Style::new().fg(Color::Red),
+        ImageLabelKind::Caption => Style::new().dimmed().italic(),
+        ImageLabelKind::Loading => Style::new().dimmed(),
+        ImageLabelKind::Plain => AnsiColor::Cyan.on_default(),
+        ImageLabelKind::Remote => AnsiColor::Cyan.on_default().underline(),
+        ImageLabelKind::Missing | ImageLabelKind::Error => AnsiColor::Red.on_default(),
     }
 }
 
 pub(super) fn draw_block_image_row(
-    frame: &mut Frame,
+    screen: &mut Screen,
     width: u16,
     y: u16,
     block: &BlockImageRow,
@@ -233,19 +232,22 @@ pub(super) fn draw_block_image_row(
             let visible_cols = (*cols).min(width);
             if image_id.is_none() {
                 let style = if *selected {
-                    Style::new().white().on_blue()
+                    SELECTION_STYLE
                 } else {
-                    Style::new().add_modifier(Modifier::DIM)
+                    Style::new().dimmed()
                 };
                 let line = placeholder_box_row(*slice_row, *total_rows, visible_cols);
-                frame.buffer_mut().set_string(0, y, line, style);
+                screen.set_string(0, y, line, style);
             } else if *selected {
                 // Highlight the cell right past the image edge so selection is
                 // clearly visible even for opaque images.
                 let marker_x = visible_cols.min(width.saturating_sub(1));
-                frame
-                    .buffer_mut()
-                    .set_string(marker_x, y, " ", Style::new().bg(Color::Blue));
+                screen.set_string(
+                    marker_x,
+                    y,
+                    " ",
+                    Style::new().bg_color(Some(AnsiColor::Blue.into())),
+                );
             }
         }
         BlockImageRow::Label {
@@ -256,9 +258,7 @@ pub(super) fn draw_block_image_row(
             ..
         } => {
             let style = image_label_style(*kind, *selected, *matched);
-            frame
-                .buffer_mut()
-                .set_stringn(0, y, text, usize::from(width), style);
+            screen.set_stringn(0, y, text, usize::from(width), style);
         }
         BlockImageRow::Blank => {}
     }
@@ -292,13 +292,14 @@ pub(crate) fn scaled(
     row: &Row,
     y: u16,
 ) -> io::Result<()> {
-    scaled_excluding(out, row, y, None)
+    scaled_excluding(out, row, y, true, None)
 }
 
 pub(crate) fn scaled_excluding(
     out: &mut impl Write,
     row: &Row,
     y: u16,
+    curly_underlines: bool,
     excluded: Option<MenuRect>,
 ) -> io::Result<()> {
     let fraction = match row.heading {
@@ -308,50 +309,16 @@ pub(crate) fn scaled_excluding(
         Some(6) => ":n=4:d=7:v=2:h=2",
         _ => "",
     };
-    let mut previous = None;
-    let mut emitted_misspelled = false;
+    let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
         let glyph_cols = (glyph.text.width() as u16).max(1).saturating_mul(row.scale);
         if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, row.scale)) {
             continue;
         }
-        let style = (
-            glyph.modifiers,
-            glyph.selected,
-            glyph.matched,
-            glyph.misspelled,
-        );
-        if previous != Some(style) {
-            if emitted_misspelled {
-                write!(out, "{RESET_UNDERLINE_COLOR}")?;
-            }
-            queue!(
-                out,
-                SetAttribute(Attribute::Reset),
-                SetAttribute(Attribute::Bold)
-            )?;
-            for (flag, attribute) in [
-                (Modifier::ITALIC, Attribute::Italic),
-                (Modifier::UNDERLINED, Attribute::Underlined),
-                (Modifier::REVERSED, Attribute::Reverse),
-                (Modifier::CROSSED_OUT, Attribute::CrossedOut),
-            ] {
-                if glyph.modifiers.contains(flag)
-                    && !((glyph.selected || glyph.matched) && flag == Modifier::REVERSED)
-                {
-                    queue!(out, SetAttribute(attribute))?;
-                }
-            }
-            if glyph.selected {
-                write!(out, "\x1b[97;44m")?;
-            } else if glyph.matched {
-                write!(out, "\x1b[30;43m")?;
-            }
-            if glyph.misspelled {
-                write!(out, "{CURLY_RED_UNDERLINE}")?;
-                emitted_misspelled = true;
-            }
-            previous = Some(style);
+        let style = glyph_style(glyph, curly_underlines, true, false);
+        if current_style != Some(style) {
+            write_style_transition(out, current_style.unwrap_or_default(), style)?;
+            current_style = Some(style);
         }
         queue!(out, MoveTo(glyph.x, y))?;
         write!(
@@ -360,10 +327,10 @@ pub(crate) fn scaled_excluding(
             row.scale, fraction, glyph.text
         )?;
     }
-    if emitted_misspelled {
-        write!(out, "{RESET_UNDERLINE_COLOR}")?;
+    if let Some(style) = current_style {
+        reset_style(out, style)?;
     }
-    queue!(out, SetAttribute(Attribute::Reset))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -474,19 +441,26 @@ mod tests {
         let wire_str = String::from_utf8(wire).unwrap();
         assert!(wire_str.contains(",z=-1,C=1,q=2"));
 
-        let backend = ratatui::backend::TestBackend::new(40, 5);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut buf = crate::render::Screen::new(40, 5);
         let bar = crate::render::TabBar::default();
-        terminal
-            .draw(|frame| {
-                crate::render::body(frame, &page, 0, 4, &crate::render::Footer::Status(""), &bar);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
+        crate::render::body(
+            &mut buf,
+            &page,
+            0,
+            4,
+            &crate::render::Footer::Status(""),
+            &bar,
+        );
         assert_eq!(buf[(2, 0)].symbol(), "▌");
-        assert_eq!(buf[(2, 0)].fg, ratatui::style::Color::Blue);
+        assert_eq!(
+            buf[(2, 0)].style.get_fg_color(),
+            Some(crate::style::AnsiColor::Blue.into())
+        );
         assert_eq!(buf[(5, 0)].symbol(), "▐");
-        assert_eq!(buf[(5, 0)].fg, ratatui::style::Color::Blue);
+        assert_eq!(
+            buf[(5, 0)].style.get_fg_color(),
+            Some(crate::style::AnsiColor::Blue.into())
+        );
     }
 
     #[test]
@@ -515,36 +489,13 @@ mod tests {
             &mut cache,
             Some(&mut ctx),
         );
-        #[derive(Clone, Default)]
-        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuf {
-            fn write(
-                &mut self,
-                buf: &[u8],
-            ) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut shared = SharedBuf::default();
         let bar = crate::render::TabBar::default();
-        let backend = ratatui::backend::CrosstermBackend::new(shared.clone());
-        let mut terminal = ratatui::Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 40, 10)),
-            },
-        )
-        .unwrap();
+        let size = crate::style::Size::new(40, 10);
 
+        let mut frame1_buf = Vec::new();
         crate::render::draw_frame(
-            &mut terminal,
-            &mut shared,
+            &mut frame1_buf,
+            size,
             &page,
             0,
             9,
@@ -554,16 +505,17 @@ mod tests {
             Some(&mut store),
         )
         .unwrap();
-        let frame1 = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        let frame1 = String::from_utf8(frame1_buf).unwrap();
         assert!(!frame1.contains("\x1b[2J"));
         assert!(frame1.contains("\x1b[2K"));
         assert!(frame1.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
         assert_eq!(frame1.matches("a=t,").count(), 1);
         assert_eq!(frame1.matches("a=p,").count(), 1);
 
+        let mut frame2_buf = Vec::new();
         crate::render::draw_frame(
-            &mut terminal,
-            &mut shared,
+            &mut frame2_buf,
+            size,
             &page,
             0,
             9,
@@ -573,7 +525,7 @@ mod tests {
             Some(&mut store),
         )
         .unwrap();
-        let frame2 = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        let frame2 = String::from_utf8(frame2_buf).unwrap();
         assert!(!frame2.contains("\x1b[2J"));
         assert!(frame2.contains("\x1b[2K"));
         assert!(frame2.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
@@ -582,92 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_resize_invalidates_transmitted_images_and_retransmits() {
-        use ratatui::backend::Backend;
-        use ratatui::backend::ClearType;
-        use ratatui::backend::WindowSize;
-        use ratatui::layout::Position;
-        use ratatui::layout::Size;
-
-        #[derive(Clone, Default)]
-        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuf {
-            fn write(
-                &mut self,
-                buf: &[u8],
-            ) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        struct ResizableBackend {
-            inner: ratatui::backend::CrosstermBackend<SharedBuf>,
-            size: Size,
-        }
-        impl Backend for ResizableBackend {
-            type Error = std::io::Error;
-
-            fn draw<'a, I>(
-                &mut self,
-                content: I,
-            ) -> Result<(), Self::Error>
-            where
-                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
-            {
-                self.inner.draw(content)
-            }
-
-            fn hide_cursor(&mut self) -> Result<(), Self::Error> {
-                self.inner.hide_cursor()
-            }
-
-            fn show_cursor(&mut self) -> Result<(), Self::Error> {
-                self.inner.show_cursor()
-            }
-
-            fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
-                Ok(Position::ORIGIN)
-            }
-
-            fn set_cursor_position<P: Into<Position>>(
-                &mut self,
-                position: P,
-            ) -> Result<(), Self::Error> {
-                self.inner.set_cursor_position(position)
-            }
-
-            fn clear(&mut self) -> Result<(), Self::Error> {
-                self.inner.clear()
-            }
-
-            fn clear_region(
-                &mut self,
-                clear_type: ClearType,
-            ) -> Result<(), Self::Error> {
-                self.inner.clear_region(clear_type)
-            }
-
-            fn size(&self) -> Result<Size, Self::Error> {
-                Ok(self.size)
-            }
-
-            fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
-                Ok(WindowSize {
-                    columns_rows: self.size,
-                    pixels: Size::new(self.size.width * 10, self.size.height * 20),
-                })
-            }
-
-            fn flush(&mut self) -> Result<(), Self::Error> {
-                self.inner.flush()
-            }
-        }
-
+    fn resize_draw_preserves_kitty_images_without_csi_2j() {
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("pic.png"), 100, 60, [20, 120, 220, 255]);
         let text = "![Pic](pic.png)\nend";
@@ -692,18 +559,12 @@ mod tests {
             &mut cache,
             Some(&mut ctx),
         );
-
-        let mut shared = SharedBuf::default();
-        let backend = ResizableBackend {
-            inner: ratatui::backend::CrosstermBackend::new(shared.clone()),
-            size: Size::new(40, 10),
-        };
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let bar = crate::render::TabBar::default();
 
+        let mut f1_buf = Vec::new();
         crate::render::draw_frame(
-            &mut terminal,
-            &mut shared,
+            &mut f1_buf,
+            crate::style::Size::new(40, 10),
             &page,
             0,
             9,
@@ -713,16 +574,16 @@ mod tests {
             Some(&mut store),
         )
         .unwrap();
-        let f1 = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        let f1 = String::from_utf8(f1_buf).unwrap();
+        assert!(!f1.contains("\x1b[2J"));
         assert_eq!(f1.matches("a=t,").count(), 1);
 
-        // Resize fullscreen backend: autoresize emits CSI 2J, so draw_frame
-        // must invalidate transmitted flags and retransmit the image on frame
-        // 2.
-        terminal.backend_mut().size = Size::new(50, 12);
+        // Resizing clears line-by-line (CSI 2K) without CSI 2J, so Kitty keeps
+        // transmitted image data and frame 2 re-places without retransmitting.
+        let mut f2_buf = Vec::new();
         crate::render::draw_frame(
-            &mut terminal,
-            &mut shared,
+            &mut f2_buf,
+            crate::style::Size::new(50, 12),
             &page,
             0,
             11,
@@ -732,18 +593,16 @@ mod tests {
             Some(&mut store),
         )
         .unwrap();
-        let f2 = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
-        assert!(f2.contains("\x1b[2J"));
-        assert_eq!(f2.matches("a=t,").count(), 1);
+        let f2 = String::from_utf8(f2_buf).unwrap();
+        assert!(!f2.contains("\x1b[2J"));
+        assert!(f2.contains("\x1b[2K"));
+        assert_eq!(f2.matches("a=t,").count(), 0);
         assert_eq!(f2.matches("a=p,").count(), 1);
     }
 
     #[test]
-    fn plain_inline_image_label_width_matches_ratatui_cell_width() {
+    fn plain_inline_image_label_width_matches_screen_cell_width() {
         use std::path::PathBuf;
-
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
 
         let mut cache = crate::markdown::SyntaxCache::default();
         let tabs = vec![Tab::new(
@@ -780,21 +639,15 @@ mod tests {
             let after_x = inline.x + inline.cols;
             let b_offset = source.rfind('B').unwrap();
 
-            let backend = TestBackend::new(40, 4);
-            let mut terminal = Terminal::new(backend).unwrap();
-            terminal
-                .draw(|frame| {
-                    crate::render::body(
-                        frame,
-                        &page,
-                        0,
-                        3,
-                        &crate::render::Footer::Status(""),
-                        &bar,
-                    );
-                })
-                .unwrap();
-            let buf = terminal.backend().buffer();
+            let mut buf = crate::render::Screen::new(40, 4);
+            crate::render::body(
+                &mut buf,
+                &page,
+                0,
+                3,
+                &crate::render::Footer::Status(""),
+                &bar,
+            );
             let row_y = bar.height();
             assert_eq!(
                 buf[(after_x, row_y)].symbol(),
@@ -868,8 +721,8 @@ mod tests {
         editor.images.mark_transmitted(id);
         assert!(editor.images.image_data(id).unwrap().3);
 
-        // Receiving Event::Resize alone (without Ratatui clearing the
-        // fullscreen grid via CSI 2J) must not clear transmitted flags.
+        // Receiving Event::Resize must not clear transmitted flags because
+        // Kitty draws clear line-by-line (CSI 2K) instead of CSI 2J.
         editor.send(Event::Resize(60, 12), 60, 12, now);
         assert!(editor.images.image_data(id).unwrap().3);
     }
@@ -921,37 +774,14 @@ mod tests {
             Some(&mut ctx),
         );
 
-        #[derive(Clone, Default)]
-        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuf {
-            fn write(
-                &mut self,
-                buf: &[u8],
-            ) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut shared = SharedBuf::default();
         let bar = crate::render::TabBar::default();
-        let backend = ratatui::backend::CrosstermBackend::new(shared.clone());
-        let mut terminal = ratatui::Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 60, 14)),
-            },
-        )
-        .unwrap();
+        let size = crate::style::Size::new(60, 14);
 
         // Draw document frame: transmits image and emits scaled heading.
+        let mut doc_buf = Vec::new();
         crate::render::draw_frame(
-            &mut terminal,
-            &mut shared,
+            &mut doc_buf,
+            size,
             &page,
             0,
             13,
@@ -961,7 +791,7 @@ mod tests {
             Some(&mut store),
         )
         .unwrap();
-        let doc_frame = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        let doc_frame = String::from_utf8(doc_buf).unwrap();
         assert_eq!(doc_frame.matches("a=t,").count(), 1);
         assert_eq!(doc_frame.matches("a=p,").count(), 1);
         assert!(doc_frame.contains("\x1b]66;"));
@@ -971,16 +801,18 @@ mod tests {
         let mut pane = crate::help::HelpPane::default();
         pane.open();
         let help_view = pane.view(60, 14);
+        let mut help_buf = Vec::new();
+        let mut help_screen = crate::render::Screen::new(0, 0);
         crate::render::draw_help_frame(
-            &mut terminal,
-            &mut shared,
+            &mut help_screen,
+            &mut help_buf,
+            size,
             &help_view,
-            14,
             true,
             Some(&mut store),
         )
         .unwrap();
-        let help_frame = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        let help_frame = String::from_utf8(help_buf).unwrap();
         assert!(!help_frame.contains("\x1b[2J"));
         assert!(help_frame.contains("\x1b[2K"));
         assert!(help_frame.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
@@ -990,9 +822,10 @@ mod tests {
 
         // Closing help and redrawing the document places the cached image
         // without retransmitting it.
+        let mut after_buf = Vec::new();
         crate::render::draw_frame(
-            &mut terminal,
-            &mut shared,
+            &mut after_buf,
+            size,
             &page,
             0,
             13,
@@ -1002,7 +835,7 @@ mod tests {
             Some(&mut store),
         )
         .unwrap();
-        let after_help = String::from_utf8(std::mem::take(&mut *shared.0.lock().unwrap())).unwrap();
+        let after_help = String::from_utf8(after_buf).unwrap();
         assert_eq!(after_help.matches("a=t,").count(), 0);
         assert_eq!(after_help.matches("a=p,").count(), 1);
     }

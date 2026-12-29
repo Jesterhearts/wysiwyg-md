@@ -8,7 +8,6 @@ use std::sync::Mutex;
 use md_syntax::CodeLines;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
-use ratatui::style::Color;
 use syntect::easy::ScopeRangeIterator;
 use syntect::parsing::ParseState;
 use syntect::parsing::Scope;
@@ -18,6 +17,8 @@ use syntect::parsing::SyntaxSet;
 
 use super::Index;
 use super::Style;
+use crate::style::AnsiColor;
+use crate::style::Color;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
@@ -195,29 +196,34 @@ impl SyntaxCache {
 
 static COLORS: LazyLock<Vec<(Scope, Color)>> = LazyLock::new(|| {
     [
-        ("comment", Color::DarkGray),
-        ("string", Color::Green),
-        ("constant", Color::Yellow),
-        ("keyword", Color::Magenta),
-        ("storage", Color::Magenta),
-        ("entity.name", Color::Cyan),
-        ("support", Color::Cyan),
-        ("variable.language", Color::Red),
+        ("comment", AnsiColor::BrightBlack),
+        ("string", AnsiColor::Green),
+        ("constant", AnsiColor::Yellow),
+        ("keyword", AnsiColor::Magenta),
+        ("storage", AnsiColor::Magenta),
+        ("entity.name", AnsiColor::Cyan),
+        ("support", AnsiColor::Cyan),
+        ("variable.language", AnsiColor::Red),
     ]
     .into_iter()
-    .map(|(name, color)| (Scope::new(name).expect("valid built-in scope"), color))
+    .map(|(name, color)| {
+        (
+            Scope::new(name).expect("valid built-in scope"),
+            Color::from(color),
+        )
+    })
     .collect()
 });
 
-fn foreground(stack: &ScopeStack) -> Color {
+fn foreground(stack: &ScopeStack) -> Option<Color> {
     for &scope in stack.as_slice().iter().rev() {
         for &(prefix, color) in COLORS.iter() {
             if prefix.is_prefix_of(scope) {
-                return color;
+                return Some(color);
             }
         }
     }
-    Color::Reset
+    None
 }
 
 struct LineMap {
@@ -492,10 +498,9 @@ fn parse_runs(
             if span.is_empty() {
                 continue;
             }
-            let color = foreground(&stack);
-            if color == Color::Reset {
+            let Some(color) = foreground(&stack) else {
                 continue;
-            }
+            };
             let run_start = start + span.start;
             let run_end = start + span.end;
             if let Some(last) = runs.last_mut()
@@ -518,34 +523,39 @@ fn parse_runs(
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::Color;
-
     use crate::layout::test_layout as layout;
+    use crate::style::AnsiColor;
 
     #[test]
     fn syntax_colors_follow_edits_to_prefixes_language_and_code() {
         let mut cache = crate::markdown::SyntaxCache::default();
         for (text, expected) in [
-            ("```rs\n// 42\n```", Color::DarkGray),
-            ("- ```rs\r\n\t// 42\r\n  ```", Color::DarkGray),
-            ("```rs\r\n// 42\r\n```", Color::DarkGray),
-            ("> ```rs\n> // 42\n> ```", Color::DarkGray),
-            ("```py\n// 42\n```", Color::Yellow),
-            ("```py\n#  42\n```", Color::DarkGray),
-            ("```xx\n#  42\n```", Color::Reset),
+            ("```rs\n// 42\n```", Some(AnsiColor::BrightBlack.into())),
+            (
+                "- ```rs\r\n\t// 42\r\n  ```",
+                Some(AnsiColor::BrightBlack.into()),
+            ),
+            ("```rs\r\n// 42\r\n```", Some(AnsiColor::BrightBlack.into())),
+            (
+                "> ```rs\n> // 42\n> ```",
+                Some(AnsiColor::BrightBlack.into()),
+            ),
+            ("```py\n// 42\n```", Some(AnsiColor::Yellow.into())),
+            ("```py\n#  42\n```", Some(AnsiColor::BrightBlack.into())),
+            ("```xx\n#  42\n```", None),
         ] {
             let markdown =
                 crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0, None);
             let start = text.find("42").unwrap();
             assert_eq!(markdown.formats[start].foreground, expected, "{text}");
             for (i, _) in text.match_indices('\t') {
-                assert_eq!(markdown.formats[i].foreground, Color::Reset);
+                assert_eq!(markdown.formats[i].foreground, None);
             }
             for (i, _) in text.match_indices('>') {
                 let expected_bar = if i == 0 {
-                    Color::Reset
+                    None
                 } else {
-                    Color::DarkGray
+                    Some(AnsiColor::BrightBlack.into())
                 };
                 assert_eq!(markdown.formats[i].foreground, expected_bar);
             }
@@ -558,12 +568,21 @@ mod tests {
         let cursor = text.find("let").unwrap();
         let page = layout(text, cursor, 9, 12, false);
         assert_eq!(page.rows[2].glyphs[0].text, "\u{2502}");
-        assert_eq!(page.rows[2].glyphs[0].foreground, Color::DarkGray);
-        assert_eq!(page.rows[2].glyphs[2].foreground, Color::DarkGray);
+        assert_eq!(
+            page.rows[2].glyphs[0].foreground,
+            Some(AnsiColor::BrightBlack.into())
+        );
+        assert_eq!(
+            page.rows[2].glyphs[2].foreground,
+            Some(AnsiColor::BrightBlack.into())
+        );
         let (row, x) = page.caret;
         assert_eq!((row, x), (3, 0));
         assert_eq!(page.rows[row].hit(x), cursor);
-        assert_eq!(page.rows[row].glyphs[0].foreground, Color::Magenta);
+        assert_eq!(
+            page.rows[row].glyphs[0].foreground,
+            Some(AnsiColor::Magenta.into())
+        );
     }
 
     #[test]
@@ -575,9 +594,9 @@ mod tests {
             assert_eq!(
                 glyph.foreground,
                 if glyph.offset >= code {
-                    Color::Yellow
+                    Some(AnsiColor::Yellow.into())
                 } else {
-                    Color::Reset
+                    None
                 }
             );
         }
@@ -592,7 +611,7 @@ mod tests {
         let index = crate::markdown::parse(&doc, &mut cache);
         let md = index.formats(&doc, 0..128, usize::MAX, None);
         let pos = doc.find("let").unwrap();
-        assert_eq!(md.formats[pos].foreground, Color::Reset);
+        assert_eq!(md.formats[pos].foreground, None);
         assert!(md.formats[pos].no_image);
     }
 
@@ -615,7 +634,10 @@ mod tests {
             usize::MAX,
             None,
         );
-        assert_eq!(top_md.formats[top_start].foreground, Color::Magenta);
+        assert_eq!(
+            top_md.formats[top_start].foreground,
+            Some(AnsiColor::Magenta.into())
+        );
 
         // Scrolling deeper into the same fence slices the cached runs directly.
         let deep_start = top_start + fence_line.len() * 500;
@@ -626,7 +648,10 @@ mod tests {
             usize::MAX,
             None,
         );
-        assert_eq!(deep_md.formats[deep_start].foreground, Color::Magenta);
+        assert_eq!(
+            deep_md.formats[deep_start].foreground,
+            Some(AnsiColor::Magenta.into())
+        );
 
         // An edit before the fence shifts the cached fence range cleanly.
         let before_rope = crop::Rope::from(initial.as_str());
@@ -642,7 +667,10 @@ mod tests {
             usize::MAX,
             None,
         );
-        assert_eq!(shifted_md.formats[shifted_deep].foreground, Color::Magenta);
+        assert_eq!(
+            shifted_md.formats[shifted_deep].foreground,
+            Some(AnsiColor::Magenta.into())
+        );
 
         // Editing inside the fence invalidates its cached runs and recolors.
         let comment_edit = shifted_deep;
@@ -664,7 +692,7 @@ mod tests {
         );
         assert_eq!(
             commented_md.formats[comment_edit + 3].foreground,
-            Color::DarkGray
+            Some(AnsiColor::BrightBlack.into())
         );
     }
 }

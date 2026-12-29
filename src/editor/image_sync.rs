@@ -1189,7 +1189,7 @@ mod tests {
         tab.selection = Selection::at(end_offset);
         let mut editor = crate::editor::Editor::new(vec![tab], true);
         let now = Instant::now();
-        let term_size = ratatui::layout::Size::new(80, 20);
+        let term_size = crate::style::Size::new(80, 20);
 
         // Frame 0 queues the background decode and records which screen row
         // renders "Target" below the tall pending image.
@@ -1494,7 +1494,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let now = Instant::now();
-        let term_size = ratatui::layout::Size::new(80, 20);
+        let term_size = crate::style::Size::new(80, 20);
 
         // 1. If a background image-open error is pending during a save conflict
         //    and Ctrl-O fails to save, the save failure message must be
@@ -1901,7 +1901,7 @@ mod tests {
             let mut retry_tab = Tab::new(retry_note, Document::new(retry_src.into()));
             retry_tab.selection = Selection::at(retry_src.len());
             let mut retry_editor = crate::editor::Editor::new(vec![retry_tab], true);
-            let term_size = ratatui::layout::Size::new(80, 10);
+            let term_size = crate::style::Size::new(80, 10);
 
             // Initial frame probes locked.png and schedules a retry deadline
             // (unless running as root where mode 000 is still readable).

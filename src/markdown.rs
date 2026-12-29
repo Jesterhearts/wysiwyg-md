@@ -4,8 +4,10 @@ use std::sync::Arc;
 use md_syntax::AlertKind;
 use md_syntax::BlockKind;
 use md_syntax::InlineKind;
-use ratatui::style::Color;
-use ratatui::style::Modifier;
+
+use crate::style::AnsiColor;
+use crate::style::Color;
+use crate::style::Effects;
 
 mod common;
 mod details;
@@ -222,8 +224,8 @@ pub struct Format {
     pub replacement: Option<&'static str>,
     pub rule: bool,
     pub heading: Option<usize>,
-    pub modifiers: Modifier,
-    pub foreground: Color,
+    pub modifiers: Effects,
+    pub foreground: Option<Color>,
     pub no_image: bool,
 }
 
@@ -280,11 +282,11 @@ impl Callout {
 
     fn color(self) -> Color {
         match self {
-            Self::Note => Color::Blue,
-            Self::Tip => Color::Green,
-            Self::Important => Color::Magenta,
-            Self::Warning => Color::Yellow,
-            Self::Caution => Color::Red,
+            Self::Note => AnsiColor::Blue.into(),
+            Self::Tip => AnsiColor::Green.into(),
+            Self::Important => AnsiColor::Magenta.into(),
+            Self::Warning => AnsiColor::Yellow.into(),
+            Self::Caution => AnsiColor::Red.into(),
         }
     }
 }
@@ -307,7 +309,7 @@ enum Style {
         close: Option<(usize, usize)>,
     },
     Number(u64),
-    Inline(usize, Modifier),
+    Inline(usize, Effects),
     Color(Color),
 }
 

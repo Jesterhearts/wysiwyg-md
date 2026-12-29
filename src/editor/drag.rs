@@ -199,7 +199,7 @@ mod tests {
             vec![Tab::new("long.md".into(), Document::new(text.clone()))],
             false,
         );
-        let size = ratatui::layout::Size::new(40, 6); // 5 body rows (0..=4) + status bar (row 5)
+        let size = crate::style::Size::new(40, 6); // 5 body rows (0..=4) + status bar (row 5)
         let clock = Cell::new(Instant::now());
         let events = RefCell::new(VecDeque::from([
             Event::Mouse(MouseEvent {
@@ -339,7 +339,7 @@ mod tests {
             ],
             false,
         );
-        let size = ratatui::layout::Size::new(40, 7); // row 0 tab bar, rows 1..=5 body, row 6 status
+        let size = crate::style::Size::new(40, 7); // row 0 tab bar, rows 1..=5 body, row 6 status
         let clock = Cell::new(Instant::now());
 
         // Start scrolled down to line 10.
@@ -572,7 +572,7 @@ mod tests {
         })]));
         let quit = crate::editor::step_editor(
             &mut editor,
-            ratatui::layout::Size::new(40, 6),
+            crate::style::Size::new(40, 6),
             |_ed, _page, _top, _w, _h, _bar| Ok(()),
             |_timeout| Ok(!events.borrow().is_empty()),
             || Ok(events.borrow_mut().pop_front().expect("release")),

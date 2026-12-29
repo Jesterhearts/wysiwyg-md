@@ -1,21 +1,26 @@
 use std::ops::Range;
 
-use ratatui::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::Line;
+use super::Span;
+use super::grapheme_cell_width;
+use super::text_cell_width;
 use crate::find::FindMode;
 use crate::find::FindView;
 use crate::layout::printable;
 use crate::save_as::PromptMode;
 use crate::save_as::SavePromptView;
+use crate::style::SELECTION_STYLE;
+use crate::style::Style;
 use crate::tabs::Tab;
 
 #[derive(Default)]
 pub(crate) struct TabBar {
     pub first: usize,
     left_arrow: bool,
-    pub(super) line: Line<'static>,
+    pub(super) line: Line,
     pub(super) right_arrow: Option<u16>,
 }
 
@@ -76,7 +81,7 @@ impl TabBar {
         if active >= first
             && let Some(label) = labels.get_mut(active - first + usize::from(left_arrow))
         {
-            label.style = label.style.bold().reversed();
+            label.style = label.style.bold().invert();
         }
         Self {
             first,
@@ -119,7 +124,7 @@ impl TabBar {
 fn tab_label(
     tab: &Tab,
     limit: usize,
-) -> Span<'static> {
+) -> Span {
     let name = tab.label();
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
     let mut label = String::new();
@@ -130,16 +135,17 @@ fn tab_label(
     }
     let padding = usize::from(limit >= 4);
     let available = limit - label.len() - padding;
-    if name.width() <= available {
+    if text_cell_width(&name) <= available {
         label.push_str(&name);
     } else if available > 0 {
         let mut remaining = available - 1;
         for glyph in name.graphemes(true) {
-            if glyph.width() > remaining {
+            let w = usize::from(grapheme_cell_width(glyph));
+            if w > remaining {
                 break;
             }
             label.push_str(glyph);
-            remaining -= glyph.width();
+            remaining -= w;
         }
         label.push('…');
     }
@@ -150,8 +156,8 @@ fn tab_label(
 }
 
 pub(crate) struct FindBar {
-    pub(super) line: Line<'static>,
-    pub(super) replace_line: Option<Line<'static>>,
+    pub(super) line: Line,
+    pub(super) replace_line: Option<Line>,
     pub cursor_x: Option<u16>,
     pub(super) cursor_on_replace: bool,
 }
@@ -286,7 +292,7 @@ impl FindBar {
 }
 
 pub(crate) struct SaveBar {
-    pub(super) line: Line<'static>,
+    pub(super) line: Line,
     pub cursor_x: Option<u16>,
 }
 
@@ -338,13 +344,13 @@ fn build_input_bar(
     suffix_fn: impl FnOnce(usize, usize) -> String,
     hints: &str,
     width: u16,
-) -> (Line<'static>, Option<u16>) {
+) -> (Line, Option<u16>) {
     let total_width = usize::from(width);
     if total_width == 0 {
         return (Line::default(), None);
     }
-    let base = Style::new().add_modifier(Modifier::REVERSED);
-    let selected_style = Style::new().white().on_blue();
+    let base = Style::new().invert();
+    let selected_style = SELECTION_STYLE;
 
     let mut glyphs = Vec::new();
     let mut total_input_width = 0;
@@ -433,7 +439,7 @@ fn build_input_bar(
 }
 
 fn push_query_spans(
-    spans: &mut Vec<Span<'static>>,
+    spans: &mut Vec<Span>,
     glyphs: &[(&str, usize, usize, bool)],
     base: Style,
     selected_style: Style,
@@ -477,12 +483,15 @@ mod tests {
 
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers;
-    use ratatui::style::Modifier;
 
     use crate::document::Document;
     use crate::layout::test_layout as layout;
     use crate::layout::test_selected_layout as selected_layout;
+    use crate::render::Screen;
     use crate::selection::Selection;
+    use crate::style::AnsiColor;
+    use crate::style::Color;
+    use crate::style::Effects;
     use crate::tabs::Tab;
 
     #[test]
@@ -497,26 +506,20 @@ mod tests {
             .replace(Selection::at(0), 0..0, "edit", None);
         let bar = TabBar::new(&tabs, 1, None, 24, 5);
         let page = selected_layout("body", Selection::default(), 24, 3, false);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 5)).unwrap();
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    0,
-                    3,
-                    &crate::render::Footer::Status("status"),
-                    &bar,
-                )
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let mut buffer = Screen::new(24, 5);
+        crate::render::body(
+            &mut buffer,
+            &page,
+            0,
+            3,
+            &crate::render::Footer::Status("status"),
+            &bar,
+        );
         assert_eq!(buffer[(0, 0)].symbol(), "*");
         assert_eq!(buffer[(1, 0)].symbol(), "a");
         assert_eq!(buffer[(7, 0)].symbol(), "界");
-        assert!(buffer[(7, 0)].modifier.contains(Modifier::REVERSED));
-        assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(7, 0)].style.get_effects().contains(Effects::INVERT));
+        assert!(!buffer[(1, 0)].style.get_effects().contains(Effects::INVERT));
         assert_eq!(buffer[(0, 1)].symbol(), "b");
         assert_eq!(buffer[(0, 4)].symbol(), "s");
         assert_eq!(bar.hit(5), Some(0));
@@ -535,27 +538,21 @@ mod tests {
             .map(|name| Tab::new(name.into(), Document::untitled()))
             .collect();
         let page = selected_layout("body", Selection::default(), 15, 3, false);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(15, 5)).unwrap();
         for (first, left, right) in [
             (0, None, Some(1)),
             (1, Some(0), Some(2)),
             (2, Some(1), None),
         ] {
             let bar = TabBar::new(&tabs, 0, Some(first), 15, 5);
-            terminal
-                .draw(|frame| {
-                    crate::render::body(
-                        frame,
-                        &page,
-                        0,
-                        3,
-                        &crate::render::Footer::Status(""),
-                        &bar,
-                    )
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            let mut buffer = Screen::new(15, 5);
+            crate::render::body(
+                &mut buffer,
+                &page,
+                0,
+                3,
+                &crate::render::Footer::Status(""),
+                &bar,
+            );
             assert_eq!(buffer[(0, 0)].symbol() == "<", left.is_some());
             assert_eq!(buffer[(14, 0)].symbol() == ">", right.is_some());
             assert_eq!(bar.scroll_target(0), left);
@@ -566,7 +563,7 @@ mod tests {
             assert_eq!(bar.hit(1), Some(first));
             assert_eq!(bar.hit(8), Some(first + 1));
             assert_eq!(
-                buffer[(2, 0)].modifier.contains(Modifier::REVERSED),
+                buffer[(2, 0)].style.get_effects().contains(Effects::INVERT),
                 first == 0
             );
         }
@@ -585,14 +582,21 @@ mod tests {
             assert!((0..width).any(|x| bar.hit(x) == Some(5)));
             assert_eq!(bar.hit(width), None);
         }
+
+        // Arabic Lam-Alef pairs measure consistently between fitting and span
+        // width on narrow terminals so TabBar::new never underflows.
+        let arabic_tabs = vec![
+            Tab::new("لالا".into(), Document::untitled()),
+            Tab::new("b.md".into(), Document::untitled()),
+        ];
+        for width in 1..12 {
+            let bar = crate::render::TabBar::new(&arabic_tabs, 0, None, width, 5);
+            assert!(bar.hit(0).is_some());
+        }
     }
 
     #[test]
     fn find_bar_renders_selection_counts_hints_and_scrolls_wide_queries() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::style::Color;
-
         let rope = crop::Rope::from("hello world hello");
         let mut find = crate::find::Find::default();
         find.open(&rope, Selection::at(0), None);
@@ -606,25 +610,26 @@ mod tests {
         let bar = crate::render::FindBar::new(&find.view(), 70, 2);
         assert_eq!(bar.cursor_x, Some(12));
         let page = layout("hello world hello", 0, 70, 3, false);
-        let mut terminal = Terminal::new(TestBackend::new(70, 4)).unwrap();
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    0,
-                    3,
-                    &crate::render::Footer::Find(&bar),
-                    &Default::default(),
-                )
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let mut buffer = Screen::new(70, 4);
+        crate::render::body(
+            &mut buffer,
+            &page,
+            0,
+            3,
+            &crate::render::Footer::Find(&bar),
+            &Default::default(),
+        );
         let bottom: String = (0..70).map(|x| buffer[(x, 3)].symbol()).collect();
         assert!(bottom.starts_with(" Find: hello  1/2  |  Enter Next"));
-        assert_eq!(buffer[(7, 3)].bg, Color::Blue);
-        assert_eq!(buffer[(11, 3)].bg, Color::Blue);
-        assert!(buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(
+            buffer[(7, 3)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
+        assert_eq!(
+            buffer[(11, 3)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
+        assert!(buffer[(0, 3)].style.get_effects().contains(Effects::INVERT));
 
         // Wide CJK query scrolls cleanly across narrow and tiny widths without
         // panicking, keeping typed characters visible even on narrow terminals.
@@ -644,25 +649,22 @@ mod tests {
         // Verify actual rendered text on narrow bars with wide chars, tabs,
         // reversed selection, and a cursor inside a scrolled query.
         let render_bar =
-            |find: &crate::find::Find, width: u16| -> (String, Vec<Color>, Option<u16>) {
+            |find: &crate::find::Find, width: u16| -> (String, Vec<Option<Color>>, Option<u16>) {
                 let bar = crate::render::FindBar::new(&find.view(), width, 2);
                 let page = layout("x", 0, width, 1, false);
-                let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
-                terminal
-                    .draw(|frame| {
-                        crate::render::body(
-                            frame,
-                            &page,
-                            0,
-                            1,
-                            &crate::render::Footer::Find(&bar),
-                            &Default::default(),
-                        )
-                    })
-                    .unwrap();
-                let buffer = terminal.backend().buffer();
+                let mut buffer = Screen::new(width, 2);
+                crate::render::body(
+                    &mut buffer,
+                    &page,
+                    0,
+                    1,
+                    &crate::render::Footer::Find(&bar),
+                    &Default::default(),
+                );
                 let text: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
-                let bgs: Vec<Color> = (0..width).map(|x| buffer[(x, 1)].bg).collect();
+                let bgs: Vec<Option<Color>> = (0..width)
+                    .map(|x| buffer[(x, 1)].style.get_bg_color())
+                    .collect();
                 (text, bgs, bar.cursor_x)
             };
 
@@ -697,10 +699,10 @@ mod tests {
         );
         let (text, bgs, cursor_x) = render_bar(&rev, 25);
         assert!(text.starts_with(" Find: abcd"));
-        assert_eq!(bgs[7], Color::Reset);
-        assert_eq!(bgs[8], Color::Reset);
-        assert_eq!(bgs[9], Color::Blue);
-        assert_eq!(bgs[10], Color::Blue);
+        assert_eq!(bgs[7], None);
+        assert_eq!(bgs[8], None);
+        assert_eq!(bgs[9], Some(AnsiColor::Blue.into()));
+        assert_eq!(bgs[10], Some(AnsiColor::Blue.into()));
         assert_eq!(cursor_x, Some(9));
 
         // Cursor inside a horizontally scrolled query stays visible on its
@@ -729,28 +731,25 @@ mod tests {
         let bar = SaveBar::new(&prompt.view(), 60);
         assert!(bar.cursor_x.is_some());
         let page = selected_layout("body", Selection::default(), 60, 4, false);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 5)).unwrap();
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    0,
-                    4,
-                    &crate::render::Footer::Save(&bar),
-                    &Default::default(),
-                )
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
+        let mut buffer = Screen::new(60, 5);
+        crate::render::body(
+            &mut buffer,
+            &page,
+            0,
+            4,
+            &crate::render::Footer::Save(&bar),
+            &Default::default(),
+        );
         let line: String = (0..60)
             .map(|x| buffer[(x, 4)].symbol().to_owned())
             .collect();
         assert!(line.starts_with(" Save as: untitled.md"));
         assert!(line.contains("Enter Save"));
         // "untitled.md" is selected in blue.
-        assert_eq!(buffer[(10, 4)].bg, ratatui::style::Color::Blue);
+        assert_eq!(
+            buffer[(10, 4)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
 
         // Wide Unicode and very narrow widths never panic and keep cursor in
         // bounds.

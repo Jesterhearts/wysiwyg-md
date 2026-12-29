@@ -2,9 +2,6 @@ use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 
-use ratatui::buffer::CellWidth;
-use ratatui::style::Color;
-use ratatui::style::Modifier;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -30,6 +27,9 @@ use crate::images::sanitize_text;
 use crate::markdown::Formats;
 use crate::markdown::Image;
 use crate::markdown::ImageKind;
+use crate::render::grapheme_cell_width;
+use crate::render::text_cell_width;
+use crate::style::Effects;
 use crate::terminal::TerminalTheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -900,8 +900,8 @@ fn push_ready_block_rows<'a>(
             text: "",
             x: 0,
             offset: image_start,
-            modifiers: Modifier::empty(),
-            foreground: Color::Reset,
+            modifiers: Effects::new(),
+            foreground: None,
             selected,
             matched,
             misspelled: false,
@@ -970,8 +970,8 @@ fn push_loading_block_rows<'a>(
             text: "",
             x: 0,
             offset: image_start,
-            modifiers: Modifier::empty(),
-            foreground: Color::Reset,
+            modifiers: Effects::new(),
+            foreground: None,
             selected,
             matched,
             misspelled: false,
@@ -1030,8 +1030,8 @@ fn build_label_row<'a>(
         text: "",
         x: 0,
         offset: image_start,
-        modifiers: Modifier::empty(),
-        foreground: Color::Reset,
+        modifiers: Effects::new(),
+        foreground: None,
         selected,
         matched,
         misspelled: false,
@@ -1093,8 +1093,8 @@ pub(super) fn build_inline_item<'a>(
             text: "",
             x: 0,
             offset: planned.range.start,
-            modifiers: Modifier::empty(),
-            foreground: Color::Reset,
+            modifiers: Effects::new(),
+            foreground: None,
             selected: planned.selected,
             matched: planned.matched,
             misspelled: false,
@@ -1123,14 +1123,10 @@ pub(super) fn truncate_to_width(
 ) -> (String, u16) {
     let budget = usize::from(max_width.max(1));
     let clean = sanitize_text(text);
-    // Measure grapheme-by-grapheme with Ratatui's CellWidth so layout reserves
-    // the exact number of cells Buffer::set_stringn writes (including Arabic
-    // Lam+Alef pairs and halfwidth Katakana sound marks).
-    let total: usize = clean
-        .graphemes(true)
-        .filter(|g| !g.contains(char::is_control))
-        .map(|g| usize::from(g.cell_width()))
-        .sum();
+    // Measure grapheme-by-grapheme with the screen's cell width so layout
+    // reserves the exact number of cells `Screen::set_stringn` writes
+    // (including Arabic Lam+Alef pairs and halfwidth Katakana sound marks).
+    let total = text_cell_width(&clean);
     if total <= budget {
         return (clean, total as u16);
     }
@@ -1143,7 +1139,7 @@ pub(super) fn truncate_to_width(
         if grapheme.contains(char::is_control) {
             continue;
         }
-        let w = usize::from(grapheme.cell_width());
+        let w = usize::from(grapheme_cell_width(grapheme));
         if w == 0 {
             continue;
         }

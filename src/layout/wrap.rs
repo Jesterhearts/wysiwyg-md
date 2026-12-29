@@ -1253,9 +1253,8 @@ mod tests {
 
     #[test]
     fn word_wrap_navigation_selection_and_find_highlight_consumed_spaces() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::style::Color;
+        use crate::render::Screen;
+        use crate::style::AnsiColor;
 
         let text = "hello world";
         let page = layout(text, 0, 10, 10, false);
@@ -1311,20 +1310,19 @@ mod tests {
             4,
             false,
         );
-        let mut terminal = Terminal::new(TestBackend::new(10, 5)).unwrap();
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &selected,
-                    0,
-                    4,
-                    &crate::render::Footer::Status(""),
-                    &Default::default(),
-                )
-            })
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Blue);
+        let mut buf = Screen::new(10, 5);
+        crate::render::body(
+            &mut buf,
+            &selected,
+            0,
+            4,
+            &crate::render::Footer::Status(""),
+            &Default::default(),
+        );
+        assert_eq!(
+            buf[(5, 0)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
 
         // Ctrl-F for " " highlights a consumed wrap space in blue when active
         // and yellow when inactive.
@@ -1349,20 +1347,23 @@ mod tests {
             false,
             &mut Default::default(),
         );
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    0,
-                    4,
-                    &crate::render::Footer::Status(""),
-                    &Default::default(),
-                )
-            })
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Blue);
-        assert_eq!(terminal.backend().buffer()[(5, 1)].bg, Color::Yellow);
+        let mut buf = Screen::new(10, 5);
+        crate::render::body(
+            &mut buf,
+            &page,
+            0,
+            4,
+            &crate::render::Footer::Status(""),
+            &Default::default(),
+        );
+        assert_eq!(
+            buf[(5, 0)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
+        assert_eq!(
+            buf[(5, 1)].style.get_bg_color(),
+            Some(AnsiColor::Yellow.into())
+        );
 
         let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find
             .handle_key(
@@ -1386,20 +1387,23 @@ mod tests {
             false,
             &mut Default::default(),
         );
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    0,
-                    4,
-                    &crate::render::Footer::Status(""),
-                    &Default::default(),
-                )
-            })
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Yellow);
-        assert_eq!(terminal.backend().buffer()[(5, 1)].bg, Color::Blue);
+        let mut buf = Screen::new(10, 5);
+        crate::render::body(
+            &mut buf,
+            &page,
+            0,
+            4,
+            &crate::render::Footer::Status(""),
+            &Default::default(),
+        );
+        assert_eq!(
+            buf[(5, 0)].style.get_bg_color(),
+            Some(AnsiColor::Yellow.into())
+        );
+        assert_eq!(
+            buf[(5, 1)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
     }
 
     #[test]
@@ -1448,9 +1452,9 @@ mod tests {
     fn word_wrap_backward_find_scrolls_consumed_space_match_into_view() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::style::Color;
+
+        use crate::render::Screen;
+        use crate::style::AnsiColor;
 
         let text = format!("hello world\n{}tail\n", "line\n".repeat(20));
         let mut editor = crate::editor::Editor::new(
@@ -1493,21 +1497,20 @@ mod tests {
         let top = page.follow(page.resolve(tab.top), view.height);
         assert_eq!(top, 0);
 
-        let mut terminal = Terminal::new(TestBackend::new(10, 6)).unwrap();
+        let mut buf = Screen::new(10, 6);
         let find_bar = crate::render::FindBar::new(&editor.find.view(), 10, 2);
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    top,
-                    view.height,
-                    &crate::render::Footer::Find(&find_bar),
-                    &Default::default(),
-                )
-            })
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(5, 0)].bg, Color::Blue);
+        crate::render::body(
+            &mut buf,
+            &page,
+            top,
+            view.height,
+            &crate::render::Footer::Find(&find_bar),
+            &Default::default(),
+        );
+        assert_eq!(
+            buf[(5, 0)].style.get_bg_color(),
+            Some(AnsiColor::Blue.into())
+        );
 
         // Short views that fit only one row still prioritize the active
         // consumed space match while Find owns the terminal cursor.

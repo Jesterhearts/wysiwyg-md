@@ -427,23 +427,16 @@ mod tests {
             .replace(Selection::at(0), 0..0, "edit ", None);
         let bar = TabBar::new(&tabs, 0, None, 30, 5);
         let page = selected_layout("edit from stdin", Selection::default(), 30, 3, false);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 5)).unwrap();
-        terminal
-            .draw(|frame| {
-                crate::render::body(
-                    frame,
-                    &page,
-                    0,
-                    3,
-                    &crate::render::Footer::Status("status"),
-                    &bar,
-                )
-            })
-            .unwrap();
-        let row0: String = (0..30)
-            .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_owned())
-            .collect();
+        let mut buf = crate::render::Screen::new(30, 5);
+        crate::render::body(
+            &mut buf,
+            &page,
+            0,
+            3,
+            &crate::render::Footer::Status("status"),
+            &bar,
+        );
+        let row0: String = (0..30).map(|x| buf[(x, 0)].symbol().to_owned()).collect();
         assert!(row0.starts_with("*[stdin] "));
         assert!(row0.contains("other.md"));
 

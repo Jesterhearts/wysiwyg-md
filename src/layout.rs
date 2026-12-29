@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use ratatui::style::Color;
-use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
 use crate::find::Highlights;
@@ -12,6 +10,8 @@ use crate::markdown::Preview;
 use crate::markdown::Task;
 use crate::selection::Selection;
 use crate::spell::SpellChecker;
+use crate::style::Color;
+use crate::style::Effects;
 
 mod details;
 mod image;
@@ -38,8 +38,8 @@ pub struct Glyph<'a> {
     pub text: &'a str,
     pub x: u16,
     pub offset: usize,
-    pub modifiers: Modifier,
-    pub foreground: Color,
+    pub modifiers: Effects,
+    pub foreground: Option<Color>,
     pub selected: bool,
     pub matched: bool,
     pub misspelled: bool,

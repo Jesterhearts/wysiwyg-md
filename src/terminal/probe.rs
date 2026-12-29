@@ -638,19 +638,11 @@ mod tests {
         );
         ed.images = crate::images::ImageStore::synchronous();
         let mut rendered_out = Vec::new();
-        let backend = ratatui::backend::CrosstermBackend::new(Vec::<u8>::new());
-        let mut terminal = ratatui::Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 60, 12)),
-            },
-        )
-        .unwrap();
         let mut saw_placeholder = false;
         let mut saw_scaled_heading = false;
         let _ = crate::editor::step_editor(
             &mut ed,
-            ratatui::layout::Size::new(60, 12),
+            crate::style::Size::new(60, 12),
             |editor, page, top, _w, height, bar| {
                 saw_scaled_heading = page.rows.iter().any(|r| r.scale > 1);
                 saw_placeholder = page.rows.iter().any(|r| {
@@ -667,8 +659,8 @@ mod tests {
                 let kitty_graphics = editor.kitty_graphics;
                 let images = kitty_graphics.then_some(&mut editor.images);
                 crate::render::draw_frame(
-                    &mut terminal,
                     &mut rendered_out,
+                    crate::style::Size::new(60, 12),
                     page,
                     top,
                     height,
@@ -1029,7 +1021,7 @@ mod tests {
             let mut drawn_theme = crate::terminal::TerminalTheme::Dark;
             let quit = crate::editor::step_editor_with_theme(
                 &mut ed,
-                ratatui::layout::Size::new(60, 10),
+                crate::style::Size::new(60, 10),
                 |editor, _page, _top, _w, _h, _bar| {
                     drawn_theme = editor.theme;
                     w_sock.write_all(late_theme_reply).unwrap();

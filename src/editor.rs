@@ -13,7 +13,6 @@ use crossterm::event::Event;
 use crossterm::event::KeyboardEnhancementFlags;
 use crossterm::event::PushKeyboardEnhancementFlags;
 use crossterm::execute;
-use ratatui::DefaultTerminal;
 
 use crate::cli::startup_path_key;
 use crate::clipboard;
@@ -32,6 +31,7 @@ use crate::selection::Clicks;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
 use crate::spell;
+use crate::style::Size;
 use crate::tabs;
 use crate::tabs::Tab;
 use crate::terminal::Capture;
@@ -41,6 +41,7 @@ use crate::terminal::LoopEvent;
 use crate::terminal::TerminalCapabilities;
 use crate::terminal::TerminalTheme;
 use crate::terminal::poll_next_event;
+use crate::terminal::terminal_size;
 
 mod dispatch;
 mod drag;
@@ -790,7 +791,7 @@ impl Editor {
 #[cfg(test)]
 pub(crate) fn step_editor<D, P, R, N>(
     editor: &mut Editor,
-    size: ratatui::layout::Size,
+    size: Size,
     draw_fn: D,
     poll_fn: P,
     read_fn: R,
@@ -808,7 +809,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_editor_with_theme<D, P, R, T, N>(
     editor: &mut Editor,
-    size: ratatui::layout::Size,
+    size: Size,
     mut draw_fn: D,
     mut poll_fn: P,
     read_fn: R,
@@ -942,7 +943,6 @@ where
 }
 
 pub fn edit(
-    terminal: &mut DefaultTerminal,
     tabs: Vec<Tab>,
     caps: TerminalCapabilities,
     late_probe_filter: Option<LateProbeFilter>,
@@ -966,8 +966,9 @@ pub fn edit(
     let mut editor = Editor::with_spell(tabs, caps, spell);
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
+    let mut screen = render::Screen::new(0, 0);
     loop {
-        let size = terminal.size()?;
+        let size = terminal_size()?;
         let quit = step_editor_with_theme(
             &mut editor,
             size,
@@ -979,16 +980,17 @@ pub fn edit(
                 if editor.help.is_open() {
                     let help_view = editor.help.view(size.width, size.height);
                     render::draw_help(
-                        terminal,
+                        &mut screen,
+                        size,
                         &help_view,
-                        size.height,
                         kitty_graphics,
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else if editor.save_as.is_open() {
                     let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
                     render::draw_with_options(
-                        terminal,
+                        &mut screen,
+                        size,
                         page,
                         top,
                         height,
@@ -1004,7 +1006,8 @@ pub fn edit(
                 } else if editor.find.is_open() {
                     let find_bar = render::FindBar::new(&editor.find.view(), width, footer_rows);
                     render::draw_with_options(
-                        terminal,
+                        &mut screen,
+                        size,
                         page,
                         top,
                         height,
@@ -1021,7 +1024,8 @@ pub fn edit(
                     let link = page.link_at_cursor(editor.tabs[editor.active].selection.cursor);
                     let status = editor.status_for(link);
                     render::draw_with_options(
-                        terminal,
+                        &mut screen,
+                        size,
                         page,
                         top,
                         height,
@@ -1095,7 +1099,7 @@ mod tests {
         eof_src.push_str("![bad](eof_trunc.png)\n");
         let mut eof_ed =
             crate::editor::Editor::new(vec![Tab::new(eof_note, Document::new(eof_src))], true);
-        let term_size = ratatui::layout::Size::new(60, 7); // 6 body rows + 1 status bar
+        let term_size = crate::style::Size::new(60, 7); // 6 body rows + 1 status bar
         // Frame 0 queues async decode (10 text lines + 4 loading rows = 14
         // rows).
         let scroll_events = std::cell::RefCell::new(std::collections::VecDeque::from([
@@ -1236,7 +1240,7 @@ mod tests {
                 KeyModifiers::NONE,
             )),
         ]));
-        let big_size = ratatui::layout::Size::new(60, 12);
+        let big_size = crate::style::Size::new(60, 12);
         for _ in 0..3 {
             let _ = crate::editor::step_editor(
                 &mut click_ed,

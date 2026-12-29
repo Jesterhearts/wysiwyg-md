@@ -13,6 +13,7 @@ mod render;
 mod save_as;
 mod selection;
 mod spell;
+mod style;
 mod tabs;
 mod terminal;
 
@@ -30,6 +31,7 @@ use spell::SpellChecker;
 use spell::SpellConfig;
 use tabs::Tab;
 use terminal::TerminalCapabilities;
+use terminal::TerminalSession;
 use terminal::detect_kitty_capabilities;
 use terminal::detect_theme_capabilities;
 
@@ -38,13 +40,7 @@ fn run_editor(
     kitty: Option<bool>,
     spell: SpellChecker,
 ) -> io::Result<()> {
-    let mut terminal = match ratatui::try_init() {
-        Ok(terminal) => terminal,
-        Err(err) => {
-            let _ = ratatui::try_restore();
-            return Err(err);
-        }
-    };
+    let _session = TerminalSession::enter()?;
     let (caps, late_probe_filter) = match kitty {
         Some(true) => {
             let (theme, filter) = detect_theme_capabilities();
@@ -61,9 +57,7 @@ fn run_editor(
         Some(false) => (TerminalCapabilities::PLAIN, None),
         None => detect_kitty_capabilities(),
     };
-    let result = edit(&mut terminal, tabs, caps, late_probe_filter, spell);
-    ratatui::restore();
-    result
+    edit(tabs, caps, late_probe_filter, spell)
 }
 
 fn main() -> io::Result<()> {

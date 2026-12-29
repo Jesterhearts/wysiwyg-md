@@ -1,8 +1,5 @@
 use std::ops::Range;
 
-use ratatui::style::Color;
-use ratatui::style::Modifier;
-
 use super::Callout;
 use super::Format;
 use super::Formats;
@@ -11,6 +8,8 @@ use super::Markdown;
 use super::Style;
 use super::Task;
 use super::Visibility;
+use crate::style::AnsiColor;
+use crate::style::Effects;
 
 impl Index {
     pub fn formats(
@@ -45,7 +44,7 @@ impl Index {
                     let link = &self.links[i];
                     links.push(link.clone());
                     for format in &mut result[local(range.start)..local(range.end)] {
-                        format.modifiers |= Modifier::UNDERLINED;
+                        format.modifiers |= Effects::UNDERLINE;
                     }
                     if let Some(label) = &link.label {
                         let open = range.start..label.start;
@@ -79,7 +78,7 @@ impl Index {
                         continue;
                     }
                     for format in &mut result[local(range.start)..local(range.end)] {
-                        format.foreground = Color::Cyan;
+                        format.foreground = Some(AnsiColor::Cyan.into());
                     }
                     let (reveal_start, reveal_end) = if display {
                         math_line_bounds(text, base, range)
@@ -119,8 +118,14 @@ impl Index {
                         if !is_revealed {
                             result[start].replacement =
                                 Some(if checked { "\u{2611}" } else { "\u{2610}" });
-                            result[start].foreground =
-                                if checked { Color::Green } else { Color::Cyan };
+                            result[start].foreground = Some(
+                                if checked {
+                                    AnsiColor::Green
+                                } else {
+                                    AnsiColor::Cyan
+                                }
+                                .into(),
+                            );
                             hide(&mut result, start + 1..end, Visibility::HiddenClosing);
                         }
                     }
@@ -139,7 +144,7 @@ impl Index {
                         if !revealed {
                             let local_bar = range.start - base;
                             result[local_bar].replacement = Some("\u{2502}");
-                            result[local_bar].foreground = color;
+                            result[local_bar].foreground = Some(color);
                         }
                     }
                     continue;
@@ -195,7 +200,7 @@ impl Index {
                 }
                 Style::Color(color) => {
                     for format in &mut result[local(range.start)..local(range.end)] {
-                        format.foreground = color;
+                        format.foreground = Some(color);
                     }
                     continue;
                 }
@@ -340,7 +345,7 @@ fn bullet_item(
         1 => "\u{25E6}",
         _ => "\u{25AA}",
     });
-    formats[local].foreground = Color::Cyan;
+    formats[local].foreground = Some(AnsiColor::Cyan.into());
 }
 
 fn alert_tag(
@@ -355,8 +360,8 @@ fn alert_tag(
     let local = |i: usize| i.clamp(base, win_end) - base;
     let color = callout.color();
     for format in &mut formats[local(range.start)..local(range.end)] {
-        format.modifiers |= Modifier::BOLD;
-        format.foreground = color;
+        format.modifiers |= Effects::BOLD;
+        format.foreground = Some(color);
     }
     let revealed = (range.start..=range.end).contains(&cursor)
         || active_match.is_some_and(|m| overlaps(m, range.clone()));
@@ -394,7 +399,7 @@ fn horizontal_rule(
         return;
     }
     formats[local_start].rule = true;
-    formats[local_start].foreground = Color::DarkGray;
+    formats[local_start].foreground = Some(AnsiColor::BrightBlack.into());
     if local_start + 1 < local_end {
         hide(
             formats,
@@ -430,7 +435,7 @@ fn heading(
     let first = text[..local_start].rfind('\n').map_or(0, |i| i + 1);
     for format in &mut formats[first..=local_end] {
         format.heading = Some(level);
-        format.modifiers |= Modifier::BOLD;
+        format.modifiers |= Effects::BOLD;
     }
     if !(first..=local_end).contains(&cursor) {
         let local_open_end = open_end.clamp(range.start, range.end) - base;
@@ -456,7 +461,6 @@ mod tests {
 
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers;
-    use ratatui::style::Modifier;
 
     use crate::document::Document;
     use crate::editor::Action;
@@ -466,6 +470,8 @@ mod tests {
     use crate::markdown::Target;
     use crate::render::scaled;
     use crate::selection::Selection;
+    use crate::style::AnsiColor;
+    use crate::style::Effects;
     use crate::tabs::Tab;
 
     #[test]
@@ -489,7 +495,7 @@ mod tests {
                 };
                 assert_eq!(target, expected.as_ref());
                 assert_eq!(
-                    glyph.modifiers.contains(Modifier::UNDERLINED),
+                    glyph.modifiers.contains(Effects::UNDERLINE),
                     expected.is_some()
                 );
             }
@@ -591,18 +597,18 @@ mod tests {
         let text = "_**both**_ *one* **two**";
         let page = layout(text, 0, 80, 24, true);
         let glyphs = &page.rows[0].glyphs;
-        assert_eq!(glyphs[0].modifiers, Modifier::ITALIC | Modifier::BOLD);
-        assert_eq!(glyphs[5].modifiers, Modifier::ITALIC);
-        assert_eq!(glyphs[9].modifiers, Modifier::BOLD);
+        assert_eq!(glyphs[0].modifiers, Effects::ITALIC | Effects::BOLD);
+        assert_eq!(glyphs[5].modifiers, Effects::ITALIC);
+        assert_eq!(glyphs[9].modifiers, Effects::BOLD);
         assert_eq!(preview(text, 0), "both one two");
         for i in 1..10 {
             assert_eq!(preview(text, i), "_**both**_ one two");
             let revealed = layout(text, i, 80, 24, true);
             let glyphs = &revealed.rows[0].glyphs;
-            assert_eq!(glyphs[0].modifiers, Modifier::ITALIC);
-            assert_eq!(glyphs[9].modifiers, Modifier::ITALIC);
+            assert_eq!(glyphs[0].modifiers, Effects::ITALIC);
+            assert_eq!(glyphs[9].modifiers, Effects::ITALIC);
             for g in &glyphs[1..9] {
-                assert_eq!(g.modifiers, Modifier::ITALIC | Modifier::BOLD);
+                assert_eq!(g.modifiers, Effects::ITALIC | Effects::BOLD);
             }
         }
         assert_eq!(preview(text, 10), "both one two");
@@ -615,11 +621,11 @@ mod tests {
         // all keep their style on both delimiters and content while the cursor
         // is inside.
         for (source, expected) in [
-            ("`some code`", Modifier::REVERSED),
-            ("``a ` b``", Modifier::REVERSED),
-            ("**bold**", Modifier::BOLD),
-            ("*italic*", Modifier::ITALIC),
-            ("~~strike~~", Modifier::CROSSED_OUT),
+            ("`some code`", Effects::INVERT),
+            ("``a ` b``", Effects::INVERT),
+            ("**bold**", Effects::BOLD),
+            ("*italic*", Effects::ITALIC),
+            ("~~strike~~", Effects::STRIKETHROUGH),
         ] {
             for cursor in 1..source.len() {
                 let page = layout(source, cursor, 80, 24, false);
@@ -631,50 +637,50 @@ mod tests {
             }
         }
 
-        // Live editing inside `some code` keeps REVERSED styling on the text
+        // Live editing inside `some code` keeps INVERT styling on the text
         // and both backticks until a surrounding backtick is removed, and
         // restores it once surrounded again.
         let mut doc = Document::new("`some code`".into());
         let mut cursor = doc.source().find("code").unwrap();
-        let check_all_modifiers = |source: &str, cursor: usize, expected: Modifier| {
+        let check_all_modifiers = |source: &str, cursor: usize, expected: Effects| {
             let page = layout(source, cursor, 80, 24, false);
             assert!(
                 page.rows[0].glyphs.iter().all(|g| g.modifiers == expected),
                 "expected {expected:?} for {source:?} at cursor {cursor}"
             );
         };
-        check_all_modifiers(doc.source(), cursor, Modifier::REVERSED);
+        check_all_modifiers(doc.source(), cursor, Effects::INVERT);
         cursor = doc.replace(Selection::at(cursor), cursor..cursor, "my ", None);
         assert_eq!(doc.source(), "`some my code`");
-        check_all_modifiers(doc.source(), cursor, Modifier::REVERSED);
+        check_all_modifiers(doc.source(), cursor, Effects::INVERT);
 
         // Delete the closing backtick: styling disappears.
         let end = doc.source().len();
         cursor = doc.replace(Selection::at(end), end - 1..end, "", None);
         assert_eq!(doc.source(), "`some my code");
-        check_all_modifiers(doc.source(), cursor, Modifier::empty());
+        check_all_modifiers(doc.source(), cursor, Effects::new());
 
         // Restore the closing backtick and move back inside: styling returns,
         // including both backticks.
         cursor = doc.replace(Selection::at(cursor), cursor..cursor, "`", None);
         assert_eq!(doc.source(), "`some my code`");
-        check_all_modifiers(doc.source(), cursor - 1, Modifier::REVERSED);
+        check_all_modifiers(doc.source(), cursor - 1, Effects::INVERT);
 
         // Delete the opening backtick: styling disappears.
         cursor = doc.replace(Selection::at(1), 0..1, "", None);
         assert_eq!(doc.source(), "some my code`");
-        check_all_modifiers(doc.source(), cursor, Modifier::empty());
+        check_all_modifiers(doc.source(), cursor, Effects::new());
 
         // Nested bold + inline code keeps BOLD on outer markers and
-        // BOLD|REVERSED on the inner backticks and code while editing inside.
+        // BOLD|INVERT on the inner backticks and code while editing inside.
         let nested = "**`code`**";
         let page = layout(nested, 4, 80, 24, false);
         assert_eq!(preview(nested, 4), nested);
         for (idx, g) in page.rows[0].glyphs.iter().enumerate() {
             let expected = if (2..8).contains(&idx) {
-                Modifier::BOLD | Modifier::REVERSED
+                Effects::BOLD | Effects::INVERT
             } else {
-                Modifier::BOLD
+                Effects::BOLD
             };
             assert_eq!(g.modifiers, expected, "glyph {idx} ({:?})", g.text);
         }
@@ -693,7 +699,7 @@ mod tests {
         assert!(
             code_glyphs
                 .iter()
-                .all(|g| g.modifiers.contains(Modifier::REVERSED))
+                .all(|g| g.modifiers.contains(Effects::INVERT))
         );
 
         let heading = "# `xy`";
@@ -701,9 +707,9 @@ mod tests {
         assert_eq!(preview(heading, 3), "# `xy`");
         for (idx, g) in heading_page.rows[0].glyphs.iter().enumerate() {
             let expected = if idx >= 2 {
-                Modifier::BOLD | Modifier::REVERSED
+                Effects::BOLD | Effects::INVERT
             } else {
-                Modifier::BOLD
+                Effects::BOLD
             };
             assert_eq!(g.modifiers, expected, "heading glyph {idx} ({:?})", g.text);
         }
@@ -830,8 +836,6 @@ mod tests {
 
     #[test]
     fn blockquotes_callouts_rules_and_nested_bullets_render_and_reveal() {
-        use ratatui::style::Color;
-
         // Nested unordered bullets use distinct glyphs by depth and reveal when
         // editing.
         let bullets = "- top\n  * nested\n    + deep\n";
@@ -860,11 +864,11 @@ mod tests {
         // GFM callouts style the bar and bold tag, hiding [! and ] while cursor
         // is away.
         for (tag, expected_color) in [
-            ("NOTE", Color::Blue),
-            ("TIP", Color::Green),
-            ("IMPORTANT", Color::Magenta),
-            ("WARNING", Color::Yellow),
-            ("CAUTION", Color::Red),
+            ("NOTE", AnsiColor::Blue),
+            ("TIP", AnsiColor::Green),
+            ("IMPORTANT", AnsiColor::Magenta),
+            ("WARNING", AnsiColor::Yellow),
+            ("CAUTION", AnsiColor::Red),
         ] {
             let doc = format!("> [!{tag}]\n> Body text\n");
             let page = layout(&doc, doc.len(), 40, 10, false);
@@ -872,10 +876,19 @@ mod tests {
             let row1: String = page.rows[1].glyphs.iter().map(|g| g.text).collect();
             assert_eq!(row0, format!("\u{2502} {tag}"));
             assert_eq!(row1, "\u{2502} Body text");
-            assert_eq!(page.rows[0].glyphs[0].foreground, expected_color);
-            assert_eq!(page.rows[1].glyphs[0].foreground, expected_color);
-            assert_eq!(page.rows[0].glyphs[2].foreground, expected_color);
-            assert!(page.rows[0].glyphs[2].modifiers.contains(Modifier::BOLD));
+            assert_eq!(
+                page.rows[0].glyphs[0].foreground,
+                Some(expected_color.into())
+            );
+            assert_eq!(
+                page.rows[1].glyphs[0].foreground,
+                Some(expected_color.into())
+            );
+            assert_eq!(
+                page.rows[0].glyphs[2].foreground,
+                Some(expected_color.into())
+            );
+            assert!(page.rows[0].glyphs[2].modifiers.contains(Effects::BOLD));
 
             // Moving cursor inside the tag reveals raw [!TAG].
             let inside = doc.find("[!").unwrap() + 2;
@@ -890,7 +903,10 @@ mod tests {
         let page = layout(rule_doc, 0, 12, 10, false);
         let rule_row: String = page.rows[2].glyphs.iter().map(|g| g.text).collect();
         assert_eq!(rule_row, "\u{2500}".repeat(11));
-        assert_eq!(page.rows[2].glyphs[0].foreground, Color::DarkGray);
+        assert_eq!(
+            page.rows[2].glyphs[0].foreground,
+            Some(AnsiColor::BrightBlack.into())
+        );
         let on_rule = rule_doc.find("---").unwrap();
         let revealed_rule = layout(rule_doc, on_rule, 12, 10, false);
         let raw_rule: String = revealed_rule.rows[2]
@@ -937,8 +953,6 @@ mod tests {
 
     #[test]
     fn blockquotes_and_callouts_inside_lists_render_bars_and_headers() {
-        use ratatui::style::Color;
-
         // 7. Blockquotes and callouts inside lists render vertical bars and
         //    callout styling on line 1.
         let lq = "- > [!NOTE]\n  > body\n";
@@ -947,8 +961,14 @@ mod tests {
         let row1: String = page.rows[1].glyphs.iter().map(|g| g.text).collect();
         assert_eq!(row0, "\u{2022} \u{2502} NOTE");
         assert_eq!(row1, "  \u{2502} body");
-        assert_eq!(page.rows[0].glyphs[2].foreground, Color::Blue);
-        assert_eq!(page.rows[1].glyphs[2].foreground, Color::Blue);
+        assert_eq!(
+            page.rows[0].glyphs[2].foreground,
+            Some(AnsiColor::Blue.into())
+        );
+        assert_eq!(
+            page.rows[1].glyphs[2].foreground,
+            Some(AnsiColor::Blue.into())
+        );
     }
 
     #[test]

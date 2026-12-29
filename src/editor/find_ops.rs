@@ -324,19 +324,19 @@ mod tests {
 
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers;
-    use ratatui::style::Modifier;
 
     use crate::document::Document;
+    use crate::render::Screen;
     use crate::render::scaled;
     use crate::selection::Selection;
+    use crate::style::AnsiColor;
+    use crate::style::Effects;
+    use crate::style::MATCH_STYLE;
+    use crate::style::SELECTION_STYLE;
     use crate::tabs::Tab;
 
     #[test]
     fn find_highlights_matches_in_text_inline_code_tables_and_scaled_headings() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::style::Color;
-
         let text = "# Hi foo\n`foo` and foo\n|a|foo|\n|-|-|\n|foo|b|";
         let mut find = crate::find::Find::default();
         let rope = crop::Rope::from(text);
@@ -363,7 +363,8 @@ mod tests {
             let mut out = Vec::new();
             scaled(&mut out, &page.rows[0], 0).unwrap();
             let osc = String::from_utf8(out).unwrap();
-            assert!(osc.contains("\x1b[97;44m"));
+            let expected_sel = SELECTION_STYLE.bold().render().to_string();
+            assert!(osc.contains(&expected_sel));
 
             // Step to the second match (`foo`), so the heading becomes a
             // non-active yellow match and inline code is selected in blue.
@@ -392,47 +393,61 @@ mod tests {
             let mut out = Vec::new();
             scaled(&mut out, &page.rows[0], 0).unwrap();
             let osc = String::from_utf8(out).unwrap();
-            assert!(osc.contains("\x1b[30;43m"));
+            let expected_match = MATCH_STYLE.bold().render().to_string();
+            assert!(osc.contains(&expected_match));
 
-            let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+            let mut buffer = Screen::new(30, 12);
             let find_bar = crate::render::FindBar::new(&find.view(), 30, 2);
-            terminal
-                .draw(|frame| {
-                    crate::render::body(
-                        frame,
-                        &page,
-                        0,
-                        11,
-                        &crate::render::Footer::Find(&find_bar),
-                        &Default::default(),
-                    )
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
+            crate::render::body(
+                &mut buffer,
+                &page,
+                0,
+                11,
+                &crate::render::Footer::Find(&find_bar),
+                &Default::default(),
+            );
             // Row 3 is "`foo` and foo" (after 3-row scaled heading).
             // `foo` is revealed because active match is inside it: '`' at x=0,
             // 'f' at x=1. The surrounding backticks remain styled as inline
-            // code while the selected match drops REVERSED for the blue
+            // code while the selected match drops INVERT for the blue
             // selection highlight.
             assert_eq!(buffer[(0, 3)].symbol(), "`");
-            assert!(buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
+            assert!(buffer[(0, 3)].style.get_effects().contains(Effects::INVERT));
             assert_eq!(buffer[(4, 3)].symbol(), "`");
-            assert!(buffer[(4, 3)].modifier.contains(Modifier::REVERSED));
+            assert!(buffer[(4, 3)].style.get_effects().contains(Effects::INVERT));
             assert_eq!(buffer[(1, 3)].symbol(), "f");
-            assert_eq!(buffer[(1, 3)].bg, Color::Blue);
-            assert_eq!(buffer[(1, 3)].fg, Color::White);
-            assert!(!buffer[(1, 3)].modifier.contains(Modifier::REVERSED));
+            assert_eq!(
+                buffer[(1, 3)].style.get_bg_color(),
+                Some(AnsiColor::Blue.into())
+            );
+            assert_eq!(
+                buffer[(1, 3)].style.get_fg_color(),
+                Some(AnsiColor::BrightWhite.into())
+            );
+            assert!(!buffer[(1, 3)].style.get_effects().contains(Effects::INVERT));
             // Second "foo" on that line is a non-active match (black on
             // yellow).
             assert_eq!(buffer[(10, 3)].symbol(), "f");
-            assert_eq!(buffer[(10, 3)].bg, Color::Yellow);
-            assert_eq!(buffer[(10, 3)].fg, Color::Black);
+            assert_eq!(
+                buffer[(10, 3)].style.get_bg_color(),
+                Some(AnsiColor::Yellow.into())
+            );
+            assert_eq!(
+                buffer[(10, 3)].style.get_fg_color(),
+                Some(AnsiColor::Black.into())
+            );
             // Table cell "foo" on row 4 (header) and row 6 (body) also
             // highlight yellow.
             assert_eq!(buffer[(5, 4)].symbol(), "f");
-            assert_eq!(buffer[(5, 4)].bg, Color::Yellow);
+            assert_eq!(
+                buffer[(5, 4)].style.get_bg_color(),
+                Some(AnsiColor::Yellow.into())
+            );
             assert_eq!(buffer[(1, 6)].symbol(), "f");
-            assert_eq!(buffer[(1, 6)].bg, Color::Yellow);
+            assert_eq!(
+                buffer[(1, 6)].style.get_bg_color(),
+                Some(AnsiColor::Yellow.into())
+            );
             return;
         };
         let _ = first;

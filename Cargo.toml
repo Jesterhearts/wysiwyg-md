@@ -10,6 +10,7 @@ exclude         = ["crates/md-syntax/fuzz"]
 default-members = [".", "crates/md-syntax"]
 
 [dependencies]
+anstyle               = "1.0.15"
 arboard               = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 base64                = "0.23.1"
 crop                  = "0.4"
@@ -22,7 +23,6 @@ image                 = { version = "0.25.10", default-features = false, feature
 md-syntax             = { path = "crates/md-syntax", version = "0.1.0" }
 open                  = "5.4.5"
 percent-encoding      = "2.3.2"
-ratatui               = { version = "0.30.2", default-features = false, features = ["crossterm", "underline-color"] }
 ratex-layout          = "0.1.16"
 ratex-parser          = "0.1.16"
 ratex-svg             = { version = "0.1.16", features = ["embed-fonts", "standalone"] }

@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
 use super::Anchor;
@@ -17,6 +16,7 @@ use crate::images::ImageMode;
 use crate::images::ImageStore;
 use crate::markdown::Target;
 use crate::markdown::Task;
+use crate::style::Effects;
 
 impl Page<'_> {
     /// Admit images into the decode cache in actual displayed-row priority:
@@ -633,7 +633,7 @@ impl Page<'_> {
         if self.rows[row].table_end_x.is_some()
             && !self.rows[row].glyphs.iter().any(|g| {
                 g.offset == offset
-                    && g.modifiers.contains(Modifier::UNDERLINED)
+                    && g.modifiers.contains(Effects::UNDERLINE)
                     && (g.x..g.x + g.text.width() as u16).contains(&column)
             })
         {

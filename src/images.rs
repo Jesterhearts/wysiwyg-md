@@ -832,16 +832,6 @@ impl ImageStore {
         }
     }
 
-    /// Mark all cached images as untransmitted after a full terminal screen
-    /// clear (such as Ratatui's fullscreen autoresize emitting CSI 2J, which
-    /// frees stored image data in Kitty).
-    pub fn invalidate_transmitted(&mut self) {
-        for entry in self.decoded.values_mut() {
-            entry.transmitted = false;
-        }
-        self.pending_deletes.clear();
-    }
-
     /// Drop all cached image headers, decoded canvases, and failures so the
     /// next frame reloads fresh images from disk and frees old terminal data.
     pub fn refresh(&mut self) {

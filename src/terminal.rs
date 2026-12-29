@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Once;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -11,9 +12,14 @@ use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::execute;
+use crossterm::terminal::EnterAlternateScreen;
+use crossterm::terminal::LeaveAlternateScreen;
+use crossterm::terminal::disable_raw_mode;
+use crossterm::terminal::enable_raw_mode;
 
 use crate::editor::is_selection_event;
 use crate::images;
+use crate::style::Size;
 
 mod probe;
 #[cfg(unix)]
@@ -60,6 +66,49 @@ impl crossterm::Command for DisableShiftClick {
     fn execute_winapi(&self) -> io::Result<()> {
         Ok(())
     }
+}
+
+pub struct TerminalSession {
+    _private: (),
+}
+
+impl TerminalSession {
+    pub fn enter() -> io::Result<Self> {
+        install_panic_restore_hook();
+        enable_raw_mode()?;
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+            restore_terminal();
+            return Err(err);
+        }
+        Ok(Self { _private: () })
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+pub fn terminal_size() -> io::Result<Size> {
+    let (width, height) = crossterm::terminal::size()?;
+    Ok(Size::new(width, height))
+}
+
+fn restore_terminal() {
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = disable_raw_mode();
+}
+
+fn install_panic_restore_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            previous(info);
+        }));
+    });
 }
 
 pub struct Capture {

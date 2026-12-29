@@ -16,8 +16,6 @@ use md_syntax::TextSource;
 use md_syntax::html::HtmlDocument;
 use md_syntax::html::HtmlImage;
 use md_syntax::html::analyze_html;
-use ratatui::style::Color;
-use ratatui::style::Modifier;
 
 use super::BlockSpan;
 use super::Callout;
@@ -33,6 +31,8 @@ use super::Target;
 use super::md_syntax_options;
 use super::syntax;
 use super::syntax::FenceRunsCache;
+use crate::style::AnsiColor;
+use crate::style::Effects;
 
 pub(crate) fn frontmatter_end(text: &str) -> usize {
     md_syntax::frontmatter_end(text, md_syntax_options())
@@ -294,7 +294,7 @@ pub(super) fn build_index_from_blocks_with_html(
                         children,
                     } => {
                         let callout = alert.map(|a| Callout::from_alert(a.kind));
-                        let color = callout.map_or(Color::DarkGray, Callout::color);
+                        let color = callout.map_or(AnsiColor::BrightBlack.into(), Callout::color);
                         for m in marker_ranges {
                             let mr = m.start()..m.end();
                             if clip_overlaps(clip_window.as_ref(), &mr) {
@@ -497,31 +497,31 @@ fn visit_inlines(
                     | InlineKind::HardBreak { .. }
                     | InlineKind::InlineHtml => {}
                     InlineKind::Emphasis { children, .. } => {
-                        push_delimited_style(inl, Modifier::ITALIC, result);
+                        push_delimited_style(inl, Effects::ITALIC, result);
                         for child in children.iter().rev() {
                             stack.push(Step::Enter(child));
                         }
                     }
                     InlineKind::Strong { children, .. } => {
-                        push_delimited_style(inl, Modifier::BOLD, result);
+                        push_delimited_style(inl, Effects::BOLD, result);
                         for child in children.iter().rev() {
                             stack.push(Step::Enter(child));
                         }
                     }
                     InlineKind::Strikethrough { children, .. } => {
-                        push_delimited_style(inl, Modifier::CROSSED_OUT, result);
+                        push_delimited_style(inl, Effects::STRIKETHROUGH, result);
                         for child in children.iter().rev() {
                             stack.push(Step::Enter(child));
                         }
                     }
                     InlineKind::Insert { children } => {
-                        push_delimited_style(inl, Modifier::UNDERLINED, result);
+                        push_delimited_style(inl, Effects::UNDERLINE, result);
                         for child in children.iter().rev() {
                             stack.push(Step::Enter(child));
                         }
                     }
                     InlineKind::Highlight { children } => {
-                        push_delimited_style(inl, Modifier::REVERSED, result);
+                        push_delimited_style(inl, Effects::INVERT, result);
                         for child in children.iter().rev() {
                             stack.push(Step::Enter(child));
                         }
@@ -544,7 +544,7 @@ fn visit_inlines(
                                     result,
                                 );
                             }
-                            result.push(r, Style::Inline(*ticks, Modifier::REVERSED));
+                            result.push(r, Style::Inline(*ticks, Effects::INVERT));
                         }
                     }
                     InlineKind::InlineMath { latex } => {
@@ -729,7 +729,7 @@ fn push_unsuppressed_spellable(
 
 fn push_delimited_style(
     inl: &Inline,
-    modifier: Modifier,
+    modifier: Effects,
     result: &mut Index,
 ) {
     if let Some((open, _)) = inl.delimiter_ranges() {
@@ -923,7 +923,6 @@ mod tests {
     fn yaml_frontmatter_collapses_expands_highlights_and_stays_at_document_start() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use ratatui::style::Color;
 
         let text = "---\ntitle: Hello\ntags: [rust]\n---\n\n# Heading\n\nBody\n";
         let mut editor = crate::editor::Editor::new(
@@ -958,23 +957,17 @@ mod tests {
                 Some(&details_ctx),
                 None,
             );
-            let backend = ratatui::backend::TestBackend::new(40, 10);
-            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let mut buf = crate::render::Screen::new(40, 10);
             let bar = crate::render::TabBar::default();
             let status = editor.status();
-            terminal
-                .draw(|f| {
-                    crate::render::body(
-                        f,
-                        &page,
-                        0,
-                        9,
-                        &crate::render::Footer::Status(&status),
-                        &bar,
-                    )
-                })
-                .unwrap();
-            let buf = terminal.backend().buffer();
+            crate::render::body(
+                &mut buf,
+                &page,
+                0,
+                9,
+                &crate::render::Footer::Status(&status),
+                &bar,
+            );
             (0..9)
                 .map(|y| {
                     (0..40)
@@ -1022,7 +1015,7 @@ mod tests {
                 None,
             );
             let pos = fm_src.find(needle).unwrap();
-            assert_ne!(md.formats[pos].foreground, Color::Reset, "{fm_src:?}");
+            assert!(md.formats[pos].foreground.is_some(), "{fm_src:?}");
         }
 
         // Mid-document horizontal rules are never misparsed as frontmatter even
@@ -1053,13 +1046,12 @@ mod tests {
 
     #[test]
     fn parses_inline_and_display_math_respects_exclusions_and_styles_plain_mode() {
-        use ratatui::style::Color;
-
         use crate::markdown::BlockContext;
         use crate::markdown::ImageKind;
         use crate::markdown::Preview;
         use crate::markdown::SyntaxCache;
         use crate::markdown::anchor;
+        use crate::style::AnsiColor;
 
         let doc = concat!(
             "# Formula $x^2$\n\n",
@@ -1107,12 +1099,18 @@ mod tests {
         let inline_range = md.images[0].range.clone();
         assert!(md.formats[inline_range.start].is_hidden());
         assert!(md.formats[inline_range.end - 1].is_hidden());
-        assert_eq!(md.formats[inline_range.start + 1].foreground, Color::Cyan);
+        assert_eq!(
+            md.formats[inline_range.start + 1].foreground,
+            Some(AnsiColor::Cyan.into())
+        );
 
         let revealed = index.formats(doc, 0..doc.len(), inline_range.start + 2, None);
         assert!(!revealed.formats[inline_range.start].is_hidden());
         assert!(!revealed.formats[inline_range.end - 1].is_hidden());
-        assert_eq!(revealed.formats[inline_range.start].foreground, Color::Cyan);
+        assert_eq!(
+            revealed.formats[inline_range.start].foreground,
+            Some(AnsiColor::Cyan.into())
+        );
 
         let match_revealed = index.formats(
             doc,
