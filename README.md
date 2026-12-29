@@ -120,6 +120,8 @@ renders equation text to match.
   Alt-Left and Alt-Right to move back and forward through cursor and file navigation history. Hold
   Shift to extend the selection. Press Ctrl-A to select the whole file, or Esc to clear the
   selection.
+- **Word deletion**: Press Ctrl-Backspace or Ctrl-Delete to delete a word backward or forward (also
+  works in the Find, Replace, Open, and Save As bars).
 - **Copy, cut, and paste**: Press Ctrl-C to copy, Ctrl-X to cut (including hidden Markdown markers),
   and Ctrl-V to paste. Copy, cut, and paste also work in the Find, Replace, Open, and Save As bars.
 - **Find and replace**: Press Ctrl-F to search the current file, or Ctrl-H to open Find and Replace.

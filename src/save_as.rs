@@ -8,6 +8,7 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::selection::word_delete_range;
 use crate::selection::word_jump;
 
 const DEFAULT_PATH: &str = "untitled.md";
@@ -281,20 +282,30 @@ impl SavePrompt {
                 self.move_to(self.path.len(), shift);
                 SavePromptKey::Handled(SavePromptOutcome::Stay)
             }
-            KeyCode::Backspace if !ctrl => {
+            KeyCode::Backspace => {
                 let range = self.selected_range();
                 if !range.is_empty() {
                     self.replace_path(range, "");
+                } else if ctrl {
+                    let delete = word_delete_range(&self.path, self.cursor, false);
+                    if !delete.is_empty() {
+                        self.replace_path(delete, "");
+                    }
                 } else if self.cursor > 0 {
                     let prev = self.previous_grapheme();
                     self.replace_path(prev..self.cursor, "");
                 }
                 SavePromptKey::Handled(SavePromptOutcome::Stay)
             }
-            KeyCode::Delete if !ctrl => {
+            KeyCode::Delete => {
                 let range = self.selected_range();
                 if !range.is_empty() {
                     self.replace_path(range, "");
+                } else if ctrl {
+                    let delete = word_delete_range(&self.path, self.cursor, true);
+                    if !delete.is_empty() {
+                        self.replace_path(delete, "");
+                    }
                 } else if self.cursor < self.path.len() {
                     let next = self.next_grapheme();
                     self.replace_path(self.cursor..next, "");
@@ -563,6 +574,34 @@ mod tests {
             SavePromptKey::Handled(SavePromptOutcome::Stay)
         );
         assert_eq!(prompt.view().path, "dirmyfile.md");
+
+        // Ctrl-Backspace and Ctrl-Delete remove whole path words and respect
+        // selections.
+        prompt.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        prompt.paste("notes/draft/report.md");
+        assert_eq!(
+            prompt.handle_key(key(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            SavePromptKey::Handled(SavePromptOutcome::Stay)
+        );
+        assert_eq!(prompt.view().path, "notes/draft/");
+        assert_eq!(
+            prompt.handle_key(key(KeyCode::Home, KeyModifiers::NONE)),
+            SavePromptKey::Handled(SavePromptOutcome::Stay)
+        );
+        assert_eq!(
+            prompt.handle_key(key(KeyCode::Delete, KeyModifiers::CONTROL)),
+            SavePromptKey::Handled(SavePromptOutcome::Stay)
+        );
+        assert_eq!(prompt.view().path, "/draft/");
+        assert_eq!(
+            prompt.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            SavePromptKey::Handled(SavePromptOutcome::Stay)
+        );
+        assert_eq!(
+            prompt.handle_key(key(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            SavePromptKey::Handled(SavePromptOutcome::Stay)
+        );
+        assert_eq!(prompt.view().path, "");
 
         for code in [
             KeyCode::Char('q'),

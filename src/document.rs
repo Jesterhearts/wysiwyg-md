@@ -518,6 +518,46 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_word_deletes_in_the_middle_use_only_local_text() {
+        let side = "A **paragraph** with some text.\r\n\r\n".repeat(5000);
+        let original = format!("{side}hello world\r\n\r\n{side}");
+        let mut document = Document::new(original);
+        let mut syntax = Default::default();
+        let view = crate::layout::View {
+            width: 72,
+            height: 12,
+            kitty: false,
+        };
+        let mut selection = Selection::at(side.len() + 5);
+        for (code, expected_middle) in [
+            (KeyCode::Backspace, " world\r\n\r\n"),
+            (KeyCode::Delete, "\r\n\r\n"),
+        ] {
+            let index = document.preview(&mut syntax);
+            let window = view.window(&document.text, index, selection.cursor);
+            let page = view.page(&window, index, selection, Default::default());
+            let Action::Replace(range, value) = key_action(
+                code,
+                &page,
+                || panic!("word delete must not materialize the full document"),
+                selection,
+                "\r\n",
+                KeyModifiers::CONTROL,
+            ) else {
+                panic!("expected a word delete edit");
+            };
+            selection = Selection::at(document.replace(selection, range, &value, None));
+            document.preview(&mut syntax);
+            assert!(document.source.get().is_none(), "rebuilt the whole note");
+            let middle_end = document.text.byte_len() - side.len();
+            assert_eq!(
+                document.text.byte_slice(side.len()..middle_end),
+                expected_middle
+            );
+        }
+    }
+
+    #[test]
     fn editing_a_distant_fence_and_restoring_history_updates_the_preview() {
         let mut document = Document::new(format!("```\n{}**word**", "text\n".repeat(200)));
         let mut syntax = Default::default();

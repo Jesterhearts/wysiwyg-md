@@ -216,6 +216,128 @@ pub fn word_jump(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    Space,
+    Word,
+    Punct,
+}
+
+fn classify_segment(part: &str) -> SegmentKind {
+    if part.chars().all(char::is_whitespace) {
+        SegmentKind::Space
+    } else if part.chars().any(char::is_alphanumeric) {
+        SegmentKind::Word
+    } else {
+        SegmentKind::Punct
+    }
+}
+
+fn line_bounds(
+    text: &str,
+    cursor: usize,
+) -> (usize, usize) {
+    let start = text[..cursor].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let end = text[cursor..]
+        .find(['\n', '\r'])
+        .map_or(text.len(), |i| cursor + i);
+    (start, end)
+}
+
+fn word_delete_backward_in_line(
+    line: &str,
+    local: usize,
+) -> usize {
+    let mut segments = line
+        .split_word_bound_indices()
+        .rev()
+        .map(|(start, part)| (start, start + part.len(), classify_segment(part)))
+        .skip_while(|&(start, _, _)| start >= local)
+        .peekable();
+
+    while let Some(&(_, _, SegmentKind::Space)) = segments.peek() {
+        segments.next();
+    }
+    let Some((start, _, kind)) = segments.next() else {
+        return 0;
+    };
+    if kind == SegmentKind::Word {
+        return start;
+    }
+    let mut target = start;
+    while let Some(&(prev_start, _, SegmentKind::Punct)) = segments.peek() {
+        target = prev_start;
+        segments.next();
+    }
+    target
+}
+
+fn word_delete_forward_in_line(
+    line: &str,
+    local: usize,
+) -> usize {
+    let mut segments = line
+        .split_word_bound_indices()
+        .map(|(start, part)| (start, start + part.len(), classify_segment(part)))
+        .skip_while(|&(_, end, _)| end <= local)
+        .peekable();
+
+    while let Some(&(_, _, SegmentKind::Space)) = segments.peek() {
+        segments.next();
+    }
+    let Some((_, end, kind)) = segments.next() else {
+        return line.len();
+    };
+    if kind == SegmentKind::Word {
+        return end;
+    }
+    let mut target = end;
+    while let Some(&(_, next_end, SegmentKind::Punct)) = segments.peek() {
+        target = next_end;
+        segments.next();
+    }
+    target
+}
+
+pub fn word_delete_range(
+    text: &str,
+    cursor: usize,
+    forward: bool,
+) -> Range<usize> {
+    let cursor = cursor.min(text.len());
+    debug_assert!(text.is_char_boundary(cursor));
+    let range = if forward {
+        if cursor == text.len() {
+            return cursor..cursor;
+        }
+        let after = &text[cursor..];
+        if after.starts_with("\r\n") {
+            cursor..cursor + 2
+        } else if after.starts_with(['\n', '\r']) {
+            cursor..cursor + 1
+        } else {
+            let (start, end) = line_bounds(text, cursor);
+            let local_end = word_delete_forward_in_line(&text[start..end], cursor - start);
+            cursor..start + local_end
+        }
+    } else {
+        if cursor == 0 {
+            return 0..0;
+        }
+        let before = &text[..cursor];
+        if before.ends_with("\r\n") {
+            cursor - 2..cursor
+        } else if before.ends_with(['\n', '\r']) {
+            cursor - 1..cursor
+        } else {
+            let (start, end) = line_bounds(text, cursor);
+            let local_start = word_delete_backward_in_line(&text[start..end], cursor - start);
+            start + local_start..cursor
+        }
+    };
+    snap_range_to_graphemes(text, range)
+}
+
 fn snap_range_to_graphemes(
     text: &str,
     range: Range<usize>,
@@ -476,6 +598,110 @@ mod tests {
                 );
             }
             assert_eq!(&source[selection.range()], expected);
+        }
+    }
+
+    #[test]
+    fn word_delete_range_handles_words_spaces_punctuation_unicode_and_newlines() {
+        use super::word_delete_range;
+
+        // Backward deletion across words, multiple spaces, and cursor inside
+        // spaces.
+        let text = "hello   world";
+        assert_eq!(word_delete_range(text, 0, false), 0..0);
+        assert_eq!(word_delete_range(text, text.len(), false), 8..13);
+        assert_eq!(word_delete_range(text, 8, false), 0..8);
+        assert_eq!(word_delete_range(text, 6, false), 0..6);
+        assert_eq!(word_delete_range(text, 10, false), 8..10);
+
+        // Forward deletion mirrors backward deletion.
+        assert_eq!(word_delete_range(text, 0, true), 0..5);
+        assert_eq!(word_delete_range(text, 5, true), 5..13);
+        assert_eq!(word_delete_range(text, 6, true), 6..13);
+        assert_eq!(word_delete_range(text, 10, true), 10..13);
+        assert_eq!(word_delete_range(text, text.len(), true), 13..13);
+
+        // Contractions, combining marks, and CJK keep full Unicode words
+        // intact.
+        let unicode = "cafe\u{301},  don't 界";
+        let comma = unicode.find(',').unwrap();
+        let dont = unicode.find("don't").unwrap();
+        let apostrophe_after = dont + 4;
+        let cjk = unicode.find('界').unwrap();
+        assert_eq!(
+            word_delete_range(unicode, unicode.len(), false),
+            cjk..unicode.len()
+        );
+        assert_eq!(word_delete_range(unicode, cjk, false), dont..cjk);
+        assert_eq!(
+            word_delete_range(unicode, apostrophe_after, false),
+            dont..apostrophe_after
+        );
+        assert_eq!(
+            word_delete_range(unicode, apostrophe_after, true),
+            apostrophe_after..dont + 5
+        );
+        assert_eq!(word_delete_range(unicode, dont, false), comma..dont);
+        assert_eq!(word_delete_range(unicode, comma, false), 0..comma);
+        assert_eq!(word_delete_range(unicode, 0, true), 0..comma);
+
+        // Punctuation runs and Markdown delimiters delete as runs, separate
+        // from words.
+        let md = "**bold** text";
+        assert_eq!(word_delete_range(md, 8, false), 6..8);
+        assert_eq!(word_delete_range(md, 9, false), 6..9);
+        assert_eq!(word_delete_range(md, 6, false), 2..6);
+        assert_eq!(word_delete_range(md, 2, false), 0..2);
+        assert_eq!(word_delete_range(md, 0, true), 0..2);
+        assert_eq!(word_delete_range(md, 1, true), 1..2);
+        assert_eq!(word_delete_range(md, 2, true), 2..6);
+        assert_eq!(word_delete_range(md, 6, true), 6..8);
+        assert_eq!(word_delete_range(md, 8, true), 8..13);
+
+        // Underscore runs and paths behave cleanly.
+        let path = "dir/sub/file.md";
+        assert_eq!(word_delete_range(path, path.len(), false), 8..15);
+        assert_eq!(word_delete_range(path, 8, false), 7..8);
+        assert_eq!(word_delete_range(path, 7, false), 4..7);
+        assert_eq!(word_delete_range("___", 1, false), 0..1);
+        assert_eq!(word_delete_range("___", 1, true), 1..3);
+
+        // Never cross line breaks while deleting words or indentation; delete
+        // one line break at a time (keeping CRLF intact) when adjacent to it.
+        let lines = "hello\n   world\r\n\r\nend";
+        assert_eq!(word_delete_range(lines, 0, true), 0..5);
+        assert_eq!(word_delete_range(lines, 5, true), 5..6);
+        assert_eq!(word_delete_range(lines, 6, false), 5..6);
+        assert_eq!(word_delete_range(lines, 9, false), 6..9);
+        assert_eq!(word_delete_range(lines, 14, true), 14..16);
+        assert_eq!(word_delete_range(lines, 16, false), 14..16);
+        assert_eq!(word_delete_range(lines, 16, true), 16..18);
+        assert_eq!(word_delete_range(lines, 18, false), 16..18);
+        assert_eq!(word_delete_range("foo   \nbar", 3, true), 3..6);
+        assert_eq!(word_delete_range("a\rb", 2, false), 1..2);
+        assert_eq!(word_delete_range("a\rb", 1, true), 1..2);
+        assert_eq!(word_delete_range("", 0, false), 0..0);
+        assert_eq!(word_delete_range("", 0, true), 0..0);
+
+        // Word deletions never split multi-codepoint Unicode grapheme clusters
+        // even when UAX #29 word boundaries fall inside a grapheme (e.g. Thai
+        // SARA AM).
+        for cluster in ["\u{0E01}\u{0E33}", "\u{0E19}\u{0E49}\u{0E33}"] {
+            assert_eq!(word_delete_range(cluster, 0, true), 0..cluster.len());
+            assert_eq!(
+                word_delete_range(cluster, cluster.len(), false),
+                0..cluster.len()
+            );
+            let surrounded = format!("hi {cluster} ok");
+            let start = 3;
+            let end = start + cluster.len();
+            assert_eq!(word_delete_range(&surrounded, 2, true), 2..end);
+            assert_eq!(word_delete_range(&surrounded, start, true), start..end);
+            assert_eq!(word_delete_range(&surrounded, end, false), start..end);
+            assert_eq!(
+                word_delete_range(&surrounded, end + 1, false),
+                start..end + 1
+            );
         }
     }
 }

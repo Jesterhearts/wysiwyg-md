@@ -100,6 +100,10 @@ pub const SECTIONS: &[Section] = &[
                 action: "Clear selection, or close bar/help",
             },
             Shortcut {
+                keys: "Ctrl-Backspace / Del",
+                action: "Delete word backward or forward",
+            },
+            Shortcut {
                 keys: "Enter",
                 action: "New line (continues lists and quotes)",
             },

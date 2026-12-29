@@ -7,6 +7,7 @@ use crossterm::event::KeyModifiers;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::selection::Selection;
+use crate::selection::word_delete_range;
 use crate::selection::word_jump;
 
 mod search;
@@ -206,11 +207,19 @@ impl TextField {
                 self.move_to(self.text.len(), shift);
                 Some(false)
             }
-            KeyCode::Backspace if !ctrl => {
+            KeyCode::Backspace => {
                 let range = self.selected_range();
                 if !range.is_empty() {
                     self.replace(range, "");
                     Some(true)
+                } else if ctrl {
+                    let delete = word_delete_range(&self.text, self.cursor, false);
+                    if delete.is_empty() {
+                        Some(false)
+                    } else {
+                        self.replace(delete, "");
+                        Some(true)
+                    }
                 } else if self.cursor > 0 {
                     let prev = self.previous_grapheme();
                     self.replace(prev..self.cursor, "");
@@ -219,11 +228,19 @@ impl TextField {
                     Some(false)
                 }
             }
-            KeyCode::Delete if !ctrl => {
+            KeyCode::Delete => {
                 let range = self.selected_range();
                 if !range.is_empty() {
                     self.replace(range, "");
                     Some(true)
+                } else if ctrl {
+                    let delete = word_delete_range(&self.text, self.cursor, true);
+                    if delete.is_empty() {
+                        Some(false)
+                    } else {
+                        self.replace(delete, "");
+                        Some(true)
+                    }
                 } else if self.cursor < self.text.len() {
                     let next = self.next_grapheme();
                     self.replace(self.cursor..next, "");
@@ -951,6 +968,53 @@ mod tests {
             FindKey::PassThrough
         );
         assert!(!find.is_open());
+    }
+
+    #[test]
+    fn find_and_replace_fields_delete_words_with_ctrl_backspace_and_delete() {
+        let text = "alpha beta gamma";
+        let rope = Rope::from(text);
+        let mut find = Find::default();
+        find.open_replace(&rope, Selection::at(0), None);
+
+        find.paste("alpha beta gamma", &rope);
+        assert_eq!(find.view().query, "alpha beta gamma");
+
+        // Ctrl-Backspace removes the last word and refreshes search matches.
+        assert_eq!(
+            find.handle_key(key(KeyCode::Backspace, KeyModifiers::CONTROL), &rope),
+            FindKey::Handled(FindOutcome::Jump(0..11))
+        );
+        assert_eq!(find.view().query, "alpha beta ");
+
+        // Move to start and delete the first word with Ctrl-Delete.
+        find.handle_key(key(KeyCode::Home, KeyModifiers::NONE), &rope);
+        assert_eq!(
+            find.handle_key(key(KeyCode::Delete, KeyModifiers::CONTROL), &rope),
+            FindKey::Handled(FindOutcome::Jump(5..11))
+        );
+        assert_eq!(find.view().query, " beta ");
+
+        // Ctrl-Backspace at start of field is a no-op (Stay, no redundant
+        // refresh).
+        assert_eq!(
+            find.handle_key(key(KeyCode::Backspace, KeyModifiers::CONTROL), &rope),
+            FindKey::Handled(FindOutcome::Stay)
+        );
+        assert_eq!(find.view().query, " beta ");
+
+        // Tab to the Replace field and verify word deletion and selection
+        // deletion.
+        find.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), &rope);
+        find.paste("one two three", &rope);
+        find.handle_key(key(KeyCode::Backspace, KeyModifiers::CONTROL), &rope);
+        assert_eq!(find.view().replace.unwrap().value, "one two ");
+        find.handle_key(key(KeyCode::Home, KeyModifiers::NONE), &rope);
+        find.handle_key(key(KeyCode::Delete, KeyModifiers::CONTROL), &rope);
+        assert_eq!(find.view().replace.unwrap().value, " two ");
+        find.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL), &rope);
+        find.handle_key(key(KeyCode::Delete, KeyModifiers::CONTROL), &rope);
+        assert_eq!(find.view().replace.unwrap().value, "");
     }
 
     #[test]

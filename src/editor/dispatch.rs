@@ -58,6 +58,10 @@ pub fn key_action<'a>(
     newline: &str,
     modifiers: KeyModifiers,
 ) -> Action {
+    if modifiers.contains(KeyModifiers::ALT) {
+        return Action::Ignore;
+    }
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
     let extend = modifiers.contains(KeyModifiers::SHIFT);
     let cursor = selection.cursor;
     let range = selection.range();
@@ -75,13 +79,11 @@ pub fn key_action<'a>(
     };
     let next = || cursor + text[local..].graphemes(true).next().map_or(0, str::len);
     match code {
-        KeyCode::Left | KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
-            Action::Move(selection::word_jump(
-                source(),
-                cursor,
-                code == KeyCode::Right,
-            ))
-        }
+        KeyCode::Left | KeyCode::Right if ctrl => Action::Move(selection::word_jump(
+            source(),
+            cursor,
+            code == KeyCode::Right,
+        )),
         KeyCode::Esc => Action::Move(cursor),
         KeyCode::Left if !extend && !range.is_empty() => Action::Move(range.start),
         KeyCode::Right if !extend && !range.is_empty() => Action::Move(range.end),
@@ -99,6 +101,17 @@ pub fn key_action<'a>(
         KeyCode::End => Action::Move(row.hit(u16::MAX)),
         KeyCode::Backspace | KeyCode::Delete if !range.is_empty() => {
             Action::Replace(range, String::new())
+        }
+        KeyCode::Backspace | KeyCode::Delete if ctrl => {
+            let delete = selection::word_delete_range(text, local, code == KeyCode::Delete);
+            if delete.is_empty() {
+                Action::Ignore
+            } else {
+                Action::Replace(
+                    page.start + delete.start..page.start + delete.end,
+                    String::new(),
+                )
+            }
         }
         KeyCode::Backspace if cursor > 0 => Action::Replace(previous()..cursor, String::new()),
         KeyCode::Delete if local < text.len() => Action::Replace(cursor..next(), String::new()),
@@ -353,7 +366,11 @@ impl Editor {
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::CONTROL)
-                    && !matches!(k.code, KeyCode::Left | KeyCode::Right) =>
+                    && (k.modifiers.contains(KeyModifiers::ALT)
+                        || !matches!(
+                            k.code,
+                            KeyCode::Left | KeyCode::Right | KeyCode::Backspace | KeyCode::Delete
+                        )) =>
             {
                 return self.dispatch_ctrl_key(k, quitting, pending, dirty, was_scrolled);
             }
@@ -3437,5 +3454,142 @@ mod tests {
         ));
         assert!(!editor.help.is_open());
         assert_eq!(editor.confirm, Some('q'));
+    }
+
+    #[test]
+    fn ctrl_backspace_and_ctrl_delete_remove_whole_words_and_undo_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let mut editor = super::Editor::new(
+            vec![Tab::new(
+                "note.md".into(),
+                Document::new("hello **world** foo\nbar baz".into()),
+            )],
+            false,
+        );
+
+        // Ctrl-Delete from the start deletes word, space+delims, word, etc.,
+        // stopping at the line break before joining the next line.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), " **world** foo\nbar baz");
+        assert_eq!(editor.tabs[0].selection, Selection::at(0));
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "world** foo\nbar baz");
+
+        // Ctrl-Alt-Delete and Ctrl-Alt-Backspace are ignored.
+        editor.send(
+            Event::Key(KeyEvent::new(
+                KeyCode::Delete,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            )),
+            80,
+            12,
+            now,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            )),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "world** foo\nbar baz");
+
+        // Undo restores each word deletion one step at a time.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), " **world** foo\nbar baz");
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "hello **world** foo\nbar baz"
+        );
+
+        // Move to end of file and use Ctrl-Backspace step by step across the
+        // newline.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "hello **world** foo\nbar "
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "hello **world** foo\n");
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "hello **world** foo");
+
+        // With an active selection, Ctrl-Backspace and Ctrl-Delete delete only
+        // the selection.
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), " **world** foo");
+        assert_eq!(editor.tabs[0].selection, Selection::at(0));
+
+        editor.tabs[0].selection = Selection {
+            anchor: 1,
+            cursor: 3,
+            drag_reveal: None,
+        };
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)),
+            80,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), " world** foo");
+        assert_eq!(editor.tabs[0].selection, Selection::at(1));
     }
 }

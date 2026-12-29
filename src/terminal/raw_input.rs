@@ -1452,6 +1452,14 @@ mod tests {
                 KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT),
             ),
             (
+                &b"\x1b[3;5~"[..],
+                KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+            ),
+            (
+                &b"\x1b[127;5u"[..],
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            ),
+            (
                 &b"\x1b[5;5~"[..],
                 KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL),
             ),
