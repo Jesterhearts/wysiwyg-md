@@ -12,12 +12,24 @@ use crate::style::AnsiColor;
 use crate::style::Effects;
 
 impl Index {
+    #[cfg(test)]
     pub fn formats(
         &self,
         text: &str,
         window: Range<usize>,
         cursor: usize,
         active_match: Option<&Range<usize>>,
+    ) -> Markdown {
+        self.formats_with_text_sizing(text, window, cursor, active_match, false)
+    }
+
+    pub fn formats_with_text_sizing(
+        &self,
+        text: &str,
+        window: Range<usize>,
+        cursor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
     ) -> Markdown {
         let base = window.start;
         let mut result = vec![Format::default(); window.len() + 1];
@@ -201,6 +213,58 @@ impl Index {
                 Style::Color(color) => {
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.foreground = Some(color);
+                    }
+                    continue;
+                }
+                Style::Script {
+                    open,
+                    close,
+                    hide_delimiters,
+                    kind,
+                } => {
+                    // Plain terminals cannot raise or lower text with OSC 66,
+                    // so keep script delimiters visible unless text sizing is
+                    // active.
+                    if !text_sizing {
+                        continue;
+                    }
+                    let inner_start = range.start + open;
+                    let inner_end = range.end - close;
+                    if let Some(script) = kind {
+                        for format in &mut result[local(inner_start)..local(inner_end)] {
+                            format.script = Some(script);
+                        }
+                    }
+                    if range.start < revealed
+                        || (range.start < cursor && cursor < range.end)
+                        || active_match.is_some_and(|m| {
+                            overlaps(m, range.start..inner_start)
+                                || overlaps(m, inner_end..range.end)
+                        })
+                    {
+                        revealed = revealed.max(range.end);
+                        continue;
+                    }
+                    if !hide_delimiters {
+                        continue;
+                    }
+                    hide(
+                        &mut result,
+                        local(range.start)..local(inner_start),
+                        Visibility::HiddenOpening,
+                    );
+                    hide(
+                        &mut result,
+                        local(inner_end)..local(range.end),
+                        Visibility::HiddenClosing,
+                    );
+                    continue;
+                }
+                Style::ScriptRun(kind) => {
+                    if text_sizing {
+                        for format in &mut result[local(range.start)..local(range.end)] {
+                            format.script = Some(kind);
+                        }
                     }
                     continue;
                 }

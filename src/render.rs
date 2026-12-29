@@ -43,11 +43,11 @@ pub(crate) use kitty::collect_kitty_placements;
 use kitty::collect_kitty_placements_excluding;
 use kitty::draw_block_image_row;
 pub(crate) use kitty::emit_kitty_placements;
-use kitty::explicit_width_excluding;
 use kitty::image_label_style;
 #[cfg(test)]
 pub(crate) use kitty::scaled;
 use kitty::scaled_excluding;
+use kitty::unscaled_osc66_excluding;
 pub(crate) use screen::Line;
 pub(crate) use screen::Screen;
 pub(crate) use screen::Span;
@@ -211,7 +211,7 @@ pub(crate) fn draw_frame_with_options(
         if row.scale > 1 {
             scaled_excluding(out, row, y, options.curly_underlines, excluded)?;
         } else if y < size.height {
-            explicit_width_excluding(out, row, y, size.width, options.curly_underlines, excluded)?;
+            unscaled_osc66_excluding(out, row, y, size.width, options.curly_underlines, excluded)?;
         }
         if page.contains_cursor && page.caret.0 == index {
             cursor = Some((page.caret.1, y));
@@ -340,7 +340,7 @@ fn paint_body(
             continue;
         }
         for glyph in &row.glyphs {
-            if glyph.text.is_empty() || glyph.explicit_width.is_some() {
+            if glyph.text.is_empty() || glyph.explicit_width.is_some() || glyph.script.is_some() {
                 continue;
             }
             if glyph.x < area_width {

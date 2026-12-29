@@ -7,6 +7,7 @@ use crate::find::Highlights;
 use crate::images::DecodeKey;
 use crate::markdown::Link;
 use crate::markdown::Preview;
+use crate::markdown::Script;
 use crate::markdown::Task;
 use crate::selection::Selection;
 use crate::spell::SpellChecker;
@@ -45,6 +46,7 @@ pub struct Glyph<'a> {
     pub explicit_width: Option<u8>,
     pub offset: usize,
     pub modifiers: Effects,
+    pub script: Option<Script>,
     pub foreground: Option<Color>,
     pub selected: bool,
     pub matched: bool,

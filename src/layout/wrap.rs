@@ -472,7 +472,13 @@ pub(super) fn rows<'a>(
     let rest = &highlights.matches[first..];
     let count = rest.partition_point(|r| r.start < window.end);
     let window_matches = &rest[..count];
-    let markdown = index.formats(text, window.clone(), reveal_cursor, highlights.active);
+    let markdown = index.formats_with_text_sizing(
+        text,
+        window.clone(),
+        reveal_cursor,
+        highlights.active,
+        view.kitty,
+    );
     let formats = markdown.formats;
     let links = markdown.links;
     let tasks = markdown.tasks;
@@ -696,6 +702,7 @@ pub(super) fn rows<'a>(
                             explicit_width: None,
                             offset: i,
                             modifiers: format.modifiers,
+                            script: None,
                             foreground: format.foreground,
                             selected: selected.contains(&i),
                             matched,
@@ -755,6 +762,9 @@ pub(super) fn rows<'a>(
                         explicit_width,
                         offset: i,
                         modifiers: format.modifiers,
+                        script: (number.is_none() && format.replacement.is_none())
+                            .then_some(format.script)
+                            .flatten(),
                         foreground: format.foreground,
                         selected: selected.contains(&i),
                         matched,

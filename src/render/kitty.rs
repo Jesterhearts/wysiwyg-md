@@ -18,6 +18,7 @@ use crate::layout::BlockImageRow;
 use crate::layout::ImageLabelKind;
 use crate::layout::Page;
 use crate::layout::Row;
+use crate::markdown::Script;
 use crate::spell::MenuRect;
 use crate::style::AnsiColor;
 use crate::style::MATCH_STYLE;
@@ -294,7 +295,37 @@ pub(crate) fn scaled(
     scaled_excluding(out, row, y, true, None)
 }
 
-pub(crate) fn explicit_width_excluding(
+fn heading_fraction(
+    heading: Option<usize>,
+    script: Option<Script>,
+) -> &'static str {
+    match (heading, script) {
+        (Some(3), None) => ":n=7:d=8:v=2:h=2",
+        (Some(4), None) => ":n=3:d=4:v=2:h=2",
+        (Some(5), None) => ":n=5:d=8:v=2:h=2",
+        (Some(6), None) => ":n=4:d=7:v=2:h=2",
+        (_, None) => "",
+        (Some(3), Some(Script::Superscript)) => ":n=4:d=9:v=0:h=2",
+        (Some(3), Some(Script::Subscript)) => ":n=4:d=9:v=1:h=2",
+        (Some(4), Some(Script::Superscript)) => ":n=3:d=8:v=0:h=2",
+        (Some(4), Some(Script::Subscript)) => ":n=3:d=8:v=1:h=2",
+        (Some(5), Some(Script::Superscript)) => ":n=4:d=13:v=0:h=2",
+        (Some(5), Some(Script::Subscript)) => ":n=4:d=13:v=1:h=2",
+        (Some(6), Some(Script::Superscript)) => ":n=2:d=7:v=0:h=2",
+        (Some(6), Some(Script::Subscript)) => ":n=2:d=7:v=1:h=2",
+        (_, Some(Script::Superscript)) => ":n=1:d=2:v=0:h=2",
+        (_, Some(Script::Subscript)) => ":n=1:d=2:v=1:h=2",
+    }
+}
+
+fn unscaled_script_prefix(script: Script) -> &'static str {
+    match script {
+        Script::Superscript => "n=1:d=2:v=0:h=2",
+        Script::Subscript => "n=1:d=2:v=1:h=2",
+    }
+}
+
+pub(crate) fn unscaled_osc66_excluding(
     out: &mut impl Write,
     row: &Row,
     y: u16,
@@ -304,9 +335,9 @@ pub(crate) fn explicit_width_excluding(
 ) -> io::Result<()> {
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
-        let Some(explicit) = glyph.explicit_width else {
+        if glyph.explicit_width.is_none() && glyph.script.is_none() {
             continue;
-        };
+        }
         if glyph.text.is_empty() {
             continue;
         }
@@ -323,7 +354,23 @@ pub(crate) fn explicit_width_excluding(
             current_style = Some(style);
         }
         queue!(out, MoveTo(glyph.x, y))?;
-        write!(out, "\x1b]66;w={explicit};{}\x1b\\", glyph.text)?;
+        match (glyph.script, glyph.explicit_width) {
+            (Some(script), Some(explicit)) => write!(
+                out,
+                "\x1b]66;{}:w={};{}\x1b\\",
+                unscaled_script_prefix(script),
+                explicit,
+                glyph.text
+            )?,
+            (Some(script), None) => write!(
+                out,
+                "\x1b]66;{};{}\x1b\\",
+                unscaled_script_prefix(script),
+                glyph.text
+            )?,
+            (None, Some(explicit)) => write!(out, "\x1b]66;w={explicit};{}\x1b\\", glyph.text)?,
+            (None, None) => unreachable!(),
+        }
     }
     if let Some(style) = current_style {
         reset_style(out, style)?;
@@ -338,15 +385,11 @@ pub(crate) fn scaled_excluding(
     curly_underlines: bool,
     excluded: Option<MenuRect>,
 ) -> io::Result<()> {
-    let fraction = match row.heading {
-        Some(3) => ":n=7:d=8:v=2:h=2",
-        Some(4) => ":n=3:d=4:v=2:h=2",
-        Some(5) => ":n=5:d=8:v=2:h=2",
-        Some(6) => ":n=4:d=7:v=2:h=2",
-        _ => "",
-    };
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
+        if glyph.text.is_empty() {
+            continue;
+        }
         let glyph_cols = glyph.width.max(1);
         if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, row.scale)) {
             continue;
@@ -356,6 +399,7 @@ pub(crate) fn scaled_excluding(
             write_style_transition(out, current_style.unwrap_or_default(), style)?;
             current_style = Some(style);
         }
+        let fraction = heading_fraction(row.heading, glyph.script);
         queue!(out, MoveTo(glyph.x, y))?;
         if let Some(explicit) = glyph.explicit_width {
             write!(
@@ -1184,7 +1228,7 @@ mod tests {
         // emission; popup starting at col 3 must keep it.
         let body_row = &page.rows[2];
         let mut body_excluded = Vec::new();
-        super::explicit_width_excluding(
+        super::unscaled_osc66_excluding(
             &mut body_excluded,
             body_row,
             5,
@@ -1201,7 +1245,7 @@ mod tests {
         assert!(body_excluded.is_empty());
 
         let mut body_kept = Vec::new();
-        super::explicit_width_excluding(
+        super::unscaled_osc66_excluding(
             &mut body_kept,
             body_row,
             5,
@@ -1217,5 +1261,215 @@ mod tests {
         .unwrap();
         let body_wire = String::from_utf8(body_kept).unwrap();
         assert!(body_wire.contains("\x1b]66;w=2;\u{2014}\x1b\\"));
+    }
+
+    #[test]
+    fn superscript_and_subscript_emit_osc66_in_kitty_mode_and_stay_plain_otherwise() {
+        let text = "2^10^ and H~2~O and x^a\u{2600}b^\n# A^b^ C~d~\n### E^f^ G~h~\n| 2^3^ | H~2~O \
+                    |\n| --- | --- |\n";
+        let page = crate::layout::test_layout_with_caps(text, text.len(), 60, 20, true, true);
+
+        // Row 0: body line hides `^` and `~` in Kitty mode and marks script
+        // glyphs for OSC 66 fractional sizing.
+        let body = &page.rows[0];
+        let body_text: String = body.glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(body_text, "210 and H2O and xa\u{2600}b");
+        let mut wire_buf = Vec::new();
+        super::unscaled_osc66_excluding(&mut wire_buf, body, 0, 60, true, None).unwrap();
+        let wire = String::from_utf8(wire_buf).unwrap();
+        assert!(wire.contains("\x1b]66;n=1:d=2:v=0:h=2;1\x1b\\"));
+        assert!(wire.contains("\x1b]66;n=1:d=2:v=0:h=2;0\x1b\\"));
+        assert!(wire.contains("\x1b]66;n=1:d=2:v=1:h=2;2\x1b\\"));
+        assert!(wire.contains("\x1b]66;n=1:d=2:v=0:h=2:w=2;\u{2600}\x1b\\"));
+
+        // Popup overlapping the superscript `1` excludes it without affecting
+        // other script glyphs on the row.
+        let mut pop_buf = Vec::new();
+        super::unscaled_osc66_excluding(
+            &mut pop_buf,
+            body,
+            0,
+            60,
+            true,
+            Some(crate::spell::MenuRect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            }),
+        )
+        .unwrap();
+        let pop_wire = String::from_utf8(pop_buf).unwrap();
+        assert!(!pop_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;1\x1b\\"));
+        assert!(pop_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;0\x1b\\"));
+
+        // Row 1: H1 scaled heading combines integer scale with script fraction.
+        let mut h1_buf = Vec::new();
+        scaled(&mut h1_buf, &page.rows[1], 1).unwrap();
+        let h1_wire = String::from_utf8(h1_buf).unwrap();
+        assert!(h1_wire.contains("\x1b]66;s=3;A\x1b\\"));
+        assert!(h1_wire.contains("\x1b]66;s=3:n=1:d=2:v=0:h=2;b\x1b\\"));
+        assert!(h1_wire.contains("\x1b]66;s=3:n=1:d=2:v=1:h=2;d\x1b\\"));
+
+        // Row 2: H3 fractional heading scales script text further down.
+        let mut h3_buf = Vec::new();
+        scaled(&mut h3_buf, &page.rows[2], 4).unwrap();
+        let h3_wire = String::from_utf8(h3_buf).unwrap();
+        assert!(h3_wire.contains("\x1b]66;s=2:n=7:d=8:v=2:h=2;E\x1b\\"));
+        assert!(h3_wire.contains("\x1b]66;s=2:n=4:d=9:v=0:h=2;f\x1b\\"));
+        assert!(h3_wire.contains("\x1b]66;s=2:n=4:d=9:v=1:h=2;h\x1b\\"));
+
+        // Row 3: table header row also emits OSC 66 for script cells.
+        let mut tbl_buf = Vec::new();
+        super::unscaled_osc66_excluding(&mut tbl_buf, &page.rows[3], 6, 60, true, None).unwrap();
+        let tbl_wire = String::from_utf8(tbl_buf).unwrap();
+        assert!(tbl_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;3\x1b\\"));
+        assert!(tbl_wire.contains("\x1b]66;n=1:d=2:v=1:h=2;2\x1b\\"));
+
+        // Cursor inside `^10^` reveals `^` at normal size while keeping `10`
+        // styled as superscript.
+        let inside = crate::layout::test_layout_with_caps(text, 2, 60, 20, true, true);
+        let inside_body = &inside.rows[0];
+        let inside_text: String = inside_body.glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(inside_text, "2^10^ and H2O and xa\u{2600}b");
+        assert_eq!(inside_body.glyphs[1].text, "^");
+        assert_eq!(inside_body.glyphs[1].script, None);
+        assert_eq!(
+            inside_body.glyphs[2].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+
+        // Nested script spans keep their inner delimiters visible and retain
+        // the outer script level so `x^a~b~c^` is not flattened to baseline
+        // subscript.
+        let nested = "x^a~b~c^";
+        let nested_page =
+            crate::layout::test_layout_with_caps(nested, nested.len(), 60, 20, true, true);
+        let nested_row = &nested_page.rows[0];
+        let nested_text: String = nested_row.glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(nested_text, "xa~b~c");
+        assert_eq!(nested_row.glyphs[0].script, None);
+        for glyph in &nested_row.glyphs[1..] {
+            assert_eq!(
+                glyph.script,
+                Some(crate::markdown::Script::Superscript),
+                "nested glyph {:?} must keep outer superscript",
+                glyph.text
+            );
+        }
+
+        // Script spans containing inline math or image previews keep their
+        // delimiters visible because image placements cannot use OSC 66 script
+        // positioning.
+        for with_preview in ["x ^$2$^", "x ^![dot](a.png)^"] {
+            let preview_page = crate::layout::test_layout_with_caps(
+                with_preview,
+                with_preview.len(),
+                60,
+                20,
+                true,
+                true,
+            );
+            let row_text: String = preview_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+            assert_eq!(row_text.matches('^').count(), 2, "{with_preview}");
+            assert!(
+                preview_page.rows[0]
+                    .glyphs
+                    .iter()
+                    .all(|g| g.script.is_none()),
+                "{with_preview}"
+            );
+        }
+
+        // Multiline scripts inside blockquotes and lists keep continuation
+        // prefixes unscaled at baseline height while styling the script text.
+        let quoted = "> > x^a\n> > b^\n\n- x^a\n  b^";
+        let quoted_page =
+            crate::layout::test_layout_with_caps(quoted, quoted.len(), 60, 20, true, true);
+        let row2 = &quoted_page.rows[1];
+        assert_eq!(row2.glyphs[0].text, "\u{2502}");
+        assert_eq!(row2.glyphs[0].script, None);
+        assert_eq!(row2.glyphs[1].text, " ");
+        assert_eq!(row2.glyphs[1].script, None);
+        assert_eq!(row2.glyphs[2].text, "\u{2502}");
+        assert_eq!(row2.glyphs[2].script, None);
+        assert_eq!(row2.glyphs[3].text, " ");
+        assert_eq!(row2.glyphs[3].script, None);
+        assert_eq!(row2.glyphs[4].text, "b");
+        assert_eq!(
+            row2.glyphs[4].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+        let list_cont = &quoted_page.rows[4];
+        assert_eq!(list_cont.glyphs[0].text, " ");
+        assert_eq!(list_cont.glyphs[0].script, None);
+        assert_eq!(list_cont.glyphs[1].text, " ");
+        assert_eq!(list_cont.glyphs[1].script, None);
+        assert_eq!(list_cont.glyphs[2].text, "b");
+        assert_eq!(
+            list_cont.glyphs[2].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+
+        // Windowed multiline scripts preserve preview fallback and combining-
+        // mark delimiter decisions even when the trigger lies outside the
+        // layout window.
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let multi_preview = "x ^$2$\nline 1\nline 2\nend^";
+        let tail_start = multi_preview.find("end^").unwrap();
+        let preview_idx = crate::markdown::Preview::new(multi_preview, &mut cache);
+        let tail_md = preview_idx
+            .window(tail_start..multi_preview.len())
+            .formats_with_text_sizing(
+                &multi_preview[tail_start..],
+                tail_start..multi_preview.len(),
+                usize::MAX,
+                None,
+                true,
+            );
+        assert!(!tail_md.formats[multi_preview.len() - 1].is_hidden());
+        assert_eq!(tail_md.formats[tail_start].script, None);
+
+        let multi_comb = "x^line 1\nline 2\nend^\u{301}z";
+        let head_end = multi_comb.find('\n').unwrap();
+        let comb_idx = crate::markdown::Preview::new(multi_comb, &mut cache);
+        let head_md = comb_idx.window(0..head_end).formats_with_text_sizing(
+            &multi_comb[..head_end],
+            0..head_end,
+            usize::MAX,
+            None,
+            true,
+        );
+        assert!(!head_md.formats[1].is_hidden());
+        assert_eq!(
+            head_md.formats[2].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+
+        // Combining marks attached to a script delimiter keep delimiters
+        // visible so the combining mark is never dropped.
+        let combining = "x^a^\u{301}z";
+        let comb_page =
+            crate::layout::test_layout_with_caps(combining, combining.len(), 60, 20, true, true);
+        let comb_text: String = comb_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(comb_text, "x^a^\u{301}z");
+        assert_eq!(
+            comb_page.rows[0].glyphs[2].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+
+        // Plain mode and foot-like explicit-width-only mode keep delimiters
+        // visible and emit no fractional OSC 66 sizing.
+        for explicit in [false, true] {
+            let plain =
+                crate::layout::test_layout_with_caps(text, text.len(), 60, 20, false, explicit);
+            let plain_text: String = plain.rows[0].glyphs.iter().map(|g| g.text).collect();
+            assert_eq!(plain_text, "2^10^ and H~2~O and x^a\u{2600}b^");
+            let mut plain_buf = Vec::new();
+            super::unscaled_osc66_excluding(&mut plain_buf, &plain.rows[0], 0, 60, true, None)
+                .unwrap();
+            let plain_wire = String::from_utf8(plain_buf).unwrap();
+            assert!(!plain_wire.contains("n=1:d=2"));
+        }
     }
 }

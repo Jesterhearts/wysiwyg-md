@@ -217,6 +217,12 @@ pub enum Visibility {
     HiddenClosing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Script {
+    Superscript,
+    Subscript,
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Format {
     pub visibility: Visibility,
@@ -225,6 +231,7 @@ pub struct Format {
     pub rule: bool,
     pub heading: Option<usize>,
     pub modifiers: Effects,
+    pub script: Option<Script>,
     pub foreground: Option<Color>,
     pub no_image: bool,
 }
@@ -310,6 +317,13 @@ enum Style {
     },
     Number(u64),
     Inline(usize, Effects),
+    Script {
+        open: usize,
+        close: usize,
+        hide_delimiters: bool,
+        kind: Option<Script>,
+    },
+    ScriptRun(Script),
     Color(Color),
 }
 

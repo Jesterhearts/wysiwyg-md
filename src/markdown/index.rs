@@ -11,6 +11,7 @@ use md_syntax::InlineKind;
 use md_syntax::LinkKind;
 use md_syntax::ListItem;
 use md_syntax::ListKind;
+use md_syntax::TextLine;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
 use md_syntax::html::HtmlDocument;
@@ -25,6 +26,7 @@ use super::ImageKind;
 use super::ImageSizeHint;
 use super::Index;
 use super::Link;
+use super::Script;
 use super::Style;
 use super::SyntaxCache;
 use super::Target;
@@ -229,7 +231,7 @@ pub(super) fn build_index_from_blocks_with_html(
                                 visit_inlines(
                                     source,
                                     &cell.inlines,
-                                    false,
+                                    &[],
                                     heading_depth,
                                     table_depth,
                                     &html_doc,
@@ -266,7 +268,7 @@ pub(super) fn build_index_from_blocks_with_html(
                         visit_inlines(
                             source,
                             inlines,
-                            lines.len() > 1,
+                            lines,
                             heading_depth,
                             table_depth,
                             &html_doc,
@@ -279,7 +281,7 @@ pub(super) fn build_index_from_blocks_with_html(
                         visit_inlines(
                             source,
                             inlines,
-                            lines.len() > 1,
+                            lines,
                             heading_depth,
                             table_depth,
                             &html_doc,
@@ -390,7 +392,7 @@ pub(super) fn build_index_from_blocks_with_html(
 fn visit_inlines(
     source: &dyn TextSource,
     inlines: &[Inline],
-    may_be_multiline: bool,
+    lines: &[TextLine],
     heading_depth: usize,
     table_depth: usize,
     html_doc: &HtmlDocument,
@@ -402,11 +404,18 @@ fn visit_inlines(
         Enter(&'a Inline),
         ExitAutolink,
         ExitImage,
+        ExitScript {
+            inl: &'a Inline,
+            kind: Script,
+            images_before: usize,
+        },
         AppendAlt(&'static str),
     }
 
+    let may_be_multiline = lines.len() > 1;
     let mut image_stack: Vec<usize> = Vec::new();
     let mut autolink_depth = 0usize;
+    let mut script_depth = 0usize;
     let mut stack: Vec<Step<'_>> = inlines.iter().rev().map(Step::Enter).collect();
 
     while let Some(step) = stack.pop() {
@@ -416,6 +425,26 @@ fn visit_inlines(
             }
             Step::ExitImage => {
                 let _ = image_stack.pop();
+            }
+            Step::ExitScript {
+                inl,
+                kind,
+                images_before,
+            } => {
+                script_depth = script_depth.saturating_sub(1);
+                let has_md_preview = result.images.len() > images_before;
+                if !has_md_preview {
+                    try_push_script(
+                        source,
+                        inl,
+                        lines,
+                        kind,
+                        heading_depth,
+                        table_depth,
+                        html_doc,
+                        result,
+                    );
+                }
             }
             Step::AppendAlt(text) => {
                 append_image_alt(&image_stack, result, text);
@@ -526,10 +555,28 @@ fn visit_inlines(
                             stack.push(Step::Enter(child));
                         }
                     }
-                    InlineKind::Superscript { children } | InlineKind::Subscript { children } => {
-                        // Terminal cells cannot raise or lower script text, so
-                        // keep `^` and `~` delimiters visible while still
-                        // styling any nested children inside the span.
+                    InlineKind::Superscript { children } => {
+                        if script_depth == 0 {
+                            script_depth += 1;
+                            stack.push(Step::ExitScript {
+                                inl,
+                                kind: Script::Superscript,
+                                images_before: result.images.len(),
+                            });
+                        }
+                        for child in children.iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                    }
+                    InlineKind::Subscript { children } => {
+                        if script_depth == 0 {
+                            script_depth += 1;
+                            stack.push(Step::ExitScript {
+                                inl,
+                                kind: Script::Subscript,
+                                images_before: result.images.len(),
+                            });
+                        }
                         for child in children.iter().rev() {
                             stack.push(Step::Enter(child));
                         }
@@ -737,6 +784,151 @@ fn push_delimited_style(
             inl.range.start()..inl.range.end(),
             Style::Inline(open.len(), modifier),
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_push_script(
+    source: &dyn TextSource,
+    inl: &Inline,
+    lines: &[TextLine],
+    kind: Script,
+    heading_depth: usize,
+    table_depth: usize,
+    html_doc: &HtmlDocument,
+    result: &mut Index,
+) {
+    let Some((open, close)) = inl.delimiter_ranges() else {
+        return;
+    };
+    if (open.is_empty() && close.is_empty()) || open.end() >= close.start() {
+        return;
+    }
+    let inner = TextRange::new(open.end(), close.start());
+    if heading_depth == 0 && table_depth == 0 && has_html_image_in(html_doc, inner) {
+        return;
+    }
+    let hide_delimiters =
+        is_standalone_delimiter(source, open) && is_standalone_delimiter(source, close);
+    let range = inl.range.start()..inl.range.end();
+    let first_line = lines.partition_point(|line| line.range.end() <= inner.start());
+    let single_line = lines.len() <= 1
+        || lines.get(first_line).is_some_and(|line| {
+            line.range.start() <= inner.start() && inner.end() <= line.range.end()
+        });
+    if single_line {
+        result.push(
+            range,
+            Style::Script {
+                open: open.len(),
+                close: close.len(),
+                hide_delimiters,
+                kind: Some(kind),
+            },
+        );
+    } else {
+        result.push(
+            range,
+            Style::Script {
+                open: open.len(),
+                close: close.len(),
+                hide_delimiters,
+                kind: None,
+            },
+        );
+        // Clip multiline script styling to container-stripped content lines so
+        // continuation prefixes (blockquote bars, list indentation, footnotes)
+        // stay at baseline height.
+        for line in &lines[first_line..] {
+            if line.range.start() >= inner.end() {
+                break;
+            }
+            let seg_start = line.range.start().max(inner.start());
+            let seg_end = line.range.end().min(inner.end());
+            if seg_start < seg_end {
+                result.push(seg_start..seg_end, Style::ScriptRun(kind));
+            }
+        }
+    }
+}
+
+fn has_html_image_in(
+    html_doc: &HtmlDocument,
+    inner: TextRange,
+) -> bool {
+    let idx = html_doc
+        .images
+        .partition_point(|img| img.range.end() <= inner.start());
+    html_doc
+        .images
+        .get(idx)
+        .is_some_and(|img| img.range.start() < inner.end())
+}
+
+fn is_standalone_delimiter(
+    source: &dyn TextSource,
+    delim: TextRange,
+) -> bool {
+    is_grapheme_boundary_in_source(source, delim.start())
+        && is_grapheme_boundary_in_source(source, delim.end())
+}
+
+fn floor_char_boundary(
+    source: &dyn TextSource,
+    mut pos: usize,
+) -> usize {
+    while pos > 0 && source.byte_at(pos).is_some_and(|b| b & 0xC0 == 0x80) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn ceil_char_boundary(
+    source: &dyn TextSource,
+    mut pos: usize,
+) -> usize {
+    let len = source.byte_len();
+    while pos < len && source.byte_at(pos).is_some_and(|b| b & 0xC0 == 0x80) {
+        pos += 1;
+    }
+    pos
+}
+
+fn is_grapheme_boundary_in_source(
+    source: &dyn TextSource,
+    offset: usize,
+) -> bool {
+    let len = source.byte_len();
+    if offset == 0 || offset >= len {
+        return true;
+    }
+    let Some(prev) = source.byte_at(offset - 1) else {
+        return true;
+    };
+    let Some(next) = source.byte_at(offset) else {
+        return true;
+    };
+    if prev.is_ascii() && next.is_ascii() {
+        return !(prev == b'\r' && next == b'\n');
+    }
+    const CHUNK: usize = 64;
+    let chunk_start = floor_char_boundary(source, offset.saturating_sub(CHUNK));
+    let chunk_end = ceil_char_boundary(source, (offset + CHUNK).min(len));
+    let chunk = source.slice_range(TextRange::new(chunk_start, chunk_end));
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(offset, len, true);
+    loop {
+        match cursor.is_boundary(&chunk, chunk_start) {
+            Ok(is_boundary) => return is_boundary,
+            Err(unicode_segmentation::GraphemeIncomplete::PreContext(needed)) => {
+                if needed == 0 {
+                    return false;
+                }
+                let prev_start = floor_char_boundary(source, needed.saturating_sub(CHUNK));
+                let prev_chunk = source.slice_range(TextRange::new(prev_start, needed));
+                cursor.provide_context(&prev_chunk, prev_start);
+            }
+            Err(_) => return false,
+        }
     }
 }
 
