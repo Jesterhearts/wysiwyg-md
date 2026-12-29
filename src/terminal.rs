@@ -1,5 +1,7 @@
 use std::io;
 use std::sync::Once;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -12,6 +14,7 @@ use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::execute;
+use crossterm::queue;
 use crossterm::terminal::EnterAlternateScreen;
 use crossterm::terminal::LeaveAlternateScreen;
 use crossterm::terminal::disable_raw_mode;
@@ -37,6 +40,12 @@ pub(crate) use probe::is_kitty_graphics_probe_ok;
 
 pub const ENABLE_SHIFT_CLICK: &str = "\x1b[>1s";
 pub const DISABLE_SHIFT_CLICK: &str = "\x1b[>0s";
+const PUSH_TITLE: &str = "\x1b[22;0t";
+const POP_TITLE: &str = "\x1b[23;0t";
+const CLEAR_TITLE: &str = "\x1b]0;\x07";
+
+static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
+static TITLE_MODIFIED: AtomicBool = AtomicBool::new(false);
 
 pub struct EnableShiftClick;
 
@@ -70,6 +79,115 @@ impl crossterm::Command for DisableShiftClick {
     }
 }
 
+struct PushTitle;
+
+impl crossterm::Command for PushTitle {
+    fn write_ansi(
+        &self,
+        f: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
+        f.write_str(PUSH_TITLE)
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PopTitle;
+
+impl crossterm::Command for PopTitle {
+    fn write_ansi(
+        &self,
+        f: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
+        f.write_str(POP_TITLE)
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ClearTitle;
+
+impl crossterm::Command for ClearTitle {
+    fn write_ansi(
+        &self,
+        f: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
+        f.write_str(CLEAR_TITLE)
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SetWindowTitle<'a>(&'a str);
+
+impl crossterm::Command for SetWindowTitle<'_> {
+    fn write_ansi(
+        &self,
+        f: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
+        write!(f, "\x1b]0;{}\x07", self.0)
+    }
+
+    // Skip WinAPI title updates when ANSI escapes are unavailable because
+    // PushTitle, ClearTitle, and PopTitle have no matching WinAPI restore path.
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn format_window_title(filename: &str) -> String {
+    let mut title = String::with_capacity("Editing ".len() + filename.len());
+    title.push_str("Editing ");
+    let start_len = title.len();
+    // Strip control characters so filenames cannot terminate the OSC sequence
+    // early and inject arbitrary terminal commands.
+    for ch in filename.chars().filter(|c| !c.is_control()) {
+        title.push(ch);
+    }
+    if title.len() == start_len {
+        title.truncate("Editing".len());
+    }
+    title
+}
+
+pub(crate) fn sync_window_title_with(
+    last_title: &mut Option<String>,
+    filename: &str,
+    emit: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<bool> {
+    let title = format_window_title(filename);
+    if last_title.as_deref() == Some(title.as_str()) {
+        return Ok(false);
+    }
+    emit(&title)?;
+    *last_title = Some(title);
+    Ok(true)
+}
+
+pub fn sync_window_title(
+    out: &mut impl io::Write,
+    last_title: &mut Option<String>,
+    filename: &str,
+) -> io::Result<bool> {
+    sync_window_title_with(last_title, filename, |title| {
+        execute!(out, SetWindowTitle(title))
+    })
+}
+
+pub fn mark_title_modified() {
+    TITLE_MODIFIED.store(true, Ordering::Release);
+}
+
 pub struct TerminalSession {
     _private: (),
 }
@@ -78,10 +196,12 @@ impl TerminalSession {
     pub fn enter() -> io::Result<Self> {
         install_panic_restore_hook();
         enable_raw_mode()?;
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+        if let Err(err) = write_enter_sequences(&mut io::stdout()) {
             restore_terminal();
             return Err(err);
         }
+        TITLE_PUSHED.store(true, Ordering::Release);
+        TITLE_MODIFIED.store(false, Ordering::Release);
         Ok(Self { _private: () })
     }
 }
@@ -97,8 +217,43 @@ pub fn terminal_size() -> io::Result<Size> {
     Ok(Size::new(width, height))
 }
 
+fn write_enter_sequences(out: &mut impl io::Write) -> io::Result<()> {
+    execute!(out, EnterAlternateScreen, PushTitle)
+}
+
+fn queue_restore_title_sequences(
+    out: &mut impl io::Write,
+    clear_title: bool,
+    pop_title: bool,
+) -> io::Result<()> {
+    // Clear the title before popping the stack: terminals without CSI 22/23
+    // title-stack support (such as st) reset to their default title instead of
+    // keeping "Editing <filename>", while terminals with a stack immediately
+    // restore the pushed title on top of it.
+    if clear_title {
+        queue!(out, ClearTitle)?;
+    }
+    if pop_title {
+        queue!(out, PopTitle)?;
+    }
+    Ok(())
+}
+
+fn write_restore_sequences(
+    out: &mut impl io::Write,
+    clear_title: bool,
+    pop_title: bool,
+) -> io::Result<()> {
+    queue_restore_title_sequences(out, clear_title, pop_title)?;
+    execute!(out, LeaveAlternateScreen, crossterm::cursor::Show)
+}
+
 fn restore_terminal() {
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    // Only clear or pop the title once, even if both the panic hook and Drop
+    // run.
+    let clear_title = TITLE_MODIFIED.swap(false, Ordering::AcqRel);
+    let pop_title = TITLE_PUSHED.swap(false, Ordering::AcqRel);
+    let _ = write_restore_sequences(&mut io::stdout(), clear_title, pop_title);
     let _ = disable_raw_mode();
 }
 
@@ -280,11 +435,191 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::time::Duration;
     use std::time::Instant;
 
+    use crossterm::Command;
+    use crossterm::execute;
+
+    use super::CLEAR_TITLE;
+    use super::ClearTitle;
+    use super::POP_TITLE;
+    use super::PUSH_TITLE;
+    use super::PopTitle;
+    use super::PushTitle;
+    use super::SetWindowTitle;
+    use super::format_window_title;
     use super::poll_next_input_or_image;
+    use super::queue_restore_title_sequences;
+    use super::sync_window_title;
+    use super::sync_window_title_with;
+    use super::write_enter_sequences;
+    use super::write_restore_sequences;
     use crate::images::ImageStore;
+
+    #[test]
+    fn format_window_title_handles_plain_special_and_control_filenames() {
+        assert_eq!(format_window_title("notes.md"), "Editing notes.md");
+        assert_eq!(format_window_title("my draft.md"), "Editing my draft.md");
+        assert_eq!(format_window_title("untitled.md"), "Editing untitled.md");
+        assert_eq!(format_window_title("[stdin]"), "Editing [stdin]");
+        assert_eq!(format_window_title("界.md"), "Editing 界.md");
+        assert_eq!(
+            format_window_title("bad\x1b]0;injected\x07\u{9c}\r\n\x7f.md"),
+            "Editing bad]0;injected.md"
+        );
+        assert_eq!(format_window_title(""), "Editing");
+        assert_eq!(format_window_title("\x07\x1b\n"), "Editing");
+    }
+
+    #[test]
+    fn title_commands_encode_expected_ansi_sequences() {
+        let mut push = String::new();
+        PushTitle.write_ansi(&mut push).unwrap();
+        assert_eq!(push, PUSH_TITLE);
+
+        let mut clear = String::new();
+        ClearTitle.write_ansi(&mut clear).unwrap();
+        assert_eq!(clear, CLEAR_TITLE);
+
+        let mut pop = String::new();
+        PopTitle.write_ansi(&mut pop).unwrap();
+        assert_eq!(pop, POP_TITLE);
+
+        let mut set = String::new();
+        SetWindowTitle("Editing notes.md")
+            .write_ansi(&mut set)
+            .unwrap();
+        assert_eq!(set, "\x1b]0;Editing notes.md\x07");
+    }
+
+    #[test]
+    fn sync_window_title_emits_only_on_change_and_preserves_cache_on_error() {
+        let mut emitted = Vec::new();
+        let mut last = None;
+
+        let changed = sync_window_title_with(&mut last, "notes.md", |title| {
+            let mut seq = String::new();
+            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
+            emitted.push(seq);
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(emitted, vec!["\x1b]0;Editing notes.md\x07"]);
+        assert_eq!(last.as_deref(), Some("Editing notes.md"));
+
+        // Repeating the same filename emits nothing.
+        emitted.clear();
+        let changed = sync_window_title_with(&mut last, "notes.md", |_| {
+            panic!("unchanged title must not emit")
+        })
+        .unwrap();
+        assert!(!changed);
+        assert!(emitted.is_empty());
+
+        // Switching to a different filename emits the new title.
+        let changed = sync_window_title_with(&mut last, "draft.md", |title| {
+            let mut seq = String::new();
+            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
+            emitted.push(seq);
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(emitted, vec!["\x1b]0;Editing draft.md\x07"]);
+        assert_eq!(last.as_deref(), Some("Editing draft.md"));
+
+        // Control characters are stripped before emitting OSC 0.
+        emitted.clear();
+        sync_window_title_with(&mut last, "a\x07b\x1bc.md", |title| {
+            let mut seq = String::new();
+            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
+            emitted.push(seq);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(emitted, vec!["\x1b]0;Editing abc.md\x07"]);
+
+        // An emit error leaves the cached title unchanged so a retry still
+        // writes.
+        let err = sync_window_title_with(&mut last, "retry.md", |_| {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        });
+        assert!(err.is_err());
+        assert_eq!(last.as_deref(), Some("Editing abc.md"));
+        emitted.clear();
+        let changed = sync_window_title_with(&mut last, "retry.md", |title| {
+            let mut seq = String::new();
+            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
+            emitted.push(seq);
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(emitted, vec!["\x1b]0;Editing retry.md\x07"]);
+    }
+
+    #[test]
+    fn session_and_title_writers_match_active_crossterm_backend() {
+        #[cfg(windows)]
+        let ansi_supported = PushTitle.is_ansi_code_supported();
+        #[cfg(not(windows))]
+        let ansi_supported = true;
+
+        let mut push_out = Vec::new();
+        execute!(push_out, PushTitle).unwrap();
+        let push_out = String::from_utf8(push_out).unwrap();
+
+        let mut set_out = Vec::new();
+        let mut last = None;
+        let changed = sync_window_title(&mut set_out, &mut last, "notes.md").unwrap();
+        assert!(changed);
+        let set_out = String::from_utf8(set_out).unwrap();
+
+        let mut restore_title_both = Vec::new();
+        queue_restore_title_sequences(&mut restore_title_both, true, true).unwrap();
+        let restore_title_both = String::from_utf8(restore_title_both).unwrap();
+
+        if ansi_supported {
+            assert_eq!(push_out, PUSH_TITLE);
+            assert_eq!(set_out, "\x1b]0;Editing notes.md\x07");
+            assert_eq!(restore_title_both, format!("{CLEAR_TITLE}{POP_TITLE}"));
+
+            let mut entered = Vec::new();
+            write_enter_sequences(&mut entered).unwrap();
+            let entered = String::from_utf8(entered).unwrap();
+            assert!(entered.contains(PUSH_TITLE));
+
+            let mut restored_both = Vec::new();
+            write_restore_sequences(&mut restored_both, true, true).unwrap();
+            let restored_both = String::from_utf8(restored_both).unwrap();
+            let clear_pos = restored_both
+                .find(CLEAR_TITLE)
+                .expect("expected clear title fallback");
+            let pop_pos = restored_both
+                .find(POP_TITLE)
+                .expect("expected pop title sequence");
+            assert!(clear_pos < pop_pos);
+
+            let mut restored_pop_only = Vec::new();
+            write_restore_sequences(&mut restored_pop_only, false, true).unwrap();
+            let restored_pop_only = String::from_utf8(restored_pop_only).unwrap();
+            assert!(!restored_pop_only.contains(CLEAR_TITLE));
+            assert!(restored_pop_only.contains(POP_TITLE));
+
+            let mut restored_none = Vec::new();
+            write_restore_sequences(&mut restored_none, false, false).unwrap();
+            let restored_none = String::from_utf8(restored_none).unwrap();
+            assert!(!restored_none.contains(CLEAR_TITLE));
+            assert!(!restored_none.contains(POP_TITLE));
+        } else {
+            assert!(push_out.is_empty());
+            assert!(set_out.is_empty());
+            assert!(restore_title_both.is_empty());
+        }
+    }
 
     #[test]
     fn poll_next_input_or_image_honors_expired_retry_deadline_while_pending() {

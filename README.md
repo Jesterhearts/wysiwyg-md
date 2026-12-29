@@ -15,7 +15,9 @@ Yet another TUI Markdown editor. What makes this one any different?
 ## Files and tabs
 
 - Open one or more Markdown files with `md-edit notes.md draft.md`. Each file opens in its own tab.
-  Without any paths, the editor opens `untitled.md` in the current directory.
+  Without any paths, the editor opens `untitled.md` in the current directory. The terminal title
+  updates to `Editing <filename>` for the active tab and restores (or clears, if the terminal has no
+  title stack) when the editor exits.
 - Pipe text into standard input, such as `cat notes.md | md-edit`, or use `-` to open standard input
   alongside files. Use `--` before a filename that starts with `-`. Standard input opens in a
   `[stdin]` tab that can be closed without a prompt until edited.

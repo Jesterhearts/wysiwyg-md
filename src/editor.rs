@@ -40,7 +40,9 @@ use crate::terminal::LateProbeFilter;
 use crate::terminal::LoopEvent;
 use crate::terminal::TerminalCapabilities;
 use crate::terminal::TerminalTheme;
+use crate::terminal::mark_title_modified;
 use crate::terminal::poll_next_event;
+use crate::terminal::sync_window_title;
 use crate::terminal::terminal_size;
 
 mod dispatch;
@@ -979,12 +981,20 @@ pub fn edit(
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
     let mut screen = render::Screen::new(0, 0);
+    let mut last_title = None;
     loop {
         let size = terminal_size()?;
         let quit = step_editor_with_theme(
             &mut editor,
             size,
             |editor, page, top, width, height, bar| {
+                if sync_window_title(
+                    &mut io::stdout(),
+                    &mut last_title,
+                    &editor.tabs[editor.active].label(),
+                )? {
+                    mark_title_modified();
+                }
                 let kitty_graphics = editor.kitty_graphics;
                 let curly_underlines = editor.curly_underlines;
                 let footer_rows = editor.footer_height(size.height, bar.height());
@@ -1743,5 +1753,87 @@ mod tests {
         assert!(editor.status().contains("Saved"));
         assert_eq!(editor.tabs[0].path.as_deref(), Some(existing.as_path()));
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "first body");
+    }
+
+    #[test]
+    fn terminal_title_tracks_active_tab_across_tab_and_file_changes() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = dir.path().join("alpha.md");
+        let beta = dir.path().join("beta.md");
+        let saved = dir.path().join("saved.md");
+        std::fs::write(&alpha, "alpha body").unwrap();
+        std::fs::write(&beta, "beta body").unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![
+                Tab::new(alpha.clone(), Document::new("alpha body".into())),
+                Tab::new(beta.clone(), Document::new("beta body".into())),
+            ],
+            false,
+        );
+        let size = crate::style::Size::new(60, 10);
+        let events = RefCell::new(VecDeque::from([
+            // Typing in alpha.md should not re-emit the title.
+            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            // Ctrl-N switches to beta.md.
+            Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            // Ctrl-T opens a new untitled.md tab.
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            // Ctrl-S opens Save As, paste target path, press Enter to save.
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            Event::Paste(saved.display().to_string()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            // Ctrl-W closes saved.md and returns to beta.md.
+            Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            // F1 opens help without changing or re-emitting the title.
+            Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            // Esc closes help; Alt-Left navigates back to alpha.md.
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+            // Final harmless key so the draw after Alt-Left runs.
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        ]));
+
+        let mut emitted = Vec::new();
+        let mut last_title = None;
+        while !events.borrow().is_empty() {
+            let _ = crate::editor::step_editor(
+                &mut editor,
+                size,
+                |ed, _page, _top, _w, _h, _bar| {
+                    crate::terminal::sync_window_title_with(
+                        &mut last_title,
+                        &ed.tabs[ed.active].label(),
+                        |title| {
+                            emitted.push(title.to_owned());
+                            Ok(())
+                        },
+                    )?;
+                    Ok(())
+                },
+                |_| Ok(!events.borrow().is_empty()),
+                || Ok(events.borrow_mut().pop_front().expect("event")),
+                Instant::now,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            emitted,
+            vec![
+                "Editing alpha.md",
+                "Editing beta.md",
+                "Editing untitled.md",
+                "Editing saved.md",
+                "Editing beta.md",
+                "Editing alpha.md",
+            ]
+        );
     }
 }
