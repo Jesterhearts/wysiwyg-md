@@ -589,6 +589,7 @@ mod tests {
             height: 12,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let mut selection = Selection::at(side.len() + 1);
         for code in [
@@ -630,6 +631,7 @@ mod tests {
             height: 12,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let mut selection = Selection::at(side.len() + 5);
         for (code, expected_middle) in [
@@ -671,6 +673,7 @@ mod tests {
                 height: 8,
                 kitty: false,
                 explicit_width: false,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let window = view.window(&doc.text, index, doc.text.byte_len());
             let page = view.page(&window, index, Selection::default(), Default::default());

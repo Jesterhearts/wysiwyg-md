@@ -446,6 +446,12 @@ impl Index {
             .take_while(|r| r.start < window.end)
             .cloned()
             .collect();
+        let first_code = self.code_blocks.partition_point(|r| r.end < base);
+        let code_blocks = self.code_blocks[first_code..]
+            .iter()
+            .take_while(|r| r.start <= window.end)
+            .cloned()
+            .collect();
         let details = self
             .details
             .iter()
@@ -461,6 +467,7 @@ impl Index {
             tasks,
             images,
             tables,
+            code_blocks,
             details,
             hidden_lines,
         }
@@ -1187,6 +1194,7 @@ mod tests {
             height: 6,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let rendered_line = |editor: &mut crate::editor::Editor, row_idx: usize| -> String {
             let tab = &mut editor.tabs[0];
@@ -1283,6 +1291,7 @@ mod tests {
             height: 6,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let row_snapshot = |editor: &mut crate::editor::Editor,
                             row_idx: usize|
@@ -1708,6 +1717,7 @@ mod tests {
                 height: 20,
                 kitty,
                 explicit_width: false,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let win = view.window(&rope, &many_prev, 0);
             let win_page = view.page(&win, &many_prev, Selection::at(0), Default::default());

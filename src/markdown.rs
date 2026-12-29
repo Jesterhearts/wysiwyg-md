@@ -419,6 +419,7 @@ pub struct Markdown {
     pub tasks: Vec<Task>,
     pub images: Vec<Image>,
     pub tables: Vec<Range<usize>>,
+    pub code_blocks: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     pub hidden_lines: Vec<Range<usize>>,
 }
@@ -571,6 +572,7 @@ pub struct Index {
     pub(crate) suppressed_blocks: Vec<BlockSpan>,
     pub(crate) setext_underlines: Vec<usize>,
     pub tables: Vec<Range<usize>>,
+    pub code_blocks: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     pub(crate) has_cross_block_html: bool,
 }
@@ -666,6 +668,7 @@ impl Index {
             furthest = furthest.max(span.range.end);
             span.furthest_end = furthest;
         }
+        self.code_blocks.sort_unstable_by_key(|r| r.start);
         self.finalize_no_images();
     }
 

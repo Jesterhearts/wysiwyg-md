@@ -134,6 +134,7 @@ mod tests {
             height: 12,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, text.len());
         let mut checker = SpellChecker::with_test_words(["hello", "world", "ok"], None);
@@ -253,6 +254,7 @@ mod tests {
             height: 10,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, text.len());
         let page = view.page_with_state(
@@ -319,6 +321,7 @@ mod tests {
             height: 10,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, 0);
         let mut checker = SpellChecker::with_test_words(["line", "word"], None);
@@ -371,6 +374,7 @@ mod tests {
             height: 8,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, 0);
         let page = view.page_with_state(

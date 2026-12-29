@@ -162,8 +162,12 @@ impl Editor {
             self.first_visible = None;
             self.spell_menu.close();
         }
+        // Record a wrap-width-independent anchor for the top visible row
+        // before `page` may be replaced by a cursor-centered window below.
+        let wrap_anchor = page.wrap_anchor(top);
         // Scrolling leaves the editing cursor in place, possibly far outside
         // the displayed window. Keyboard movement needs its neighboring rows.
+        // Plain F1/F7/F8 toggle UI modes without consulting the caret window.
         let caret_window;
         let caret_page;
         let page = if !self.follow
@@ -171,8 +175,13 @@ impl Editor {
             && !self.spell_menu.is_open()
             && !self.find.is_open()
             && !self.save_as.is_open()
-            && matches!(input, Event::Key(_))
-        {
+            && matches!(
+                input,
+                Event::Key(k)
+                    if !(matches!(k.code, KeyCode::F(1) | KeyCode::F(7) | KeyCode::F(8))
+                        && !k.modifiers.contains(KeyModifiers::CONTROL)
+                        && !k.modifiers.contains(KeyModifiers::ALT))
+            ) {
             let tab = &self.tabs[active];
             let index = tab.document.preview(&mut self.syntax);
             caret_window = view.window_with_state(
@@ -319,6 +328,18 @@ impl Editor {
                     && !k.modifiers.contains(KeyModifiers::ALT)
         ) {
             self.toggle_spellcheck();
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            return false;
+        }
+        if matches!(
+            input,
+            Event::Key(k)
+                if k.code == KeyCode::F(8)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+        ) {
+            self.toggle_prose_mode(wrap_anchor, was_scrolled);
             self.follow = !was_scrolled;
             self.scrolled = was_scrolled;
             return false;
@@ -988,7 +1009,7 @@ impl Editor {
         let active = self.active;
         let tab = &mut self.tabs[active];
         if on_row == Some(hit.0)
-            && m.column < page.rows[hit.0].width
+            && page.rows[hit.0].contains_column(m.column)
             && let Some((open_tag_start, default_open, currently_open)) =
                 page.details_header_at(hit.0)
         {
@@ -1530,6 +1551,7 @@ mod tests {
                 height: 20,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let tab = &ed.tabs[0];
             let index = tab.document.preview(&mut ed.syntax);
@@ -1682,6 +1704,7 @@ mod tests {
                 height: 10,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let tab = &ed.tabs[0];
             let index = tab.document.preview(&mut ed.syntax);
@@ -1776,6 +1799,7 @@ mod tests {
             height: 20,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         {
             let tab = &editor.tabs[0];
@@ -2073,6 +2097,7 @@ mod tests {
             height: 9,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let tab = &editor.tabs[0];
         let index = tab.document.preview(&mut editor.syntax);
@@ -2508,6 +2533,7 @@ mod tests {
             height: 20,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         // Frame 1: async decode queued -> establishes Pending
         // stable_image_preview.

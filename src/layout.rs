@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::ops::Range;
 
@@ -33,6 +34,7 @@ pub use image::ImageLabelKind;
 pub use image::InlineImageSpan;
 pub use image::StableBlockPreview;
 pub(crate) use image::StablePreviewSource;
+pub(crate) use width::measure_glyph;
 use wrap::BreakKind;
 use wrap::LineGlyph;
 use wrap::PendingInlineImage;
@@ -135,6 +137,82 @@ pub enum BreakHighlight {
     Matched,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProseMode {
+    #[default]
+    FullWidth,
+    Centered {
+        /// Maximum width in terminal columns for prose lines.
+        wrap_width: NonZeroU16,
+    },
+}
+
+/// Column geometry derived from the terminal width and [`ProseMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColumnLayout {
+    pub screen_width: u16,
+    pub full_limit: u16,
+    pub prose_limit: u16,
+    pub prose_view_width: u16,
+    pub prose_margin: u16,
+    pub centered: bool,
+}
+
+impl ColumnLayout {
+    pub fn new(
+        screen_width: u16,
+        prose: ProseMode,
+    ) -> Self {
+        let full_limit = screen_width.saturating_sub(1).max(1);
+        match prose {
+            ProseMode::FullWidth => Self {
+                screen_width,
+                full_limit,
+                prose_limit: full_limit,
+                prose_view_width: screen_width,
+                prose_margin: 0,
+                centered: false,
+            },
+            ProseMode::Centered { wrap_width } => {
+                let target = wrap_width.get();
+                let prose_limit = target.min(full_limit).max(1);
+                let prose_view_width = target.saturating_add(1).min(screen_width);
+                let prose_margin = screen_width.saturating_sub(target) / 2;
+                let centered = screen_width > target;
+                Self {
+                    screen_width,
+                    full_limit,
+                    prose_limit,
+                    prose_view_width,
+                    prose_margin,
+                    centered,
+                }
+            }
+        }
+    }
+
+    /// Computes the left screen column for a wide block (table, code block, or
+    /// block image). Narrow blocks align with the prose left margin; wider
+    /// blocks center across the terminal while keeping the trailing caret
+    /// column in bounds.
+    pub fn wide_block_x(
+        self,
+        content_width: u16,
+    ) -> u16 {
+        if !self.centered {
+            return 0;
+        }
+        if content_width <= self.prose_limit {
+            self.prose_margin
+        } else {
+            self.screen_width
+                .saturating_sub(content_width)
+                .min(self.screen_width.saturating_sub(1))
+                / 2
+        }
+    }
+}
+
 pub struct Row<'a> {
     pub glyphs: Vec<Glyph<'a>>,
     pub scale: u16,
@@ -143,6 +221,8 @@ pub struct Row<'a> {
     // visible glyph when hidden opening delimiters start the wrapped word).
     wrap_start: Option<usize>,
     pub(super) end: usize,
+    /// Left screen column where this row starts (`0` in full-width mode).
+    pub x: u16,
     pub(super) width: u16,
     wrapped: bool,
     // On a wrapped table line the insertion point can precede the border.
@@ -163,7 +243,8 @@ pub(super) fn row_scale(
         Some(_) => 2,
         None => 1,
     };
-    if view.kitty && view.width > scale * 2 && view.height >= scale {
+    let effective_width = ColumnLayout::new(view.width, view.prose).prose_view_width;
+    if view.kitty && effective_width > scale * 2 && view.height >= scale {
         scale
     } else {
         1
@@ -184,6 +265,7 @@ impl Row<'_> {
                 height,
                 kitty,
                 explicit_width: false,
+                prose: ProseMode::FullWidth,
             },
         );
         Self {
@@ -192,6 +274,7 @@ impl Row<'_> {
             heading,
             wrap_start: None,
             end: 0,
+            x: 0,
             width: 0,
             wrapped: false,
             table_end_x: None,
@@ -200,6 +283,50 @@ impl Row<'_> {
             details_row: None,
             inline_images: Vec::new(),
             preview_only: false,
+        }
+    }
+
+    pub fn end_x(&self) -> u16 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub fn contains_column(
+        &self,
+        column: u16,
+    ) -> bool {
+        column >= self.x && column < self.end_x()
+    }
+
+    pub(super) fn shift_x(
+        &mut self,
+        dx: u16,
+    ) {
+        if dx == 0 {
+            return;
+        }
+        self.set_x(self.x.saturating_add(dx));
+    }
+
+    pub(super) fn set_x(
+        &mut self,
+        new_x: u16,
+    ) {
+        let old_x = self.x;
+        if new_x == old_x {
+            return;
+        }
+        self.x = new_x;
+        for glyph in &mut self.glyphs {
+            glyph.x = glyph.x.saturating_sub(old_x).saturating_add(new_x);
+        }
+        for inline in &mut self.inline_images {
+            inline.x = inline.x.saturating_sub(old_x).saturating_add(new_x);
+        }
+        if let Some((x, _)) = &mut self.break_highlight {
+            *x = x.saturating_sub(old_x).saturating_add(new_x);
+        }
+        if let Some(end_x) = &mut self.table_end_x {
+            *end_x = end_x.saturating_sub(old_x).saturating_add(new_x);
         }
     }
 
@@ -215,7 +342,7 @@ impl Row<'_> {
         &self,
         column: u16,
     ) -> usize {
-        if column >= self.width {
+        if column >= self.end_x() {
             return self.end;
         }
         self.glyphs
@@ -237,7 +364,7 @@ pub struct Page<'a> {
     image_hits: Vec<ImageHit>,
     decode_keys: Vec<DecodeKey>,
     active_preview_key: Option<usize>,
-    limit: u16,
+    cols: ColumnLayout,
     pub rows: Vec<Row<'a>>,
     pub caret: (usize, u16),
     active_match_rows: Option<(usize, usize)>,
@@ -249,18 +376,34 @@ pub struct Page<'a> {
     pub misspellings: Vec<Range<usize>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnchorKind {
+    Row(usize),
+    SourceOffset,
+    PreviewRow(usize),
+}
+
+impl Default for AnchorKind {
+    fn default() -> Self {
+        Self::Row(0)
+    }
+}
+
 // A line or reflowed table can occupy several rows. Local row numbers
 // change as the window moves, so remember the source and row within it.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Anchor {
     pub offset: usize,
-    row: usize,
+    pub(super) kind: AnchorKind,
 }
 
 impl Anchor {
     #[cfg(test)]
     pub fn at_offset(offset: usize) -> Self {
-        Self { offset, row: 0 }
+        Self {
+            offset,
+            kind: AnchorKind::Row(0),
+        }
     }
 }
 
@@ -280,6 +423,7 @@ pub struct View {
     pub height: u16,
     pub kitty: bool,
     pub explicit_width: bool,
+    pub prose: ProseMode,
 }
 
 pub struct Window {
@@ -494,6 +638,7 @@ impl View {
             highlights,
             self,
             &index.window(range.clone()),
+            Some(index),
             range,
             images,
             details,
@@ -539,8 +684,10 @@ pub fn layout_with_images<'a>(
             height,
             kitty,
             explicit_width: kitty,
+            prose: ProseMode::FullWidth,
         },
         &index,
+        None,
         0..text.len(),
         images.as_deref_mut(),
         None,
@@ -621,8 +768,10 @@ pub(crate) fn test_layout_with_caps(
             height,
             kitty,
             explicit_width,
+            prose: crate::layout::ProseMode::FullWidth,
         },
         &index,
+        None,
         0..text.len(),
         None,
         None,

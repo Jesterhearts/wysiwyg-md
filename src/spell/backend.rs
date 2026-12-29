@@ -519,7 +519,7 @@ fn decode_hunspell_bytes(
 }
 
 pub(super) fn default_personal_dict_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("md-edit").join("dictionary.txt"))
+    crate::config::app_config_dir().map(|dir| dir.join("dictionary.txt"))
 }
 
 fn hunspell_search_dirs() -> Vec<PathBuf> {

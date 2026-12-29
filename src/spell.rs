@@ -243,6 +243,7 @@ mod tests {
             height: 40,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let rope = crop::Rope::from(text);
         let window = view.window(&rope, &preview, 0);
@@ -677,6 +678,7 @@ mod tests {
             height: 20,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let open = std::collections::HashMap::new();
         let window = view.window_with_state(&rope, &preview, details.len(), None, &open);
@@ -719,6 +721,7 @@ mod tests {
             height: 10,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, 0);
         let page = view.page_with_state(

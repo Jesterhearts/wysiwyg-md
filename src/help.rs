@@ -116,6 +116,10 @@ pub const SECTIONS: &[Section] = &[
                 action: "Toggle spellcheck",
             },
             Shortcut {
+                keys: "F8",
+                action: "Toggle centered prose mode",
+            },
+            Shortcut {
                 keys: "Alt-.",
                 action: "Spelling suggestions at cursor",
             },

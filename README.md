@@ -150,6 +150,12 @@ renders equation text to match.
   Find and Replace, Enter in the Replace field to replace the current match, or Ctrl-L to replace
   all matches in one undoable step. Press Ctrl-T to toggle case sensitivity, Ctrl-U to clear the
   active field, or Esc to close the bar. Press F3 or Shift-F3 after closing to repeat the search.
+- **Centered prose mode**: Press F8 to toggle centered prose mode on or off, or start with
+  `--centered` (or `--no-centered` to override your config file) and `--line-wrap COLS`. Prose
+  (paragraphs, headings, lists, blockquotes, horizontal rules, and collapsible section headers)
+  wraps to the configured column width and centers in the terminal. Wide tables, code blocks, and
+  standalone images or display math blocks expand up to the terminal width and center when wider
+  than the prose column (very large code blocks over 16 KB use full terminal width).
 - **Spellcheck**: Misspelled words in prose, headings, lists, blockquotes, tables, and link text
   appear with a red curly underline (or a red underline in `--plain` mode). Code blocks, inline
   code, `<kbd>` tags, YAML and TOML frontmatter, math equations, HTML tags, URLs, emails, and
@@ -158,12 +164,42 @@ renders equation text to match.
     menu. Choose a suggestion to replace the word (undoable with Ctrl-Z), add the word to your
     personal dictionary (`md-edit/dictionary.txt` in your config directory), or ignore it for the
     current session.
-  - Press F7 to toggle spellchecking on or off, or start with `--no-spell` to disable it on startup.
+  - Press F7 to toggle spellchecking on or off, or start with `--no-spell` (or `--spell` to override
+    your config file).
   - Uses a system Hunspell dictionary matching your locale (or `--lang LANG`) when installed, and
     falls back to a built-in English dictionary.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 - **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
   arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to
   close it.
+
+## Configuration
+
+`md-edit` reads optional TOML settings from `md-edit/config.toml` in your platform configuration
+directory:
+
+- Linux: `$XDG_CONFIG_HOME/md-edit/config.toml` or `~/.config/md-edit/config.toml`
+- macOS: `~/Library/Application Support/md-edit/config.toml`
+- Windows: `%APPDATA%\md-edit\config.toml`
+
+If the file does not exist, built-in defaults are used. Command-line flags override values from
+`config.toml`.
+
+```toml
+# Enable centered prose mode on startup (default: false)
+centered = true
+
+# Prose wrap width in columns for centered mode (default: 80, minimum: 1)
+line_wrap = 80
+
+# Enable spellchecking on startup (default: true)
+spellcheck = true
+
+# Override the spellcheck dictionary language (default: system locale)
+# lang = "en_US"
+
+# Override Kitty terminal features: true = --kitty, false = --plain (omit to auto-detect)
+# kitty = true
+```
 
 </details>

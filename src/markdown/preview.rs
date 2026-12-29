@@ -1068,6 +1068,69 @@ impl Preview {
         });
         out
     }
+
+    /// Measures the maximum unwrapped line width (in terminal columns) of a
+    /// code block for centered prose layout, bounded by
+    /// `MAX_CACHED_WINDOW_CODE_BYTES` and stopping early once any line reaches
+    /// `cap_width`.
+    ///
+    /// Code blocks larger than `MAX_CACHED_WINDOW_CODE_BYTES` return
+    /// `cap_width` immediately so centered mode renders giant code blocks at
+    /// full terminal width (column 0). This keeps editing strictly O(viewport)
+    /// and prevents horizontal shifts on scroll without maintaining a separate
+    /// width cache.
+    pub fn code_block_width(
+        &self,
+        range: Range<usize>,
+        explicit_width: bool,
+        cap_width: u16,
+    ) -> u16 {
+        let len = self.rope.byte_len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return 0;
+        }
+        if end - start > MAX_CACHED_WINDOW_CODE_BYTES {
+            return cap_width;
+        }
+        let slice = self.rope.byte_slice(start..end);
+        let mut max_width = 0u16;
+        for line in slice.lines() {
+            let w = measure_rope_line_width(&line, explicit_width);
+            if w >= cap_width {
+                return cap_width;
+            }
+            max_width = max_width.max(w);
+        }
+        max_width
+    }
+}
+
+fn measure_rope_line_width(
+    line: &crop::RopeSlice<'_>,
+    explicit_width: bool,
+) -> u16 {
+    let len = line.byte_len();
+    let trimmed = if len > 0 && line.byte(len - 1) == b'\r' {
+        line.byte_slice(..len - 1)
+    } else {
+        *line
+    };
+    if trimmed
+        .chunks()
+        .all(|chunk| chunk.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+    {
+        return u16::try_from(trimmed.byte_len()).unwrap_or(u16::MAX);
+    }
+    let text = trimmed.to_string();
+    let mut width = 0u16;
+    for raw in text.graphemes(true) {
+        let symbol = crate::layout::printable(raw);
+        let cells = u16::from(crate::layout::measure_glyph(symbol, explicit_width).base_width);
+        width = width.saturating_add(cells);
+    }
+    width
 }
 
 fn find_enclosing_list_item(
@@ -1356,6 +1419,13 @@ fn copy_index_window(
         .take_while(|r| r.start < range.end)
     {
         out.tables.push(r.clone());
+    }
+    let first_code = index.code_blocks.partition_point(|r| r.end < range.start);
+    for r in index.code_blocks[first_code..]
+        .iter()
+        .take_while(|r| r.start <= range.end)
+    {
+        out.code_blocks.push(r.clone());
     }
     for d in &index.details {
         if d.range.end > range.start && d.range.start < range.end {

@@ -330,6 +330,7 @@ mod tests {
                     height,
                     kitty: false,
                     explicit_width: false,
+                    prose: crate::layout::ProseMode::FullWidth,
                 };
                 let window = view.window_with_state(
                     &tab.document.text,
@@ -571,6 +572,7 @@ mod tests {
             height: 6,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let open = std::collections::HashMap::new();
         let window = view.window_with_state(&rope, &index, 0, None, &open);

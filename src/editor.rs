@@ -16,6 +16,7 @@ use crossterm::execute;
 
 use crate::cli::startup_path_key;
 use crate::clipboard;
+use crate::config;
 use crate::document::Document;
 use crate::document::SaveOutcome;
 use crate::editing;
@@ -94,6 +95,7 @@ pub struct Editor {
     pub kitty_graphics: bool,
     pub curly_underlines: bool,
     pub theme: TerminalTheme,
+    pub prose: config::ProseConfig,
 }
 
 impl Editor {
@@ -127,10 +129,20 @@ impl Editor {
         Self::with_spell(tabs, caps, spell)
     }
 
+    #[cfg(test)]
     pub fn with_spell(
         tabs: Vec<Tab>,
         caps: TerminalCapabilities,
         spell: spell::SpellChecker,
+    ) -> Self {
+        Self::with_config(tabs, caps, spell, config::ProseConfig::default())
+    }
+
+    pub fn with_config(
+        tabs: Vec<Tab>,
+        caps: TerminalCapabilities,
+        spell: spell::SpellChecker,
+        prose: config::ProseConfig,
     ) -> Self {
         let history = tabs
             .first()
@@ -166,6 +178,32 @@ impl Editor {
             kitty_graphics: caps.graphics,
             curly_underlines: caps.curly_underlines,
             theme: caps.theme,
+            prose,
+        }
+    }
+
+    pub(crate) fn toggle_prose_mode(
+        &mut self,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        self.spell_menu.close();
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+        }
+        match self.prose.toggle() {
+            layout::ProseMode::Centered { wrap_width } => {
+                self.message = format!(" Centered prose mode on (wrap: {wrap_width})");
+            }
+            layout::ProseMode::FullWidth => {
+                self.message = " Centered prose mode off".into();
+            }
+        }
+        // Defer resolving the wrap-independent anchor to the next normal frame
+        // so we avoid running a duplicate layout pass or an unbalanced
+        // `ImageStore::begin_frame()`.
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
         }
     }
 
@@ -730,6 +768,7 @@ impl Editor {
             height: body_height,
             kitty: self.kitty,
             explicit_width: self.explicit_width,
+            prose: self.prose.mode(),
         };
         let window;
         let mut page;
@@ -867,6 +906,7 @@ where
         height,
         kitty: editor.kitty,
         explicit_width: editor.explicit_width,
+        prose: editor.prose.mode(),
     };
     let window;
     let mut page;
@@ -961,6 +1001,7 @@ pub fn edit(
     caps: TerminalCapabilities,
     late_probe_filter: Option<LateProbeFilter>,
     spell: spell::SpellChecker,
+    prose: config::ProseConfig,
 ) -> io::Result<()> {
     let keyboard_enhancement = execute!(
         io::stdout(),
@@ -977,7 +1018,7 @@ pub fn edit(
         EnableShiftClick,
         EnableBracketedPaste
     )?;
-    let mut editor = Editor::with_spell(tabs, caps, spell);
+    let mut editor = Editor::with_config(tabs, caps, spell, prose);
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
     let mut screen = render::Screen::new(0, 0);
@@ -1835,5 +1876,364 @@ mod tests {
                 "Editing alpha.md",
             ]
         );
+    }
+
+    #[test]
+    fn f8_toggles_centered_prose_mode_and_preserves_scroll_and_wrap_width() {
+        use std::num::NonZeroU16;
+
+        use crossterm::event::Event;
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let text: String = (0..30)
+            .map(|i| format!("Paragraph line {i:02} with several words.\n"))
+            .collect();
+        let tabs = vec![Tab::new("notes.md".into(), Document::new(text))];
+        let spell = crate::spell::SpellChecker::lazy(crate::spell::SpellConfig {
+            enabled: false,
+            lang: None,
+            personal_dict_path: None,
+        });
+        let prose = crate::config::ProseConfig {
+            centered: false,
+            line_wrap: NonZeroU16::new(64).unwrap(),
+        };
+        let mut editor = crate::editor::Editor::with_config(
+            tabs,
+            crate::terminal::TerminalCapabilities::PLAIN,
+            spell,
+            prose,
+        );
+        let now = Instant::now();
+
+        // Scroll down first so we verify F8 preserves scroll position.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            100,
+            10,
+            now,
+        );
+        assert!(editor.scrolled);
+        let top_before = editor.tabs[0].top;
+
+        // Press F8 to enable centered prose mode at configured wrap width 64.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            10,
+            now,
+        );
+        assert!(editor.prose.centered);
+        assert_eq!(editor.prose.line_wrap.get(), 64);
+        assert!(
+            editor
+                .status()
+                .contains("Centered prose mode on (wrap: 64)")
+        );
+        assert!(editor.scrolled);
+        assert!(!editor.follow);
+        assert_eq!(editor.tabs[0].top.offset, top_before.offset);
+
+        // Press F8 again to disable centered prose mode, retaining wrap width
+        // 64.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            10,
+            now,
+        );
+        assert!(!editor.prose.centered);
+        assert_eq!(editor.prose.line_wrap.get(), 64);
+        assert!(editor.status().contains("Centered prose mode off"));
+        assert!(editor.scrolled);
+        assert!(!editor.follow);
+        assert_eq!(editor.tabs[0].top.offset, top_before.offset);
+
+        // Long wrapped single-line paragraph: toggling F8 while scrolled
+        // preserves the visible source text rather than keeping the raw
+        // wrapped-row index.
+        let long_para: String = (0..260).map(|i| format!("word{i:03} ")).collect();
+        let mut long_ed = crate::editor::Editor::with_config(
+            vec![Tab::new("long.md".into(), Document::new(long_para))],
+            crate::terminal::TerminalCapabilities::PLAIN,
+            crate::spell::SpellChecker::lazy(crate::spell::SpellConfig {
+                enabled: false,
+                lang: None,
+                personal_dict_path: None,
+            }),
+            crate::config::ProseConfig {
+                centered: false,
+                line_wrap: NonZeroU16::new(40).unwrap(),
+            },
+        );
+        for _ in 0..4 {
+            long_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                100,
+                10,
+                now,
+            );
+        }
+        let top_row_offset = |ed: &mut crate::editor::Editor| -> usize {
+            let view = crate::layout::View {
+                width: 100,
+                height: 9,
+                kitty: false,
+                explicit_width: false,
+                prose: ed.prose.mode(),
+            };
+            let tab = &ed.tabs[0];
+            let index = tab.document.preview(&mut ed.syntax);
+            let window = view.window(&tab.document.text, index, tab.top.offset);
+            let page = view.page(&window, index, tab.selection, Default::default());
+            let top = page.resolve(tab.top);
+            page.rows[top].home()
+        };
+        let before_offset = top_row_offset(&mut long_ed);
+        assert!(before_offset > 900);
+
+        // Enable centered mode (wrap 40): top row must still contain
+        // before_offset.
+        long_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            10,
+            now,
+        );
+        let centered_offset = top_row_offset(&mut long_ed);
+        assert!(
+            centered_offset <= before_offset && before_offset - centered_offset < 40,
+            "expected centered top near {before_offset}, got {centered_offset}"
+        );
+
+        // Disable centered mode again: top row stays near the same source text.
+        long_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            10,
+            now,
+        );
+        let restored_offset = top_row_offset(&mut long_ed);
+        assert!(
+            restored_offset <= centered_offset && centered_offset - restored_offset < 100,
+            "expected restored top near {centered_offset}, got {restored_offset}"
+        );
+
+        // Wrapped table: scrolling into a continuation visual row of a table
+        // record and toggling F8 preserves the exact table anchor row.
+        let long_cell: String = (0..60).map(|i| format!("item{i:02} ")).collect();
+        let table_doc =
+            format!("| Left | Right |\n| --- | --- |\n| {long_cell} | short |\n| tail | row |\n");
+        let mut table_ed = crate::editor::Editor::with_config(
+            vec![Tab::new("table.md".into(), Document::new(table_doc))],
+            crate::terminal::TerminalCapabilities::PLAIN,
+            crate::spell::SpellChecker::lazy(crate::spell::SpellConfig {
+                enabled: false,
+                lang: None,
+                personal_dict_path: None,
+            }),
+            crate::config::ProseConfig {
+                centered: false,
+                line_wrap: NonZeroU16::new(25).unwrap(),
+            },
+        );
+        for _ in 0..2 {
+            table_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                60,
+                8,
+                now,
+            );
+        }
+        let table_top_before = table_ed.tabs[0].top;
+        table_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            60,
+            8,
+            now,
+        );
+        assert_eq!(table_ed.tabs[0].top, table_top_before);
+
+        // Revealed block image preview: scrolling into a preview slice while
+        // the editable source line wraps differently across prose modes keeps
+        // the exact same preview slice at the top of the viewport.
+        let dir = tempfile::tempdir().unwrap();
+        crate::images::write_test_png(&dir.path().join("tall.png"), 200, 200, [40, 80, 120, 255]);
+        let mut img_source = String::from(
+            "![A long descriptive caption for a tall architecture diagram](tall.png)\n",
+        );
+        for i in 1..=20 {
+            img_source.push_str(&format!("line {i}\n"));
+        }
+        let mut img_ed = crate::editor::Editor::with_config(
+            vec![Tab::new(
+                dir.path().join("note.md"),
+                Document::new(img_source),
+            )],
+            crate::terminal::TerminalCapabilities {
+                sizing: true,
+                explicit_width: true,
+                graphics: true,
+                curly_underlines: true,
+                theme: crate::terminal::TerminalTheme::Dark,
+            },
+            crate::spell::SpellChecker::lazy(crate::spell::SpellConfig {
+                enabled: false,
+                lang: None,
+                personal_dict_path: None,
+            }),
+            crate::config::ProseConfig {
+                centered: false,
+                line_wrap: NonZeroU16::new(30).unwrap(),
+            },
+        );
+        img_ed.images = crate::images::ImageStore::synchronous();
+        img_ed.cell = crate::images::CellSize {
+            width: 10,
+            height: 20,
+        };
+        // Scroll down 1 wheel step (3 rows: 1 source row + 2 preview slices)
+        // so preview slice 2 is at the top of the viewport.
+        img_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            100,
+            16,
+            now,
+        );
+        let top_slice = |ed: &mut crate::editor::Editor| -> Option<u16> {
+            let view = crate::layout::View {
+                width: 100,
+                height: 15,
+                kitty: true,
+                explicit_width: true,
+                prose: ed.prose.mode(),
+            };
+            let tab = &ed.tabs[0];
+            let index = tab.document.preview(&mut ed.syntax);
+            let window = view.window(&tab.document.text, index, tab.top.offset);
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut ed.images,
+                base_dir: Some(dir.path()),
+                cell: ed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: true,
+                theme: ed.theme,
+            };
+            let page = view.page_with_images(
+                &window,
+                index,
+                tab.selection,
+                Default::default(),
+                Some(&mut ctx),
+            );
+            let top = page.resolve(tab.top);
+            match page.rows[top].block_image {
+                Some(crate::layout::BlockImageRow::Slice { slice_row, .. }) => Some(slice_row),
+                _ => None,
+            }
+        };
+        let initial_slice = top_slice(&mut img_ed).expect("top row should be a preview slice");
+        assert_eq!(initial_slice, 2);
+
+        // Toggle F8 on (source wraps from 1 row to 3 rows): top visible row
+        // must remain preview slice 2.
+        img_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            16,
+            now,
+        );
+        assert_eq!(top_slice(&mut img_ed), Some(initial_slice));
+
+        // Toggle F8 off again: top visible row remains preview slice 2.
+        img_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            16,
+            now,
+        );
+        assert_eq!(top_slice(&mut img_ed), Some(initial_slice));
+    }
+
+    #[test]
+    fn f8_closes_open_spell_menu_and_toggles_centered_mode() {
+        use std::num::NonZeroU16;
+        use std::time::Instant;
+
+        use crossterm::event::Event;
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+
+        let mut ed = crate::editor::Editor::with_config(
+            vec![Tab::new(
+                std::path::PathBuf::from("note.md"),
+                Document::new("Hello wrld\n".into()),
+            )],
+            crate::terminal::TerminalCapabilities {
+                sizing: false,
+                explicit_width: false,
+                graphics: false,
+                curly_underlines: false,
+                theme: crate::terminal::TerminalTheme::Dark,
+            },
+            crate::spell::SpellChecker::lazy(crate::spell::SpellConfig {
+                enabled: true,
+                lang: None,
+                personal_dict_path: None,
+            }),
+            crate::config::ProseConfig {
+                centered: false,
+                line_wrap: NonZeroU16::new(40).unwrap(),
+            },
+        );
+        ed.tabs[0].selection = Selection::at(7);
+        let now = Instant::now();
+
+        // Open the spelling suggestions menu with Alt-.
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT)),
+            100,
+            16,
+            now,
+        );
+        assert!(ed.spell_menu.is_open());
+        assert!(!ed.prose.centered);
+
+        // Pressing F8 closes the menu and toggles centered prose mode on.
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            100,
+            16,
+            now,
+        );
+        assert!(!ed.spell_menu.is_open());
+        assert!(ed.prose.centered);
+        assert_eq!(ed.message, " Centered prose mode on (wrap: 40)");
     }
 }

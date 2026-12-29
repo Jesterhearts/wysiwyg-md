@@ -3,15 +3,18 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::config::CliOverrides;
 use crate::document::Document;
 use crate::tabs::Tab;
 
 pub const USAGE: &str = concat!(
     env!("CARGO_PKG_NAME"),
-    " [--kitty|--plain] [--no-spell] [--lang LANG] [FILE|- ...]"
+    " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] [--spell|--no-spell] \
+     [--lang LANG] [FILE|- ...]"
 );
 
 #[derive(Debug, PartialEq)]
@@ -24,17 +27,26 @@ pub enum Input {
 pub enum CliAction {
     Help,
     Open {
-        kitty: Option<bool>,
-        no_spell: bool,
-        lang: Option<String>,
+        overrides: CliOverrides,
         inputs: Vec<Input>,
     },
 }
 
+fn parse_line_wrap(raw: &str) -> io::Result<NonZeroU16> {
+    raw.parse::<NonZeroU16>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Invalid --line-wrap value '{raw}': expected an integer from 1 to {}\nUsage: \
+                 {USAGE}",
+                u16::MAX
+            ),
+        )
+    })
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAction> {
-    let mut kitty = None;
-    let mut no_spell = false;
-    let mut lang = None;
+    let mut overrides = CliOverrides::default();
     let mut inputs = Vec::new();
     let mut literal = false;
     let mut iter = args.into_iter();
@@ -46,23 +58,41 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
         match arg.to_str() {
             Some("--") => literal = true,
             Some("-") => inputs.push(Input::Stdin),
-            Some("--kitty") => kitty = Some(true),
-            Some("--plain") => kitty = Some(false),
-            Some("--no-spell") => no_spell = true,
-            Some("--lang") => {
+            Some("--kitty") => overrides.kitty = Some(true),
+            Some("--plain") => overrides.kitty = Some(false),
+            Some("--centered") => overrides.centered = Some(true),
+            Some("--no-centered") => overrides.centered = Some(false),
+            Some("--line-wrap") => {
                 let value = iter
                     .next()
                     .and_then(|v| v.into_string().ok())
                     .filter(|v| !v.is_empty() && !v.starts_with('-'))
                     .ok_or_else(|| io::Error::other(format!("Usage: {USAGE}")))?;
-                lang = Some(value);
+                overrides.line_wrap = Some(parse_line_wrap(&value)?);
             }
-            Some(s) if s.starts_with("--lang=") => {
-                let value = &s["--lang=".len()..];
+            Some(s) if s.starts_with("--line-wrap=") => {
+                let value = &s["--line-wrap=".len()..];
                 if value.is_empty() {
                     return Err(io::Error::other(format!("Usage: {USAGE}")));
                 }
-                lang = Some(value.to_string());
+                overrides.line_wrap = Some(parse_line_wrap(value)?);
+            }
+            Some("--spell") => overrides.spellcheck = Some(true),
+            Some("--no-spell") => overrides.spellcheck = Some(false),
+            Some("--lang") => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
+                    .ok_or_else(|| io::Error::other(format!("Usage: {USAGE}")))?;
+                overrides.lang = Some(value.trim().to_string());
+            }
+            Some(s) if s.starts_with("--lang=") => {
+                let value = s["--lang=".len()..].trim();
+                if value.is_empty() {
+                    return Err(io::Error::other(format!("Usage: {USAGE}")));
+                }
+                overrides.lang = Some(value.to_string());
             }
             Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
@@ -71,12 +101,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             _ => inputs.push(Input::File(PathBuf::from(arg))),
         }
     }
-    Ok(CliAction::Open {
-        kitty,
-        no_spell,
-        lang,
-        inputs,
-    })
+    Ok(CliAction::Open { overrides, inputs })
 }
 
 pub fn read_stdin() -> io::Result<String> {
@@ -206,10 +231,12 @@ mod tests {
     #[test]
     fn parse_args_handles_stdin_dash_double_dash_and_options() {
         use std::ffi::OsString;
+        use std::num::NonZeroU16;
         use std::path::PathBuf;
 
         use crate::cli::CliAction;
         use crate::cli::Input;
+        use crate::config::CliOverrides;
 
         let parse = |args: &[&str]| crate::cli::parse_args(args.iter().map(OsString::from));
 
@@ -218,45 +245,62 @@ mod tests {
         assert_eq!(
             parse(&[]).unwrap(),
             CliAction::Open {
-                kitty: None,
-                no_spell: false,
-                lang: None,
+                overrides: CliOverrides::default(),
                 inputs: vec![],
             }
         );
         assert_eq!(
             parse(&["--kitty", "-", "notes.md"]).unwrap(),
             CliAction::Open {
-                kitty: Some(true),
-                no_spell: false,
-                lang: None,
+                overrides: CliOverrides {
+                    kitty: Some(true),
+                    ..CliOverrides::default()
+                },
                 inputs: vec![Input::Stdin, Input::File(PathBuf::from("notes.md"))],
             }
         );
         assert_eq!(
-            parse(&["--no-spell", "--lang", "en_GB", "notes.md"]).unwrap(),
+            parse(&[
+                "--centered",
+                "--line-wrap",
+                "72",
+                "--no-spell",
+                "--lang",
+                "en_GB",
+                "notes.md"
+            ])
+            .unwrap(),
             CliAction::Open {
-                kitty: None,
-                no_spell: true,
-                lang: Some("en_GB".into()),
+                overrides: CliOverrides {
+                    kitty: None,
+                    centered: Some(true),
+                    line_wrap: Some(NonZeroU16::new(72).unwrap()),
+                    spellcheck: Some(false),
+                    lang: Some("en_GB".into()),
+                },
                 inputs: vec![Input::File(PathBuf::from("notes.md"))],
             }
         );
         assert_eq!(
-            parse(&["--lang=de_DE"]).unwrap(),
+            parse(&["--no-centered", "--line-wrap=90", "--spell", "--lang=de_DE"]).unwrap(),
             CliAction::Open {
-                kitty: None,
-                no_spell: false,
-                lang: Some("de_DE".into()),
+                overrides: CliOverrides {
+                    kitty: None,
+                    centered: Some(false),
+                    line_wrap: Some(NonZeroU16::new(90).unwrap()),
+                    spellcheck: Some(true),
+                    lang: Some("de_DE".into()),
+                },
                 inputs: vec![],
             }
         );
         assert_eq!(
             parse(&["--plain", "--", "-", "--kitty"]).unwrap(),
             CliAction::Open {
-                kitty: Some(false),
-                no_spell: false,
-                lang: None,
+                overrides: CliOverrides {
+                    kitty: Some(false),
+                    ..CliOverrides::default()
+                },
                 inputs: vec![
                     Input::File(PathBuf::from("-")),
                     Input::File(PathBuf::from("--kitty")),
@@ -265,6 +309,12 @@ mod tests {
         );
         assert!(parse(&["--lang"]).is_err());
         assert!(parse(&["--lang="]).is_err());
+        assert!(parse(&["--line-wrap"]).is_err());
+        assert!(parse(&["--line-wrap="]).is_err());
+        assert!(parse(&["--line-wrap", "0"]).is_err());
+        assert!(parse(&["--line-wrap=0"]).is_err());
+        assert!(parse(&["--line-wrap=abc"]).is_err());
+        assert!(parse(&["--line-wrap=70000"]).is_err());
         assert!(parse(&["--unknown"]).is_err());
     }
 

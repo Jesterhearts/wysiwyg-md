@@ -57,6 +57,7 @@ pub(crate) fn collect_kitty_placements_excluding(
     struct ActiveRun {
         instance: usize,
         image_id: u32,
+        screen_x: u16,
         first_slice: u16,
         last_slice: u16,
         total_rows: u16,
@@ -85,7 +86,7 @@ pub(crate) fn collect_kitty_placements_excluding(
         placements.push(KittyPlacement {
             image_id: run.image_id,
             placement_id: *next_pid,
-            screen_x: 0,
+            screen_x: run.screen_x,
             screen_y: run.first_screen_y,
             src_y,
             src_w: run.px_w.max(1),
@@ -113,6 +114,7 @@ pub(crate) fn collect_kitty_placements_excluding(
             let extends = active.as_ref().is_some_and(|run| {
                 run.instance == *instance
                     && run.image_id == *image_id
+                    && run.screen_x == row.x
                     && *slice_row == run.last_slice + 1
                     && screen_y == run.last_screen_y + 1
             });
@@ -125,6 +127,7 @@ pub(crate) fn collect_kitty_placements_excluding(
                 active = Some(ActiveRun {
                     instance: *instance,
                     image_id: *image_id,
+                    screen_x: row.x,
                     first_slice: *slice_row,
                     last_slice: *slice_row,
                     total_rows: *total_rows,
@@ -218,8 +221,13 @@ pub(super) fn draw_block_image_row(
     screen: &mut Screen,
     width: u16,
     y: u16,
+    x: u16,
     block: &BlockImageRow,
 ) {
+    let avail = width.saturating_sub(x);
+    if avail == 0 {
+        return;
+    }
     match block {
         BlockImageRow::Slice {
             image_id,
@@ -229,7 +237,7 @@ pub(super) fn draw_block_image_row(
             selected,
             ..
         } => {
-            let visible_cols = (*cols).min(width);
+            let visible_cols = (*cols).min(avail);
             if image_id.is_none() {
                 let style = if *selected {
                     SELECTION_STYLE
@@ -237,11 +245,11 @@ pub(super) fn draw_block_image_row(
                     Style::new().dimmed()
                 };
                 let line = placeholder_box_row(*slice_row, *total_rows, visible_cols);
-                screen.set_string(0, y, line, style);
+                screen.set_string(x, y, line, style);
             } else if *selected {
                 // Highlight the cell right past the image edge so selection is
                 // clearly visible even for opaque images.
-                let marker_x = visible_cols.min(width.saturating_sub(1));
+                let marker_x = x.saturating_add(visible_cols).min(width.saturating_sub(1));
                 screen.set_string(
                     marker_x,
                     y,
@@ -258,7 +266,7 @@ pub(super) fn draw_block_image_row(
             ..
         } => {
             let style = image_label_style(*kind, *selected, *matched);
-            screen.set_stringn(0, y, text, usize::from(width), style);
+            screen.set_stringn(x, y, text, usize::from(avail), style);
         }
         BlockImageRow::Blank => {}
     }
@@ -779,6 +787,7 @@ mod tests {
             height: 11,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let index = editor.tabs[0].document.preview(&mut editor.syntax);
         let window = view.window(&editor.tabs[0].document.text, index, 0);
@@ -963,6 +972,7 @@ mod tests {
             height: 6,
             kitty: false,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         type GlyphSnapshot = (u16, u16, Option<u8>, String);
         let layout_now = |ed: &mut crate::editor::Editor| -> (Vec<GlyphSnapshot>, (usize, u16)) {

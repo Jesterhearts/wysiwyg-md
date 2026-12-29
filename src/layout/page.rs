@@ -1,8 +1,10 @@
 use std::ops::Range;
 
 use super::Anchor;
+use super::AnchorKind;
 use super::BlockImageRow;
 use super::CaretHint;
+use super::ColumnLayout;
 use super::DetailsRow;
 use super::ImageHit;
 use super::ImageLabelKind;
@@ -94,7 +96,7 @@ impl Page<'_> {
             }
         }
 
-        let limit = self.limit;
+        let limit = self.cols.full_limit;
         let decode_keys = &self.decode_keys;
         for row in &mut self.rows {
             let mut replacement_block: Option<(BlockImageRow, Option<u16>)> = None;
@@ -204,8 +206,9 @@ impl Page<'_> {
                         };
                         *text = t;
                         row.width = width.max(*min_width).min(limit).max(1);
+                        let end_x = row.end_x();
                         if let Some((x, _)) = &mut row.break_highlight {
-                            *x = row.width;
+                            *x = end_x;
                         }
                     }
                 }
@@ -215,8 +218,9 @@ impl Page<'_> {
                 row.block_image = Some(block);
                 if let Some(w) = new_width {
                     row.width = w;
+                    let end_x = row.end_x();
                     if let Some((x, _)) = &mut row.break_highlight {
-                        *x = row.width;
+                        *x = end_x;
                     }
                 }
             }
@@ -265,6 +269,9 @@ impl Page<'_> {
                     }
                 }
             }
+        }
+        if self.cols.centered {
+            recenter_block_image_groups(&mut self.rows, &mut self.caret, self.cols);
         }
         if let Some(k) = self.active_preview_key
             && let Some(AdmitOutcome::Ready { id, px_w, px_h }) = &outcomes[k]
@@ -327,7 +334,7 @@ impl Page<'_> {
         (row_index, offset): (usize, usize),
     ) -> Option<&ImageHit> {
         let row = self.rows.get(row_index)?;
-        if column >= row.width {
+        if !row.contains_column(column) {
             return None;
         }
         if row.block_image.is_some() {
@@ -398,14 +405,97 @@ impl Page<'_> {
         let (offset, first) = self.groups[group];
         Anchor {
             offset,
-            row: index - first,
+            kind: AnchorKind::Row(index - first),
         }
+    }
+
+    /// Builds a wrap-width-independent anchor for `index` so toggling prose
+    /// mode preserves the visible source line or revealed preview slice on the
+    /// next frame without running an extra layout pass.
+    pub fn wrap_anchor(
+        &self,
+        index: usize,
+    ) -> Anchor {
+        let Some(row) = self.rows.get(index) else {
+            return self.anchor(index.min(self.rows.len().saturating_sub(1)));
+        };
+        if row.preview_only {
+            let anchor = self.anchor(index);
+            let group_row = match anchor.kind {
+                AnchorKind::Row(r) => r,
+                _ => 0,
+            };
+            let group_start = index.saturating_sub(group_row);
+            let first_preview = self.rows[group_start..=index]
+                .iter()
+                .position(|r| r.preview_only)
+                .map_or(index, |rel| group_start + rel);
+            return Anchor {
+                offset: anchor.offset,
+                kind: AnchorKind::PreviewRow(index.saturating_sub(first_preview)),
+            };
+        }
+        if row.block_image.is_some() || row.table_end_x.is_some() {
+            return self.anchor(index);
+        }
+        Anchor {
+            offset: row.home(),
+            kind: AnchorKind::SourceOffset,
+        }
+    }
+
+    /// Finds the visual row index covering `offset`, skipping preview-only
+    /// rows so scroll position maps accurately across wrap-width changes.
+    fn row_for_offset(
+        &self,
+        offset: usize,
+    ) -> usize {
+        let mut best = 0;
+        for (i, row) in self.rows.iter().enumerate() {
+            if row.preview_only {
+                continue;
+            }
+            if row.home() > offset {
+                return best;
+            }
+            best = i;
+            if offset < row.end {
+                return i;
+            }
+        }
+        best
+    }
+
+    /// Finds the visual row for `preview_row` (0-based within the preview-only
+    /// tail of the group starting at `group_offset`), falling back to
+    /// `row_for_offset(group_offset)` if no preview rows exist in that group.
+    fn preview_row_in_group(
+        &self,
+        group_offset: usize,
+        preview_row: usize,
+    ) -> usize {
+        if let Some(range) = self.group_rows(group_offset)
+            && let Some(first_preview) =
+                self.rows[range.clone()].iter().position(|r| r.preview_only)
+        {
+            let start = range.start + first_preview;
+            let last = range.end.saturating_sub(1);
+            return (start + preview_row).min(last);
+        }
+        self.row_for_offset(group_offset)
     }
 
     pub fn resolve(
         &self,
         anchor: Anchor,
     ) -> usize {
+        let row = match anchor.kind {
+            AnchorKind::Row(row) => row,
+            AnchorKind::SourceOffset => return self.row_for_offset(anchor.offset),
+            AnchorKind::PreviewRow(preview_row) => {
+                return self.preview_row_in_group(anchor.offset, preview_row);
+            }
+        };
         let group = self
             .groups
             .partition_point(|&(offset, _)| offset < anchor.offset);
@@ -420,7 +510,7 @@ impl Page<'_> {
                 .get(group + 1)
                 .map_or(self.rows.len(), |&(_, next)| next)
                 .saturating_sub(1);
-            return (first + anchor.row).min(last);
+            return (first + row).min(last);
         }
         // When a multiline image (block or inline) collapses, its interior
         // source lines no longer start their own groups. Map an anchor from
@@ -438,7 +528,7 @@ impl Page<'_> {
                     || row.details_row.is_some()
             });
             if has_collapsed && anchor.offset <= self.rows[prev_last].end {
-                return (prev_first + anchor.row).min(prev_last);
+                return (prev_first + row).min(prev_last);
             }
         }
         match self.groups.get(group) {
@@ -459,7 +549,7 @@ impl Page<'_> {
             column,
             wrap_end: row.wrapped
                 && row.end == cursor
-                && (column >= row.width || row.hit(0) != row.end),
+                && (column >= row.end_x() || row.hit(0) != row.end),
         }
     }
 
@@ -494,7 +584,7 @@ impl Page<'_> {
                 return;
             }
             if hint.wrap_end && self.rows[row].wrapped && self.rows[row].end == cursor {
-                self.caret = (row, self.rows[row].width);
+                self.caret = (row, self.rows[row].end_x());
                 return;
             }
         }
@@ -507,7 +597,7 @@ impl Page<'_> {
                 .into_iter()
                 .find(|&i| self.rows[i].wrapped && self.rows[i].end == cursor)
         {
-            self.caret = (index, self.rows[index].width);
+            self.caret = (index, self.rows[index].end_x());
         }
     }
 
@@ -517,7 +607,7 @@ impl Page<'_> {
         (row_index, offset): (usize, usize),
     ) -> Option<&Task> {
         let row = self.rows.get(row_index)?;
-        if column >= row.width
+        if !row.contains_column(column)
             || row.preview_only
             || row.block_image.is_some()
             || row.details_row.is_some()
@@ -551,7 +641,7 @@ impl Page<'_> {
         (row_index, offset): (usize, usize),
     ) -> Option<&Range<usize>> {
         let row = self.rows.get(row_index)?;
-        if column >= row.width
+        if !row.contains_column(column)
             || row.preview_only
             || row.block_image.is_some()
             || row.details_row.is_some()
@@ -631,9 +721,8 @@ impl Page<'_> {
         column: u16,
         (row, offset): (usize, usize),
     ) -> Option<&Link> {
-        // A click in the right margin can hit the next wrapped row's first
-        // offset.
-        if column >= self.rows[row].width {
+        // A click in the left or right margin must not activate a link.
+        if !self.rows[row].contains_column(column) {
             return None;
         }
         if self.rows[row].table_end_x.is_some()
@@ -717,13 +806,13 @@ impl Page<'_> {
         let Some(row) = self.rows.get(index) else {
             return false;
         };
-        if row.wrapped && row.end == cursor && column >= row.width {
-            self.caret = (index, row.width);
+        if row.wrapped && row.end == cursor && column >= row.end_x() {
+            self.caret = (index, row.end_x());
             true
         } else if let Some(end_x) = row.table_end_x
             && row.hit(column) == cursor
         {
-            if column >= row.width {
+            if column >= row.end_x() {
                 self.caret = (index, end_x);
                 return true;
             }
@@ -823,6 +912,51 @@ impl Page<'_> {
     }
 }
 
+fn block_image_group_key(row: &Row<'_>) -> Option<(usize, bool)> {
+    row.block_image.as_ref()?;
+    let offset = row.glyphs.first().map_or(row.end, |g| g.offset);
+    Some((offset, row.preview_only))
+}
+
+fn recenter_block_image_groups(
+    rows: &mut [Row<'_>],
+    caret: &mut (usize, u16),
+    cols: ColumnLayout,
+) {
+    let mut start = 0;
+    while start < rows.len() {
+        let Some(key) = block_image_group_key(&rows[start]) else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < rows.len() && block_image_group_key(&rows[end]) == Some(key) {
+            end += 1;
+        }
+        let max_width = rows[start..end]
+            .iter()
+            .filter(|r| !matches!(r.block_image, Some(BlockImageRow::Blank)))
+            .map(|r| r.width)
+            .max()
+            .unwrap_or(0);
+        let new_x = cols.wide_block_x(max_width);
+        for (idx, row) in rows[start..end].iter_mut().enumerate() {
+            let old_x = row.x;
+            if old_x != new_x {
+                row.set_x(new_x);
+                if caret.0 == start + idx {
+                    caret.1 = caret.1.saturating_sub(old_x).saturating_add(new_x);
+                }
+            }
+            let end_x = row.end_x();
+            if let Some((x, _)) = &mut row.break_highlight {
+                *x = end_x;
+            }
+        }
+        start = end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -854,6 +988,7 @@ mod tests {
             height: 1,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let index = crate::markdown::Preview::new(text, &mut cache);
         let rope = crop::Rope::from(text);
@@ -918,6 +1053,7 @@ mod tests {
             height: 40,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, 0);
 
@@ -1077,6 +1213,7 @@ mod tests {
             height: 15,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let window = view.window(&rope, &preview, 0);
         let mut store = crate::images::ImageStore::default();
@@ -1167,6 +1304,7 @@ mod tests {
             height: 8,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let cursor = text.find("[jump]").unwrap();
         let selection = Selection {
@@ -1218,6 +1356,7 @@ mod tests {
             height: 5,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let index = crate::markdown::Preview::new(&text, &mut Default::default());
         let full = layout(&text, 0, view.width, view.height, true);
@@ -1363,5 +1502,131 @@ mod tests {
             [0, 3]
         );
         assert_eq!(layout(text, 0, 80, 24, false).rows[0].scale, 1);
+    }
+
+    #[test]
+    fn centered_prepare_visible_images_recenters_wider_fallback_labels() {
+        use std::num::NonZeroU16;
+
+        use crop::Rope;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Valid 24-byte PNG header (20x20 px -> 2 cols) with corrupt payload
+        // so planning starts narrow at prose_margin = 35 and synchronous
+        // admission turns the label into a wider error message.
+        let mut corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(dir.path().join("bad.png"), &corrupt_png).unwrap();
+
+        let view = crate::layout::View {
+            width: 100,
+            height: 20,
+            kitty: true,
+            explicit_width: true,
+            prose: crate::layout::ProseMode::Centered {
+                wrap_width: NonZeroU16::new(30).unwrap(),
+            },
+        };
+        let mut cache = crate::markdown::SyntaxCache::default();
+
+        // 1. Corrupt block image: initially narrow (x = 35), then Failed label
+        //    grows past 64 cols and recenters instead of truncating at 99 - 35.
+        let img_doc = "Intro\n\n![bad_img_caption_12](bad.png)\n";
+        let preview = crate::markdown::Preview::new(img_doc, &mut cache);
+        let rope = Rope::from(img_doc);
+        let window = view.window(&rope, &preview, 0);
+        let mut store = crate::images::ImageStore::synchronous();
+        let mut page = {
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut store,
+                base_dir: Some(dir.path()),
+                cell: crate::images::CellSize {
+                    width: 10,
+                    height: 20,
+                },
+                revealed_inline: None,
+                stable_preview: None,
+                kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
+            };
+            view.page_with_images(
+                &window,
+                &preview,
+                Selection::at(0),
+                Default::default(),
+                Some(&mut ctx),
+            )
+        };
+        let label_idx = page
+            .rows
+            .iter()
+            .position(|r| matches!(r.block_image, Some(super::BlockImageRow::Label { .. })))
+            .expect("image label row");
+        assert_eq!(page.rows[label_idx].x, 35);
+        page.prepare_visible_images(&mut store, 0, view.height);
+
+        let label_row = &page.rows[label_idx];
+        let Some(super::BlockImageRow::Label { text, kind, .. }) = &label_row.block_image else {
+            panic!("expected error label row");
+        };
+        assert_eq!(*kind, super::ImageLabelKind::Error);
+        assert!(
+            text.len() > 64,
+            "expected error label wider than old 64-col budget, got {text:?}"
+        );
+        assert!(
+            !text.ends_with('\u{2026}'),
+            "error label that fits screen should not truncate: {text:?}"
+        );
+        let expected_x = (100 - label_row.width) / 2;
+        assert_eq!(label_row.x, expected_x);
+        assert_eq!(page.rows[label_idx - 1].x, expected_x);
+
+        // 2. Deferred display math block: slice 0 turns into a wide `[Math:
+        //    ...]` label that recenters across the full terminal width.
+        let expr = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11}";
+        let math_doc = format!("Intro\n\n$$\n{expr}\n$$\n");
+        let math_preview = crate::markdown::Preview::new(&math_doc, &mut cache);
+        let math_rope = Rope::from(math_doc.as_str());
+        let math_window = view.window(&math_rope, &math_preview, 0);
+        let mut zero_budget = crate::images::ImageStore::with_limits(0, 16 * 1024 * 1024);
+        let mut math_page = {
+            let mut ctx = crate::layout::ImageContext {
+                store: &mut zero_budget,
+                base_dir: Some(dir.path()),
+                cell: crate::images::CellSize {
+                    width: 10,
+                    height: 20,
+                },
+                revealed_inline: None,
+                stable_preview: None,
+                kitty_graphics: true,
+                theme: crate::terminal::TerminalTheme::Dark,
+            };
+            view.page_with_images(
+                &math_window,
+                &math_preview,
+                Selection::at(0),
+                Default::default(),
+                Some(&mut ctx),
+            )
+        };
+        math_page.prepare_visible_images(&mut zero_budget, 0, view.height);
+
+        let math_label_row = math_page
+            .rows
+            .iter()
+            .find(|r| matches!(r.block_image, Some(super::BlockImageRow::Label { .. })))
+            .expect("deferred math fallback label row");
+        let Some(super::BlockImageRow::Label { text, kind, .. }) = &math_label_row.block_image
+        else {
+            unreachable!();
+        };
+        let expected_math_text = format!("[Math: {expr}]");
+        assert_eq!(*kind, super::ImageLabelKind::Plain);
+        assert_eq!(text, &expected_math_text);
+        assert_eq!(math_label_row.x, (100 - math_label_row.width) / 2);
     }
 }

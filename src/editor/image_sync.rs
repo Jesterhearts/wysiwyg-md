@@ -189,6 +189,7 @@ mod tests {
             height: 20,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let tab = &editor.tabs[0];
         let index = tab.document.preview(&mut editor.syntax);
@@ -287,6 +288,7 @@ mod tests {
             height: 20,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         {
             let tab = &editor.tabs[0];
@@ -446,6 +448,7 @@ mod tests {
             height: 11,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let index = editor.tabs[0].document.preview(&mut editor.syntax);
         let window = view.window(&editor.tabs[0].document.text, index, 0);
@@ -593,6 +596,7 @@ mod tests {
             height: 11,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let index = editor.tabs[0].document.preview(&mut editor.syntax);
         let window = view.window(&editor.tabs[0].document.text, index, 0);
@@ -984,6 +988,7 @@ mod tests {
             height: 6,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let index = editor.tabs[0].document.preview(&mut editor.syntax);
         // Focus on the first line after the incomplete <img> (outside stable
@@ -1743,6 +1748,7 @@ mod tests {
                 height: 4,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let tab = &mut ed.tabs[0];
             let index = tab.document.preview(&mut ed.syntax);
@@ -1998,6 +2004,7 @@ mod tests {
             height: 19,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let tab = &mut list_editor.tabs[0];
         let index = tab.document.preview(&mut list_editor.syntax);
@@ -2195,6 +2202,7 @@ mod tests {
             height: 19,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         {
             let tab = &mut editor.tabs[0];

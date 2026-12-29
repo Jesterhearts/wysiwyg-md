@@ -332,11 +332,11 @@ fn paint_body(
             continue;
         }
         if let Some(block) = &row.block_image {
-            draw_block_image_row(screen, area_width, y, block);
+            draw_block_image_row(screen, area_width, y, row.x, block);
             continue;
         }
         if let Some(details) = &row.details_row {
-            draw_details_row(screen, area_width, y, details);
+            draw_details_row(screen, area_width, y, row.x, row.width, details);
             continue;
         }
         for glyph in &row.glyphs {
@@ -417,9 +417,12 @@ fn draw_details_row(
     screen: &mut Screen,
     width: u16,
     y: u16,
+    x: u16,
+    row_width: u16,
     details: &DetailsRow,
 ) {
-    if width == 0 {
+    let avail = width.saturating_sub(x).min(row_width);
+    if avail == 0 {
         return;
     }
     match details {
@@ -440,9 +443,9 @@ fn draw_details_row(
             } else {
                 (AnsiColor::Cyan.on_default().bold(), Style::new().bold())
             };
-            screen.set_stringn(0, y, twisty, usize::from(width), twisty_style);
-            if width > 2 && !text.is_empty() {
-                screen.set_stringn(2, y, text, usize::from(width - 2), text_style);
+            screen.set_stringn(x, y, twisty, usize::from(avail), twisty_style);
+            if avail > 2 && !text.is_empty() {
+                screen.set_stringn(x + 2, y, text, usize::from(avail - 2), text_style);
             }
         }
         DetailsRow::Footer {
@@ -455,7 +458,7 @@ fn draw_details_row(
             } else {
                 Style::new().dimmed()
             };
-            screen.set_stringn(0, y, "└───", usize::from(width), style);
+            screen.set_stringn(x, y, "└───", usize::from(avail), style);
         }
     }
 }

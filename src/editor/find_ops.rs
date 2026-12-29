@@ -610,6 +610,7 @@ mod tests {
                 height: 6,
                 kitty: false,
                 explicit_width: false,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let page = view.page(

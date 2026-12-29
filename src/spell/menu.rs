@@ -290,7 +290,7 @@ impl SpellMenu {
                 self.close();
                 SpellMenuKey::PassThrough
             }
-            KeyCode::F(1) | KeyCode::F(7) if !ctrl && !alt => {
+            KeyCode::F(1) | KeyCode::F(7) | KeyCode::F(8) if !ctrl && !alt => {
                 self.close();
                 SpellMenuKey::PassThrough
             }

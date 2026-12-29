@@ -163,6 +163,7 @@ pub(super) struct PlannedInlineImage {
 pub(super) struct PlannedImages<'a> {
     pub(super) blocks: Vec<PlannedBlockImage<'a>>,
     pub(super) inlines: Vec<PlannedInlineImage>,
+    pub(super) plain_display_math: Vec<Range<usize>>,
     pub(super) hits: Vec<ImageHit>,
     pub(super) decode_keys: Vec<DecodeKey>,
     pub(super) active_preview_key: Option<usize>,
@@ -182,6 +183,7 @@ pub(super) fn plan_images<'a>(
     matches: &[Range<usize>],
     active_match: Option<&Range<usize>>,
     view: View,
+    prose_view: View,
     limit: u16,
     mut ctx: Option<&mut ImageContext<'_>>,
 ) -> PlannedImages<'a> {
@@ -191,6 +193,7 @@ pub(super) fn plan_images<'a>(
     let mut planned = PlannedImages {
         blocks: Vec::new(),
         inlines: Vec::new(),
+        plain_display_math: Vec::new(),
         hits: Vec::new(),
         decode_keys: Vec::new(),
         active_preview_key: None,
@@ -241,8 +244,15 @@ pub(super) fn plan_images<'a>(
         }
         let ctx_kitty_graphics = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
         // Without Kitty graphics, math equations stay readable as styled
-        // Markdown text instead of collapsing into placeholder badges.
+        // Markdown text instead of collapsing into placeholder badges. Still
+        // record standalone display math ranges so centered mode lets them use
+        // full terminal width.
         if matches!(image.kind, ImageKind::Math { .. }) && !ctx_kitty_graphics {
+            if matches!(image.kind, ImageKind::Math { display: true, .. })
+                && let Some(line_range) = classify_block_image(text, window.start, image)
+            {
+                planned.plain_display_math.push(line_range);
+            }
             continue;
         }
         if matches!(image.kind, ImageKind::Math { display: false, .. })
@@ -507,7 +517,12 @@ pub(super) fn plan_images<'a>(
             let revealed = (image.range.start < reveal_cursor && reveal_cursor < consumed_end)
                 || click_revealed
                 || match_overlaps;
-            let display = plan_image_display(image, ImageMode::Inline, view, ctx.as_deref_mut());
+            // Inline graphics always sit inside prose lines, so size them
+            // against `prose_view` rather than the full terminal width to
+            // prevent Kitty from squashing wide inline math or images when
+            // `build_inline_item` fits them into the prose column.
+            let display =
+                plan_image_display(image, ImageMode::Inline, prose_view, ctx.as_deref_mut());
             let open_target = planned_open_target(&display);
             planned.hits.push(ImageHit {
                 range: image.range.start..consumed_end,
@@ -1364,6 +1379,7 @@ mod tests {
             height: 19,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         {
             let tab = &editor.tabs[0];
@@ -1646,6 +1662,7 @@ mod tests {
             height: 20,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
 
         // First decode b.png so plan_geometry initially plans it as Ready with
@@ -1749,6 +1766,7 @@ mod tests {
             height: 4,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
 
         // First decode orig.png so we have a working retained preview with 8
@@ -1881,6 +1899,7 @@ mod tests {
             height: 20,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let b_only = "![b](off1.png)\n";
         let b_prev = crate::markdown::Preview::new(b_only, &mut cache);
@@ -1979,6 +1998,7 @@ mod tests {
             height: 10,
             kitty: true,
             explicit_width: true,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let cap_win = cap_view.window(&cap_rope, &cap_preview, 0);
         // Frame 0 at top=0 decodes First so First has a Ready Caption row while
@@ -2256,6 +2276,7 @@ mod tests {
                 height: 9,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2308,6 +2329,7 @@ mod tests {
                 height: 19,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2362,6 +2384,7 @@ mod tests {
                 height: 19,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2433,6 +2456,7 @@ mod tests {
                 height: 19,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2550,6 +2574,7 @@ mod tests {
                 height: 8,
                 kitty: true,
                 explicit_width: true,
+                prose: crate::layout::ProseMode::FullWidth,
             };
             // Render initial revealed valid math to seed
             // `stable_image_preview`.

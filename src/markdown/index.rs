@@ -180,6 +180,8 @@ pub(super) fn build_index_from_blocks_with_html(
                     }
                     BlockKind::CodeBlock { kind, lines } => {
                         let trimmed_end = strip_trailing_line_end(source, br.start, br.end);
+                        let line_start = line_start_source(source, br.start);
+                        result.code_blocks.push(line_start..trimmed_end);
                         result.no_image(br.clone());
                         match kind {
                             CodeBlockKind::Fenced {
@@ -1334,6 +1336,7 @@ mod tests {
             height: 10,
             kitty: false,
             explicit_width: false,
+            prose: crate::layout::ProseMode::FullWidth,
         };
         let render = |editor: &mut crate::editor::Editor| -> Vec<String> {
             let tab = &mut editor.tabs[0];

@@ -28,9 +28,11 @@ ratex-parser          = "0.1.16"
 ratex-svg             = { version = "0.1.16", features = ["embed-fonts", "standalone"] }
 ratex-types           = "0.1.16"
 resvg                 = "0.51.0"
+serde                 = { version = "1.0.230", features = ["derive"] }
 spellbook             = "0.4.2"
 syntect               = { version = "5.3", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 tempfile              = "3.27.0"
+toml                  = "1.2.3"
 two-face              = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 unicode-normalization = "0.1.26"
 unicode-segmentation  = "1.14.0"
