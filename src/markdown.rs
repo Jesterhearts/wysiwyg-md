@@ -265,6 +265,7 @@ pub struct Markdown {
     pub images: Vec<Image>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
+    pub hidden_lines: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +316,12 @@ enum Style {
         open_end: usize,
         close: Option<(usize, usize)>,
     },
+    SetextHeading {
+        level: usize,
+        content_end: usize,
+        underline_start: usize,
+        underline_full_end: usize,
+    },
     Number(u64),
     Inline(usize, Effects),
     Script {
@@ -356,6 +363,7 @@ pub struct Index {
     no_images: Vec<Range<usize>>,
     no_spell: Vec<Range<usize>>,
     pub(crate) suppressed_blocks: Vec<BlockSpan>,
+    pub(crate) setext_underlines: Vec<usize>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     pub(crate) has_cross_block_html: bool,

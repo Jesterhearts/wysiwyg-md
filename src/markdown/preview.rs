@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use crop::Rope;
 use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
+use md_syntax::HeadingStyle;
 use md_syntax::IncrementalParser;
 use md_syntax::InlineKind;
 use md_syntax::TextEdit;
@@ -20,6 +21,7 @@ use super::Style;
 use super::SyntaxCache;
 use super::index::build_index_from_blocks;
 use super::index::build_index_from_blocks_with_html;
+use super::index::clean_setext_heading;
 use super::index::clean_top_level_table_range;
 use super::index::frontmatter_details_block;
 use super::index::line_content_end_after;
@@ -282,6 +284,66 @@ impl Preview {
             }
         }
         total
+    }
+
+    pub fn extra_setext_lines_in(
+        &self,
+        range: Range<usize>,
+        open: &HashMap<usize, bool>,
+    ) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let len = self.rope.byte_len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return 0;
+        }
+        let clamped = start..end;
+        if let Some(full) = &self.html.full_index {
+            return count_visible_underlines(
+                &full.setext_underlines,
+                &clamped,
+                &self.html.details,
+                open,
+            );
+        }
+        if let Some(cached) = self
+            .window_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            && cached.covered.start <= clamped.start
+            && clamped.end <= cached.covered.end
+        {
+            return count_visible_underlines(
+                &cached.index.setext_underlines,
+                &clamped,
+                &self.html.details,
+                open,
+            );
+        }
+        let source = RopeSource(&self.rope);
+        let blocks = self
+            .parser
+            .block_structure_in_range(TextRange::new(start, end));
+        let mut underlines = Vec::new();
+        md_syntax::walk_blocks(&blocks, |block| {
+            if let BlockKind::Heading {
+                style: HeadingStyle::Setext,
+                content,
+                marker,
+                lines,
+                ..
+            } = &block.kind
+                && !lines.is_empty()
+                && let Some(clean) = clean_setext_heading(&source, *content, *marker)
+            {
+                underlines.push(clean.underline_start);
+            }
+        });
+        count_visible_underlines(&underlines, &clamped, &self.html.details, open)
     }
 
     pub fn block_context_at(
@@ -1038,6 +1100,38 @@ fn shifted(
     shift: isize,
 ) -> Range<usize> {
     range.start.saturating_add_signed(shift)..range.end.saturating_add_signed(shift)
+}
+
+fn count_visible_underlines(
+    underlines: &[usize],
+    range: &Range<usize>,
+    details: &[DetailsBlock],
+    open: &HashMap<usize, bool>,
+) -> usize {
+    let first = underlines.partition_point(|&pos| pos < range.start);
+    let mut count = 0usize;
+    let mut d_idx = 0usize;
+    let mut collapsed_end = 0usize;
+    for &pos in &underlines[first..] {
+        if pos >= range.end {
+            break;
+        }
+        while d_idx < details.len() {
+            let block = &details[d_idx];
+            if block.range.start > pos {
+                break;
+            }
+            if block.range.start >= collapsed_end && !is_details_open(open, block) {
+                collapsed_end = collapsed_end.max(block.range.end);
+            }
+            d_idx += 1;
+        }
+        if pos < collapsed_end {
+            continue;
+        }
+        count += 1;
+    }
+    count
 }
 
 #[cfg(test)]

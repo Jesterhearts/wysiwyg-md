@@ -1301,7 +1301,7 @@ mod tests {
             ctx_text,
             Selection::at(ctx_text.len()),
             Default::default(),
-            60,
+            80,
             20,
             true,
             &mut cache,

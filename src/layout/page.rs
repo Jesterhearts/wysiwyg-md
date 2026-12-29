@@ -676,7 +676,7 @@ impl Page<'_> {
             }
             if index + 1 == self.rows.len() {
                 // Dragging into the empty area below the file selects to EOF.
-                return Some((index, row.end));
+                return Some((index, self.start + self.source.len()));
             }
         }
         None

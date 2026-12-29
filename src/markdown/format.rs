@@ -37,6 +37,7 @@ impl Index {
         let mut links = Vec::new();
         let mut tasks = Vec::new();
         let mut images = Vec::new();
+        let mut hidden_lines = Vec::new();
         let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
         let first = self.spans.partition_point(|s| s.furthest_end <= base);
         let local = |i: usize| i.clamp(base, window.end) - base;
@@ -192,9 +193,29 @@ impl Index {
                             open_end.min(window.end),
                             close,
                             local_cursor,
+                            active_match,
                             &mut result,
                         );
                     }
+                    continue;
+                }
+                Style::SetextHeading {
+                    level,
+                    content_end,
+                    underline_start,
+                    underline_full_end,
+                } => {
+                    setext_heading(
+                        base..window.end,
+                        range,
+                        level,
+                        content_end,
+                        underline_start..underline_full_end,
+                        cursor,
+                        active_match,
+                        &mut result,
+                        &mut hidden_lines,
+                    );
                     continue;
                 }
                 Style::Number(number) => {
@@ -330,6 +351,7 @@ impl Index {
             images,
             tables,
             details,
+            hidden_lines,
         }
     }
 }
@@ -492,6 +514,7 @@ fn heading(
     open_end: usize,
     close: Option<(usize, usize)>,
     cursor: usize,
+    active_match: Option<&Range<usize>>,
     formats: &mut [Format],
 ) {
     let local_start = range.start - base;
@@ -501,7 +524,10 @@ fn heading(
         format.heading = Some(level);
         format.modifiers |= Effects::BOLD;
     }
-    if !(first..=local_end).contains(&cursor) {
+    let syntax_matched = active_match.is_some_and(|m| {
+        overlaps(m, range.start..open_end) || close.is_some_and(|(cs, ce)| overlaps(m, cs..ce))
+    });
+    if !(first..=local_end).contains(&cursor) && !syntax_matched {
         let local_open_end = open_end.clamp(range.start, range.end) - base;
         hide(
             formats,
@@ -514,6 +540,40 @@ fn heading(
             if local_cs < local_ce {
                 hide(formats, local_cs..local_ce, Visibility::HiddenClosing);
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setext_heading(
+    window: Range<usize>,
+    range: &Range<usize>,
+    level: usize,
+    content_end: usize,
+    underline: Range<usize>,
+    cursor: usize,
+    active_match: Option<&Range<usize>>,
+    formats: &mut [Format],
+    hidden_lines: &mut Vec<Range<usize>>,
+) {
+    if content_end >= window.start && range.start <= window.end {
+        let local_start = range.start.clamp(window.start, window.end) - window.start;
+        let local_end = content_end.clamp(window.start, window.end) - window.start;
+        for format in &mut formats[local_start..=local_end] {
+            format.heading = Some(level);
+            format.modifiers |= Effects::BOLD;
+        }
+    }
+    let cursor_inside = (range.start..=range.end).contains(&cursor);
+    let underline_matched = active_match.is_some_and(|m| overlaps(m, underline.clone()));
+    if !cursor_inside
+        && !underline_matched
+        && underline.start >= window.start
+        && underline.start < window.end
+    {
+        let end = underline.end.min(window.end);
+        if underline.start < end {
+            hidden_lines.push(underline.start..end);
         }
     }
 }
@@ -1085,5 +1145,168 @@ mod tests {
             preview(lazy_nested, lazy_nested.len()),
             "\u{2502} \u{2502} body\n\u{2502}     > lazy\n\nend\n"
         );
+    }
+
+    #[test]
+    fn setext_headings_scale_hide_underline_and_reveal_on_edit() {
+        let doc = "Main Title\n===\n\nSub Title\r\n---\r\n\r\nbody\n";
+        let page = layout(doc, doc.len(), 60, 20, true);
+        assert_eq!(preview(doc, doc.len()), "Main Title\n\nSub Title\n\nbody\n");
+        assert_eq!(page.rows[0].heading, Some(1));
+        assert_eq!(page.rows[0].scale, 3);
+        assert!(page.rows[0].glyphs[0].modifiers.contains(Effects::BOLD));
+        assert_eq!(page.rows[2].heading, Some(2));
+        assert_eq!(page.rows[2].scale, 2);
+
+        // Moving the cursor onto the title reveals the underline at normal
+        // scale while keeping the title scaled.
+        let editing = layout(doc, 2, 60, 20, true);
+        assert_eq!(preview(doc, 2), "Main Title\n===\n\nSub Title\n\nbody\n");
+        assert_eq!(editing.rows[0].scale, 3);
+        assert_eq!(editing.rows[1].scale, 1);
+
+        // Setext at EOF without a trailing newline hides the underline without
+        // emitting a trailing blank row, keeps right-of-title clicks at the end
+        // of the title, and selects to true EOF when dragging below the file.
+        let eof = "intro\n\nTail\n---";
+        assert_eq!(preview(eof, 0), "intro\n\nTail");
+        let eof_page = layout(eof, 0, 60, 20, true);
+        assert_eq!(eof_page.rows.len(), 3);
+        assert_eq!(eof_page.rows[2].heading, Some(2));
+        assert_eq!(eof_page.rows[2].scale, 2);
+        assert_eq!(eof_page.hit(50, 2, 0, 20), Some((2, "intro\n\nTail".len())));
+        assert_eq!(eof_page.hit(50, 10, 0, 20), Some((2, eof.len())));
+
+        // Dragging from byte 0 to EOF while drag_reveal keeps the underline
+        // hidden still places the caret on the last visible row.
+        let drag_page = crate::layout::test_selected_layout(
+            eof,
+            Selection {
+                anchor: 0,
+                cursor: eof.len(),
+                drag_reveal: Some(0),
+            },
+            60,
+            20,
+            true,
+        );
+        assert_eq!(drag_page.caret, (2, drag_page.rows[2].width));
+
+        // Multiline Setext inside a blockquote scales every content line and
+        // hides the underline line when the cursor is outside.
+        let quoted = "> Line 1\n> Line 2\n> ===\n> body\n";
+        assert_eq!(
+            preview(quoted, quoted.len()),
+            "\u{2502} Line 1\n\u{2502} Line 2\n\u{2502} body\n"
+        );
+        let qpage = layout(quoted, quoted.len(), 60, 20, true);
+        assert_eq!(qpage.rows[0].scale, 3);
+        assert_eq!(qpage.rows[1].scale, 3);
+        assert_eq!(qpage.rows[2].scale, 1);
+
+        // Window starting on line 2 of a multiline Setext heading keeps its
+        // heading styling and hides the underline.
+        let line2_start = quoted.find("> Line 2").unwrap();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let prev = crate::markdown::Preview::new(quoted, &mut cache);
+        let win_md = prev.window(line2_start..quoted.len()).formats(
+            &quoted[line2_start..],
+            line2_start..quoted.len(),
+            quoted.len(),
+            None,
+        );
+        assert_eq!(win_md.formats[line2_start].heading, Some(1));
+        assert_eq!(win_md.hidden_lines.len(), 1);
+
+        // Setext underlines with trailing spaces or tabs hide the entire
+        // underline line without dropping following content.
+        let spaced = "Title\n===  \nSub\n---\t\r\nbody";
+        assert_eq!(preview(spaced, spaced.len()), "Title\nSub\nbody");
+
+        // Bare CR after the underline does not swallow following text on the
+        // same LF-delimited line, and a trailing lone CR keeps the EOF caret
+        // on the last row.
+        let bare_cr = "Title\n---\rFollowing\n";
+        let cr_preview = preview(bare_cr, bare_cr.len());
+        assert!(cr_preview.contains("Following"), "got: {cr_preview:?}");
+
+        let lone_cr_eof = "intro\n\nTitle\n---\r";
+        let cr_eof_page = layout(lone_cr_eof, lone_cr_eof.len(), 60, 20, true);
+        assert_eq!(cr_eof_page.caret.0, cr_eof_page.rows.len() - 1);
+        assert!(cr_eof_page.caret.1 > 0);
+
+        // CR-only documents do not bleed Setext heading styles across earlier
+        // content on the same LF-delimited line.
+        let cr_only = "plain\rTitle\r===";
+        let cr_only_page = layout(cr_only, cr_only.len(), 60, 20, true);
+        assert_eq!(cr_only_page.rows[0].heading, None);
+
+        // Repeated Setext headings extend the viewport window whenever either
+        // H1 or H2 falls back to normal scale (plain mode or narrow Kitty).
+        let many: String = (0..40).map(|i| format!("H{i}\n===\n")).collect();
+        let rope = crop::Rope::from(many.as_str());
+        let many_prev = crate::markdown::Preview::new(&many, &mut cache);
+        for (width, kitty) in [(60, false), (6, true)] {
+            let view = crate::layout::View {
+                width,
+                height: 20,
+                kitty,
+                explicit_width: false,
+            };
+            let win = view.window(&rope, &many_prev, 0);
+            let win_page = view.page(&win, &many_prev, Selection::at(0), Default::default());
+            assert!(
+                win_page.rows.len() >= usize::from(view.height),
+                "width={width} kitty={kitty}: expected >= {} rows, got {}",
+                view.height,
+                win_page.rows.len()
+            );
+        }
+
+        // Setext headings inside a collapsed `<details>` block are not counted
+        // twice when sizing the viewport window, and bare-CR Setext headings
+        // return identical counts before and after warming the window cache.
+        let in_details = "<details><summary>S</summary>\n\nInner\n===\n\n</details>\n";
+        let details_prev = crate::markdown::Preview::new(in_details, &mut cache);
+        assert_eq!(
+            details_prev.extra_setext_lines_in(0..in_details.len(), &Default::default()),
+            0
+        );
+        let bare_cr_setext = "Title\n===\r\n";
+        let cr_only_setext = "Title\n===\r";
+        let cr_prev = crate::markdown::Preview::new(cr_only_setext, &mut cache);
+        assert_eq!(
+            cr_prev.extra_setext_lines_in(0..cr_only_setext.len(), &Default::default()),
+            0
+        );
+        let _ = cr_prev.window(0..cr_only_setext.len());
+        assert_eq!(
+            cr_prev.extra_setext_lines_in(0..cr_only_setext.len(), &Default::default()),
+            0
+        );
+        let crlf_prev = crate::markdown::Preview::new(bare_cr_setext, &mut cache);
+        assert_eq!(
+            crlf_prev.extra_setext_lines_in(0..bare_cr_setext.len(), &Default::default()),
+            1
+        );
+    }
+
+    #[test]
+    fn atx_heading_attributes_hide_until_edited_or_matched() {
+        let doc = "# Alpha {#intro .lead}\n## Beta ## {#sec}\n### Gamma {#g} ###  \nend\n";
+        assert_eq!(preview(doc, doc.len()), "Alpha\nBeta\nGamma\nend\n");
+        // Cursor inside the heading reveals `#` and `{#intro .lead}`.
+        assert_eq!(
+            preview(doc, 3),
+            "# Alpha {#intro .lead}\nBeta\nGamma\nend\n"
+        );
+        // Active search match inside `{#sec}` reveals that heading's syntax
+        // while keeping other headings clean.
+        let sec = doc.find("sec").unwrap();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let index = crate::markdown::parse(doc, &mut cache);
+        let md = index.formats(doc, 0..doc.len(), doc.len(), Some(&(sec..sec + 3)));
+        assert!(!md.formats[sec].is_hidden());
+        assert!(md.formats[doc.find("intro").unwrap()].is_hidden());
     }
 }

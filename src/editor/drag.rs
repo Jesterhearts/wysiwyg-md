@@ -79,7 +79,7 @@ pub(super) fn drag_scroll_target(
                 .last()
                 .map_or(next_top, |(i, _, _)| i);
             let (offset, hint_column) = if outside_body && at_eof {
-                (page.rows[row_index].end(), u16::MAX)
+                (doc_len, u16::MAX)
             } else if page.rows[row_index].preview_only {
                 (page.rows[row_index].end(), column)
             } else {

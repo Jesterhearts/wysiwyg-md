@@ -526,6 +526,7 @@ pub(super) fn rows<'a>(
     let active_preview_key = planned.active_preview_key;
     let active_block_preview = planned.active_block_preview;
     let mut details_spans = planned_details.spans.into_iter().peekable();
+    let mut hidden_lines = markdown.hidden_lines.into_iter().peekable();
     let mut block_images = planned.blocks.into_iter().peekable();
     let mut inline_images = planned.inlines.into_iter().peekable();
     let mut tables = markdown.tables.into_iter().peekable();
@@ -545,11 +546,13 @@ pub(super) fn rows<'a>(
     let mut line = LineWrapper::new(formats[window.start].heading, view);
     let mut block_tail: Option<Row<'a>> = None;
     let mut pending_preview: Option<(Range<usize>, usize, Vec<Row<'a>>)> = None;
+    let mut skipped_trailing_line = false;
     let mut input = text
         .grapheme_indices(true)
         .map(|(i, s)| (window.start + i, s))
         .peekable();
     while let Some((i, raw)) = input.next() {
+        while hidden_lines.next_if(|r| r.start < i).is_some() {}
         while details_spans.next_if(|span| span.range.start < i).is_some() {}
         while let Some(span) =
             details_spans.next_if(|span| span.preview_only && span.range.start == i)
@@ -570,6 +573,24 @@ pub(super) fn rows<'a>(
                 .next_if(|(offset, _)| *offset < span.range.end)
                 .is_some()
             {}
+            continue;
+        }
+        if let Some(hidden) = hidden_lines.next_if(|r| r.start == i) {
+            if hidden.start <= cursor && cursor < hidden.end {
+                caret = rows.last().map_or((0, 0), |r| (rows.len() - 1, r.width));
+            }
+            let mut last_seg = raw;
+            while let Some((_, seg)) = input.next_if(|(offset, _)| *offset < hidden.end) {
+                last_seg = seg;
+            }
+            if last_seg.ends_with('\n') {
+                if let Some(last_group) = groups.last_mut() {
+                    *last_group = (hidden.end, rows.len());
+                }
+                line.reset(formats[hidden.end].heading, view);
+            } else if input.peek().is_none() {
+                skipped_trailing_line = true;
+            }
             continue;
         }
         while tables.next_if(|range| range.start < i).is_some() {}
@@ -785,24 +806,34 @@ pub(super) fn rows<'a>(
             );
         }
     }
-    let mut row = block_tail.take().unwrap_or_else(|| {
-        line.finish(
-            view,
-            rows.len(),
-            &mut caret,
-            follow_active,
-            &mut active_match_rows,
-        )
-    });
-    if cursor == window.end
-        && row.table_end_x.is_none()
-        && row.block_image.is_none()
-        && row.details_row.is_none()
-    {
-        caret = (rows.len(), row.width);
+    if skipped_trailing_line && !rows.is_empty() {
+        if cursor == window.end {
+            let last = rows.len() - 1;
+            caret = (last, rows[last].width);
+        }
+        if groups.len() > 1 {
+            groups.pop();
+        }
+    } else {
+        let mut row = block_tail.take().unwrap_or_else(|| {
+            line.finish(
+                view,
+                rows.len(),
+                &mut caret,
+                follow_active,
+                &mut active_match_rows,
+            )
+        });
+        if cursor == window.end
+            && row.table_end_x.is_none()
+            && row.block_image.is_none()
+            && row.details_row.is_none()
+        {
+            caret = (rows.len(), row.width);
+        }
+        row.end = window.end;
+        rows.push(row);
     }
-    row.end = window.end;
-    rows.push(row);
     if let Some((range, first_row, preview_rows)) = pending_preview.take() {
         rows.extend(preview_rows);
         if selection.drag_reveal.is_none() && (range.start..=range.end).contains(&cursor) {

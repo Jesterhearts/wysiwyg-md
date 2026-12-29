@@ -6,6 +6,7 @@ use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::FrontmatterKind;
 use md_syntax::FrontmatterSpan;
+use md_syntax::HeadingStyle;
 use md_syntax::Inline;
 use md_syntax::InlineKind;
 use md_syntax::LinkKind;
@@ -244,25 +245,55 @@ pub(super) fn build_index_from_blocks_with_html(
                     }
                     BlockKind::Heading {
                         level,
+                        style,
                         marker,
+                        content,
                         lines,
+                        closing_marker,
+                        attributes,
                         inlines,
-                        ..
                     } => {
                         heading_depth += 1;
                         result.no_image(br.clone());
-                        if let Some(open) = block.atx_opening_range()
-                            && open.len() > marker.len()
-                        {
-                            let close = block.atx_closing_range().map(|c| (c.start(), c.end()));
-                            result.push(
-                                br.clone(),
-                                Style::Heading {
-                                    level: level.as_usize(),
-                                    open_end: open.end(),
-                                    close,
-                                },
-                            );
+                        match style {
+                            HeadingStyle::Atx => {
+                                if let Some(open) = block.atx_opening_range()
+                                    && open.len() > marker.len()
+                                {
+                                    let close = if closing_marker.is_some() || attributes.is_some()
+                                    {
+                                        let cs = content.end().min(br.end);
+                                        (cs < br.end).then_some((cs, br.end))
+                                    } else {
+                                        None
+                                    };
+                                    result.push(
+                                        br.clone(),
+                                        Style::Heading {
+                                            level: level.as_usize(),
+                                            open_end: open.end(),
+                                            close,
+                                        },
+                                    );
+                                }
+                            }
+                            HeadingStyle::Setext => {
+                                if !lines.is_empty()
+                                    && let Some(clean) =
+                                        clean_setext_heading(source, *content, *marker)
+                                {
+                                    result.setext_underlines.push(clean.underline_start);
+                                    result.push(
+                                        clean.first_line_start..clean.underline_end,
+                                        Style::SetextHeading {
+                                            level: level.as_usize(),
+                                            content_end: clean.content_end,
+                                            underline_start: clean.underline_start,
+                                            underline_full_end: clean.underline_full_end,
+                                        },
+                                    );
+                                }
+                            }
                         }
                         stack.push(Action::ExitHeading);
                         visit_inlines(
@@ -1049,6 +1080,79 @@ pub(super) fn line_start_source(
         }
     }
     0
+}
+
+pub(super) struct CleanSetext {
+    pub first_line_start: usize,
+    pub content_end: usize,
+    pub underline_start: usize,
+    pub underline_end: usize,
+    pub underline_full_end: usize,
+}
+
+pub(super) fn clean_setext_heading(
+    source: &dyn TextSource,
+    content: TextRange,
+    marker: TextRange,
+) -> Option<CleanSetext> {
+    let first_line_start = lf_line_start_strict(source, content.start())?;
+    let underline_start = lf_line_start_strict(source, marker.start())?;
+    if underline_start <= content.end() {
+        return None;
+    }
+    let (underline_end, underline_full_end) = lf_line_end_strict(source, marker.end())?;
+    // Reject any bare `\r` (not followed by `\n`) inside the heading so
+    // Setext layout stays aligned with LF-delimited wrapper rows.
+    let body = source.slice_range(TextRange::new(first_line_start, underline_end));
+    let bytes = body.as_bytes();
+    if bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+    {
+        return None;
+    }
+    Some(CleanSetext {
+        first_line_start,
+        content_end: content.end(),
+        underline_start,
+        underline_end,
+        underline_full_end,
+    })
+}
+
+fn lf_line_start_strict(
+    source: &dyn TextSource,
+    offset: usize,
+) -> Option<usize> {
+    let mut i = offset.min(source.byte_len());
+    while i > 0 {
+        i -= 1;
+        match source.byte_at(i) {
+            Some(b'\n') => return Some(i + 1),
+            Some(b'\r') => return None,
+            _ => {}
+        }
+    }
+    Some(0)
+}
+
+fn lf_line_end_strict(
+    source: &dyn TextSource,
+    offset: usize,
+) -> Option<(usize, usize)> {
+    let len = source.byte_len();
+    let mut i = offset.min(len);
+    while i < len {
+        match source.byte_at(i) {
+            Some(b'\n') => return Some((i, i + 1)),
+            Some(b'\r') => {
+                return (source.byte_at(i + 1) == Some(b'\n')).then_some((i, i + 2));
+            }
+            _ => i += 1,
+        }
+    }
+    Some((len, len))
 }
 
 pub(super) fn line_content_end_after(

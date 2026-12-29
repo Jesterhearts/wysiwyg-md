@@ -291,6 +291,7 @@ impl View {
         let mut extra_below = 0usize;
         let mut scanned_above = center_start;
         let mut scanned_below = center_end;
+        let count_setext = row_scale(Some(1), self) == 1 || row_scale(Some(2), self) == 1;
         loop {
             let start_byte = text.byte_of_line(first);
             let end_byte = line_end_byte(text, last);
@@ -301,6 +302,10 @@ impl View {
                     start_byte..scanned_above,
                     details_open,
                 );
+                if count_setext {
+                    extra_above +=
+                        index.extra_setext_lines_in(start_byte..scanned_above, details_open);
+                }
                 scanned_above = start_byte;
             }
             if end_byte > scanned_below {
@@ -310,6 +315,10 @@ impl View {
                     scanned_below..end_byte,
                     details_open,
                 );
+                if count_setext {
+                    extra_below +=
+                        index.extra_setext_lines_in(scanned_below..end_byte, details_open);
+                }
                 scanned_below = end_byte;
             }
             let want_first = center_first.saturating_sub(margin + extra_above);
