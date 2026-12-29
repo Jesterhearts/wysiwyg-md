@@ -843,7 +843,8 @@ impl Editor {
                     m.kind,
                     MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
                 ) && self.tabs[active].selection.drag_reveal.is_some()
-                    && !self.clicks.is_click_release(m);
+                    && !self.clicks.is_click_release(m)
+                    && !self.clicks.is_double_click_release(m);
                 let hit = body_row
                     .and_then(|row| page.hit(m.column, row, top, height))
                     .map(|(row_idx, offset)| {
@@ -864,22 +865,32 @@ impl Editor {
                 let on_rendered_image = hit
                     .is_some_and(|(row_idx, _)| page.rows[row_idx].block_image.is_some())
                     || image_hit.as_ref().is_some_and(|h| !h.revealed);
-                let select_image_range = on_rendered_image
+                let select_image_range = (!is_drag_target && on_rendered_image)
                     .then(|| image_hit.as_ref().map(|h| h.range.clone()))
                     .flatten();
-                let word_range = self.clicks.double_click_context(m, now).and_then(|ctx| {
-                    let tab = &self.tabs[active];
-                    let index = tab.document.preview(&mut self.syntax);
-                    index.rendered_word_range(
-                        tab.document.source(),
-                        ctx.offset,
-                        ctx.reveal.cursor,
-                        ctx.reveal.anchor,
-                        ctx.active_match.as_ref(),
-                        self.kitty,
-                        ctx.window_bounds,
-                    )
-                });
+                let word_range = if is_drag_target {
+                    self.tabs[active]
+                        .selection
+                        .drag_reveal
+                        .zip(hit)
+                        .and_then(|(reveal, h)| {
+                            self.drag_word_target(page, reveal, m.column, h, on_row == Some(h.0))
+                        })
+                } else {
+                    self.clicks.double_click_context(m, now).and_then(|ctx| {
+                        let tab = &self.tabs[active];
+                        let index = tab.document.preview(&mut self.syntax);
+                        index.rendered_word_range(
+                            tab.document.source(),
+                            ctx.offset,
+                            ctx.reveal.cursor,
+                            ctx.reveal.anchor,
+                            ctx.active_match.as_ref(),
+                            self.kitty,
+                            ctx.window_bounds,
+                        )
+                    })
+                };
                 let reveal_match = (m.kind == MouseEventKind::Down(MouseButton::Left))
                     .then(|| {
                         active_highlights(&self.find, &self.tabs[active])
@@ -978,7 +989,11 @@ impl Editor {
                     }
                 } else {
                     if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                        self.drag_scroll.reset();
+                        if tab.selection.drag_reveal.is_some() {
+                            self.drag_scroll = DragScroll::begin(m.row);
+                        } else {
+                            self.drag_scroll.reset();
+                        }
                     }
                     self.follow = false;
                 }
@@ -4237,5 +4252,240 @@ mod tests {
         now += Duration::from_secs(1);
         click_at(&mut foot_ed, 8, 0, KeyModifiers::CONTROL, now);
         assert_eq!(foot_ed.tabs[0].selection, Selection::at(def_off));
+    }
+
+    #[test]
+    fn double_click_drag_handles_entities_images_preview_rows_and_shift_continuation() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let now = Instant::now();
+
+        // 1. Rendered HTML entities and backslash escapes stay whole words when
+        //    extending a double-click drag, and Shift+Arrow continues from the
+        //    moving cursor end after release.
+        let ent_src = "See clich&eacute; isn&apos;t end";
+        let mut ent_ed = crate::editor::Editor::new(
+            vec![Tab::new("ent.md".into(), Document::new(ent_src.into()))],
+            false,
+        );
+        let send_mouse = |ed: &mut crate::editor::Editor, kind, col, row, t| {
+            ed.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                10,
+                t,
+            );
+        };
+        send_mouse(
+            &mut ent_ed,
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            0,
+            now,
+        );
+        send_mouse(
+            &mut ent_ed,
+            MouseEventKind::Up(MouseButton::Left),
+            1,
+            0,
+            now,
+        );
+        let t1 = now + Duration::from_millis(50);
+        send_mouse(
+            &mut ent_ed,
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            0,
+            t1,
+        );
+        assert_eq!(&ent_src[ent_ed.tabs[0].selection.range()], "See");
+        assert!(ent_ed.is_dragging());
+
+        // Rendered line is "See cliché isn't end": col 9 hits the decoded 'é'
+        // (&eacute;) and must extend across the full "clich&eacute;" token.
+        send_mouse(
+            &mut ent_ed,
+            MouseEventKind::Drag(MouseButton::Left),
+            9,
+            0,
+            t1,
+        );
+        assert_eq!(
+            &ent_src[ent_ed.tabs[0].selection.range()],
+            "See clich&eacute;"
+        );
+        // Col 14 hits the decoded '\'' (&apos;) in "isn't".
+        send_mouse(
+            &mut ent_ed,
+            MouseEventKind::Drag(MouseButton::Left),
+            14,
+            0,
+            t1,
+        );
+        assert_eq!(
+            &ent_src[ent_ed.tabs[0].selection.range()],
+            "See clich&eacute; isn&apos;t"
+        );
+        send_mouse(
+            &mut ent_ed,
+            MouseEventKind::Up(MouseButton::Left),
+            14,
+            0,
+            t1,
+        );
+        assert!(!ent_ed.is_dragging());
+        assert_eq!(
+            &ent_src[ent_ed.tabs[0].selection.range()],
+            "See clich&eacute; isn&apos;t"
+        );
+
+        // Shift+Right after release extends from the cursor end while keeping
+        // the original anchor at 0.
+        ent_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)),
+            80,
+            10,
+            t1 + Duration::from_millis(50),
+        );
+        assert_eq!(
+            &ent_src[ent_ed.tabs[0].selection.range()],
+            "See clich&eacute; isn&apos;t "
+        );
+
+        // 2. Dragging across a collapsed inline image selects the full image
+        //    element atomically, and Esc cancels an in-progress word drag.
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("dot.png"), 20, 20, [10, 120, 220, 255]);
+        let inline_src = "One ![alt](dot.png) two";
+        let mut inline_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("inline.md"),
+                Document::new(inline_src.into()),
+            )],
+            true,
+        );
+        inline_ed.images = crate::images::ImageStore::synchronous();
+        send_mouse(
+            &mut inline_ed,
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            0,
+            now,
+        );
+        send_mouse(
+            &mut inline_ed,
+            MouseEventKind::Up(MouseButton::Left),
+            1,
+            0,
+            now,
+        );
+        send_mouse(
+            &mut inline_ed,
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            0,
+            t1,
+        );
+        assert_eq!(&inline_src[inline_ed.tabs[0].selection.range()], "One");
+        // Col 4 is the collapsed inline image placeholder.
+        send_mouse(
+            &mut inline_ed,
+            MouseEventKind::Drag(MouseButton::Left),
+            4,
+            0,
+            t1,
+        );
+        assert_eq!(
+            &inline_src[inline_ed.tabs[0].selection.range()],
+            "One ![alt](dot.png)"
+        );
+        // Pressing Esc ends the drag cleanly.
+        inline_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            80,
+            10,
+            t1,
+        );
+        assert!(!inline_ed.is_dragging());
+
+        // 3. Dragging from a word in revealed block-image source down onto its
+        //    preview-only row extends to the end of the image line instead of
+        //    pulling backward to the start of the image element.
+        let block_src = "![name](dir/dot.png)\nnext word\n";
+        let mut block_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("block.md"),
+                Document::new(block_src.into()),
+            )],
+            true,
+        );
+        block_ed.images = crate::images::ImageStore::synchronous();
+        block_ed.tabs[0].selection = Selection::at(0);
+        let dir_col = block_src.find("dir").unwrap() as u16 + 1;
+        send_mouse(
+            &mut block_ed,
+            MouseEventKind::Down(MouseButton::Left),
+            dir_col,
+            0,
+            now,
+        );
+        send_mouse(
+            &mut block_ed,
+            MouseEventKind::Up(MouseButton::Left),
+            dir_col,
+            0,
+            now,
+        );
+        send_mouse(
+            &mut block_ed,
+            MouseEventKind::Down(MouseButton::Left),
+            dir_col,
+            0,
+            t1,
+        );
+        assert_eq!(&block_src[block_ed.tabs[0].selection.range()], "dir");
+        // Row 1 is the preview_only row below the revealed source row.
+        send_mouse(
+            &mut block_ed,
+            MouseEventKind::Drag(MouseButton::Left),
+            1,
+            1,
+            t1,
+        );
+        assert_eq!(
+            &block_src[block_ed.tabs[0].selection.range()],
+            "dir/dot.png)"
+        );
+        // Row 2 is "next word"; dragging onto 'e' in "next" selects through
+        // "next".
+        send_mouse(
+            &mut block_ed,
+            MouseEventKind::Drag(MouseButton::Left),
+            1,
+            2,
+            t1,
+        );
+        assert_eq!(
+            &block_src[block_ed.tabs[0].selection.range()],
+            "dir/dot.png)\nnext"
+        );
+        send_mouse(
+            &mut block_ed,
+            MouseEventKind::Up(MouseButton::Left),
+            1,
+            2,
+            t1,
+        );
+        assert!(!block_ed.is_dragging());
     }
 }

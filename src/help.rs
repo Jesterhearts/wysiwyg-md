@@ -257,7 +257,7 @@ pub const SECTIONS: &[Section] = &[
             },
             Shortcut {
                 keys: "Drag",
-                action: "Select text (edge-drag scrolls)",
+                action: "Select text (by word after double-click; edge-drag scrolls)",
             },
             Shortcut {
                 keys: "Scroll wheel",

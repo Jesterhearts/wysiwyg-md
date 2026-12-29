@@ -21,9 +21,47 @@ pub use drag_scroll::ScrollBounds;
 pub use drag_scroll::ScrollDirection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragMode {
+    Character,
+    Word {
+        anchor_start: usize,
+        anchor_end: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DragReveal {
     pub anchor: usize,
     pub cursor: usize,
+    pub mode: DragMode,
+}
+
+impl DragReveal {
+    pub fn character(
+        anchor: usize,
+        cursor: usize,
+    ) -> Self {
+        Self {
+            anchor,
+            cursor,
+            mode: DragMode::Character,
+        }
+    }
+
+    pub fn word(
+        anchor: usize,
+        cursor: usize,
+        range: Range<usize>,
+    ) -> Self {
+        Self {
+            anchor,
+            cursor,
+            mode: DragMode::Word {
+                anchor_start: range.start.min(range.end),
+                anchor_end: range.start.max(range.end),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -93,6 +131,18 @@ impl Clicks {
         };
         m.kind == MouseEventKind::Up(MouseButton::Left)
             && click.kind == ClickKind::Single
+            && click.cell == (m.column, m.row)
+    }
+
+    pub fn is_double_click_release(
+        &self,
+        m: MouseEvent,
+    ) -> bool {
+        let Some(click) = self.last.as_ref() else {
+            return false;
+        };
+        m.kind == MouseEventKind::Up(MouseButton::Left)
+            && click.kind == ClickKind::Double
             && click.cell == (m.column, m.row)
     }
 
@@ -171,6 +221,41 @@ impl Selection {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
+    pub fn extend_drag(
+        &mut self,
+        offset: usize,
+        target_range: Option<Range<usize>>,
+        text: &str,
+    ) {
+        let Some(reveal) = self.drag_reveal else {
+            return;
+        };
+        self.apply_drag_mode(reveal.mode, offset, target_range, text);
+    }
+
+    fn apply_drag_mode(
+        &mut self,
+        mode: DragMode,
+        offset: usize,
+        target_range: Option<Range<usize>>,
+        text: &str,
+    ) {
+        match mode {
+            DragMode::Character => {
+                self.cursor = offset;
+            }
+            DragMode::Word {
+                anchor_start,
+                anchor_end,
+            } => {
+                let target = resolve_drag_word_range(text, offset, target_range);
+                let (anchor, cursor) = extend_word_selection(anchor_start..anchor_end, target);
+                self.anchor = anchor;
+                self.cursor = cursor;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn mouse(
         &mut self,
@@ -202,39 +287,47 @@ impl Selection {
                 // or reflow rows so the original cell no longer has a fresh
                 // hit. Resolve same-cell multi-clicks before requiring `hit`.
                 click.time = now;
-                let range = match click.kind {
+                match click.kind {
                     // The first click may have replaced the entire document.
                     ClickKind::Followed => {
                         clicks.last = Some(click);
                         return None;
                     }
                     ClickKind::Double => {
-                        paragraph_in_bounds(text, click.offset, targets.triple_click_bounds)
+                        let range =
+                            paragraph_in_bounds(text, click.offset, targets.triple_click_bounds);
+                        *self = Self {
+                            anchor: range.start,
+                            ..Self::at(range.end)
+                        };
                     }
                     ClickKind::Single => {
                         let range = click
                             .image_range
                             .clone()
                             .or_else(|| targets.word_range.clone())
-                            .filter(|r| r.end <= text.len())
+                            .filter(|r| {
+                                r.start <= r.end
+                                    && r.end <= text.len()
+                                    && text.is_char_boundary(r.start)
+                                    && text.is_char_boundary(r.end)
+                            })
                             .map(|r| snap_range_to_graphemes(text, r))
                             .unwrap_or_else(|| word(text, click.offset));
+                        let reveal = DragReveal::word(self.anchor, self.cursor, range.clone());
                         click.kind = ClickKind::Double;
                         clicks.last = Some(click);
-                        range
+                        *self = Self {
+                            anchor: range.start,
+                            cursor: range.end,
+                            drag_reveal: Some(reveal),
+                        };
                     }
-                };
-                *self = Self {
-                    anchor: range.start,
-                    ..Self::at(range.end)
-                };
+                }
                 return hit.map(|(index, _)| index);
             }
             let (index, offset) = hit?;
-            let reveal = DragReveal {
-                anchor: self.anchor,
-                cursor: self.cursor,
-            };
+            let reveal = DragReveal::character(self.anchor, self.cursor);
             clicks.last = Some(Click {
                 modifiers: m.modifiers,
                 cell,
@@ -256,12 +349,19 @@ impl Selection {
         {
             clicks.last = None;
         }
-        self.drag_reveal?;
+        let reveal = self.drag_reveal?;
+        let pure_double_release = clicks.is_double_click_release(m);
         if m.kind == MouseEventKind::Up(MouseButton::Left) {
             self.drag_reveal = None;
         }
+        if pure_double_release {
+            // Keep the double-click word selection intact on release even if
+            // revealing Markdown shifted a different token under the cell.
+            return hit.map(|(index, _)| index);
+        }
         let (index, offset) = hit?;
-        self.cursor = offset;
+        let target_range = targets.image_range.or(targets.word_range);
+        self.apply_drag_mode(reveal.mode, offset, target_range, text);
         Some(index)
     }
 }
@@ -452,16 +552,60 @@ fn line_start(
     text[..offset].rfind('\n').map_or(0, |i| i + 1)
 }
 
+fn resolve_drag_word_range(
+    text: &str,
+    offset: usize,
+    target_range: Option<Range<usize>>,
+) -> Range<usize> {
+    let offset = offset.min(text.len());
+    target_range
+        .filter(|r| {
+            r.start <= r.end
+                && r.end <= text.len()
+                && text.is_char_boundary(r.start)
+                && text.is_char_boundary(r.end)
+        })
+        .map(|r| snap_range_to_graphemes(text, r))
+        .unwrap_or_else(|| drag_word_range(text, offset))
+}
+
+fn drag_word_range(
+    text: &str,
+    offset: usize,
+) -> Range<usize> {
+    let offset = offset.min(text.len());
+    debug_assert!(text.is_char_boundary(offset));
+    // Stop cleanly at line breaks and EOF instead of swallowing a newline when
+    // the pointer moves past the end of a line.
+    if offset == text.len() || text[offset..].starts_with(['\n', '\r']) {
+        return offset..offset;
+    }
+    word(text, offset)
+}
+
+fn extend_word_selection(
+    anchor_word: Range<usize>,
+    target_word: Range<usize>,
+) -> (usize, usize) {
+    if target_word.start < anchor_word.start {
+        (anchor_word.end.max(target_word.end), target_word.start)
+    } else {
+        (anchor_word.start, anchor_word.end.max(target_word.end))
+    }
+}
+
 fn word(
     text: &str,
     offset: usize,
 ) -> Range<usize> {
+    let offset = offset.min(text.len());
     let base = line_start(text, offset);
-    text[base..]
+    let range = text[base..]
         .split_word_bound_indices()
         .map(|(start, part)| base + start..base + start + part.len())
         .find(|range| range.contains(&offset))
-        .unwrap_or(offset..offset)
+        .unwrap_or(offset..offset);
+    snap_range_to_graphemes(text, range)
 }
 
 fn paragraph_in_bounds(
@@ -796,5 +940,226 @@ mod tests {
                 start..end + 1
             );
         }
+    }
+
+    #[test]
+    fn double_click_drag_extends_selection_word_by_word_in_both_directions() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind::*;
+
+        let text = "alpha beta gamma delta";
+        let page = layout(text, 0, 40, 3, false);
+        let mut selection = Selection::default();
+        let mut clicks = Clicks::default();
+        let t0 = Instant::now();
+        let event = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // First click on 'e' in "beta" (col 7), then release.
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(event(kind, 7), page.hit(7, 0, 0, 3), text, &mut clicks, t0);
+        }
+        assert_eq!(&text[selection.range()], "");
+
+        // Second click down selects "beta" and starts a word drag.
+        let t1 = t0 + Duration::from_millis(100);
+        selection.mouse(
+            event(Down(Left), 7),
+            page.hit(7, 0, 0, 3),
+            text,
+            &mut clicks,
+            t1,
+        );
+        assert_eq!(&text[selection.range()], "beta");
+        assert_eq!((selection.anchor, selection.cursor), (6, 10));
+        assert!(selection.drag_reveal.is_some());
+
+        // Drag forward onto "gamma", trailing space, "delta", back to "beta",
+        // then backward across leading space onto "alpha".
+        for (col, expected_anchor, expected_cursor, expected_text) in [
+            (13, 6, 16, "beta gamma"),
+            (16, 6, 17, "beta gamma "),
+            (18, 6, 22, "beta gamma delta"),
+            (8, 6, 10, "beta"),
+            (5, 10, 5, " beta"),
+            (2, 10, 0, "alpha beta"),
+        ] {
+            selection.mouse(
+                event(Drag(Left), col),
+                page.hit(col, 0, 0, 3),
+                text,
+                &mut clicks,
+                t1 + Duration::from_millis(20),
+            );
+            assert_eq!(
+                (selection.anchor, selection.cursor),
+                (expected_anchor, expected_cursor)
+            );
+            assert_eq!(&text[selection.range()], expected_text);
+            assert!(selection.drag_reveal.is_some());
+        }
+
+        // Release ends the word drag and keeps the backward selection.
+        selection.mouse(
+            event(Up(Left), 2),
+            page.hit(2, 0, 0, 3),
+            text,
+            &mut clicks,
+            t1 + Duration::from_millis(40),
+        );
+        assert!(selection.drag_reveal.is_none());
+        assert_eq!((selection.anchor, selection.cursor), (10, 0));
+        assert_eq!(&text[selection.range()], "alpha beta");
+
+        // A quick click at the original cell after dragging starts a fresh
+        // single click rather than a triple-click.
+        let t2 = t1 + Duration::from_millis(80);
+        selection.mouse(
+            event(Down(Left), 7),
+            page.hit(7, 0, 0, 3),
+            text,
+            &mut clicks,
+            t2,
+        );
+        assert_eq!((selection.anchor, selection.cursor), (7, 7));
+    }
+
+    #[test]
+    fn double_click_drag_handles_line_breaks_eof_coalesced_release_and_graphemes() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind::*;
+
+        // Line breaks (LF and CRLF), blank lines, and dragging past EOL.
+        for nl in ["\n", "\r\n"] {
+            let text = format!("one two{nl}{nl}three four");
+            let page = layout(&text, 0, 40, 5, false);
+            let mut selection = Selection::default();
+            let mut clicks = Clicks::default();
+            let t0 = Instant::now();
+            let ev = |kind, column, row| MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+
+            for kind in [Down(Left), Up(Left)] {
+                selection.mouse(ev(kind, 1, 0), page.hit(1, 0, 0, 5), &text, &mut clicks, t0);
+            }
+            let t1 = t0 + Duration::from_millis(50);
+            selection.mouse(
+                ev(Down(Left), 1, 0),
+                page.hit(1, 0, 0, 5),
+                &text,
+                &mut clicks,
+                t1,
+            );
+            assert_eq!(&text[selection.range()], "one");
+
+            // Dragging past the end of line 0 stops at EOL without swallowing
+            // the line break.
+            selection.mouse(
+                ev(Drag(Left), 25, 0),
+                page.hit(25, 0, 0, 5),
+                &text,
+                &mut clicks,
+                t1,
+            );
+            assert_eq!(&text[selection.range()], "one two");
+
+            // Dragging onto the blank line extends through the first line
+            // break, and dragging onto "three" selects the full word.
+            selection.mouse(
+                ev(Drag(Left), 0, 1),
+                page.hit(0, 1, 0, 5),
+                &text,
+                &mut clicks,
+                t1,
+            );
+            assert_eq!(&text[selection.range()], format!("one two{nl}"));
+
+            selection.mouse(
+                ev(Drag(Left), 2, 2),
+                page.hit(2, 2, 0, 5),
+                &text,
+                &mut clicks,
+                t1,
+            );
+            assert_eq!(&text[selection.range()], format!("one two{nl}{nl}three"));
+
+            selection.mouse(
+                ev(Up(Left), 2, 2),
+                page.hit(2, 2, 0, 5),
+                &text,
+                &mut clicks,
+                t1,
+            );
+            assert!(selection.drag_reveal.is_none());
+            assert_eq!(&text[selection.range()], format!("one two{nl}{nl}three"));
+        }
+
+        // Double-click at EOF and drag left selects backward by whole words,
+        // and coalesced Down->Up on another cell extends word-by-word.
+        let line = "alpha beta";
+        let page = layout(line, 0, 40, 3, false);
+        let mut selection = Selection::default();
+        let mut clicks = Clicks::default();
+        let t0 = Instant::now();
+        let ev = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(ev(kind, 20), page.hit(20, 0, 0, 3), line, &mut clicks, t0);
+        }
+        let t1 = t0 + Duration::from_millis(50);
+        selection.mouse(
+            ev(Down(Left), 20),
+            page.hit(20, 0, 0, 3),
+            line,
+            &mut clicks,
+            t1,
+        );
+        assert_eq!(selection.range(), line.len()..line.len());
+        selection.mouse(ev(Up(Left), 8), page.hit(8, 0, 0, 3), line, &mut clicks, t1);
+        assert_eq!((selection.anchor, selection.cursor), (line.len(), 6));
+        assert_eq!(&line[selection.range()], "beta");
+        assert!(selection.drag_reveal.is_none());
+
+        // Grapheme clusters (including Thai SARA AM where UAX #29 word
+        // boundaries fall inside a grapheme) and contractions stay intact.
+        let unicode = "don't \u{0E01}\u{0E33} 界";
+        let mut selection = Selection::default();
+        let mut clicks = Clicks::default();
+        let thai_start = unicode.find('\u{0E01}').unwrap();
+        let thai_end = thai_start + "\u{0E01}\u{0E33}".len();
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(ev(kind, 1), Some((0, 1)), unicode, &mut clicks, t0);
+        }
+        selection.mouse(
+            ev(Down(Left), 1),
+            Some((0, 1)),
+            unicode,
+            &mut clicks,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(&unicode[selection.range()], "don't");
+        selection.mouse(
+            ev(Drag(Left), 7),
+            Some((0, thai_start)),
+            unicode,
+            &mut clicks,
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(selection.range(), 0..thai_end);
+        assert_eq!(&unicode[selection.range()], "don't \u{0E01}\u{0E33}");
     }
 }

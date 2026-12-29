@@ -1646,10 +1646,7 @@ mod tests {
             Selection {
                 anchor: 0,
                 cursor: eof.len(),
-                drag_reveal: Some(crate::selection::DragReveal {
-                    anchor: 0,
-                    cursor: 0,
-                }),
+                drag_reveal: Some(crate::selection::DragReveal::character(0, 0)),
             },
             60,
             20,

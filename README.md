@@ -133,8 +133,8 @@ renders equation text to match.
 ## Editing, clipboard, and search
 
 - **Mouse**: Click to place the cursor, drag to select (drag to the top or bottom edge of the screen
-  to scroll), double-click to select a word, triple-click to select a paragraph or list item, and
-  use the scroll wheel to scroll.
+  to scroll), double-click to select a word (drag after double-clicking to extend by word),
+  triple-click to select a paragraph or list item, and use the scroll wheel to scroll.
 - **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
   Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Press
   Alt-Left and Alt-Right to move back and forward through cursor and file navigation history. Hold
