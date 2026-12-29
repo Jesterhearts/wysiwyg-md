@@ -1845,9 +1845,9 @@ mod tests {
             true,
         );
         link_editor.images = crate::images::ImageStore::synchronous();
-        // Ctrl-click the rendered inline thumbnail after `See <a
-        // href="big.jpg">`.
-        let thumb_col = "See <a href=\"big.jpg\">".len() as u16;
+        // Ctrl-click the rendered inline thumbnail after `See ` (since
+        // `<a href="big.jpg">` is hidden in preview).
+        let thumb_col = "See ".len() as u16;
         link_editor.send(
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),

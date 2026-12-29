@@ -1458,6 +1458,38 @@ mod tests {
             Some(crate::markdown::Script::Superscript)
         );
 
+        // HTML `<sup>` and `<sub>` emit the same fractional OSC 66 sequences
+        // in Kitty mode and stay literal in plain mode.
+        let html_scripts = "2<sup>10</sup> and H<sub>2</sub>O";
+        let html_kitty = crate::layout::test_layout_with_caps(
+            html_scripts,
+            html_scripts.len(),
+            60,
+            20,
+            true,
+            true,
+        );
+        let html_text: String = html_kitty.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(html_text, "210 and H2O");
+        let mut html_buf = Vec::new();
+        super::unscaled_osc66_excluding(&mut html_buf, &html_kitty.rows[0], 0, 60, true, None)
+            .unwrap();
+        let html_wire = String::from_utf8(html_buf).unwrap();
+        assert!(html_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;1\x1b\\"));
+        assert!(html_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;0\x1b\\"));
+        assert!(html_wire.contains("\x1b]66;n=1:d=2:v=1:h=2;2\x1b\\"));
+
+        let html_plain = crate::layout::test_layout_with_caps(
+            html_scripts,
+            html_scripts.len(),
+            60,
+            20,
+            false,
+            true,
+        );
+        let html_plain_text: String = html_plain.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(html_plain_text, html_scripts);
+
         // Plain mode and foot-like explicit-width-only mode keep delimiters
         // visible and emit no fractional OSC 66 sizing.
         for explicit in [false, true] {

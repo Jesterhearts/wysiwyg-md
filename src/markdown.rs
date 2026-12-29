@@ -12,6 +12,7 @@ use crate::style::Effects;
 mod common;
 mod details;
 mod format;
+mod html;
 mod index;
 mod list_selection;
 mod preview;
@@ -100,6 +101,39 @@ pub struct Link {
     pub range: Range<usize>,
     pub label: Option<Range<usize>>,
     pub target: Target,
+    /// Full enclosing link length used to pick the innermost link when nested
+    /// Markdown and HTML links overlap, even when a multiline HTML link is
+    /// split into per-line segments.
+    pub(crate) span_len: usize,
+}
+
+impl Link {
+    pub(crate) fn new(
+        range: Range<usize>,
+        label: Option<Range<usize>>,
+        target: Target,
+    ) -> Self {
+        let span_len = range.len();
+        Self {
+            range,
+            label,
+            target,
+            span_len,
+        }
+    }
+
+    pub(crate) fn segment(
+        range: Range<usize>,
+        span_len: usize,
+        target: Target,
+    ) -> Self {
+        Self {
+            range,
+            label: None,
+            target,
+            span_len,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +240,28 @@ pub fn anchor(
             }
         }
     });
+    if text.contains('<') {
+        let html_doc = md_syntax::html::analyze_html(&text, &tree.blocks);
+        for heading in &html_doc.headings {
+            let pos = heading.range.start();
+            if let Some(id) = heading.id.as_deref() {
+                if id == fragment && exact_id.is_none_or(|prev| pos < prev) {
+                    exact_id = Some(pos);
+                } else if id.to_lowercase() == fragment_lower && ci_id.is_none_or(|prev| pos < prev)
+                {
+                    ci_id = Some(pos);
+                }
+            }
+            if !heading.text.is_empty() {
+                let slug = md_syntax::heading_anchor_from_text(&heading.text);
+                if (slug == fragment_lower || heading.text.to_lowercase() == fragment_lower)
+                    && slug_match.is_none_or(|prev| pos < prev)
+                {
+                    slug_match = Some(pos);
+                }
+            }
+        }
+    }
     exact_id.or(ci_id).or(slug_match)
 }
 
@@ -361,6 +417,13 @@ impl Callout {
 #[derive(Clone, Copy)]
 enum Style {
     Link(usize),
+    /// Hides/reveals the opening and closing tags of a multiline link as a
+    /// single unit while per-line `Link` spans handle styling and hit-testing
+    /// without crossing container prefixes such as blockquote bars.
+    LinkSyntax {
+        open: usize,
+        close: usize,
+    },
     Image(usize),
     Math {
         display: bool,
@@ -385,7 +448,15 @@ enum Style {
     Escape,
     HardBreak,
     Entity(DecodedText),
-    Inline(usize, Effects),
+    Inline {
+        open: usize,
+        close: usize,
+        effects: Effects,
+    },
+    /// Applies text effects without hiding delimiters, used for merged HTML
+    /// formatting runs (and container-clipped multiline HTML formatting) so
+    /// deeply nested HTML tags stay O(N) and skip blockquote prefixes.
+    Effect(Effects),
     Script {
         open: usize,
         close: usize,
@@ -445,7 +516,11 @@ impl Index {
         &mut self,
         range: Range<usize>,
     ) {
+        if range.is_empty() {
+            return;
+        }
         if let Some(last) = self.no_images.last_mut()
+            && range.start >= last.start
             && range.start <= last.end
         {
             last.end = last.end.max(range.end);
@@ -472,21 +547,11 @@ impl Index {
     }
 
     fn finalize_no_spell(&mut self) {
-        if self.no_spell.len() <= 1 {
-            return;
-        }
-        self.no_spell.sort_unstable_by_key(|r| (r.start, r.end));
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(self.no_spell.len());
-        for range in self.no_spell.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && range.start <= last.end
-            {
-                last.end = last.end.max(range.end);
-            } else {
-                merged.push(range);
-            }
-        }
-        self.no_spell = merged;
+        merge_ranges(&mut self.no_spell);
+    }
+
+    fn finalize_no_images(&mut self) {
+        merge_ranges(&mut self.no_images);
     }
 
     /// Sets `no_spell` to the complement of `spellable` within `scope`.
@@ -528,6 +593,7 @@ impl Index {
             furthest = furthest.max(span.range.end);
             span.furthest_end = furthest;
         }
+        self.finalize_no_images();
     }
 
     fn link(
@@ -562,4 +628,22 @@ impl Index {
             furthest_end,
         });
     }
+}
+
+pub(super) fn merge_ranges(ranges: &mut Vec<Range<usize>>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    *ranges = merged;
 }

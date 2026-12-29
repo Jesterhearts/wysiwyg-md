@@ -386,8 +386,8 @@ fn check_token(
 }
 
 const INLINE_FORMAT_HTML_TAGS: &[&str] = &[
-    "b", "i", "em", "strong", "s", "del", "ins", "u", "span", "mark", "sub", "sup", "small",
-    "abbr", "cite", "q", "bdi", "bdo", "font",
+    "b", "i", "em", "strong", "s", "del", "strike", "ins", "u", "span", "mark", "sub", "sup",
+    "small", "abbr", "cite", "q", "bdi", "bdo", "font",
 ];
 
 fn no_spell_ending_at(

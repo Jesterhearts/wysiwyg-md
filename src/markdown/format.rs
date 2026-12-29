@@ -72,7 +72,7 @@ impl Index {
             if range.end <= base {
                 continue;
             }
-            let (width, style) = match span.style {
+            let (open, close, style) = match span.style {
                 Style::Link(i) => {
                     let link = &self.links[i];
                     links.push(link.clone());
@@ -80,24 +80,31 @@ impl Index {
                         format.modifiers |= Effects::UNDERLINE;
                     }
                     if let Some(label) = &link.label {
-                        let open = range.start..label.start;
-                        let close = label.end..range.end;
-                        let cursor_inside = range.start < cursor && cursor < range.end;
-                        let match_in_syntax = active_match.is_some_and(|m| {
-                            overlaps(m, open.clone()) || overlaps(m, close.clone())
-                        });
-                        if !cursor_inside && !match_in_syntax {
-                            hide(
-                                &mut result,
-                                local(open.start)..local(open.end),
-                                Visibility::HiddenOpening,
-                            );
-                            hide(
-                                &mut result,
-                                local(close.start)..local(close.end),
-                                Visibility::HiddenClosing,
-                            );
-                        }
+                        hide_syntax_pair(
+                            &mut result,
+                            base,
+                            window.end,
+                            range.clone(),
+                            range.start..label.start,
+                            label.end..range.end,
+                            cursor,
+                            active_match,
+                        );
+                    }
+                    continue;
+                }
+                Style::LinkSyntax { open, close } => {
+                    if range.len() > open + close {
+                        hide_syntax_pair(
+                            &mut result,
+                            base,
+                            window.end,
+                            range.clone(),
+                            range.start..range.start + open,
+                            range.end - close..range.end,
+                            cursor,
+                            active_match,
+                        );
                     }
                     continue;
                 }
@@ -369,21 +376,33 @@ impl Index {
                     }
                     continue;
                 }
-                Style::Inline(width, style) => (width, style),
+                Style::Effect(effects) => {
+                    for format in &mut result[local(range.start)..local(range.end)] {
+                        format.modifiers |= effects;
+                    }
+                    continue;
+                }
+                Style::Inline {
+                    open,
+                    close,
+                    effects,
+                } => (open, close, effects),
             };
-            if width == 0 || range.len() <= 2 * width {
+            if (open == 0 && close == 0) || range.len() <= open + close {
                 continue;
             }
-            for format in &mut result[local(range.start)..local(range.end)] {
-                format.modifiers |= style;
+            if style != Effects::new() {
+                for format in &mut result[local(range.start)..local(range.end)] {
+                    format.modifiers |= style;
+                }
             }
             // Reveal the whole nested expression, including both pairs in
             // _**x**_.
             if range.start < revealed
                 || (range.start < cursor && cursor < range.end)
                 || active_match.is_some_and(|m| {
-                    overlaps(m, range.start..range.start + width)
-                        || overlaps(m, range.end - width..range.end)
+                    overlaps(m, range.start..range.start + open)
+                        || overlaps(m, range.end - close..range.end)
                 })
             {
                 revealed = revealed.max(range.end);
@@ -391,12 +410,12 @@ impl Index {
             }
             hide(
                 &mut result,
-                local(range.start)..local(range.start + width),
+                local(range.start)..local(range.start + open),
                 Visibility::HiddenOpening,
             );
             hide(
                 &mut result,
-                local(range.end - width)..local(range.end),
+                local(range.end - close)..local(range.end),
                 Visibility::HiddenClosing,
             );
         }
@@ -576,6 +595,36 @@ fn horizontal_rule(
             Visibility::HiddenClosing,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hide_syntax_pair(
+    formats: &mut [Format],
+    base: usize,
+    window_end: usize,
+    outer: Range<usize>,
+    open: Range<usize>,
+    close: Range<usize>,
+    cursor: usize,
+    active_match: Option<&Range<usize>>,
+) {
+    let cursor_inside = outer.start < cursor && cursor < outer.end;
+    let match_in_syntax =
+        active_match.is_some_and(|m| overlaps(m, open.clone()) || overlaps(m, close.clone()));
+    if cursor_inside || match_in_syntax {
+        return;
+    }
+    let local = |i: usize| i.clamp(base, window_end) - base;
+    hide(
+        formats,
+        local(open.start)..local(open.end),
+        Visibility::HiddenOpening,
+    );
+    hide(
+        formats,
+        local(close.start)..local(close.end),
+        Visibility::HiddenClosing,
+    );
 }
 
 fn hide(
@@ -2059,5 +2108,636 @@ mod tests {
             ),
             Some(1..script_word.len() - 1)
         );
+    }
+
+    #[test]
+    fn html_inline_styles_scripts_links_headings_and_rules_render_and_reveal() {
+        // Inline HTML formatting hides tags when outside and applies effects.
+        let inline = "<b>b</b> <strong>s</strong> <i>i</i> <em>e</em> <s>x</s> <del>d</del> \
+                      <strike>k</strike> <u>u</u> <ins>n</ins> <mark>m</mark> <code>c</code> \
+                      <kbd>K</kbd>";
+        assert_eq!(preview(inline, inline.len()), "b s i e x d k u n m c K");
+        let page = layout(inline, inline.len(), 80, 10, true);
+        let glyph_mods = |ch: &str| {
+            page.rows[0]
+                .glyphs
+                .iter()
+                .find(|g| g.text == ch)
+                .unwrap()
+                .modifiers
+        };
+        assert!(glyph_mods("b").contains(Effects::BOLD));
+        assert!(glyph_mods("s").contains(Effects::BOLD));
+        assert!(glyph_mods("i").contains(Effects::ITALIC));
+        assert!(glyph_mods("e").contains(Effects::ITALIC));
+        assert!(glyph_mods("x").contains(Effects::STRIKETHROUGH));
+        assert!(glyph_mods("d").contains(Effects::STRIKETHROUGH));
+        assert!(glyph_mods("k").contains(Effects::STRIKETHROUGH));
+        assert!(glyph_mods("u").contains(Effects::UNDERLINE));
+        assert!(glyph_mods("n").contains(Effects::UNDERLINE));
+        assert!(glyph_mods("m").contains(Effects::INVERT));
+        assert!(glyph_mods("c").contains(Effects::INVERT));
+        assert!(glyph_mods("K").contains(Effects::INVERT));
+
+        // Cursor inside `<b>b</b>` reveals its tags.
+        assert!(preview(inline, 3).starts_with("<b>b</b> s"));
+
+        // HTML `<sup>`/`<sub>` render with OSC 66 in Kitty mode, stay literal
+        // in plain mode, preserve outer script on mixed Markdown/HTML nesting,
+        // and clip multiline blockquotes.
+        let scripts = "x<sup>2</sup> + H<sub>2</sub>O ^a<sub>b</sub>c^ <sup>d~e~f</sup>";
+        let kitty_page = layout(scripts, scripts.len(), 80, 10, true);
+        let kitty_text: String = kitty_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(kitty_text, "x2 + H2O a<sub>b</sub>c d~e~f");
+        assert_eq!(
+            kitty_page.rows[0].glyphs[1].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+        let h2_sub = kitty_page.rows[0]
+            .glyphs
+            .iter()
+            .filter(|g| g.text == "2")
+            .nth(1)
+            .unwrap();
+        assert_eq!(h2_sub.script, Some(crate::markdown::Script::Subscript));
+
+        let plain_page = layout(scripts, scripts.len(), 80, 10, false);
+        let plain_text: String = plain_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(plain_text, scripts);
+
+        let quoted_sup = "> <sup>one\n> two</sup>";
+        let qpage = layout(quoted_sup, quoted_sup.len(), 40, 10, true);
+        assert_eq!(qpage.rows[1].glyphs[0].text, "\u{2502}");
+        assert_eq!(qpage.rows[1].glyphs[0].script, None);
+        assert_eq!(
+            qpage.rows[1].glyphs[2].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+
+        // HTML `<a href="...">` hides tags, underlines label, resolves target,
+        // and reveals when editing inside.
+        let link_doc = "Visit <a href=\"https://example.com\">Docs</a> now";
+        assert_eq!(preview(link_doc, link_doc.len()), "Visit Docs now");
+        let link_page = layout(link_doc, link_doc.len(), 60, 10, true);
+        let docs_col = "Visit ".len() as u16;
+        let hit = link_page.hit(docs_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            link_page.link(docs_col, hit),
+            Some(&Target::Url("https://example.com".into()))
+        );
+        assert_eq!(preview(link_doc, link_doc.find("Docs").unwrap()), link_doc);
+
+        // HTML headings scale in Kitty mode, hide tags until edited, and
+        // resolve `#id` and slug anchors; `<hr>` renders as a horizontal rule.
+        let block_doc =
+            "<h1 id=\"intro\">Main <b>Title</b></h1>\n<h2>Sub Title</h2>\n<hr class=\"s\">\nend\n";
+        let bpage = layout(block_doc, block_doc.len(), 60, 15, true);
+        assert_eq!(bpage.rows[0].heading, Some(1));
+        assert_eq!(bpage.rows[0].scale, 3);
+        let row0: String = bpage.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(row0, "Main Title");
+        assert_eq!(bpage.rows[1].heading, Some(2));
+        assert_eq!(bpage.rows[1].scale, 2);
+        let row1: String = bpage.rows[1].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(row1, "Sub Title");
+        assert!(bpage.rows[2].glyphs.iter().all(|g| g.text == "\u{2500}"));
+        assert_eq!(crate::markdown::anchor(block_doc, "intro"), Some(0));
+        assert_eq!(
+            crate::markdown::anchor(block_doc, "sub-title"),
+            Some(block_doc.find("<h2>").unwrap())
+        );
+
+        // Editing the `<hr>` line reveals the raw `<hr>` tag.
+        let hr_pos = block_doc.find("<hr").unwrap();
+        let hr_edit = layout(block_doc, hr_pos, 60, 15, true);
+        let hr_row: String = hr_edit.rows[2].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(hr_row, "<hr class=\"s\">");
+
+        // Empty tags, unclosed tags, and tags glued to combining marks stay
+        // literal.
+        let safe = "<b></b> <b>open <b>a</b>\u{301} <a href=\"u\"></a>";
+        assert_eq!(preview(safe, safe.len()), safe);
+
+        // `<kbd>` suppresses spellchecking just like `<code>`.
+        let kbd_doc = "Press <kbd>mispelled</kbd> and mispelled";
+        let kbd_idx = crate::markdown::parse(kbd_doc, &mut crate::markdown::SyntaxCache::default());
+        let kbd_word = kbd_doc.find("mispelled").unwrap();
+        let prose_word = kbd_doc.rfind("mispelled").unwrap();
+        assert!(kbd_idx.no_spell().iter().any(|r| r.contains(&kbd_word)));
+        assert!(!kbd_idx.no_spell().iter().any(|r| r.contains(&prose_word)));
+
+        // HTML formatting and links work inside GFM tables, while `<h1>` inside
+        // tables or Markdown headings stays literal without changing the row's
+        // heading level; inline `<h1>` in a paragraph renders as bold text.
+        let table_doc = "| <b>bold</b> | <a href=\"https://example.com\">link</a> | <h1>hdr</h1> \
+                         |\n| --- | --- | --- |\n";
+        let tpage = layout(table_doc, table_doc.len(), 80, 10, true);
+        let trow: String = tpage.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(trow.contains("bold"));
+        assert!(trow.contains("link"));
+        assert!(trow.contains("<h1>hdr</h1>"));
+        assert!(!trow.contains("<b>"));
+        assert!(!trow.contains("<a "));
+        assert_eq!(tpage.rows[0].heading, None);
+
+        let inline_hdr = "prefix <h1>inline</h1> suffix";
+        let ipage = layout(inline_hdr, inline_hdr.len(), 60, 10, true);
+        let irow: String = ipage.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(irow, "prefix inline suffix");
+        assert_eq!(ipage.rows[0].heading, None);
+        assert!(
+            ipage.rows[0].glyphs["prefix ".len()]
+                .modifiers
+                .contains(Effects::BOLD)
+        );
+
+        let nested_hdr = "## <h1>Inner</h1>\n> <h1>Quoted</h1>\n> <hr>\n";
+        let npage = layout(nested_hdr, nested_hdr.len(), 60, 10, true);
+        assert_eq!(npage.rows[0].heading, Some(2));
+        let nrow0: String = npage.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(nrow0, "<h1>Inner</h1>");
+        assert_eq!(npage.rows[1].heading, Some(1));
+        assert_eq!(npage.rows[1].glyphs[0].text, "\u{2502}");
+        assert!(npage.rows[2].glyphs[0].text == "\u{2502}");
+        assert!(
+            npage.rows[2].glyphs[2..]
+                .iter()
+                .all(|g| g.text == "\u{2500}")
+        );
+
+        // HTML heading anchor lookup handles list-like text, inline HTML +
+        // entities, surrounding whitespace, multiline headings inside
+        // blockquotes, and earliest-wins ID precedence.
+        let anchor_doc = "<h1>1. Overview</h1>\n<h2><i>Hello</i> &amp; World</h2>\n<h3>  Spaced  \
+                          </h3>\n\n> <h2>First\n> Second</h2>\n\n# Custom\n<h2 \
+                          id=\"custom\">Later ID</h2>\n";
+        assert_eq!(crate::markdown::anchor(anchor_doc, "1-overview"), Some(0));
+        assert_eq!(
+            crate::markdown::anchor(anchor_doc, "hello--world"),
+            Some(anchor_doc.find("<h2>").unwrap())
+        );
+        assert_eq!(
+            crate::markdown::anchor(anchor_doc, "spaced"),
+            Some(anchor_doc.find("<h3>").unwrap())
+        );
+        assert_eq!(
+            crate::markdown::anchor(anchor_doc, "first-second"),
+            Some(anchor_doc.find("<h2>First").unwrap())
+        );
+        assert_eq!(
+            crate::markdown::anchor(anchor_doc, "custom"),
+            Some(anchor_doc.find("<h2 id=\"custom\">").unwrap())
+        );
+
+        // Multiline anchors containing both text and an inline image keep the
+        // text underlined and clickable.
+        let mixed_link =
+            "Visit <a href=\"https://example.com/mix\">First\nSecond <img src=\"x.png\"></a> end";
+        let mpage = layout(mixed_link, mixed_link.len(), 60, 10, true);
+        let first_col = "Visit ".len() as u16;
+        let first_hit = mpage.hit(first_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            mpage.link(first_col, first_hit),
+            Some(&Target::Url("https://example.com/mix".into()))
+        );
+        assert!(
+            mpage.rows[0].glyphs["Visit ".len()]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        let second_hit = mpage.hit(0, 1, 0, 10).unwrap();
+        assert_eq!(
+            mpage.link(0, second_hit),
+            Some(&Target::Url("https://example.com/mix".into()))
+        );
+
+        // Standalone HTML heading before a Markdown heading still sets
+        // `Format::no_image` on the HTML heading range.
+        let hdr_order = "<h1>Earlier</h1>\n\n# Later\n";
+        let hdr_idx =
+            crate::markdown::parse(hdr_order, &mut crate::markdown::SyntaxCache::default());
+        let hdr_md = hdr_idx.formats(hdr_order, 0..hdr_order.len(), hdr_order.len(), None);
+        assert!(hdr_md.formats[hdr_order.find("Earlier").unwrap()].no_image);
+        assert!(hdr_md.formats[hdr_order.find("Later").unwrap()].no_image);
+
+        // Nested script inside an outer script containing an image keeps both
+        // script delimiter pairs visible.
+        let nested_img_script = "x^a~b~![dot](a.png)^";
+        let nspage = layout(nested_img_script, nested_img_script.len(), 60, 10, true);
+        let nsrow: String = nspage.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(nsrow.starts_with("x^a~b~"));
+        assert!(nspage.rows[0].glyphs.iter().all(|g| g.script.is_none()));
+
+        // Multiline HTML links in blockquotes exclude the continuation quote
+        // bar from underlining and hit-testing while still revealing both tags
+        // when editing inside.
+        let quoted_link = "> <a href=\"https://example.com/q\">first\n> second</a>";
+        let ql_page = layout(quoted_link, quoted_link.len(), 60, 10, true);
+        assert_eq!(ql_page.rows[1].glyphs[0].text, "\u{2502}");
+        assert!(
+            !ql_page.rows[1].glyphs[0]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        let bar_hit = ql_page.hit(0, 1, 0, 10).unwrap();
+        assert_eq!(ql_page.link(0, bar_hit), None);
+        let second_hit = ql_page.hit(2, 1, 0, 10).unwrap();
+        assert_eq!(
+            ql_page.link(2, second_hit),
+            Some(&Target::Url("https://example.com/q".into()))
+        );
+        assert!(
+            ql_page.rows[1].glyphs[2]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        // Editing inside line 2 reveals `<a href="...">` on line 1 too.
+        let ql_edit = layout(
+            quoted_link,
+            quoted_link.find("second").unwrap(),
+            60,
+            10,
+            true,
+        );
+        let ql_row0: String = ql_edit.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(ql_row0.contains("<a href=\"https://example.com/q\">first"));
+
+        // Multiline image-only HTML anchors inside blockquotes preserve the
+        // anchor wrapper lines and attach the target to the image.
+        let quoted_img_anchor = "> <a href=\"#target\">\n> <img src=\"a.png\">\n> </a>";
+        let qia_idx = crate::markdown::parse(
+            quoted_img_anchor,
+            &mut crate::markdown::SyntaxCache::default(),
+        );
+        let qia_md = qia_idx.formats(
+            quoted_img_anchor,
+            0..quoted_img_anchor.len(),
+            quoted_img_anchor.len(),
+            None,
+        );
+        assert_eq!(qia_md.images.len(), 1);
+        assert_eq!(qia_md.links.len(), 1);
+        assert_eq!(qia_md.links[0].range, qia_md.images[0].range);
+        assert!(!qia_md.formats[quoted_img_anchor.find("<a ").unwrap()].is_hidden());
+        assert!(!qia_md.formats[quoted_img_anchor.find("</a>").unwrap()].is_hidden());
+
+        // Multiline HTML inline formatting in blockquotes excludes the
+        // continuation quote bar while revealing both tags when editing inside.
+        let quoted_mark = "> <mark>first\n> second</mark>";
+        let qm_page = layout(quoted_mark, quoted_mark.len(), 60, 10, true);
+        assert_eq!(qm_page.rows[1].glyphs[0].text, "\u{2502}");
+        assert!(
+            !qm_page.rows[1].glyphs[0]
+                .modifiers
+                .contains(Effects::INVERT)
+        );
+        assert!(
+            qm_page.rows[0].glyphs[2]
+                .modifiers
+                .contains(Effects::INVERT)
+        );
+        assert!(
+            qm_page.rows[1].glyphs[2]
+                .modifiers
+                .contains(Effects::INVERT)
+        );
+        let qm_edit = layout(
+            quoted_mark,
+            quoted_mark.find("second").unwrap(),
+            60,
+            10,
+            true,
+        );
+        let qm_row0: String = qm_edit.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(qm_row0.contains("<mark>first"));
+
+        // Multiline opening tag with a single-line label still clips link
+        // styling and hit-testing to container-stripped content lines.
+        let multiline_open_link = "> <a\n> href=\"https://example.com/m\">Docs</a>";
+        let mol_page = layout(multiline_open_link, multiline_open_link.len(), 60, 10, true);
+        assert_eq!(mol_page.rows[1].glyphs[0].text, "\u{2502}");
+        assert!(
+            !mol_page.rows[1].glyphs[0]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        let mol_bar_hit = mol_page.hit(0, 1, 0, 10).unwrap();
+        assert_eq!(mol_page.link(0, mol_bar_hit), None);
+        let docs_x = mol_page.rows[1]
+            .glyphs
+            .iter()
+            .find(|g| g.text == "D")
+            .unwrap()
+            .x;
+        let docs_hit = mol_page.hit(docs_x, 1, 0, 10).unwrap();
+        assert_eq!(
+            mol_page.link(docs_x, docs_hit),
+            Some(&Target::Url("https://example.com/m".into()))
+        );
+
+        // Deeply nested HTML tags merge into O(1) effect runs and avoid
+        // quadratic work during formatting.
+        let depth = 2000;
+        let nested_html = format!("{}x{}", "<b>".repeat(depth), "</b>".repeat(depth));
+        let nested_idx =
+            crate::markdown::parse(&nested_html, &mut crate::markdown::SyntaxCache::default());
+        let nested_md =
+            nested_idx.formats(&nested_html, 0..nested_html.len(), nested_html.len(), None);
+        let x_pos = depth * 3;
+        assert!(nested_md.formats[x_pos].modifiers.contains(Effects::BOLD));
+        assert!(!nested_md.formats[x_pos].is_hidden());
+        assert!(nested_md.formats[0].is_hidden());
+        assert!(nested_md.formats[nested_html.len() - 1].is_hidden());
+
+        // HTML blocks decode character entities and keep literal Markdown
+        // delimiters intact in both preview and heading anchor lookup.
+        let html_ent_doc = "<h2>Research &amp; \
+                            Development</h2>\n<h2>_config_</h2>\n<p>Caf&eacute; &mdash; open</p>\n";
+        let he_page = layout(html_ent_doc, html_ent_doc.len(), 80, 10, true);
+        let he_row0: String = he_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        let he_row1: String = he_page.rows[1].glyphs.iter().map(|g| g.text).collect();
+        let he_row2: String = he_page.rows[2].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(he_row0, "Research & Development");
+        assert_eq!(he_page.rows[0].heading, Some(2));
+        assert_eq!(he_row1, "_config_");
+        assert_eq!(he_row2, "<p>Caf\u{00E9} \u{2014} open</p>");
+        assert_eq!(
+            crate::markdown::anchor(html_ent_doc, "research--development"),
+            Some(0)
+        );
+        assert_eq!(
+            crate::markdown::anchor(html_ent_doc, "_config_"),
+            Some(html_ent_doc.find("<h2>_config_</h2>").unwrap())
+        );
+        assert_eq!(crate::markdown::anchor(html_ent_doc, "config"), None);
+
+        // Editing inside `&amp;` in an HTML heading reveals both the entity and
+        // the heading tags.
+        let amp_pos = html_ent_doc.find("&amp;").unwrap() + 1;
+        let he_edit = layout(html_ent_doc, amp_pos, 80, 10, true);
+        let he_edit_row0: String = he_edit.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(he_edit_row0, "<h2>Research &amp; Development</h2>");
+
+        // Entities inside a cross-block HTML comment stay literal in paragraph
+        // text.
+        let comment_ent = "<!--\n\n&amp; --> &amp;";
+        assert_eq!(
+            preview(comment_ent, comment_ent.len()),
+            "<!--\n\n&amp; --> &"
+        );
+
+        // Nested Markdown and HTML links resolve the innermost target on both
+        // click and cursor lookup, including across multiline HTML anchors.
+        let nested_link = "See <a href=\"outer.md\">before [inside](inner.md) after</a>";
+        let nl_page = layout(nested_link, nested_link.len(), 80, 10, true);
+        let before_col = "See ".len() as u16;
+        let inside_col = "See before ".len() as u16;
+        let before_hit = nl_page.hit(before_col, 0, 0, 10).unwrap();
+        let inside_hit = nl_page.hit(inside_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            nl_page.link(before_col, before_hit),
+            Some(&Target::Url("outer.md".into()))
+        );
+        assert_eq!(
+            nl_page.link(inside_col, inside_hit),
+            Some(&Target::Url("inner.md".into()))
+        );
+        assert_eq!(
+            nl_page.link_at_cursor(nested_link.find("inside").unwrap()),
+            Some(&Target::Url("inner.md".into()))
+        );
+        assert_eq!(
+            nl_page.link_at_cursor(nested_link.find("before").unwrap()),
+            Some(&Target::Url("outer.md".into()))
+        );
+
+        let multi_nested = "See <a href=\"outer.md\">before\n[inside\nlink](inner.md)\nafter</a>";
+        let mn_page = layout(multi_nested, multi_nested.len(), 80, 10, true);
+        let mn_inside = mn_page.hit(0, 1, 0, 10).unwrap();
+        let mn_link = mn_page.hit(0, 2, 0, 10).unwrap();
+        let mn_after = mn_page.hit(0, 3, 0, 10).unwrap();
+        assert_eq!(
+            mn_page.link(0, mn_inside),
+            Some(&Target::Url("inner.md".into()))
+        );
+        assert_eq!(
+            mn_page.link(0, mn_link),
+            Some(&Target::Url("inner.md".into()))
+        );
+        assert_eq!(
+            mn_page.link(0, mn_after),
+            Some(&Target::Url("outer.md".into()))
+        );
+        assert_eq!(
+            mn_page.link_at_cursor(multi_nested.find("link").unwrap()),
+            Some(&Target::Url("inner.md".into()))
+        );
+
+        let html_in_md = "[before <a href=\"inner.md\">click</a> after](outer.md)";
+        let him_page = layout(html_in_md, html_in_md.len(), 80, 10, true);
+        let click_col = "before ".len() as u16;
+        let click_hit = him_page.hit(click_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            him_page.link(click_col, click_hit),
+            Some(&Target::Url("inner.md".into()))
+        );
+        let outer_hit = him_page.hit(0, 0, 0, 10).unwrap();
+        assert_eq!(
+            him_page.link(0, outer_hit),
+            Some(&Target::Url("outer.md".into()))
+        );
+
+        // Cross-block HTML anchors and multiline HTML anchors with nested
+        // Markdown linked images preserve inner Markdown link precedence and
+        // never underline or hit-test continuation blockquote bars.
+        let cross_block_img = "<a href=\"outer.md\">\n\n[![alt](a.png)](inner.md)\n\n</a>";
+        let cbi_page = layout(cross_block_img, cross_block_img.len(), 80, 10, true);
+        let cbi_img_offset = cross_block_img.find("![alt]").unwrap();
+        assert_eq!(
+            cbi_page.link_at_cursor(cbi_img_offset),
+            Some(&Target::Url("inner.md".into()))
+        );
+
+        let multi_md_img = "See <a href=\"outer.md\">[![a\nb](a.png)](inner.md)</a>";
+        let mmi_page = layout(multi_md_img, multi_md_img.len(), 80, 10, true);
+        assert_eq!(
+            mmi_page.link_at_cursor(multi_md_img.find("![a").unwrap()),
+            Some(&Target::Url("inner.md".into()))
+        );
+
+        let quoted_multi_img = "> See <a href=\"outer.md\">some <img\n> src=\"a.png\"> text</a>";
+        let qmi_bar2 = quoted_multi_img.find("\n> ").unwrap() + 1;
+        let qmi_page = layout(
+            quoted_multi_img,
+            quoted_multi_img.find("src=").unwrap(),
+            80,
+            10,
+            true,
+        );
+        assert_eq!(qmi_page.rows[1].glyphs[0].text, "\u{2502}");
+        assert!(
+            !qmi_page.rows[1].glyphs[0]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        let qmi_bar_hit = qmi_page.hit(0, 1, 0, 10).unwrap();
+        assert_eq!(qmi_page.link(0, qmi_bar_hit), None);
+        assert_eq!(qmi_page.link_at_cursor(qmi_bar2), None);
+
+        let quoted_wrapper_multi_img = "> <a href=\"outer.md\">\n> <img\n> src=\"a.png\">\n> </a>";
+        let qw_bar2 = quoted_wrapper_multi_img.find("> src=").unwrap();
+        let qw_page = layout(
+            quoted_wrapper_multi_img,
+            quoted_wrapper_multi_img.find("src=").unwrap(),
+            80,
+            10,
+            true,
+        );
+        assert_eq!(qw_page.rows[2].glyphs[0].text, "\u{2502}");
+        assert!(
+            !qw_page.rows[2].glyphs[0]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        let qw_bar_hit = qw_page.hit(0, 2, 0, 10).unwrap();
+        assert_eq!(qw_page.link(0, qw_bar_hit), None);
+        assert_eq!(qw_page.link_at_cursor(qw_bar2), None);
+
+        // Inline anchors wrapping multiline `<img>` tags (or multiple images
+        // where neither anchor tag is standalone on its line) hide their
+        // opening/closing tags without treating them as standalone wrappers.
+        for sample in [
+            "See <a href=\"full.png\"><img\n src=\"thumb.png\"></a> here",
+            "<a href=\"full.png\"><img\n src=\"thumb.png\"></a>",
+            "<a href=\"full.png\"><img src=\"a.png\">\n<img src=\"b.png\"></a>",
+            "See <a href=\"full.png\">\n<img src=\"thumb.png\">\n</a> here",
+            "plain\r<a href=\"full.png\">\n<img src=\"thumb.png\"></a>",
+        ] {
+            let idx = crate::markdown::parse(sample, &mut crate::markdown::SyntaxCache::default());
+            let md = idx.formats(sample, 0..sample.len(), sample.len(), None);
+            let open_pos = sample.find("<a ").unwrap();
+            let close_pos = sample.find("</a>").unwrap();
+            assert!(
+                md.formats[open_pos].is_hidden(),
+                "expected <a ...> hidden for {sample:?}"
+            );
+            assert!(
+                md.formats[close_pos].is_hidden(),
+                "expected </a> hidden for {sample:?}"
+            );
+            let img_pos = sample.find("<img").unwrap();
+            assert!(
+                md.links
+                    .iter()
+                    .any(|l| l.range.contains(&img_pos)
+                        && l.target == Target::Url("full.png".into())),
+                "expected image clickable for {sample:?}"
+            );
+        }
+
+        // An image-only wrapper with even one standalone anchor tag line keeps
+        // its wrapper tags intact so hiding them does not leave a blank line.
+        let half_wrapper = "<a href=\"full.png\">\n<img src=\"thumb.png\"></a>";
+        let hw_idx =
+            crate::markdown::parse(half_wrapper, &mut crate::markdown::SyntaxCache::default());
+        let hw_md = hw_idx.formats(
+            half_wrapper,
+            0..half_wrapper.len(),
+            half_wrapper.len(),
+            None,
+        );
+        assert!(!hw_md.formats[0].is_hidden());
+        assert!(!hw_md.formats[half_wrapper.find("</a>").unwrap()].is_hidden());
+        let hw_img = half_wrapper.find("<img").unwrap();
+        assert!(
+            hw_md
+                .links
+                .iter()
+                .any(|l| l.range.contains(&hw_img) && l.target == Target::Url("full.png".into()))
+        );
+
+        // Suppressed HTML comments inside `<a href="...">` are neither
+        // underlined nor clickable while surrounding link text remains active.
+        let comment_link = "<a href=\"target.md\">before<!-- hidden -->after</a>";
+        let cl_page = layout(comment_link, comment_link.len(), 80, 10, true);
+        let comment_col = "before<!-- ".len() as u16;
+        let cl_before_hit = cl_page.hit(0, 0, 0, 10).unwrap();
+        let cl_comment_hit = cl_page.hit(comment_col, 0, 0, 10).unwrap();
+        let cl_after_col = "before<!-- hidden -->".len() as u16;
+        let cl_after_hit = cl_page.hit(cl_after_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            cl_page.link(0, cl_before_hit),
+            Some(&Target::Url("target.md".into()))
+        );
+        assert_eq!(cl_page.link(comment_col, cl_comment_hit), None);
+        assert!(
+            !cl_page.rows[0].glyphs[comment_col as usize]
+                .modifiers
+                .contains(Effects::UNDERLINE)
+        );
+        assert_eq!(
+            cl_page.link(cl_after_col, cl_after_hit),
+            Some(&Target::Url("target.md".into()))
+        );
+
+        // Bare `\r` boundaries prevent standalone HTML headings and `<hr>` from
+        // bleeding onto preceding text, and clip CR-separated blockquoted
+        // scripts to content lines.
+        let cr_hdr = "plain\r<h1>Title</h1>\nplain\r<hr>\n";
+        let cr_page = layout(cr_hdr, cr_hdr.len(), 80, 10, true);
+        assert_eq!(cr_page.rows[0].heading, None);
+        assert!(!cr_page.rows[0].glyphs[0].modifiers.contains(Effects::BOLD));
+        assert!(
+            cr_page.rows[0].glyphs["plain\r".len()]
+                .modifiers
+                .contains(Effects::BOLD)
+        );
+        let cr_row1: String = cr_page.rows[1].glyphs.iter().map(|g| g.text).collect();
+        assert!(cr_row1.contains("<hr>"));
+
+        let cr_script = "> <sup>one\r> two</sup>";
+        let crs_idx =
+            crate::markdown::parse(cr_script, &mut crate::markdown::SyntaxCache::default());
+        let crs_md = crs_idx.formats_with_text_sizing(
+            cr_script,
+            0..cr_script.len(),
+            cr_script.len(),
+            None,
+            true,
+        );
+        assert_eq!(
+            crs_md.formats[cr_script.find("one").unwrap()].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+        assert_eq!(crs_md.formats[cr_script.rfind('>').unwrap()].script, None);
+        assert_eq!(
+            crs_md.formats[cr_script.find("two").unwrap()].script,
+            Some(crate::markdown::Script::Superscript)
+        );
+
+        // Incremental Preview::update updates HTML formatting accurately.
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let before_str = "<b>bold</b> text";
+        let mut preview_state = crate::markdown::Preview::new(before_str, &mut cache);
+        let before_rope = crop::Rope::from(before_str);
+        let mut after_rope = before_rope.clone();
+        let insert_at = before_str.len();
+        after_rope.insert(insert_at, " <i>ital</i>");
+        assert!(preview_state.update(
+            &before_rope,
+            &after_rope,
+            insert_at..insert_at,
+            " <i>ital</i>".len(),
+        ));
+        let after_str = after_rope.to_string();
+        let md = preview_state.window(0..after_str.len()).formats(
+            &after_str,
+            0..after_str.len(),
+            after_str.len(),
+            None,
+        );
+        let ital_start = after_str.find("ital").unwrap();
+        assert!(md.formats[ital_start].modifiers.contains(Effects::ITALIC));
+        assert!(md.formats[ital_start - 1].is_hidden());
     }
 }

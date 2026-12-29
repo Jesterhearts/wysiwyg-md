@@ -608,14 +608,22 @@ impl Page<'_> {
         None
     }
 
+    fn innermost_link_at(
+        &self,
+        offset: usize,
+    ) -> Option<&Target> {
+        self.links
+            .iter()
+            .filter(|link| link.range.contains(&offset))
+            .min_by_key(|link| link.span_len)
+            .map(|link| &link.target)
+    }
+
     pub fn link_at_cursor(
         &self,
         cursor: usize,
     ) -> Option<&Target> {
-        self.links
-            .iter()
-            .find(|link| link.range.contains(&cursor))
-            .map(|link| &link.target)
+        self.innermost_link_at(cursor)
     }
 
     pub fn link(
@@ -637,10 +645,7 @@ impl Page<'_> {
         {
             return None;
         }
-        self.links
-            .iter()
-            .find(|link| link.range.contains(&offset))
-            .map(|link| &link.target)
+        self.innermost_link_at(offset)
     }
 
     pub fn hit_row(
