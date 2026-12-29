@@ -1,7 +1,5 @@
 use std::ops::Range;
 
-use unicode_width::UnicodeWidthStr;
-
 use super::Anchor;
 use super::BlockImageRow;
 use super::CaretHint;
@@ -528,7 +526,7 @@ impl Page<'_> {
         if !row
             .glyphs
             .iter()
-            .any(|g| g.offset == offset && (g.x..g.x + g.text.width() as u16).contains(&column))
+            .any(|g| g.offset == offset && (g.x..g.x + g.width).contains(&column))
         {
             return None;
         }
@@ -560,7 +558,7 @@ impl Page<'_> {
             return None;
         }
         let glyph = row.glyphs.iter().find(|g| {
-            let width = (g.text.width() as u16).saturating_mul(row.scale).max(1);
+            let width = g.width.max(1);
             g.offset == offset && (g.x..g.x + width).contains(&column)
         })?;
         if !glyph.misspelled {
@@ -634,7 +632,7 @@ impl Page<'_> {
             && !self.rows[row].glyphs.iter().any(|g| {
                 g.offset == offset
                     && g.modifiers.contains(Effects::UNDERLINE)
-                    && (g.x..g.x + g.text.width() as u16).contains(&column)
+                    && (g.x..g.x + g.width).contains(&column)
             })
         {
             return None;
@@ -708,7 +706,7 @@ impl Page<'_> {
                 x = x.max(first.x);
             }
             if let Some(g) = row.glyphs.iter().rev().find(|g| g.x <= x)
-                && x < g.x + g.text.width() as u16
+                && x < g.x + g.width
             {
                 x = g.x;
             }
@@ -829,6 +827,7 @@ mod tests {
             width: 15,
             height: 1,
             kitty: true,
+            explicit_width: true,
         };
         let index = crate::markdown::Preview::new(text, &mut cache);
         let rope = crop::Rope::from(text);
@@ -892,6 +891,7 @@ mod tests {
             width: 60,
             height: 40,
             kitty: true,
+            explicit_width: true,
         };
         let window = view.window(&rope, &preview, 0);
 
@@ -1050,6 +1050,7 @@ mod tests {
             width: 60,
             height: 15,
             kitty: true,
+            explicit_width: true,
         };
         let window = view.window(&rope, &preview, 0);
         let mut store = crate::images::ImageStore::default();
@@ -1139,6 +1140,7 @@ mod tests {
             width: 30,
             height: 8,
             kitty: true,
+            explicit_width: true,
         };
         let cursor = text.find("[jump]").unwrap();
         let selection = Selection {
@@ -1189,6 +1191,7 @@ mod tests {
             width: 11,
             height: 5,
             kitty: true,
+            explicit_width: true,
         };
         let index = crate::markdown::Preview::new(&text, &mut Default::default());
         let full = layout(&text, 0, view.width, view.height, true);

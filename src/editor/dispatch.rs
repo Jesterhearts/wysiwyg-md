@@ -1502,6 +1502,7 @@ mod tests {
                 width: 60,
                 height: 20,
                 kitty: true,
+                explicit_width: true,
             };
             let tab = &ed.tabs[0];
             let index = tab.document.preview(&mut ed.syntax);
@@ -1653,6 +1654,7 @@ mod tests {
                 width: 60,
                 height: 10,
                 kitty: true,
+                explicit_width: true,
             };
             let tab = &ed.tabs[0];
             let index = tab.document.preview(&mut ed.syntax);
@@ -1746,6 +1748,7 @@ mod tests {
             width: 60,
             height: 20,
             kitty: true,
+            explicit_width: true,
         };
         {
             let tab = &editor.tabs[0];
@@ -2042,6 +2045,7 @@ mod tests {
             width: 40,
             height: 9,
             kitty: true,
+            explicit_width: true,
         };
         let tab = &editor.tabs[0];
         let index = tab.document.preview(&mut editor.syntax);
@@ -2476,6 +2480,7 @@ mod tests {
             width: 60,
             height: 20,
             kitty: true,
+            explicit_width: true,
         };
         // Frame 1: async decode queued -> establishes Pending
         // stable_image_preview.

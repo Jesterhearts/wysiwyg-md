@@ -47,6 +47,7 @@ fn run_editor(
             (
                 TerminalCapabilities {
                     sizing: true,
+                    explicit_width: true,
                     graphics: true,
                     curly_underlines: true,
                     theme,

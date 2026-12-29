@@ -5,7 +5,6 @@ use crossterm::cursor::MoveTo;
 use crossterm::queue;
 use crossterm::terminal::Clear;
 use crossterm::terminal::ClearType;
-use unicode_width::UnicodeWidthStr;
 
 use super::Screen;
 use super::glyph_style;
@@ -295,6 +294,43 @@ pub(crate) fn scaled(
     scaled_excluding(out, row, y, true, None)
 }
 
+pub(crate) fn explicit_width_excluding(
+    out: &mut impl Write,
+    row: &Row,
+    y: u16,
+    area_width: u16,
+    curly_underlines: bool,
+    excluded: Option<MenuRect>,
+) -> io::Result<()> {
+    let mut current_style: Option<Style> = None;
+    for glyph in &row.glyphs {
+        let Some(explicit) = glyph.explicit_width else {
+            continue;
+        };
+        if glyph.text.is_empty() {
+            continue;
+        }
+        let glyph_cols = glyph.width.max(1);
+        if glyph.x >= area_width || glyph_cols > area_width - glyph.x {
+            continue;
+        }
+        if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, 1)) {
+            continue;
+        }
+        let style = glyph_style(glyph, curly_underlines, false, true);
+        if current_style != Some(style) {
+            write_style_transition(out, current_style.unwrap_or_default(), style)?;
+            current_style = Some(style);
+        }
+        queue!(out, MoveTo(glyph.x, y))?;
+        write!(out, "\x1b]66;w={explicit};{}\x1b\\", glyph.text)?;
+    }
+    if let Some(style) = current_style {
+        reset_style(out, style)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn scaled_excluding(
     out: &mut impl Write,
     row: &Row,
@@ -311,7 +347,7 @@ pub(crate) fn scaled_excluding(
     };
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
-        let glyph_cols = (glyph.text.width() as u16).max(1).saturating_mul(row.scale);
+        let glyph_cols = glyph.width.max(1);
         if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, row.scale)) {
             continue;
         }
@@ -321,11 +357,19 @@ pub(crate) fn scaled_excluding(
             current_style = Some(style);
         }
         queue!(out, MoveTo(glyph.x, y))?;
-        write!(
-            out,
-            "\x1b]66;s={}{};{}\x1b\\",
-            row.scale, fraction, glyph.text
-        )?;
+        if let Some(explicit) = glyph.explicit_width {
+            write!(
+                out,
+                "\x1b]66;s={}{}:w={};{}\x1b\\",
+                row.scale, fraction, explicit, glyph.text
+            )?;
+        } else {
+            write!(
+                out,
+                "\x1b]66;s={}{};{}\x1b\\",
+                row.scale, fraction, glyph.text
+            )?;
+        }
     }
     if let Some(style) = current_style {
         reset_style(out, style)?;
@@ -690,6 +734,7 @@ mod tests {
             width: 60,
             height: 11,
             kitty: true,
+            explicit_width: true,
         };
         let index = editor.tabs[0].document.preview(&mut editor.syntax);
         let window = view.window(&editor.tabs[0].document.text, index, 0);
@@ -838,5 +883,339 @@ mod tests {
         let after_help = String::from_utf8(after_buf).unwrap();
         assert_eq!(after_help.matches("a=t,").count(), 0);
         assert_eq!(after_help.matches("a=p,").count(), 1);
+    }
+
+    #[test]
+    fn explicit_width_checkbox_toggles_on_both_cells_moves_cursor_cleanly_and_emits_osc66() {
+        use std::time::Duration;
+
+        use crossterm::event::Event;
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let text = "- [ ] Todo\n- [x] Done\n";
+        let caps = crate::terminal::TerminalCapabilities {
+            sizing: false,
+            explicit_width: true,
+            graphics: false,
+            curly_underlines: true,
+            theme: crate::terminal::TerminalTheme::Dark,
+        };
+        let mut editor = crate::editor::Editor::with_capabilities(
+            vec![Tab::new("tasks.md".into(), Document::new(text.into()))],
+            caps,
+        );
+        // Start with cursor on 'T' (byte 6) so the checkbox is collapsed.
+        let t_offset = text.find('T').unwrap();
+        let space_offset = t_offset - 1;
+        editor.tabs[0].selection = Selection::at(t_offset);
+
+        let view = crate::layout::View {
+            width: 40,
+            height: 6,
+            kitty: false,
+            explicit_width: true,
+        };
+        type GlyphSnapshot = (u16, u16, Option<u8>, String);
+        let layout_now = |ed: &mut crate::editor::Editor| -> (Vec<GlyphSnapshot>, (usize, u16)) {
+            let tab = &mut ed.tabs[0];
+            let index = tab.document.preview(&mut ed.syntax);
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let page = view.page(&window, index, tab.selection, Default::default());
+            let row0 = page.rows[0]
+                .glyphs
+                .iter()
+                .map(|g| (g.x, g.width, g.explicit_width, g.text.to_owned()))
+                .collect();
+            (row0, page.caret)
+        };
+
+        // Row 0 layout: bullet at 0 (w=1), space at 1 (w=1), ballot box at 2
+        // (w=2, explicit=Some(2)), visible space at 4 (w=1), 'T' at 5 (w=1).
+        let (row0, caret_on_t) = layout_now(&mut editor);
+        assert_eq!(row0[0], (0, 1, None, "\u{2022}".into()));
+        assert_eq!(row0[1], (1, 1, None, " ".into()));
+        assert_eq!(row0[2], (2, 2, Some(2), "\u{2610}".into()));
+        assert_eq!(row0[3], (4, 1, None, " ".into()));
+        assert_eq!(row0[4], (5, 1, None, "T".into()));
+        assert_eq!(caret_on_t, (0, 5));
+
+        let now = Instant::now();
+        // First Left from 'T' moves onto the visible space at column 4 while
+        // keeping the checkbox collapsed.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            40,
+            7,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(space_offset));
+        let (row0_space, caret_on_space) = layout_now(&mut editor);
+        assert_eq!(caret_on_space, (0, 4));
+        assert_eq!(row0_space[2].3, "\u{2610}");
+
+        // Second Left enters the checkbox range and reveals "[ ]".
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            40,
+            7,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(space_offset - 1));
+        let (row0_revealed, _) = layout_now(&mut editor);
+        let revealed_text: String = row0_revealed.iter().map(|g| g.3.as_str()).collect();
+        assert_eq!(revealed_text, "\u{2022} [ ] Todo");
+
+        // Move back to 'T' so the checkbox collapses again.
+        editor.tabs[0].selection = Selection::at(t_offset);
+
+        // Clicking column 3 (the SECOND half of the 2-cell checkbox) toggles it
+        // on without revealing raw brackets.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                7,
+                now,
+            );
+        }
+        assert_eq!(editor.tabs[0].document.source(), "- [x] Todo\n- [x] Done\n");
+
+        // Clicking column 2 (the FIRST half) toggles it back off.
+        let t2 = now + Duration::from_secs(1);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                7,
+                t2,
+            );
+        }
+        assert_eq!(editor.tabs[0].document.source(), "- [ ] Todo\n- [x] Done\n");
+
+        // Clicking column 4 (the visible space after the checkbox) places the
+        // cursor on the space without toggling the checkbox.
+        let t3 = t2 + Duration::from_secs(1);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 4,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                7,
+                t3,
+            );
+        }
+        assert_eq!(editor.tabs[0].document.source(), "- [ ] Todo\n- [x] Done\n");
+        assert_eq!(editor.tabs[0].selection, Selection::at(space_offset));
+
+        // Shift-clicking column 3 (second half of checkbox) reveals "[ ]".
+        let t4 = t3 + Duration::from_secs(1);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row: 0,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                40,
+                7,
+                t4,
+            );
+        }
+        let (row0_shift, _) = layout_now(&mut editor);
+        let shift_text: String = row0_shift.iter().map(|g| g.3.as_str()).collect();
+        assert_eq!(shift_text, "\u{2022} [ ] Todo");
+
+        // Rendering emits OSC 66 `w=2` with checkbox foreground color and
+        // leaves Screen cells blank where OSC 66 draws.
+        editor.tabs[0].selection = Selection::at(t_offset);
+        let tab = &mut editor.tabs[0];
+        let index = tab.document.preview(&mut editor.syntax);
+        let window = view.window(&tab.document.text, index, tab.selection.cursor);
+        let page = view.page(&window, index, tab.selection, Default::default());
+        let bar = crate::render::TabBar::default();
+        let mut screen = crate::render::Screen::new(40, 7);
+        crate::render::body(
+            &mut screen,
+            &page,
+            0,
+            6,
+            &crate::render::Footer::Status(""),
+            &bar,
+        );
+        assert_eq!(screen[(2, 0)].symbol(), " ");
+        assert_eq!(screen[(3, 0)].symbol(), " ");
+        assert_eq!(screen[(4, 0)].symbol(), " ");
+        assert_eq!(screen[(5, 0)].symbol(), "T");
+
+        let mut wire_buf = Vec::new();
+        crate::render::draw_frame(
+            &mut wire_buf,
+            crate::style::Size::new(40, 7),
+            &page,
+            0,
+            6,
+            crate::render::Footer::Status(""),
+            &bar,
+            false,
+            None,
+        )
+        .unwrap();
+        let wire = String::from_utf8(wire_buf).unwrap();
+        assert!(wire.contains("\x1b]66;w=2;\u{2610}\x1b\\"));
+        assert!(wire.contains("\x1b]66;w=2;\u{2611}\x1b\\"));
+        assert!(
+            !wire.contains("\x1b]66;s="),
+            "foot-like mode must not emit s= scaling"
+        );
+        let cyan = crate::style::AnsiColor::Cyan
+            .on_default()
+            .render()
+            .to_string();
+        assert!(wire.contains(&cyan));
+
+        // Plain mode emits zero OSC 66 escapes and lays out the checkbox at 1
+        // cell.
+        let plain_page = crate::layout::test_layout_with_caps(text, t_offset, 40, 6, false, false);
+        let mut plain_buf = Vec::new();
+        crate::render::draw_frame(
+            &mut plain_buf,
+            crate::style::Size::new(40, 7),
+            &plain_page,
+            0,
+            6,
+            crate::render::Footer::Status(""),
+            &bar,
+            false,
+            None,
+        )
+        .unwrap();
+        let plain_wire = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain_wire.contains("\x1b]66;"));
+        assert_eq!(plain_page.rows[0].glyphs[2].width, 1);
+    }
+
+    #[test]
+    fn osc66_combines_scale_and_explicit_width_and_respects_popup_exclusion() {
+        // H1 (scale 3) and H3 (fractional scale 2) with explicit-width glyphs.
+        let text = "# a\u{2014}b\n### \u{2600}\na\u{2014}b\n";
+        let page = crate::layout::test_layout_with_caps(text, text.len(), 60, 12, true, true);
+
+        // Row 0: H1 "a" (x=0, w=3), em-dash (x=3, w=6, explicit=Some(2)), "b"
+        // (x=9, w=3).
+        let h1 = &page.rows[0];
+        assert_eq!(h1.scale, 3);
+        assert_eq!(
+            (
+                h1.glyphs[1].x,
+                h1.glyphs[1].width,
+                h1.glyphs[1].explicit_width
+            ),
+            (3, 6, Some(2))
+        );
+        let mut h1_out = Vec::new();
+        scaled(&mut h1_out, h1, 0).unwrap();
+        let h1_wire = String::from_utf8(h1_out).unwrap();
+        assert!(h1_wire.contains("\x1b]66;s=3;a\x1b\\"));
+        assert!(h1_wire.contains("\x1b]66;s=3:w=2;\u{2014}\x1b\\"));
+        assert!(h1_wire.contains("\x1b]66;s=3;b\x1b\\"));
+
+        // Popup overlapping right half of scaled em-dash (cols 3..9) excludes
+        // it, while popup starting at col 9 preserves it.
+        let mut h1_excluded = Vec::new();
+        super::scaled_excluding(
+            &mut h1_excluded,
+            h1,
+            0,
+            true,
+            Some(crate::spell::MenuRect {
+                x: 7,
+                y: 0,
+                width: 4,
+                height: 3,
+            }),
+        )
+        .unwrap();
+        let h1_ex_wire = String::from_utf8(h1_excluded).unwrap();
+        assert!(!h1_ex_wire.contains("\u{2014}"));
+        assert!(h1_ex_wire.contains("\x1b]66;s=3;a\x1b\\"));
+
+        // Row 1: H3 fractional heading with sun symbol ->
+        // s=2:n=7:d=8:v=2:h=2:w=2.
+        let h3 = &page.rows[1];
+        let mut h3_out = Vec::new();
+        scaled(&mut h3_out, h3, 3).unwrap();
+        let h3_wire = String::from_utf8(h3_out).unwrap();
+        assert!(h3_wire.contains("\x1b]66;s=2:n=7:d=8:v=2:h=2:w=2;\u{2600}\x1b\\"));
+
+        // Row 2: scale=1 body "a\u{2014}b" (em-dash at cols 1..3). Popup
+        // overlapping col 2 (right half of em-dash) must exclude the OSC 66
+        // emission; popup starting at col 3 must keep it.
+        let body_row = &page.rows[2];
+        let mut body_excluded = Vec::new();
+        super::explicit_width_excluding(
+            &mut body_excluded,
+            body_row,
+            5,
+            60,
+            true,
+            Some(crate::spell::MenuRect {
+                x: 2,
+                y: 5,
+                width: 5,
+                height: 3,
+            }),
+        )
+        .unwrap();
+        assert!(body_excluded.is_empty());
+
+        let mut body_kept = Vec::new();
+        super::explicit_width_excluding(
+            &mut body_kept,
+            body_row,
+            5,
+            60,
+            true,
+            Some(crate::spell::MenuRect {
+                x: 3,
+                y: 5,
+                width: 5,
+                height: 3,
+            }),
+        )
+        .unwrap();
+        let body_wire = String::from_utf8(body_kept).unwrap();
+        assert!(body_wire.contains("\x1b]66;w=2;\u{2014}\x1b\\"));
     }
 }

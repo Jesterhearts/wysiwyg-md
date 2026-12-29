@@ -1,13 +1,13 @@
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use super::BreakHighlight;
 use super::Glyph;
 use super::Row;
 use super::has_match;
 use super::printable;
+use super::width::measure_glyph;
 use crate::markdown::Formats;
 use crate::selection::Selection;
 
@@ -69,6 +69,7 @@ fn alignment(delimiter: &Cell<'_>) -> CellLayout {
 
 // The parser identifies the table, but its cell events omit the delimiter
 // row, extra cells and source padding. Keep those offsets for editing.
+#[allow(clippy::too_many_arguments)]
 fn parse_line<'a>(
     source: &'a str,
     start: usize,
@@ -77,6 +78,7 @@ fn parse_line<'a>(
     matches: &[Range<usize>],
     misspellings: &[Range<usize>],
     active_match: Option<&Range<usize>>,
+    explicit_width: bool,
 ) -> Line<'a> {
     let end = start + source.len();
     let mut width = 0;
@@ -108,12 +110,16 @@ fn parse_line<'a>(
             };
         } else if !formats[offset].is_hidden() {
             let text = printable(raw);
-            width += text.width();
+            let measured = measure_glyph(text, explicit_width);
+            let cell_width = u16::from(measured.base_width);
+            width += usize::from(cell_width);
             let span = offset..offset + raw.len();
             cell.glyphs.push(CellGlyph {
                 glyph: Glyph {
                     text,
                     x: 0,
+                    width: cell_width,
+                    explicit_width: measured.explicit_width,
                     offset,
                     modifiers: formats[offset].modifiers,
                     foreground: formats[offset].foreground,
@@ -146,6 +152,7 @@ pub(super) fn reflow<'a>(
     misspellings: &[Range<usize>],
     active_match: Option<&Range<usize>>,
     limit: u16,
+    explicit_width: bool,
 ) -> Option<Table<'a>> {
     let table_start = start;
     let table_end = start + text.len();
@@ -161,6 +168,7 @@ pub(super) fn reflow<'a>(
             matches,
             misspellings,
             active_match,
+            explicit_width,
         ));
         start += raw.len();
     }
@@ -250,6 +258,8 @@ pub(super) fn reflow<'a>(
                     blanks.push(Glyph {
                         text: " ",
                         x: start,
+                        width: 1,
+                        explicit_width: None,
                         offset,
                         modifiers: Default::default(),
                         foreground: Default::default(),
@@ -276,6 +286,8 @@ pub(super) fn reflow<'a>(
                         _ => "│",
                     },
                     x: column,
+                    width: 1,
+                    explicit_width: None,
                     offset,
                     modifiers: Default::default(),
                     foreground: Default::default(),
@@ -339,7 +351,7 @@ fn column_widths(
             }
             let mut total = 0;
             for g in glyphs {
-                let size = g.glyph.text.width();
+                let size = usize::from(g.glyph.width);
                 widths[column] = widths[column].max(size);
                 total += size;
             }
@@ -405,10 +417,7 @@ fn place_cell<'a>(
         let n = wrap_at(glyphs, width);
         let mut column = x;
         if matches!(layout, CellLayout::Center | CellLayout::Right) && n > 0 {
-            let used: u16 = glyphs[..n]
-                .iter()
-                .map(|g| g.glyph.text.width() as u16)
-                .sum();
+            let used: u16 = glyphs[..n].iter().map(|g| g.glyph.width).sum();
             let spare = width - used;
             column += if layout == CellLayout::Center {
                 spare / 2
@@ -429,7 +438,7 @@ fn place_cell<'a>(
                 x: column,
                 ..*glyph
             });
-            column += glyph.text.width() as u16;
+            column += glyph.width;
         }
         glyphs = &glyphs[n..];
         let line_end = glyphs.first().map_or(cell.content_end, |g| g.glyph.offset);
@@ -451,6 +460,8 @@ fn place_cell<'a>(
             row.glyphs.push(Glyph {
                 text: " ",
                 x: column,
+                width: 1,
+                explicit_width: None,
                 offset: line_end,
                 modifiers: Default::default(),
                 foreground: Default::default(),
@@ -485,6 +496,8 @@ fn delimiter_glyphs(
             Glyph {
                 text: if colon { ":" } else { "─" },
                 x: x + i,
+                width: 1,
+                explicit_width: None,
                 offset: marker.map_or(cell.range.end, |g| g.glyph.offset),
                 modifiers: Default::default(),
                 foreground: Default::default(),
@@ -505,7 +518,7 @@ fn wrap_at(
     let mut word = None;
     for (i, cell_glyph) in glyphs.iter().enumerate() {
         let glyph = &cell_glyph.glyph;
-        used += glyph.text.width();
+        used += usize::from(glyph.width);
         if used > usize::from(width) {
             if glyph.text.trim().is_empty() {
                 return i;
@@ -958,5 +971,48 @@ mod tests {
             };
             active = next;
         }
+    }
+
+    #[test]
+    fn table_reflow_accounts_for_explicit_width_glyphs_alignment_and_links() {
+        let text = "| L | R |\n| :--- | ---: |\n| [a\u{2014}b](https://ex) | \u{25CF} |";
+        let dash = text.find('\u{2014}').unwrap();
+        let circle = text.find('\u{25CF}').unwrap();
+        let mut page = crate::layout::test_layout_with_caps(text, circle, 40, 10, false, true);
+        let body = &page.rows[2];
+
+        // Column 0: "a" (1) + em-dash (2) + "b" (1) = 4 cells at x=1..5.
+        let dash_glyph = body.glyphs.iter().find(|g| g.text == "\u{2014}").unwrap();
+        assert_eq!(dash_glyph.x, 2);
+        assert_eq!(dash_glyph.width, 2);
+        assert_eq!(dash_glyph.explicit_width, Some(2));
+        let b_glyph = body.glyphs.iter().find(|g| g.text == "b").unwrap();
+        assert_eq!(b_glyph.x, 4);
+
+        // Column 1 is right-aligned with width 4 ("----"): circle (width 2)
+        // starts 2 cells before the right border.
+        let circle_glyph = body.glyphs.iter().find(|g| g.text == "\u{25CF}").unwrap();
+        let circle_x = circle_glyph.x;
+        assert_eq!(circle_glyph.width, 2);
+        assert_eq!(circle_glyph.explicit_width, Some(2));
+        let right_border = body.glyphs.last().unwrap();
+        assert_eq!(right_border.text, "│");
+        assert_eq!(circle_x + 2, right_border.x);
+        assert_eq!(page.caret, (2, circle_x));
+
+        // Clicking either half of the em-dash hits the link and its offset.
+        for col in [dash_glyph.x, dash_glyph.x + 1] {
+            assert_eq!(body.hit(col), dash);
+            assert_eq!(
+                page.link(col, (2, dash)),
+                Some(&Target::Url("https://ex".into()))
+            );
+        }
+
+        // Clicking the right half of the circle hits the circle and snaps the
+        // caret to its start column.
+        assert_eq!(body.hit(circle_x + 1), circle);
+        assert!(page.prefer_position((2, circle_x + 1), circle));
+        assert_eq!(page.caret, (2, circle_x));
     }
 }

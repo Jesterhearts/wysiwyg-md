@@ -167,6 +167,7 @@ mod tests {
         let tabs = vec![Tab::new("note.md".into(), Document::new(text.into()))];
         let caps = TerminalCapabilities {
             sizing: kitty,
+            explicit_width: kitty,
             graphics: kitty,
             curly_underlines: kitty,
             theme: TerminalTheme::Dark,
@@ -241,6 +242,7 @@ mod tests {
             width: 80,
             height: 40,
             kitty: false,
+            explicit_width: false,
         };
         let rope = crop::Rope::from(text);
         let window = view.window(&rope, &preview, 0);
@@ -672,6 +674,7 @@ mod tests {
             width: 60,
             height: 20,
             kitty: false,
+            explicit_width: false,
         };
         let open = std::collections::HashMap::new();
         let window = view.window_with_state(&rope, &preview, details.len(), None, &open);
@@ -713,6 +716,7 @@ mod tests {
             width: 80,
             height: 10,
             kitty: false,
+            explicit_width: false,
         };
         let window = view.window(&rope, &preview, 0);
         let page = view.page_with_state(

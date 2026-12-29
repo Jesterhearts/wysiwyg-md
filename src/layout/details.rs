@@ -220,6 +220,8 @@ fn build_header_row<'a>(
     row.glyphs.push(Glyph {
         text: "",
         x: 0,
+        width: 0,
+        explicit_width: None,
         offset: start,
         modifiers: Effects::new(),
         foreground: None,
@@ -253,6 +255,8 @@ fn build_footer_row<'a>(
     row.glyphs.push(Glyph {
         text: "",
         x: 0,
+        width: 0,
+        explicit_width: None,
         offset: start,
         modifiers: Effects::new(),
         foreground: None,
@@ -322,6 +326,7 @@ mod tests {
                     width,
                     height,
                     kitty: false,
+                    explicit_width: false,
                 };
                 let window = view.window_with_state(
                     &tab.document.text,
@@ -562,6 +567,7 @@ mod tests {
             width: 40,
             height: 6,
             kitty: false,
+            explicit_width: false,
         };
         let open = std::collections::HashMap::new();
         let window = view.window_with_state(&rope, &index, 0, None, &open);

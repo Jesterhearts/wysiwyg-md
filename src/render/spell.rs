@@ -133,6 +133,7 @@ mod tests {
             width: 50,
             height: 12,
             kitty: true,
+            explicit_width: true,
         };
         let window = view.window(&rope, &preview, text.len());
         let mut checker = SpellChecker::with_test_words(["hello", "world", "ok"], None);
@@ -251,6 +252,7 @@ mod tests {
             width: 40,
             height: 10,
             kitty: true,
+            explicit_width: true,
         };
         let window = view.window(&rope, &preview, text.len());
         let page = view.page_with_state(
@@ -316,6 +318,7 @@ mod tests {
             width: 40,
             height: 10,
             kitty: false,
+            explicit_width: false,
         };
         let window = view.window(&rope, &preview, 0);
         let mut checker = SpellChecker::with_test_words(["line", "word"], None);
@@ -367,6 +370,7 @@ mod tests {
             width: 30,
             height: 8,
             kitty: false,
+            explicit_width: false,
         };
         let window = view.window(&rope, &preview, 0);
         let page = view.page_with_state(

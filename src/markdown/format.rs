@@ -758,6 +758,7 @@ mod tests {
             width: 40,
             height: 6,
             kitty: false,
+            explicit_width: false,
         };
         let rendered_line = |editor: &mut crate::editor::Editor, row_idx: usize| -> String {
             let tab = &mut editor.tabs[0];

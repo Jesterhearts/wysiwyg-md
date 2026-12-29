@@ -88,6 +88,7 @@ pub struct Editor {
     pub clipboard: clipboard::Clipboard,
     pub cell: images::CellSize,
     pub kitty: bool,
+    pub explicit_width: bool,
     pub kitty_graphics: bool,
     pub curly_underlines: bool,
     pub theme: TerminalTheme,
@@ -103,6 +104,7 @@ impl Editor {
             tabs,
             TerminalCapabilities {
                 sizing: kitty,
+                explicit_width: kitty,
                 graphics: kitty,
                 curly_underlines: kitty,
                 theme: TerminalTheme::Dark,
@@ -158,6 +160,7 @@ impl Editor {
             clipboard: clipboard::Clipboard::system(),
             cell: images::CellSize::default(),
             kitty: caps.sizing,
+            explicit_width: caps.explicit_width,
             kitty_graphics: caps.graphics,
             curly_underlines: caps.curly_underlines,
             theme: caps.theme,
@@ -724,6 +727,7 @@ impl Editor {
             width,
             height: body_height,
             kitty: self.kitty,
+            explicit_width: self.explicit_width,
         };
         let window;
         let mut page;
@@ -853,6 +857,7 @@ where
         width: size.width,
         height,
         kitty: editor.kitty,
+        explicit_width: editor.explicit_width,
     };
     let window;
     let mut page;

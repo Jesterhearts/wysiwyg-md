@@ -28,6 +28,8 @@ mod raw_input;
 #[cfg(test)]
 pub(crate) use probe::CapabilityProbeActor;
 pub use probe::LateProbeFilter;
+#[cfg(test)]
+pub(crate) use probe::ProbeMode;
 pub use probe::detect_kitty_capabilities;
 pub use probe::detect_theme_capabilities;
 #[cfg(test)]
@@ -144,6 +146,7 @@ pub enum TerminalTheme {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalCapabilities {
     pub sizing: bool,
+    pub explicit_width: bool,
     pub graphics: bool,
     pub curly_underlines: bool,
     pub theme: TerminalTheme,
@@ -152,6 +155,7 @@ pub struct TerminalCapabilities {
 impl TerminalCapabilities {
     pub const PLAIN: Self = Self {
         sizing: false,
+        explicit_width: false,
         graphics: false,
         curly_underlines: false,
         theme: TerminalTheme::Dark,

@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use super::BreakHighlight;
 use super::DetailsContext;
@@ -19,6 +18,7 @@ use super::image::plan_images;
 use super::printable;
 use super::row_scale;
 use super::table;
+use super::width::measure_glyph;
 use crate::find::Highlights;
 use crate::markdown::Index;
 use crate::markdown::Visibility;
@@ -577,6 +577,7 @@ pub(super) fn rows<'a>(
                 &misspellings,
                 highlights.active,
                 limit,
+                view.explicit_width,
             )
         {
             if let Some((line_idx, x)) = table.caret {
@@ -691,6 +692,8 @@ pub(super) fn rows<'a>(
                         glyph: Glyph {
                             text: "\u{2500}",
                             x: 0,
+                            width: cells,
+                            explicit_width: None,
                             offset: i,
                             modifiers: format.modifiers,
                             foreground: format.foreground,
@@ -730,9 +733,12 @@ pub(super) fn rows<'a>(
             && has_match(&misspellings, i..end_offset);
         for (position, symbol) in original.into_iter().chain(digits).enumerate() {
             let mut symbol = printable(symbol);
-            let mut cells = symbol.width() as u16 * line.scale;
+            let measured = measure_glyph(symbol, view.explicit_width);
+            let mut explicit_width = measured.explicit_width;
+            let mut cells = u16::from(measured.base_width) * line.scale;
             if cells > limit {
                 symbol = "?";
+                explicit_width = None;
                 cells = line.scale;
             }
             let break_kind = if number.is_none() && format.replacement.is_none() {
@@ -745,6 +751,8 @@ pub(super) fn rows<'a>(
                     glyph: Glyph {
                         text: symbol,
                         x: 0,
+                        width: cells,
+                        explicit_width,
                         offset: i,
                         modifiers: format.modifiers,
                         foreground: format.foreground,
@@ -914,6 +922,7 @@ mod tests {
             width: 10,
             height: 19,
             kitty: true,
+            explicit_width: true,
         };
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut page = view.page(&window, index, tab.selection, Default::default());
@@ -961,6 +970,7 @@ mod tests {
             width: 10,
             height: 19,
             kitty: true,
+            explicit_width: true,
         };
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut page = view.page(&window, index, tab.selection, Default::default());
@@ -1005,6 +1015,7 @@ mod tests {
             width: 6,
             height: 1,
             kitty: false,
+            explicit_width: false,
         };
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut page = view.page(&window, index, tab.selection, Default::default());
@@ -1417,6 +1428,7 @@ mod tests {
             width: 10,
             height: 5,
             kitty: true,
+            explicit_width: true,
         };
         let index = crate::markdown::Preview::new(&text, &mut Default::default());
         let full = layout(&text, 0, view.width, view.height, true);
@@ -1485,6 +1497,7 @@ mod tests {
             width: 10,
             height: 5,
             kitty: false,
+            explicit_width: false,
         };
         let index = tab.document.preview(&mut editor.syntax);
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
@@ -1702,5 +1715,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn explicit_width_em_dash_layout_hits_wraps_and_falls_back_when_narrow() {
+        let text = "a\u{2014}b";
+        let dash = text.find('\u{2014}').unwrap();
+        let b = text.find('b').unwrap();
+
+        // Foot-like capabilities: explicit_width enabled, heading scaling off.
+        let wide = crate::layout::test_layout_with_caps(text, 0, 20, 5, false, true);
+        let row = &wide.rows[0];
+        assert_eq!(row.glyphs.len(), 3);
+        assert_eq!((row.glyphs[0].x, row.glyphs[0].width), (0, 1));
+        assert_eq!(
+            (
+                row.glyphs[1].x,
+                row.glyphs[1].width,
+                row.glyphs[1].explicit_width
+            ),
+            (1, 2, Some(2))
+        );
+        assert_eq!((row.glyphs[2].x, row.glyphs[2].width), (3, 1));
+        assert_eq!(row.width, 4);
+        assert_eq!(row.hit(0), 0);
+        assert_eq!(row.hit(1), dash);
+        assert_eq!(row.hit(2), dash);
+        assert_eq!(row.hit(3), b);
+        assert_eq!(
+            crate::layout::test_layout_with_caps(text, b, 20, 5, false, true).caret,
+            (0, 3)
+        );
+
+        // Plain mode keeps 1-cell layout and no explicit width override.
+        let plain = crate::layout::test_layout_with_caps(text, b, 20, 5, false, false);
+        assert_eq!(
+            (
+                plain.rows[0].glyphs[1].x,
+                plain.rows[0].glyphs[1].width,
+                plain.rows[0].glyphs[1].explicit_width
+            ),
+            (1, 1, None)
+        );
+        assert_eq!(plain.caret, (0, 2));
+
+        // Wrapping respects the 2-cell width of the em-dash (limit = 3 fits
+        // "a" + em-dash = 3 cols, pushing "b" to row 1).
+        let wrapped = crate::layout::test_layout_with_caps(text, 0, 4, 5, false, true);
+        assert_eq!(row_texts(&wrapped), ["a\u{2014}", "b"]);
+
+        // Narrow viewport (width = 2 -> limit = 1) cannot fit a 2-cell glyph,
+        // so it falls back to "?" with explicit_width cleared.
+        let narrow = crate::layout::test_layout_with_caps(text, 0, 2, 5, false, true);
+        assert_eq!(row_texts(&narrow), ["a", "?", "b"]);
+        assert_eq!(narrow.rows[1].glyphs[0].width, 1);
+        assert_eq!(narrow.rows[1].glyphs[0].explicit_width, None);
     }
 }

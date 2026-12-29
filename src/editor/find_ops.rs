@@ -609,6 +609,7 @@ mod tests {
                 width: 40,
                 height: 6,
                 kitty: false,
+                explicit_width: false,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let page = view.page(

@@ -899,6 +899,8 @@ fn push_ready_block_rows<'a>(
         row.glyphs.push(Glyph {
             text: "",
             x: 0,
+            width: 0,
+            explicit_width: None,
             offset: image_start,
             modifiers: Effects::new(),
             foreground: None,
@@ -969,6 +971,8 @@ fn push_loading_block_rows<'a>(
         row.glyphs.push(Glyph {
             text: "",
             x: 0,
+            width: 0,
+            explicit_width: None,
             offset: image_start,
             modifiers: Effects::new(),
             foreground: None,
@@ -1029,6 +1033,8 @@ fn build_label_row<'a>(
     row.glyphs.push(Glyph {
         text: "",
         x: 0,
+        width: 0,
+        explicit_width: None,
         offset: image_start,
         modifiers: Effects::new(),
         foreground: None,
@@ -1092,6 +1098,8 @@ pub(super) fn build_inline_item<'a>(
         glyph: Glyph {
             text: "",
             x: 0,
+            width: cols,
+            explicit_width: None,
             offset: planned.range.start,
             modifiers: Effects::new(),
             foreground: None,
@@ -1350,6 +1358,7 @@ mod tests {
             width: 60,
             height: 19,
             kitty: true,
+            explicit_width: true,
         };
         {
             let tab = &editor.tabs[0];
@@ -1631,6 +1640,7 @@ mod tests {
             width: 60,
             height: 20,
             kitty: true,
+            explicit_width: true,
         };
 
         // First decode b.png so plan_geometry initially plans it as Ready with
@@ -1733,6 +1743,7 @@ mod tests {
             width: 60,
             height: 4,
             kitty: true,
+            explicit_width: true,
         };
 
         // First decode orig.png so we have a working retained preview with 8
@@ -1864,6 +1875,7 @@ mod tests {
             width: 60,
             height: 20,
             kitty: true,
+            explicit_width: true,
         };
         let b_only = "![b](off1.png)\n";
         let b_prev = crate::markdown::Preview::new(b_only, &mut cache);
@@ -1961,6 +1973,7 @@ mod tests {
             width: 60,
             height: 10,
             kitty: true,
+            explicit_width: true,
         };
         let cap_win = cap_view.window(&cap_rope, &cap_preview, 0);
         // Frame 0 at top=0 decodes First so First has a Ready Caption row while
@@ -2237,6 +2250,7 @@ mod tests {
                 width: 40,
                 height: 9,
                 kitty: true,
+                explicit_width: true,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2288,6 +2302,7 @@ mod tests {
                 width: 60,
                 height: 19,
                 kitty: true,
+                explicit_width: true,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2341,6 +2356,7 @@ mod tests {
                 width: 60,
                 height: 19,
                 kitty: true,
+                explicit_width: true,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2411,6 +2427,7 @@ mod tests {
                 width: 60,
                 height: 19,
                 kitty: true,
+                explicit_width: true,
             };
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
@@ -2527,6 +2544,7 @@ mod tests {
                 width: 60,
                 height: 8,
                 kitty: true,
+                explicit_width: true,
             };
             // Render initial revealed valid math to seed
             // `stable_image_preview`.

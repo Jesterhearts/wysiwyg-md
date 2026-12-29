@@ -17,6 +17,7 @@ mod details;
 mod image;
 mod page;
 mod table;
+mod width;
 mod wrap;
 
 pub use details::DetailsContext;
@@ -37,6 +38,11 @@ use wrap::rows;
 pub struct Glyph<'a> {
     pub text: &'a str,
     pub x: u16,
+    /// Total laid-out terminal cell span (already multiplied by `row.scale`).
+    pub width: u16,
+    /// Unscaled OSC 66 explicit width (`w=`) override when the terminal must
+    /// allocate more cells than `unicode-width` reports.
+    pub explicit_width: Option<u8>,
     pub offset: usize,
     pub modifiers: Effects,
     pub foreground: Option<Color>,
@@ -99,6 +105,7 @@ impl Row<'_> {
                 width,
                 height,
                 kitty,
+                explicit_width: false,
             },
         );
         Self {
@@ -194,6 +201,7 @@ pub struct View {
     pub width: u16,
     pub height: u16,
     pub kitty: bool,
+    pub explicit_width: bool,
 }
 
 pub struct Window {
@@ -443,6 +451,7 @@ pub fn layout_with_images<'a>(
             width,
             height,
             kitty,
+            explicit_width: kitty,
         },
         &index,
         0..text.len(),
@@ -493,6 +502,35 @@ pub(crate) fn test_layout(
         height,
         kitty,
         &mut cache,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_layout_with_caps(
+    text: &str,
+    cursor: usize,
+    width: u16,
+    height: u16,
+    kitty: bool,
+    explicit_width: bool,
+) -> Page<'_> {
+    let mut cache = crate::markdown::SyntaxCache::default();
+    let index = crate::markdown::parse(text, &mut cache);
+    rows(
+        text,
+        Selection::at(cursor),
+        Highlights::default(),
+        View {
+            width,
+            height,
+            kitty,
+            explicit_width,
+        },
+        &index,
+        0..text.len(),
+        None,
+        None,
+        None,
     )
 }
 

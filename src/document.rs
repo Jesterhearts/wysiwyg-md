@@ -588,6 +588,7 @@ mod tests {
             width: 72,
             height: 12,
             kitty: false,
+            explicit_width: false,
         };
         let mut selection = Selection::at(side.len() + 1);
         for code in [
@@ -628,6 +629,7 @@ mod tests {
             width: 72,
             height: 12,
             kitty: false,
+            explicit_width: false,
         };
         let mut selection = Selection::at(side.len() + 5);
         for (code, expected_middle) in [
@@ -668,6 +670,7 @@ mod tests {
                 width: 30,
                 height: 8,
                 kitty: false,
+                explicit_width: false,
             };
             let window = view.window(&doc.text, index, doc.text.byte_len());
             let page = view.page(&window, index, Selection::default(), Default::default());

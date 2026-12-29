@@ -62,12 +62,12 @@ pub(super) struct PendingProbes {
     pub(super) apc: bool,
     pub(super) osc11: bool,
     pub(super) dsr: bool,
-    pub(super) cpr: bool,
+    pub(super) cpr: u8,
 }
 
 impl PendingProbes {
     pub(super) fn any(self) -> bool {
-        self.apc || self.osc11 || self.dsr || self.cpr
+        self.apc || self.osc11 || self.dsr || self.cpr > 0
     }
 }
 
@@ -834,7 +834,7 @@ impl VTActor for RawInputActor {
         }
 
         if byte == b'R'
-            && self.pending.cpr
+            && self.pending.cpr > 0
             && matches!(
                 params,
                 [
@@ -844,7 +844,7 @@ impl VTActor for RawInputActor {
                 ]
             )
         {
-            self.pending.cpr = false;
+            self.pending.cpr -= 1;
             return;
         }
 
@@ -1356,7 +1356,7 @@ mod tests {
                 apc: false,
                 osc11: true,
                 dsr: true,
-                cpr: false,
+                cpr: 0,
             },
             None,
             None,
@@ -1413,7 +1413,7 @@ mod tests {
                 apc: false,
                 osc11: true,
                 dsr: false,
-                cpr: false,
+                cpr: 0,
             },
             None,
             None,

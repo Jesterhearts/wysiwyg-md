@@ -933,6 +933,7 @@ mod tests {
             width: 40,
             height: 10,
             kitty: false,
+            explicit_width: false,
         };
         let render = |editor: &mut crate::editor::Editor| -> Vec<String> {
             let tab = &mut editor.tabs[0];
