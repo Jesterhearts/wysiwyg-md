@@ -12,6 +12,8 @@ enum Backend {
     },
     #[cfg(test)]
     Memory,
+    #[cfg(test)]
+    Failing(&'static str),
 }
 
 pub(crate) struct Clipboard {
@@ -39,6 +41,14 @@ impl Clipboard {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn failing(message: &'static str) -> Self {
+        Self {
+            backend: Backend::Failing(message),
+            fallback: None,
+        }
+    }
+
     pub(crate) fn copy(
         &mut self,
         text: &str,
@@ -60,6 +70,8 @@ impl Clipboard {
             }
             #[cfg(test)]
             Backend::Memory => Ok(()),
+            #[cfg(test)]
+            Backend::Failing(msg) => Err((*msg).into()),
         }
     }
 
@@ -78,6 +90,8 @@ impl Clipboard {
             },
             #[cfg(test)]
             Backend::Memory => Ok(self.fallback.clone().unwrap_or_default()),
+            #[cfg(test)]
+            Backend::Failing(msg) => Err((*msg).into()),
         }
     }
 }

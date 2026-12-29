@@ -10,6 +10,7 @@ pub use backend::SpellConfig;
 use md_syntax::BlockKind;
 use md_syntax::InlineKind;
 use md_syntax::LinkKind;
+#[cfg(test)]
 pub use menu::MenuRect;
 pub use menu::SpellMenu;
 pub use menu::SpellMenuAction;

@@ -19,9 +19,9 @@ use crate::layout::ImageLabelKind;
 use crate::layout::Page;
 use crate::layout::Row;
 use crate::markdown::Script;
-use crate::spell::MenuRect;
 use crate::style::AnsiColor;
 use crate::style::MATCH_STYLE;
+use crate::style::Rect;
 use crate::style::Reset;
 use crate::style::SELECTION_STYLE;
 use crate::style::Style;
@@ -52,7 +52,7 @@ pub(crate) fn collect_kitty_placements_excluding(
     top: usize,
     height: u16,
     y_offset: u16,
-    excluded: Option<MenuRect>,
+    excluded: Option<Rect>,
 ) -> Vec<KittyPlacement> {
     struct ActiveRun {
         instance: usize,
@@ -339,7 +339,7 @@ pub(crate) fn unscaled_osc66_excluding(
     y: u16,
     area_width: u16,
     curly_underlines: bool,
-    excluded: Option<MenuRect>,
+    excluded: Option<Rect>,
 ) -> io::Result<()> {
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
@@ -391,7 +391,7 @@ pub(crate) fn scaled_excluding(
     row: &Row,
     y: u16,
     curly_underlines: bool,
-    excluded: Option<MenuRect>,
+    excluded: Option<Rect>,
 ) -> io::Result<()> {
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
@@ -907,6 +907,7 @@ mod tests {
             size,
             &help_view,
             true,
+            false,
             Some(&mut store),
         )
         .unwrap();

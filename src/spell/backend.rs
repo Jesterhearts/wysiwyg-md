@@ -161,6 +161,10 @@ impl SpellChecker {
         self.enabled
     }
 
+    pub fn requested_lang(&self) -> Option<&str> {
+        self.requested_lang.as_deref()
+    }
+
     /// Toggles spellchecking on or off and returns the new enabled state.
     pub fn toggle(&mut self) -> io::Result<bool> {
         if self.enabled {
@@ -170,6 +174,46 @@ impl SpellChecker {
         self.ensure_loaded()?;
         self.enabled = true;
         Ok(true)
+    }
+
+    /// Updates the session spellcheck language (`None` uses automatic locale
+    /// detection with built-in English fallback). On error, keeps the existing
+    /// language and dictionary backend unchanged.
+    pub fn set_lang(
+        &mut self,
+        lang: Option<String>,
+    ) -> io::Result<()> {
+        let search_dirs = hunspell_search_dirs();
+        self.set_lang_in_dirs(lang, &search_dirs)
+    }
+
+    fn set_lang_in_dirs(
+        &mut self,
+        lang: Option<String>,
+        search_dirs: &[PathBuf],
+    ) -> io::Result<()> {
+        let normalized = lang
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.ensure_personal_loaded();
+        if normalized.is_some() || self.enabled {
+            let next_backend =
+                load_backend(normalized.as_deref(), search_dirs, &self.personal_words)?;
+            self.backend = next_backend;
+        } else {
+            self.backend = Backend::Unloaded;
+        }
+        self.requested_lang = normalized;
+        Ok(())
+    }
+
+    fn ensure_personal_loaded(&mut self) {
+        if !self.personal_loaded {
+            if let Some(path) = self.personal_dict_path.as_deref() {
+                self.personal_words = load_personal_words(path);
+            }
+            self.personal_loaded = true;
+        }
     }
 
     #[cfg(test)]
@@ -194,12 +238,7 @@ impl SpellChecker {
 
     /// Ensures the dictionary backend and personal dictionary file are loaded.
     pub fn ensure_loaded(&mut self) -> io::Result<()> {
-        if !self.personal_loaded {
-            if let Some(path) = self.personal_dict_path.as_deref() {
-                self.personal_words = load_personal_words(path);
-            }
-            self.personal_loaded = true;
-        }
+        self.ensure_personal_loaded();
         if !matches!(self.backend, Backend::Unloaded) {
             return Ok(());
         }
@@ -1021,5 +1060,44 @@ mod tests {
         );
         assert!(dirs.contains(&PathBuf::from("/tmp/xdg-data/hunspell")));
         assert!(dirs.contains(&PathBuf::from("/tmp/home-user/.hunspell")));
+    }
+
+    #[test]
+    fn set_lang_switches_hunspell_dict_and_preserves_state_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("de_DE.aff"), "SET UTF-8\n").unwrap();
+        std::fs::write(dir.path().join("de_DE.dic"), "2\nHallo\nWelt\n").unwrap();
+        let personal = dir.path().join("dictionary.txt");
+        std::fs::write(&personal, "customterm\n").unwrap();
+
+        let mut checker = SpellChecker::lazy(SpellConfig {
+            enabled: true,
+            lang: None,
+            personal_dict_path: Some(personal),
+        });
+        let dirs = vec![dir.path().to_path_buf()];
+
+        checker
+            .set_lang_in_dirs(Some(" de_DE ".into()), &dirs)
+            .unwrap();
+        assert_eq!(checker.requested_lang(), Some("de_DE"));
+        assert_eq!(checker.source(), DictionarySource::Hunspell("de_DE".into()));
+        assert!(checker.check("Hallo"));
+        assert!(checker.check("customterm"));
+        assert!(!checker.check("hello"));
+
+        // Failing to switch preserves the active de_DE dictionary.
+        assert!(
+            checker
+                .set_lang_in_dirs(Some("zz_MISSING".into()), &dirs)
+                .is_err()
+        );
+        assert_eq!(checker.requested_lang(), Some("de_DE"));
+        assert_eq!(checker.source(), DictionarySource::Hunspell("de_DE".into()));
+        assert!(checker.check("Hallo"));
+
+        // Setting blank language resets to automatic mode.
+        checker.set_lang_in_dirs(Some("   ".into()), &dirs).unwrap();
+        assert_eq!(checker.requested_lang(), None);
     }
 }

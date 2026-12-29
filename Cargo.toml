@@ -21,6 +21,7 @@ harper-core           = { version = "3.2.0", default-features = false }
 html-escape           = "0.3.1"
 image                 = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 md-syntax             = { path = "crates/md-syntax", version = "0.1.0" }
+nucleo-matcher        = "0.3.1"
 open                  = "5.4.5"
 percent-encoding      = "2.3.2"
 ratex-layout          = "0.1.16"

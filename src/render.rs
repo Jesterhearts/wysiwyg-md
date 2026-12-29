@@ -11,12 +11,14 @@ use crossterm::terminal::ClearType;
 
 use crate::help::HelpView;
 use crate::images::ImageStore;
+use crate::images::write_delete_all;
 use crate::images::write_delete_placements;
 use crate::images::write_free_image;
 use crate::layout::BreakHighlight;
 use crate::layout::DetailsRow;
 use crate::layout::Glyph;
 use crate::layout::Page;
+use crate::palette::PaletteView;
 use crate::spell::SpellMenuView;
 use crate::style::AnsiColor;
 use crate::style::CURLY_SPELL_EFFECTS;
@@ -30,6 +32,7 @@ use crate::style::Style;
 mod bars;
 mod help;
 mod kitty;
+mod palette;
 mod screen;
 mod spell;
 
@@ -58,8 +61,10 @@ pub(crate) use screen::text_cell_width;
 #[derive(Clone, Copy, Default)]
 pub struct DrawOptions<'a> {
     pub kitty_graphics: bool,
+    pub clear_kitty_graphics: bool,
     pub curly_underlines: bool,
     pub spell_menu: Option<&'a SpellMenuView>,
+    pub palette: Option<&'a PaletteView>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,10 +91,20 @@ pub fn draw_help(
     size: Size,
     view: &HelpView,
     kitty_graphics: bool,
+    clear_kitty_graphics: bool,
     images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
-    io::stdout()
-        .sync_update(|out| draw_help_frame(screen, out, size, view, kitty_graphics, images))?
+    io::stdout().sync_update(|out| {
+        draw_help_frame(
+            screen,
+            out,
+            size,
+            view,
+            kitty_graphics,
+            clear_kitty_graphics,
+            images,
+        )
+    })?
 }
 
 fn prepare_frame(
@@ -97,6 +112,7 @@ fn prepare_frame(
     size: Size,
     min_clear_rows: u16,
     kitty_graphics: bool,
+    clear_kitty_graphics: bool,
     images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
     queue!(out, Hide)?;
@@ -112,6 +128,9 @@ fn prepare_frame(
         // ED(2) handler frees stored image data in terminal memory.
         clear_screen_preserving_images(out, clear_rows)?;
     } else {
+        if clear_kitty_graphics {
+            write_delete_all(out)?;
+        }
         // Discard the previous frame, including multi-cell OSC glyphs.
         write!(out, "{Reset}")?;
         queue!(out, Clear(ClearType::All))?;
@@ -119,15 +138,24 @@ fn prepare_frame(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_help_frame(
     screen: &mut Screen,
     out: &mut impl Write,
     size: Size,
     view: &HelpView,
     kitty_graphics: bool,
+    clear_kitty_graphics: bool,
     images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
-    prepare_frame(out, size, size.height, kitty_graphics, images)?;
+    prepare_frame(
+        out,
+        size,
+        size.height,
+        kitty_graphics,
+        clear_kitty_graphics,
+        images,
+    )?;
     screen.resize_and_clear(size.width, size.height);
     help::draw_help_pane(screen, view);
     flush_screen(screen, out)?;
@@ -159,8 +187,7 @@ pub(crate) fn draw_frame(
         bar,
         DrawOptions {
             kitty_graphics,
-            curly_underlines: false,
-            spell_menu: None,
+            ..DrawOptions::default()
         },
         images,
     )
@@ -188,6 +215,7 @@ pub(crate) fn draw_frame_with_options(
         size,
         min_clear_rows,
         options.kitty_graphics,
+        options.clear_kitty_graphics,
         images.as_deref_mut(),
     )?;
     screen.resize_and_clear(size.width, size.height);
@@ -203,8 +231,14 @@ pub(crate) fn draw_frame_with_options(
     if let Some(menu) = options.spell_menu {
         spell::draw_spell_menu(screen, menu);
     }
+    let palette_cursor = options
+        .palette
+        .and_then(|view| palette::draw_palette(screen, view));
     flush_screen(screen, out)?;
-    let excluded = options.spell_menu.map(|m| m.rect);
+    let excluded = options
+        .palette
+        .map(|p| p.rect)
+        .or_else(|| options.spell_menu.map(|m| m.rect));
     let mut cursor = None;
     for (index, y, row) in page.visible(top, height) {
         let y = y + bar.height();
@@ -238,7 +272,11 @@ pub(crate) fn draw_frame_with_options(
         Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
         Footer::Status(_) => {}
     }
-    if options.spell_menu.is_none()
+    if options.palette.is_some() {
+        if let Some((x, y)) = palette_cursor {
+            queue!(out, MoveTo(x, y), Show)?;
+        }
+    } else if options.spell_menu.is_none()
         && let Some((x, y)) = cursor
     {
         queue!(out, MoveTo(x, y), Show)?;

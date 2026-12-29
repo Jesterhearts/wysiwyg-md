@@ -35,40 +35,7 @@ impl SpellMenuRow {
 }
 
 /// Screen rectangle occupied by the rendered spellcheck popup menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MenuRect {
-    pub x: u16,
-    pub y: u16,
-    pub width: u16,
-    pub height: u16,
-}
-
-impl MenuRect {
-    pub fn contains(
-        self,
-        column: u16,
-        row: u16,
-    ) -> bool {
-        column >= self.x
-            && column < self.x.saturating_add(self.width)
-            && row >= self.y
-            && row < self.y.saturating_add(self.height)
-    }
-
-    pub fn intersects(
-        self,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-    ) -> bool {
-        let a_right = self.x.saturating_add(self.width);
-        let a_bottom = self.y.saturating_add(self.height);
-        let b_right = x.saturating_add(width);
-        let b_bottom = y.saturating_add(height);
-        self.x < b_right && x < a_right && self.y < b_bottom && y < a_bottom
-    }
-}
+pub type MenuRect = crate::style::Rect;
 
 /// Result of handling an input event while the spellcheck menu is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,7 +253,7 @@ impl SpellMenu {
                 self.close();
                 SpellMenuKey::Handled(SpellMenuAction::Closed)
             }
-            KeyCode::Char('q' | 'Q') if ctrl && !alt => {
+            KeyCode::Char('q' | 'Q' | 'p' | 'P') if ctrl && !alt => {
                 self.close();
                 SpellMenuKey::PassThrough
             }

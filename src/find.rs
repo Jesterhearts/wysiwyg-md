@@ -4,11 +4,9 @@ use crop::Rope;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
-use unicode_segmentation::UnicodeSegmentation;
 
+use crate::line_input::LineInput;
 use crate::selection::Selection;
-use crate::selection::word_delete_range;
-use crate::selection::word_jump;
 
 mod search;
 
@@ -84,193 +82,32 @@ pub struct ReplaceFieldView<'a> {
     pub selected: Range<usize>,
 }
 
-#[derive(Default)]
-struct TextField {
-    text: String,
-    anchor: usize,
-    cursor: usize,
-}
-
-impl TextField {
-    fn selected_range(&self) -> Range<usize> {
-        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
-    }
-
-    fn selected_text(&self) -> Option<&str> {
-        let range = self.selected_range();
-        (!range.is_empty()).then(|| &self.text[range])
-    }
-
-    fn select_all(&mut self) {
-        self.anchor = 0;
-        self.cursor = self.text.len();
-    }
-
-    fn clear(&mut self) -> bool {
-        if self.text.is_empty() {
-            return false;
-        }
-        self.text.clear();
-        self.anchor = 0;
-        self.cursor = 0;
-        true
-    }
-
-    fn move_to(
-        &mut self,
-        offset: usize,
-        extend: bool,
-    ) {
-        self.cursor = offset;
-        if !extend {
-            self.anchor = offset;
-        }
-    }
-
-    fn previous_grapheme(&self) -> usize {
-        self.text[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-
-    fn next_grapheme(&self) -> usize {
-        self.cursor
-            + self.text[self.cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(0, str::len)
-    }
-
-    fn replace(
-        &mut self,
-        range: Range<usize>,
-        insert: &str,
-    ) {
-        let budget = MAX_QUERY_BYTES.saturating_sub(self.text.len() - range.len());
-        let insert = truncate_graphemes(insert, budget);
-        self.text.replace_range(range.clone(), insert);
-        let end = range.start + insert.len();
-        self.cursor = snap_query_cursor(&self.text, end);
-        self.anchor = self.cursor;
-    }
-
-    fn handle_edit_key(
-        &mut self,
-        key: KeyEvent,
-    ) -> Option<bool> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if alt {
-            return None;
-        }
-        match key.code {
-            KeyCode::Char('a' | 'A') if ctrl => {
-                self.select_all();
-                Some(false)
-            }
-            KeyCode::Char('u' | 'U') if ctrl => Some(self.clear()),
-            KeyCode::Left if ctrl => {
-                self.move_to(word_jump(&self.text, self.cursor, false), shift);
-                Some(false)
-            }
-            KeyCode::Right if ctrl => {
-                self.move_to(word_jump(&self.text, self.cursor, true), shift);
-                Some(false)
-            }
-            KeyCode::Left if !ctrl => {
-                let range = self.selected_range();
-                let target = if !shift && !range.is_empty() {
-                    range.start
-                } else {
-                    self.previous_grapheme()
-                };
-                self.move_to(target, shift);
-                Some(false)
-            }
-            KeyCode::Right if !ctrl => {
-                let range = self.selected_range();
-                let target = if !shift && !range.is_empty() {
-                    range.end
-                } else {
-                    self.next_grapheme()
-                };
-                self.move_to(target, shift);
-                Some(false)
-            }
-            KeyCode::Home => {
-                self.move_to(0, shift);
-                Some(false)
-            }
-            KeyCode::End => {
-                self.move_to(self.text.len(), shift);
-                Some(false)
-            }
-            KeyCode::Backspace => {
-                let range = self.selected_range();
-                if !range.is_empty() {
-                    self.replace(range, "");
-                    Some(true)
-                } else if ctrl {
-                    let delete = word_delete_range(&self.text, self.cursor, false);
-                    if delete.is_empty() {
-                        Some(false)
-                    } else {
-                        self.replace(delete, "");
-                        Some(true)
-                    }
-                } else if self.cursor > 0 {
-                    let prev = self.previous_grapheme();
-                    self.replace(prev..self.cursor, "");
-                    Some(true)
-                } else {
-                    Some(false)
-                }
-            }
-            KeyCode::Delete => {
-                let range = self.selected_range();
-                if !range.is_empty() {
-                    self.replace(range, "");
-                    Some(true)
-                } else if ctrl {
-                    let delete = word_delete_range(&self.text, self.cursor, true);
-                    if delete.is_empty() {
-                        Some(false)
-                    } else {
-                        self.replace(delete, "");
-                        Some(true)
-                    }
-                } else if self.cursor < self.text.len() {
-                    let next = self.next_grapheme();
-                    self.replace(self.cursor..next, "");
-                    Some(true)
-                } else {
-                    Some(false)
-                }
-            }
-            KeyCode::Char(c) if !ctrl && !c.is_control() => {
-                let mut buf = [0u8; 4];
-                let s = c.encode_utf8(&mut buf);
-                self.replace(self.selected_range(), s);
-                Some(true)
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Default)]
 pub struct Find {
     open: bool,
     mode: FindMode,
-    query: TextField,
-    replacement: TextField,
+    query: LineInput,
+    replacement: LineInput,
     case_sensitive: bool,
     origin: Selection,
     origin_reveal: Option<Range<usize>>,
     matches: Vec<Range<usize>>,
     current: Option<usize>,
+}
+
+impl Default for Find {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: FindMode::default(),
+            query: LineInput::new(MAX_QUERY_BYTES),
+            replacement: LineInput::new(MAX_QUERY_BYTES),
+            case_sensitive: false,
+            origin: Selection::default(),
+            origin_reveal: None,
+            matches: Vec::new(),
+            current: None,
+        }
+    }
 }
 
 impl Find {
@@ -283,7 +120,7 @@ impl Find {
     }
 
     pub fn has_query(&self) -> bool {
-        !self.query.text.is_empty()
+        !self.query.text().is_empty()
     }
 
     pub fn highlights(&self) -> Highlights<'_> {
@@ -298,13 +135,13 @@ impl Find {
 
     pub fn view(&self) -> FindView<'_> {
         let replace = (self.mode != FindMode::Find).then(|| ReplaceFieldView {
-            value: &self.replacement.text,
-            cursor: self.replacement.cursor,
+            value: self.replacement.text(),
+            cursor: self.replacement.cursor(),
             selected: self.replacement.selected_range(),
         });
         FindView {
-            query: &self.query.text,
-            cursor: self.query.cursor,
+            query: self.query.text(),
+            cursor: self.query.cursor(),
             selected: self.query.selected_range(),
             replace,
             mode: self.mode,
@@ -318,14 +155,14 @@ impl Find {
         self.active_field().selected_text()
     }
 
-    fn active_field(&self) -> &TextField {
+    fn active_field(&self) -> &LineInput {
         match self.mode {
             FindMode::ReplaceValue => &self.replacement,
             FindMode::Find | FindMode::ReplaceQuery => &self.query,
         }
     }
 
-    fn active_field_mut(&mut self) -> &mut TextField {
+    fn active_field_mut(&mut self) -> &mut LineInput {
         match self.mode {
             FindMode::ReplaceValue => &mut self.replacement,
             FindMode::Find | FindMode::ReplaceQuery => &mut self.query,
@@ -362,7 +199,7 @@ impl Find {
         self.origin_reveal = reveal;
         let prefilled = prefill_selection(text, selection.range());
         if let Some(prefill) = prefilled {
-            self.query.text = prefill;
+            self.query.set_raw_text(prefill);
             self.query.select_all();
             self.mode = if replace {
                 self.replacement.select_all();
@@ -374,7 +211,7 @@ impl Find {
         }
         self.query.select_all();
         self.mode = if replace {
-            if self.query.text.is_empty() {
+            if self.query.text().is_empty() {
                 FindMode::ReplaceQuery
             } else {
                 self.replacement.select_all();
@@ -383,7 +220,7 @@ impl Find {
         } else {
             FindMode::Find
         };
-        if self.query.text.is_empty() {
+        if self.query.text().is_empty() {
             self.matches.clear();
             self.current = None;
             return FindOutcome::Stay;
@@ -406,7 +243,7 @@ impl Find {
     ) -> FindOutcome {
         self.origin = selection;
         self.origin_reveal = reveal;
-        if self.query.text.is_empty() {
+        if self.query.text().is_empty() {
             self.matches.clear();
             self.current = None;
             return FindOutcome::Stay;
@@ -418,13 +255,7 @@ impl Find {
         &mut self,
         text: &Rope,
     ) -> Option<(String, FindOutcome)> {
-        let field = self.active_field_mut();
-        let range = field.selected_range();
-        if range.is_empty() {
-            return None;
-        }
-        let cut = field.text[range.clone()].to_owned();
-        field.replace(range, "");
+        let cut = self.active_field_mut().cut_selected()?;
         let outcome = if self.mode == FindMode::ReplaceValue {
             FindOutcome::Stay
         } else {
@@ -439,7 +270,7 @@ impl Find {
         from: usize,
         origin_caret: usize,
     ) -> FindOutcome {
-        self.matches = search(text, &self.query.text, self.case_sensitive);
+        self.matches = search(text, self.query.text(), self.case_sensitive);
         if self.matches.is_empty() {
             self.current = None;
             self.origin = Selection::at(origin_caret.min(text.byte_len()));
@@ -480,19 +311,17 @@ impl Find {
                 self.close();
                 FindKey::Handled(FindOutcome::Closed)
             }
-            KeyCode::Char('q' | 'w' | 's' | 'S' | 'r' | 'R' | 'o' | 'O') if ctrl => {
+            KeyCode::Char('q' | 'w' | 's' | 'S' | 'r' | 'R' | 'o' | 'O' | 'p' | 'P') if ctrl => {
                 self.close();
                 FindKey::PassThrough
             }
             KeyCode::Char('c' | 'C') if ctrl => FindKey::Handled(FindOutcome::Copy),
             KeyCode::Char('x' | 'X') if ctrl => FindKey::Handled(FindOutcome::Cut),
             KeyCode::Char('v' | 'V') if ctrl => FindKey::Handled(FindOutcome::Paste),
-            KeyCode::Char('n' | 'N') | KeyCode::Tab if ctrl => {
+            KeyCode::Char('n' | 'N') | KeyCode::Tab | KeyCode::PageDown if ctrl => {
                 FindKey::Handled(FindOutcome::NextTab)
             }
-            KeyCode::Char('p' | 'P') | KeyCode::BackTab if ctrl => {
-                FindKey::Handled(FindOutcome::PrevTab)
-            }
+            KeyCode::BackTab | KeyCode::PageUp if ctrl => FindKey::Handled(FindOutcome::PrevTab),
             KeyCode::Char('f' | 'F') if ctrl => {
                 self.mode = FindMode::Find;
                 self.query.select_all();
@@ -539,14 +368,14 @@ impl Find {
                 }
                 FindKey::Handled(FindOutcome::ReplaceAll {
                     matches: self.matches.clone(),
-                    replacement: self.replacement.text.clone(),
+                    replacement: self.replacement.text().to_owned(),
                 })
             }
             KeyCode::Enter if !ctrl && !shift && self.mode == FindMode::ReplaceValue => {
                 if let Some(range) = self.current.and_then(|i| self.matches.get(i)).cloned() {
                     FindKey::Handled(FindOutcome::ReplaceOne {
                         range,
-                        replacement: self.replacement.text.clone(),
+                        replacement: self.replacement.text().to_owned(),
                     })
                 } else {
                     FindKey::Handled(FindOutcome::Stay)
@@ -573,14 +402,9 @@ impl Find {
         value: &str,
         text: &Rope,
     ) -> FindOutcome {
-        let sanitized = sanitize_paste(value);
         let is_replace_value = self.mode == FindMode::ReplaceValue;
-        let field = self.active_field_mut();
-        if sanitized.is_empty() && field.selected_range().is_empty() {
-            return FindOutcome::Stay;
-        }
-        field.replace(field.selected_range(), &sanitized);
-        if is_replace_value {
+        let changed = self.active_field_mut().paste(value, true);
+        if !changed || is_replace_value {
             FindOutcome::Stay
         } else {
             self.refresh(text, self.origin_start())
@@ -594,10 +418,10 @@ impl Find {
         current_match: Option<&Range<usize>>,
         forward: bool,
     ) -> Option<(Range<usize>, usize, usize)> {
-        if self.query.text.is_empty() {
+        if self.query.text().is_empty() {
             return None;
         }
-        let matches = search(text, &self.query.text, self.case_sensitive);
+        let matches = search(text, self.query.text(), self.case_sensitive);
         if matches.is_empty() {
             return None;
         }
@@ -636,7 +460,7 @@ impl Find {
         text: &Rope,
         from: usize,
     ) -> FindOutcome {
-        self.matches = search(text, &self.query.text, self.case_sensitive);
+        self.matches = search(text, self.query.text(), self.case_sensitive);
         if self.matches.is_empty() {
             self.current = None;
             return FindOutcome::RestoreOrigin {
@@ -674,23 +498,6 @@ impl Find {
     }
 }
 
-fn truncate_graphemes(
-    value: &str,
-    limit: usize,
-) -> &str {
-    if value.len() <= limit {
-        return value;
-    }
-    let mut end = 0;
-    for grapheme in value.graphemes(true) {
-        if end + grapheme.len() > limit {
-            break;
-        }
-        end += grapheme.len();
-    }
-    &value[..end]
-}
-
 fn prefill_selection(
     text: &Rope,
     range: Range<usize>,
@@ -703,51 +510,6 @@ fn prefill_selection(
         return None;
     }
     Some(slice.to_string())
-}
-
-fn sanitize_paste(value: &str) -> String {
-    let trimmed = value.trim_end_matches(['\r', '\n']);
-    let mut result = String::with_capacity(trimmed.len().min(MAX_QUERY_BYTES));
-    for grapheme in trimmed.graphemes(true) {
-        if matches!(grapheme, "\r\n" | "\r" | "\n") {
-            if result.len() + 1 > MAX_QUERY_BYTES {
-                break;
-            }
-            result.push(' ');
-            continue;
-        }
-        if grapheme != "\t" && grapheme.chars().any(char::is_control) {
-            let clean: String = grapheme
-                .chars()
-                .filter(|&c| c == '\t' || !c.is_control())
-                .collect();
-            if result.len() + clean.len() > MAX_QUERY_BYTES {
-                break;
-            }
-            result.push_str(&clean);
-            continue;
-        }
-        if result.len() + grapheme.len() > MAX_QUERY_BYTES {
-            break;
-        }
-        result.push_str(grapheme);
-    }
-    result
-}
-
-fn snap_query_cursor(
-    query: &str,
-    offset: usize,
-) -> usize {
-    let mut cursor = unicode_segmentation::GraphemeCursor::new(offset, query.len(), true);
-    if cursor.is_boundary(query, 0).expect("complete query") {
-        offset
-    } else {
-        cursor
-            .next_boundary(query, 0)
-            .expect("complete query")
-            .unwrap_or(query.len())
-    }
 }
 
 #[cfg(test)]
@@ -1103,5 +865,19 @@ mod tests {
             find.step_closed(&rope, snapped_last, Some(&(7..9)), false),
             Some((3..5, 2, 3))
         );
+    }
+
+    #[test]
+    fn prefill_from_selection_preserves_tabs() {
+        let rope = Rope::from("foo\tbar foobar foo\tbar");
+        let mut find = Find::default();
+        let selection = Selection {
+            anchor: 0,
+            cursor: 7,
+            drag_reveal: None,
+        };
+        assert_eq!(find.open(&rope, selection, None), FindOutcome::Jump(0..7));
+        assert_eq!(find.view().query, "foo\tbar");
+        assert_eq!(find.view().total, 2);
     }
 }

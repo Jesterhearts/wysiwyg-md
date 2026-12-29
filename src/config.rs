@@ -47,6 +47,29 @@ pub struct ProseConfig {
     pub line_wrap: NonZeroU16,
 }
 
+/// Session-level mode for Kitty terminal features.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KittyMode {
+    /// Use terminal capabilities detected at startup.
+    #[default]
+    Auto,
+    /// Enable Kitty text sizing, explicit width, graphics, and curly
+    /// underlines.
+    On,
+    /// Disable all Kitty terminal extensions (plain rendering).
+    Off,
+}
+
+impl KittyMode {
+    pub fn from_override(kitty: Option<bool>) -> Self {
+        match kitty {
+            None => Self::Auto,
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+        }
+    }
+}
+
 impl Default for ProseConfig {
     fn default() -> Self {
         Self {

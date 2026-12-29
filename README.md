@@ -21,7 +21,8 @@ Yet another TUI Markdown editor. What makes this one any different?
 - Pipe text into standard input, such as `cat notes.md | md-edit`, or use `-` to open standard input
   alongside files. Use `--` before a filename that starts with `-`. Standard input opens in a
   `[stdin]` tab that can be closed without a prompt until edited.
-- Click a tab in the top bar to switch files, or press Ctrl-N and Ctrl-P. Press Ctrl-T to open a new
+- Click a tab in the top bar to switch files, or press Ctrl-N, Ctrl-Tab, or Ctrl-PageDown for the
+  next tab and Ctrl-Shift-Tab or Ctrl-PageUp for the previous tab. Press Ctrl-T to open a new
   untitled tab, or Ctrl-O to open a file from disk (press Tab in the Open or Save As prompt to
   complete paths). An asterisk marks tabs with unsaved edits. When tabs overflow the screen, click
   `<` or `>` to scroll the tab bar.
@@ -168,6 +169,11 @@ renders equation text to match.
     your config file).
   - Uses a system Hunspell dictionary matching your locale (or `--lang LANG`) when installed, and
     falls back to a built-in English dictionary.
+- **Command palette**: Press Ctrl-P to open a searchable command palette. Type to fuzzy-filter
+  editor actions (files, tabs, search, formatting, navigation, and help) and session configuration
+  options (`centered`, `line_wrap`, `spellcheck`, `lang`, and `kitty` mode). Use Up/Down, Tab, Page
+  Up/Page Down, or the mouse wheel to move through matches, Enter or click to run an item, and Esc
+  or Ctrl-P to close.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 - **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
   arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to
@@ -183,7 +189,8 @@ directory:
 - Windows: `%APPDATA%\md-edit\config.toml`
 
 If the file does not exist, built-in defaults are used. Command-line flags override values from
-`config.toml`.
+`config.toml`. You can also change any of these options for the current session from the Ctrl-P
+command palette without editing `config.toml`.
 
 ```toml
 # Enable centered prose mode on startup (default: false)

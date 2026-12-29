@@ -336,6 +336,112 @@ impl SaveBar {
     }
 }
 
+pub(super) struct InputGlyph<'a> {
+    pub(super) text: &'a str,
+    col: usize,
+    pub(super) width: usize,
+    pub(super) selected: bool,
+}
+
+pub(super) struct InputWindow<'a> {
+    pub(super) glyphs: &'a [InputGlyph<'a>],
+    pub(super) emitted: usize,
+    pub(super) cursor_offset: usize,
+}
+
+pub(super) struct InputGlyphs<'a> {
+    glyphs: Vec<InputGlyph<'a>>,
+    pub(super) total_width: usize,
+    cursor_col: usize,
+    cursor_cell_width: usize,
+}
+
+impl<'a> InputGlyphs<'a> {
+    pub(super) fn measure(
+        input: &'a str,
+        cursor: usize,
+        selected: &Range<usize>,
+    ) -> Self {
+        let mut glyphs = Vec::new();
+        let mut total_width = 0;
+        let mut cursor_col = 0;
+        let mut cursor_cell_width = 1;
+        for (offset, raw) in input.grapheme_indices(true) {
+            let text = printable(raw);
+            let width = text.width();
+            if offset < cursor {
+                cursor_col += width;
+            } else if offset == cursor {
+                cursor_cell_width = width;
+            }
+            glyphs.push(InputGlyph {
+                text,
+                col: total_width,
+                width,
+                selected: selected.contains(&offset),
+            });
+            total_width += width;
+        }
+        Self {
+            glyphs,
+            total_width,
+            cursor_col,
+            cursor_cell_width,
+        }
+    }
+
+    /// Slices the measured glyphs to fit horizontally within `budget` cells.
+    pub(super) fn window(
+        &self,
+        budget: usize,
+    ) -> InputWindow<'_> {
+        if self.total_width < budget {
+            return InputWindow {
+                glyphs: &self.glyphs,
+                emitted: self.total_width,
+                cursor_offset: self.cursor_col,
+            };
+        }
+        let cell = self.cursor_cell_width.min(budget);
+        let scroll_col = (self.cursor_col + cell).saturating_sub(budget);
+        let mut start_index = self
+            .glyphs
+            .iter()
+            .position(|g| g.col >= scroll_col)
+            .unwrap_or(self.glyphs.len());
+        // Keep a preceding wide glyph visible instead of rendering a blank
+        // box when the cursor sits just past it in a tight input area.
+        if start_index == self.glyphs.len()
+            && let Some(prev) = start_index.checked_sub(1)
+            && self.glyphs[prev].width <= budget
+        {
+            start_index = prev;
+        }
+        let visible_start_col = self
+            .glyphs
+            .get(start_index)
+            .map_or(self.total_width, |g| g.col);
+        let mut emitted = 0;
+        let mut end_index = start_index;
+        for glyph in &self.glyphs[start_index..] {
+            if emitted + glyph.width > budget {
+                break;
+            }
+            emitted += glyph.width;
+            end_index += 1;
+        }
+        let cursor_offset = self
+            .cursor_col
+            .saturating_sub(visible_start_col)
+            .min(budget.saturating_sub(1));
+        InputWindow {
+            glyphs: &self.glyphs[start_index..end_index],
+            emitted,
+            cursor_offset,
+        }
+    }
+}
+
 fn build_input_bar(
     prefix: &str,
     input: &str,
@@ -352,75 +458,28 @@ fn build_input_bar(
     let base = Style::new().invert();
     let selected_style = SELECTION_STYLE;
 
-    let mut glyphs = Vec::new();
-    let mut total_input_width = 0;
-    let mut cursor_col = 0;
-    let mut cursor_cell_width = 1;
-    for (offset, raw) in input.grapheme_indices(true) {
-        let text = printable(raw);
-        let w = text.width();
-        if offset < cursor {
-            cursor_col += w;
-        } else if offset == cursor {
-            cursor_cell_width = w;
-        }
-        glyphs.push((text, total_input_width, w, selected.contains(&offset)));
-        total_input_width += w;
-    }
-
+    let measured = InputGlyphs::measure(input, cursor, &selected);
     let avail = total_width.saturating_sub(prefix.width());
-    let suffix = suffix_fn(avail, total_input_width);
+    let suffix = suffix_fn(avail, measured.total_width);
     let input_budget = avail.saturating_sub(suffix.width());
     let mut spans = Vec::new();
     if !prefix.is_empty() {
         spans.push(Span::styled(prefix.to_owned(), base));
     }
-    let (input_used, cursor_offset) = if total_input_width < input_budget {
-        push_query_spans(&mut spans, &glyphs, base, selected_style);
-        (total_input_width, cursor_col)
+    let visible = measured.window(input_budget);
+    push_query_spans(&mut spans, visible.glyphs, base, selected_style);
+    let input_used = if measured.total_width < input_budget {
+        visible.emitted
     } else {
-        let cell = cursor_cell_width.min(input_budget);
-        let scroll_col = (cursor_col + cell).saturating_sub(input_budget);
-        let mut start_index = glyphs
-            .iter()
-            .position(|&(_, col, _, _)| col >= scroll_col)
-            .unwrap_or(glyphs.len());
-        // Keep a preceding wide glyph visible instead of rendering a blank
-        // box when the cursor sits just past it in a tight input area.
-        if start_index == glyphs.len()
-            && let Some(prev) = start_index.checked_sub(1)
-            && glyphs[prev].2 <= input_budget
-        {
-            start_index = prev;
+        if visible.emitted < input_budget {
+            spans.push(Span::styled(
+                " ".repeat(input_budget - visible.emitted),
+                base,
+            ));
         }
-        let visible_start_col = glyphs
-            .get(start_index)
-            .map_or(total_input_width, |&(_, col, _, _)| col);
-        let mut emitted = 0;
-        let mut end_index = start_index;
-        for &(_, _, w, _) in &glyphs[start_index..] {
-            if emitted + w > input_budget {
-                break;
-            }
-            emitted += w;
-            end_index += 1;
-        }
-        push_query_spans(
-            &mut spans,
-            &glyphs[start_index..end_index],
-            base,
-            selected_style,
-        );
-        if emitted < input_budget {
-            spans.push(Span::styled(" ".repeat(input_budget - emitted), base));
-        }
-        (
-            input_budget,
-            cursor_col
-                .saturating_sub(visible_start_col)
-                .min(input_budget.saturating_sub(1)),
-        )
+        input_budget
     };
+    let cursor_offset = visible.cursor_offset;
 
     if !suffix.is_empty() {
         spans.push(Span::styled(suffix.clone(), base));
@@ -440,21 +499,21 @@ fn build_input_bar(
 
 fn push_query_spans(
     spans: &mut Vec<Span>,
-    glyphs: &[(&str, usize, usize, bool)],
+    glyphs: &[InputGlyph<'_>],
     base: Style,
     selected_style: Style,
 ) {
     let mut text = String::new();
     let mut current_selected = None;
-    for &(glyph, _, _, selected) in glyphs {
-        if current_selected != Some(selected) {
+    for glyph in glyphs {
+        if current_selected != Some(glyph.selected) {
             if let Some(was_selected) = current_selected {
                 let style = if was_selected { selected_style } else { base };
                 spans.push(Span::styled(std::mem::take(&mut text), style));
             }
-            current_selected = Some(selected);
+            current_selected = Some(glyph.selected);
         }
-        text.push_str(glyph);
+        text.push_str(glyph.text);
     }
     if let Some(was_selected) = current_selected {
         let style = if was_selected { selected_style } else { base };

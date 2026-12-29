@@ -8,8 +8,10 @@ mod find;
 mod help;
 mod images;
 mod layout;
+mod line_input;
 mod markdown;
 mod navigation;
+mod palette;
 mod render;
 mod save_as;
 mod selection;
@@ -27,6 +29,7 @@ use cli::USAGE;
 use cli::initial_tabs;
 use cli::parse_args;
 use cli::read_stdin;
+use config::KittyMode;
 use config::ProseConfig;
 use editor::edit;
 use spell::SpellChecker;
@@ -44,7 +47,8 @@ fn run_editor(
     prose: ProseConfig,
 ) -> io::Result<()> {
     let _session = TerminalSession::enter()?;
-    let (caps, late_probe_filter) = match kitty {
+    let kitty_mode = KittyMode::from_override(kitty);
+    let (caps, late_probe_filter, auto_caps) = match kitty {
         Some(true) => {
             let (theme, filter) = detect_theme_capabilities();
             (
@@ -56,12 +60,24 @@ fn run_editor(
                     theme,
                 },
                 filter,
+                None,
             )
         }
-        Some(false) => (TerminalCapabilities::PLAIN, None),
-        None => detect_kitty_capabilities(),
+        Some(false) => (TerminalCapabilities::PLAIN, None, None),
+        None => {
+            let (detected, filter) = detect_kitty_capabilities();
+            (detected, filter, Some(detected))
+        }
     };
-    edit(tabs, caps, late_probe_filter, spell, prose)
+    edit(
+        tabs,
+        caps,
+        kitty_mode,
+        auto_caps,
+        late_probe_filter,
+        spell,
+        prose,
+    )
 }
 
 fn main() -> io::Result<()> {
@@ -69,14 +85,15 @@ fn main() -> io::Result<()> {
         println!(
             "{USAGE}\nOpen each file in a tab, or read piped stdin. Use - to read stdin \
              explicitly.\nDefault file: untitled.md\nConfiguration: md-edit/config.toml in your \
-             platform config directory.\nCtrl-T opens a new tab. Ctrl-O opens a file. Ctrl-N and \
-             Ctrl-P switch tabs. Ctrl-W closes a tab.\nAlt-Left and Alt-Right move back and \
-             forward in navigation history.\nCtrl-C copies. Ctrl-X cuts. Ctrl-V pastes. Ctrl-R \
-             reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I italicizes. Ctrl-E \
-             codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. Ctrl-Y redoes. Ctrl-S \
-             saves. Ctrl-Shift-S saves as. Ctrl-Q quits.\nF7 toggles spellcheck. Right-click or \
-             Alt-. opens spelling suggestions.\nF8 toggles centered prose mode. F1 opens the \
-             keyboard shortcuts help pane."
+             platform config directory.\nCtrl-P opens the command palette for commands and \
+             session settings.\nCtrl-T opens a new tab. Ctrl-O opens a file. Ctrl-N / Ctrl-PgDn \
+             and Ctrl-Shift-Tab / Ctrl-PgUp switch tabs. Ctrl-W closes a tab.\nAlt-Left and \
+             Alt-Right move back and forward in navigation history.\nCtrl-C copies. Ctrl-X cuts. \
+             Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I \
+             italicizes. Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. \
+             Ctrl-Y redoes. Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits.\nF7 toggles \
+             spellcheck. Right-click or Alt-. opens spelling suggestions.\nF8 toggles centered \
+             prose mode. F1 opens the keyboard shortcuts help pane."
         );
         return Ok(());
     };

@@ -16,9 +16,7 @@ impl Editor {
         // image error before the user sees them.
         if self.conflict.is_none()
             && self.confirm.is_none()
-            && !self.help.is_open()
-            && !self.find.is_open()
-            && !self.save_as.is_open()
+            && !self.has_modal_overlay()
             && self.message.is_empty()
             && let Some(err) = self.images.take_open_error()
         {

@@ -26,6 +26,7 @@ use crate::images;
 use crate::layout;
 use crate::navigation::Direction;
 use crate::navigation::adjust_offset;
+use crate::palette;
 use crate::render;
 use crate::save_as;
 use crate::selection;
@@ -123,6 +124,22 @@ pub fn key_action<'a>(
     }
 }
 
+enum PaletteDispatch {
+    Handled { quit: bool },
+    PassThrough,
+}
+
+struct DispatchContext<'a> {
+    bar: &'a render::TabBar,
+    view: layout::View,
+    page: &'a layout::Page<'a>,
+    top: usize,
+    screen_height: u16,
+    wrap_anchor: layout::Anchor,
+    was_scrolled: bool,
+    dirty: bool,
+}
+
 impl Editor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch(
@@ -139,6 +156,7 @@ impl Editor {
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
         if !self.help.is_open()
+            && !self.palette.is_open()
             && !self.spell_menu.is_open()
             && let Event::Mouse(m) = input
             && m.row < bar.height()
@@ -158,73 +176,46 @@ impl Editor {
                 return false;
             }
         }
-        if matches!(input, Event::Resize(..)) {
+        let palette_was_open = self.palette.is_open();
+        if let Event::Resize(w, h) = input {
             self.first_visible = None;
             self.spell_menu.close();
+            if self.palette.is_open() && !palette::CommandPalette::can_display(w, h) {
+                self.palette.close();
+                self.message = " Palette needs 24x5".into();
+            }
         }
         // Record a wrap-width-independent anchor for the top visible row
         // before `page` may be replaced by a cursor-centered window below.
         let wrap_anchor = page.wrap_anchor(top);
         // Scrolling leaves the editing cursor in place, possibly far outside
         // the displayed window. Keyboard movement needs its neighboring rows.
-        // Plain F1/F7/F8 toggle UI modes without consulting the caret window.
+        // Plain F1/F7/F8 and Ctrl-P toggle UI modes without consulting the
+        // caret window.
         let caret_window;
         let caret_page;
         let page = if !self.follow
-            && !self.help.is_open()
-            && !self.spell_menu.is_open()
-            && !self.find.is_open()
-            && !self.save_as.is_open()
+            && !self.has_modal_overlay()
             && matches!(
                 input,
                 Event::Key(k)
                     if !(matches!(k.code, KeyCode::F(1) | KeyCode::F(7) | KeyCode::F(8))
                         && !k.modifiers.contains(KeyModifiers::CONTROL)
                         && !k.modifiers.contains(KeyModifiers::ALT))
+                        && !(matches!(k.code, KeyCode::Char('p' | 'P'))
+                            && k.modifiers.contains(KeyModifiers::CONTROL)
+                            && !k.modifiers.contains(KeyModifiers::ALT))
             ) {
-            let tab = &self.tabs[active];
-            let index = tab.document.preview(&mut self.syntax);
-            caret_window = view.window_with_state(
-                &tab.document.text,
-                index,
-                tab.selection.cursor,
-                tab.stable_image_preview.as_ref(),
-                &tab.details_open,
-            );
-            let mut img_ctx = layout::ImageContext {
-                store: &mut self.images,
-                base_dir: tab.path.as_deref().and_then(Path::parent),
-                cell: self.cell,
-                revealed_inline: tab.revealed_inline_image,
-                stable_preview: tab.stable_image_preview.as_ref(),
-                kitty_graphics: self.kitty_graphics,
-                theme: self.theme,
-            };
-            let details_ctx = layout::DetailsContext {
-                open: &tab.details_open,
-                revealed: tab.revealed_details,
-            };
-            let mut next = view.page_with_state(
-                &caret_window,
-                index,
-                tab.selection,
-                active_highlights(&self.find, tab),
-                Some(&mut img_ctx),
-                Some(&details_ctx),
-                Some(&mut self.spell),
-            );
-            next.prefer_hint(tab.preferred_caret, tab.selection.cursor);
-            caret_page = next;
+            let cursor = self.tabs[active].selection.cursor;
+            caret_window = self.build_caret_window(view, cursor);
+            caret_page = self.build_page_for_window(view, &caret_window, cursor);
             &caret_page
         } else {
             &page
         };
         let typed_at = match input {
             Event::Key(k)
-                if !self.help.is_open()
-                    && !self.spell_menu.is_open()
-                    && !self.find.is_open()
-                    && !self.save_as.is_open()
+                if !self.has_modal_overlay()
                     && matches!(
                         k.code,
                         KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
@@ -260,14 +251,13 @@ impl Editor {
             input,
             Event::Resize(..) | Event::FocusLost | Event::FocusGained
         ) {
-            if !self.help.is_open() {
-                self.follow = true;
-                self.scrolled = false;
+            if !self.help.is_open() && !palette_was_open {
+                self.snap_to_cursor();
             }
             return false;
         }
         let was_scrolled = self.scrolled;
-        if self.spell_menu.is_absorbing_release()
+        if (self.absorb_left_release || self.spell_menu.is_absorbing_release())
             && let Event::Mouse(m) = input
             && matches!(
                 m.kind,
@@ -275,17 +265,36 @@ impl Editor {
             )
         {
             if m.kind == MouseEventKind::Up(MouseButton::Left) {
-                self.spell_menu.close();
+                self.absorb_left_release = false;
+                if self.spell_menu.is_absorbing_release() {
+                    self.spell_menu.close();
+                }
             }
-            self.follow = !was_scrolled;
-            self.scrolled = was_scrolled;
+            self.restore_scroll(was_scrolled);
             return false;
         }
         let quitting = self.confirm.take();
         let pending = self.conflict.take();
         self.message.clear();
+        self.absorb_left_release = false;
+        let ctx = DispatchContext {
+            bar,
+            view,
+            page,
+            top,
+            screen_height,
+            wrap_anchor,
+            was_scrolled,
+            dirty,
+        };
         if self.help.is_open() && self.dispatch_help_pane(&input, view.width, screen_height) {
             return false;
+        }
+        if self.palette.is_open() {
+            match self.dispatch_palette(&input, &ctx) {
+                PaletteDispatch::Handled { quit } => return quit,
+                PaletteDispatch::PassThrough => {}
+            }
         }
         if self.spell_menu.is_absorbing_release() {
             self.spell_menu.close();
@@ -320,6 +329,20 @@ impl Editor {
         if self.find.is_open() && self.dispatch_find_prompt(&input, bar, height) {
             return false;
         }
+        // Help, Save As, and Find close on Ctrl-P and pass through to here.
+        // Intentionally run open_palette after they close so a < 24x5 warning
+        // renders in the regular status bar without an extra banner overlay.
+        if matches!(
+            input,
+            Event::Key(k)
+                if matches!(k.code, KeyCode::Char('p' | 'P'))
+                    && k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+        ) {
+            self.open_palette(view.width, screen_height);
+            self.restore_scroll(was_scrolled);
+            return false;
+        }
         if matches!(
             input,
             Event::Key(k)
@@ -328,8 +351,7 @@ impl Editor {
                     && !k.modifiers.contains(KeyModifiers::ALT)
         ) {
             self.toggle_spellcheck();
-            self.follow = !was_scrolled;
-            self.scrolled = was_scrolled;
+            self.restore_scroll(was_scrolled);
             return false;
         }
         if matches!(
@@ -340,12 +362,10 @@ impl Editor {
                     && !k.modifiers.contains(KeyModifiers::ALT)
         ) {
             self.toggle_prose_mode(wrap_anchor, was_scrolled);
-            self.follow = !was_scrolled;
-            self.scrolled = was_scrolled;
+            self.restore_scroll(was_scrolled);
             return false;
         }
-        self.follow = true;
-        self.scrolled = false;
+        self.snap_to_cursor();
         match input {
             Event::Mouse(m) => {
                 self.dispatch_mouse(m, bar, page, top, height, now, was_scrolled);
@@ -398,13 +418,13 @@ impl Editor {
                             KeyCode::Left | KeyCode::Right | KeyCode::Backspace | KeyCode::Delete
                         )) =>
             {
-                return self.dispatch_ctrl_key(k, quitting, pending, dirty, was_scrolled);
+                return self.dispatch_ctrl_key(k, quitting, pending, &ctx);
             }
             Event::Key(k)
                 if k.modifiers.contains(KeyModifiers::ALT)
                     && !k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.dispatch_alt_key(k, bar, page, top, height, was_scrolled);
+                self.dispatch_alt_key(k, &ctx);
             }
             Event::Key(k)
                 if !k.modifiers.contains(KeyModifiers::CONTROL)
@@ -419,6 +439,321 @@ impl Editor {
                 self.dispatch_editing_key(k, page, typed_at);
             }
             _ => {}
+        }
+        false
+    }
+
+    fn restore_scroll(
+        &mut self,
+        was_scrolled: bool,
+    ) {
+        self.follow = !was_scrolled;
+        self.scrolled = was_scrolled;
+    }
+
+    fn snap_to_cursor(&mut self) {
+        self.follow = true;
+        self.scrolled = false;
+    }
+
+    fn build_caret_window(
+        &mut self,
+        view: layout::View,
+        cursor: usize,
+    ) -> layout::Window {
+        let tab = &self.tabs[self.active];
+        let index = tab.document.preview(&mut self.syntax);
+        view.window_with_state(
+            &tab.document.text,
+            index,
+            cursor,
+            tab.stable_image_preview.as_ref(),
+            &tab.details_open,
+        )
+    }
+
+    fn build_page_for_window<'a>(
+        &mut self,
+        view: layout::View,
+        window: &'a layout::Window,
+        cursor: usize,
+    ) -> layout::Page<'a> {
+        let tab = &self.tabs[self.active];
+        let index = tab.document.preview(&mut self.syntax);
+        let mut img_ctx = layout::ImageContext {
+            store: &mut self.images,
+            base_dir: tab.path.as_deref().and_then(Path::parent),
+            cell: self.cell,
+            revealed_inline: tab.revealed_inline_image,
+            stable_preview: tab.stable_image_preview.as_ref(),
+            kitty_graphics: self.kitty_graphics,
+            theme: self.theme,
+        };
+        let details_ctx = layout::DetailsContext {
+            open: &tab.details_open,
+            revealed: tab.revealed_details,
+        };
+        let mut next = view.page_with_state(
+            window,
+            index,
+            tab.selection,
+            active_highlights(&self.find, tab),
+            Some(&mut img_ctx),
+            Some(&details_ctx),
+            Some(&mut self.spell),
+        );
+        next.prefer_hint(tab.preferred_caret, cursor);
+        next
+    }
+
+    fn dispatch_palette(
+        &mut self,
+        input: &Event,
+        ctx: &DispatchContext<'_>,
+    ) -> PaletteDispatch {
+        let width = ctx.view.width;
+        let screen_height = ctx.screen_height;
+        if !palette::CommandPalette::can_display(width, screen_height) {
+            self.palette.close();
+            self.message = " Palette needs 24x5".into();
+            self.restore_scroll(ctx.was_scrolled);
+            return PaletteDispatch::Handled { quit: false };
+        }
+        match input {
+            Event::Key(k) => match self.palette.handle_key(*k, screen_height) {
+                palette::PaletteKey::Handled(outcome) => {
+                    let quit = self.apply_palette_outcome(outcome, ctx);
+                    PaletteDispatch::Handled { quit }
+                }
+                palette::PaletteKey::PassThrough => PaletteDispatch::PassThrough,
+            },
+            Event::Paste(value) => {
+                self.palette.paste(value);
+                self.restore_scroll(ctx.was_scrolled);
+                PaletteDispatch::Handled { quit: false }
+            }
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let outcome = if let Some(palette_view) =
+                        self.palette.view(width, screen_height)
+                        && palette_view.rect.contains(m.column, m.row)
+                    {
+                        if let Some(index) = palette_view.item_at(m.column, m.row) {
+                            let outcome = self.palette.activate_index(index);
+                            if !self.palette.is_open() {
+                                self.absorb_left_release = true;
+                            }
+                            outcome
+                        } else {
+                            palette::PaletteOutcome::Stay
+                        }
+                    } else {
+                        self.palette.close();
+                        self.absorb_left_release = true;
+                        palette::PaletteOutcome::Closed
+                    };
+                    let quit = self.apply_palette_outcome(outcome, ctx);
+                    PaletteDispatch::Handled { quit }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let delta = if m.kind == MouseEventKind::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.palette.scroll_by(delta, screen_height);
+                    self.restore_scroll(ctx.was_scrolled);
+                    PaletteDispatch::Handled { quit: false }
+                }
+                _ => {
+                    self.restore_scroll(ctx.was_scrolled);
+                    PaletteDispatch::Handled { quit: false }
+                }
+            },
+            _ => {
+                self.restore_scroll(ctx.was_scrolled);
+                PaletteDispatch::Handled { quit: false }
+            }
+        }
+    }
+
+    fn apply_palette_outcome(
+        &mut self,
+        outcome: palette::PaletteOutcome,
+        ctx: &DispatchContext<'_>,
+    ) -> bool {
+        if let palette::PaletteOutcome::Run(cmd) = outcome {
+            return self.run_command(cmd, ctx);
+        }
+        match outcome {
+            palette::PaletteOutcome::Stay | palette::PaletteOutcome::Closed => {}
+            palette::PaletteOutcome::Copy => {
+                if let Some(selected) = self.palette.selected_text().map(str::to_owned)
+                    && !self.copy_text(&selected)
+                {
+                    self.palette.set_error(self.message.trim().to_owned());
+                }
+            }
+            palette::PaletteOutcome::Cut => {
+                if let Some(selected) = self.palette.selected_text().map(str::to_owned) {
+                    if self.copy_text(&selected) {
+                        let _ = self.palette.cut_selected();
+                        self.message = " Cut".into();
+                    } else {
+                        self.palette.set_error(self.message.trim().to_owned());
+                    }
+                }
+            }
+            palette::PaletteOutcome::Paste => match self.clipboard.paste() {
+                Ok(value) if !value.is_empty() => self.palette.paste(&value),
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = format!("Paste failed: {e}");
+                    self.message = format!(" {msg}");
+                    self.palette.set_error(msg);
+                }
+            },
+            palette::PaletteOutcome::SetLineWrap(width) => {
+                self.set_line_wrap(width, ctx.wrap_anchor, ctx.was_scrolled);
+            }
+            palette::PaletteOutcome::SubmitSpellLang(lang) => match self.set_spell_lang(lang) {
+                Ok(()) => self.palette.close(),
+                Err(err) => self.palette.set_error(err.to_string()),
+            },
+            palette::PaletteOutcome::Run(_) => unreachable!(),
+        }
+        self.restore_scroll(ctx.was_scrolled);
+        false
+    }
+
+    fn run_command(
+        &mut self,
+        cmd: palette::EditorCommand,
+        ctx: &DispatchContext<'_>,
+    ) -> bool {
+        let active = self.active;
+        match cmd {
+            palette::EditorCommand::ToggleCentered => {
+                self.toggle_prose_mode(ctx.wrap_anchor, ctx.was_scrolled);
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::ToggleSpellcheck => {
+                self.toggle_spellcheck();
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::SetKittyMode(mode) => {
+                self.set_kitty_mode(mode, ctx.wrap_anchor, ctx.was_scrolled);
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::OpenFile => {
+                self.open_file_prompt();
+            }
+            palette::EditorCommand::Save => {
+                self.save_active_or_prompt();
+            }
+            palette::EditorCommand::SaveAs => {
+                self.open_save_as_prompt();
+            }
+            palette::EditorCommand::Reload => {
+                self.reload_active(false, ctx.was_scrolled);
+            }
+            palette::EditorCommand::NewTab => {
+                self.new_untitled_tab();
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::NextTab => {
+                self.switch_tab_next();
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::PrevTab => {
+                self.switch_tab_prev();
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::CloseTab => {
+                if self.close_active_tab(None, ctx.dirty) {
+                    return true;
+                }
+                if self.confirm.is_some() {
+                    self.restore_scroll(ctx.was_scrolled);
+                } else {
+                    self.snap_to_cursor();
+                }
+            }
+            palette::EditorCommand::Quit => {
+                if self.quit_editor(None) {
+                    return true;
+                }
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::Find => {
+                self.open_find_bar(false, ctx.was_scrolled);
+            }
+            palette::EditorCommand::FindAndReplace => {
+                self.open_find_bar(true, ctx.was_scrolled);
+            }
+            palette::EditorCommand::Undo => {
+                self.undo_or_redo(History::Undo);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::Redo => {
+                self.undo_or_redo(History::Redo);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::SelectAll => {
+                self.select_all_active();
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::SpellingSuggestions => {
+                self.open_spell_menu_at_cursor(
+                    ctx.bar,
+                    ctx.view,
+                    ctx.page,
+                    ctx.top,
+                    ctx.view.height,
+                    ctx.was_scrolled,
+                );
+            }
+            palette::EditorCommand::Bold => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_inline(tab.document.source(), tab.selection, "**");
+                self.apply_edit(op);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::Italic => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
+                self.apply_edit(op);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::InlineCode => {
+                let tab = &self.tabs[active];
+                let op = editing::toggle_code(tab.document.source(), tab.selection);
+                self.apply_edit(op);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::InsertLink => {
+                let tab = &self.tabs[active];
+                let op = editing::insert_link(tab.document.source(), tab.selection);
+                self.apply_edit(op);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::Heading(level) => {
+                let tab = &self.tabs[active];
+                let op =
+                    editing::set_heading(tab.document.source(), tab.selection, usize::from(level));
+                self.apply_edit(op);
+                self.snap_to_cursor();
+            }
+            palette::EditorCommand::NavigateBack => {
+                self.navigate_history(Direction::Back, ctx.was_scrolled);
+            }
+            palette::EditorCommand::NavigateForward => {
+                self.navigate_history(Direction::Forward, ctx.was_scrolled);
+            }
+            palette::EditorCommand::ShowHelp => {
+                self.help.open();
+                self.restore_scroll(ctx.was_scrolled);
+            }
         }
         false
     }
@@ -1112,22 +1447,226 @@ impl Editor {
         }
     }
 
+    fn quit_editor(
+        &mut self,
+        quitting: Option<char>,
+    ) -> bool {
+        if quitting == Some('q') || !self.tabs.iter().any(|t| t.document.dirty()) {
+            return true;
+        }
+        self.confirm = Some('q');
+        false
+    }
+
+    fn switch_tab_next(&mut self) {
+        let count = self.tabs.len();
+        if count > 1 {
+            let origin = self.current_location();
+            self.first_visible = None;
+            self.active = (self.active + 1) % count;
+            self.record_jump_from(origin);
+        } else {
+            self.first_visible = None;
+        }
+    }
+
+    fn switch_tab_prev(&mut self) {
+        let count = self.tabs.len();
+        if count > 1 {
+            let origin = self.current_location();
+            self.first_visible = None;
+            self.active = (self.active + count - 1) % count;
+            self.record_jump_from(origin);
+        } else {
+            self.first_visible = None;
+        }
+    }
+
+    fn close_active_tab(
+        &mut self,
+        quitting: Option<char>,
+        dirty: bool,
+    ) -> bool {
+        let count = self.tabs.len();
+        let active = self.active;
+        if dirty && quitting != Some('w') {
+            self.confirm = Some('w');
+            false
+        } else if count == 1 {
+            true
+        } else {
+            let closed_id = self.tabs[active].id;
+            self.tabs.remove(active);
+            self.first_visible = None;
+            self.active = active.min(self.tabs.len() - 1);
+            let next_active = self.current_location();
+            self.history.remove_tab(closed_id, next_active);
+            false
+        }
+    }
+
+    fn open_find_bar(
+        &mut self,
+        replace: bool,
+        was_scrolled: bool,
+    ) {
+        self.scrolled = was_scrolled;
+        let tab = &self.tabs[self.active];
+        let outcome = if replace {
+            self.find.open_replace(
+                &tab.document.text,
+                tab.selection,
+                tab.active_match().cloned(),
+            )
+        } else {
+            self.find.open(
+                &tab.document.text,
+                tab.selection,
+                tab.active_match().cloned(),
+            )
+        };
+        self.apply_find_outcome(outcome, false);
+    }
+
+    fn select_all_active(&mut self) {
+        let origin = self.current_location();
+        let tab = &mut self.tabs[self.active];
+        tab.selection = Selection {
+            cursor: tab.document.text.byte_len(),
+            ..Selection::default()
+        };
+        tab.last_match = None;
+        tab.preferred_caret = None;
+        tab.revealed_inline_image = None;
+        self.record_jump_from(origin);
+    }
+
+    fn undo_or_redo(
+        &mut self,
+        direction: History,
+    ) {
+        let tab = &mut self.tabs[self.active];
+        if let Some((restored, deltas)) = tab.document.restore_with_deltas(direction) {
+            let tab_id = tab.id;
+            let mut adjusted_origin = tab.selection.cursor;
+            for d in deltas {
+                let range = d.start..d.start + d.removed_len;
+                tab.adjust_details_after_edit(&range, d.inserted_len);
+                self.history
+                    .adjust_after_edit(tab_id, &range, d.inserted_len);
+                adjusted_origin = adjust_offset(adjusted_origin, &range, d.inserted_len);
+            }
+            tab.selection = restored;
+            tab.last_match = None;
+            tab.preferred_caret = None;
+            tab.revealed_inline_image = None;
+            tab.revealed_details = None;
+            tab.stable_image_preview = None;
+            let cursor = restored.cursor;
+            let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
+            tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
+            let line_moved = tab.document.line_distance(adjusted_origin, cursor);
+            let origin = location_at(tab, adjusted_origin);
+            if line_moved > 0 {
+                self.record_jump_from(origin);
+            } else {
+                self.record_edit();
+            }
+        }
+    }
+
+    fn open_file_prompt(&mut self) {
+        let dir = self.tabs[self.active]
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        self.save_as.open_file(dir.as_deref());
+        self.follow = false;
+    }
+
+    fn open_save_as_prompt(&mut self) {
+        let current = self.tabs[self.active].path.clone();
+        self.save_as.open_save_as(current.as_deref());
+        self.follow = false;
+    }
+
+    fn save_active_or_prompt(&mut self) {
+        if let Some(path) = self.tabs[self.active].path.clone() {
+            self.save_active_to(path, None);
+        } else {
+            self.save_as.open();
+            self.follow = false;
+        }
+    }
+
+    fn open_spell_menu_at_cursor(
+        &mut self,
+        bar: &render::TabBar,
+        view: layout::View,
+        page: &layout::Page<'_>,
+        top: usize,
+        height: u16,
+        was_scrolled: bool,
+    ) {
+        if !self.spell.is_enabled() {
+            self.message = " Spellcheck is off (press F7 to enable)".into();
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+            return;
+        }
+        let active = self.active;
+        let cursor = self.tabs[active].selection.cursor;
+        if page.contains_cursor {
+            if let Some(range) = page.misspelling_at_cursor(cursor).cloned() {
+                if let Some(anchor) = page.misspelling_anchor(&range, top, height, bar.height()) {
+                    self.open_spell_menu_for_word(range, anchor);
+                    self.follow = !was_scrolled;
+                    self.scrolled = was_scrolled;
+                } else {
+                    let caret_top = page.follow(page.resolve(self.tabs[active].top), height);
+                    let anchor = page
+                        .misspelling_anchor(&range, caret_top, height, bar.height())
+                        .unwrap_or((page.caret.1, bar.height()));
+                    self.open_spell_menu_for_word(range, anchor);
+                    self.follow = true;
+                    self.scrolled = false;
+                }
+            } else {
+                self.message = " No misspelled word at cursor".into();
+                self.follow = !was_scrolled;
+                self.scrolled = was_scrolled;
+            }
+            return;
+        }
+        let caret_window = self.build_caret_window(view, cursor);
+        let caret_page = self.build_page_for_window(view, &caret_window, cursor);
+        if let Some(range) = caret_page.misspelling_at_cursor(cursor).cloned() {
+            let caret_top = caret_page.follow(caret_page.resolve(self.tabs[active].top), height);
+            let anchor = caret_page
+                .misspelling_anchor(&range, caret_top, height, bar.height())
+                .unwrap_or((caret_page.caret.1, bar.height()));
+            self.open_spell_menu_for_word(range, anchor);
+            self.follow = true;
+            self.scrolled = false;
+        } else {
+            self.message = " No misspelled word at cursor".into();
+            self.follow = !was_scrolled;
+            self.scrolled = was_scrolled;
+        }
+    }
+
     fn dispatch_ctrl_key(
         &mut self,
         k: KeyEvent,
         quitting: Option<char>,
         pending: Option<Conflict>,
-        dirty: bool,
-        was_scrolled: bool,
+        ctx: &DispatchContext<'_>,
     ) -> bool {
-        let count = self.tabs.len();
         let active = self.active;
         match k.code {
             KeyCode::Char('q' | 'Q') => {
-                if quitting == Some('q') || !self.tabs.iter().any(|t| t.document.dirty()) {
-                    return true;
-                }
-                self.confirm = Some('q');
+                return self.quit_editor(quitting);
             }
             KeyCode::Char('c' | 'C') => {
                 let range = self.tabs[active].selection.range();
@@ -1148,164 +1687,65 @@ impl Editor {
                 Ok(_) => {}
                 Err(e) => self.message = format!(" Paste failed: {e}"),
             },
-            KeyCode::Char('n') | KeyCode::Tab => {
-                if count > 1 {
-                    let origin = self.current_location();
-                    self.first_visible = None;
-                    self.active = (active + 1) % count;
-                    self.record_jump_from(origin);
-                } else {
-                    self.first_visible = None;
-                }
+            KeyCode::Char('n') | KeyCode::Tab | KeyCode::PageDown => {
+                let _ = self.run_command(palette::EditorCommand::NextTab, ctx);
             }
-            KeyCode::Char('p') | KeyCode::BackTab => {
-                if count > 1 {
-                    let origin = self.current_location();
-                    self.first_visible = None;
-                    self.active = (active + count - 1) % count;
-                    self.record_jump_from(origin);
-                } else {
-                    self.first_visible = None;
-                }
+            KeyCode::BackTab | KeyCode::PageUp => {
+                let _ = self.run_command(palette::EditorCommand::PrevTab, ctx);
             }
             KeyCode::Char('w') => {
-                if dirty && quitting != Some('w') {
-                    self.confirm = Some('w');
-                } else if count == 1 {
-                    return true;
-                } else {
-                    let closed_id = self.tabs[active].id;
-                    self.tabs.remove(active);
-                    self.first_visible = None;
-                    self.active = active.min(self.tabs.len() - 1);
-                    let next_active = self.current_location();
-                    self.history.remove_tab(closed_id, next_active);
-                }
+                return self.close_active_tab(quitting, ctx.dirty);
             }
             KeyCode::Char('f' | 'F') => {
-                self.scrolled = was_scrolled;
-                let tab = &self.tabs[active];
-                let outcome = self.find.open(
-                    &tab.document.text,
-                    tab.selection,
-                    tab.active_match().cloned(),
-                );
-                self.apply_find_outcome(outcome, false);
+                let _ = self.run_command(palette::EditorCommand::Find, ctx);
             }
             KeyCode::Char('h' | 'H') => {
-                self.scrolled = was_scrolled;
-                let tab = &self.tabs[active];
-                let outcome = self.find.open_replace(
-                    &tab.document.text,
-                    tab.selection,
-                    tab.active_match().cloned(),
-                );
-                self.apply_find_outcome(outcome, false);
+                let _ = self.run_command(palette::EditorCommand::FindAndReplace, ctx);
             }
             KeyCode::Char('a' | 'A') => {
-                let origin = self.current_location();
-                let tab = &mut self.tabs[active];
-                tab.selection = Selection {
-                    cursor: tab.document.text.byte_len(),
-                    ..Selection::default()
-                };
-                tab.last_match = None;
-                tab.preferred_caret = None;
-                tab.revealed_inline_image = None;
-                self.record_jump_from(origin);
+                let _ = self.run_command(palette::EditorCommand::SelectAll, ctx);
             }
             KeyCode::Char(c @ ('z' | 'Z' | 'y' | 'Y')) => {
-                let tab = &mut self.tabs[active];
-                let direction = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
-                    History::Undo
+                let cmd = if c == 'z' && !k.modifiers.contains(KeyModifiers::SHIFT) {
+                    palette::EditorCommand::Undo
                 } else {
-                    History::Redo
+                    palette::EditorCommand::Redo
                 };
-                if let Some((restored, deltas)) = tab.document.restore_with_deltas(direction) {
-                    let tab_id = tab.id;
-                    let mut adjusted_origin = tab.selection.cursor;
-                    for d in deltas {
-                        let range = d.start..d.start + d.removed_len;
-                        tab.adjust_details_after_edit(&range, d.inserted_len);
-                        self.history
-                            .adjust_after_edit(tab_id, &range, d.inserted_len);
-                        adjusted_origin = adjust_offset(adjusted_origin, &range, d.inserted_len);
-                    }
-                    tab.selection = restored;
-                    tab.last_match = None;
-                    tab.preferred_caret = None;
-                    tab.revealed_inline_image = None;
-                    tab.revealed_details = None;
-                    tab.stable_image_preview = None;
-                    let cursor = restored.cursor;
-                    let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
-                    tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
-                    let line_moved = tab.document.line_distance(adjusted_origin, cursor);
-                    let origin = location_at(tab, adjusted_origin);
-                    if line_moved > 0 {
-                        self.record_jump_from(origin);
-                    } else {
-                        self.record_edit();
-                    }
-                }
+                let _ = self.run_command(cmd, ctx);
             }
             KeyCode::Char('o' | 'O') => {
                 if let Some(conflict) = pending {
                     self.save_active_to(conflict.path, Some(&conflict.disk));
                 } else {
-                    let dir = self.tabs[active]
-                        .path
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .map(Path::to_path_buf);
-                    self.save_as.open_file(dir.as_deref());
-                    self.follow = false;
+                    let _ = self.run_command(palette::EditorCommand::OpenFile, ctx);
                 }
             }
             KeyCode::Char('t' | 'T') => {
-                self.new_untitled_tab();
+                let _ = self.run_command(palette::EditorCommand::NewTab, ctx);
             }
             KeyCode::Char('r' | 'R') => {
-                self.reload_active(quitting == Some('r'), was_scrolled);
+                self.reload_active(quitting == Some('r'), ctx.was_scrolled);
             }
             KeyCode::Char('b' | 'B') => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_inline(tab.document.source(), tab.selection, "**");
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::Bold, ctx);
             }
             KeyCode::Char('i' | 'I') => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::Italic, ctx);
             }
             KeyCode::Char('e' | 'E') => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_code(tab.document.source(), tab.selection);
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::InlineCode, ctx);
             }
             KeyCode::Char('k' | 'K') => {
-                let tab = &self.tabs[active];
-                let op = editing::insert_link(tab.document.source(), tab.selection);
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::InsertLink, ctx);
             }
             KeyCode::Char(d @ '1'..='6') => {
-                let level = (d as u8 - b'0') as usize;
-                let tab = &self.tabs[active];
-                let op = editing::set_heading(tab.document.source(), tab.selection, level);
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::Heading(d as u8 - b'0'), ctx);
             }
             KeyCode::Char('s' | 'S') if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                let current = self.tabs[active].path.clone();
-                self.save_as.open_save_as(current.as_deref());
-                self.follow = false;
+                let _ = self.run_command(palette::EditorCommand::SaveAs, ctx);
             }
             KeyCode::Char('s') => {
-                if let Some(path) = self.tabs[active].path.clone() {
-                    self.save_active_to(path, None);
-                } else {
-                    self.save_as.open();
-                    self.follow = false;
-                }
+                let _ = self.run_command(palette::EditorCommand::Save, ctx);
             }
             _ => {}
         }
@@ -1315,52 +1755,26 @@ impl Editor {
     fn dispatch_alt_key(
         &mut self,
         k: KeyEvent,
-        bar: &render::TabBar,
-        page: &layout::Page<'_>,
-        top: usize,
-        height: u16,
-        was_scrolled: bool,
+        ctx: &DispatchContext<'_>,
     ) {
-        let active = self.active;
         match k.code {
             KeyCode::Left if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.navigate_history(Direction::Back, was_scrolled);
+                let _ = self.run_command(palette::EditorCommand::NavigateBack, ctx);
             }
             KeyCode::Right if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.navigate_history(Direction::Forward, was_scrolled);
+                let _ = self.run_command(palette::EditorCommand::NavigateForward, ctx);
             }
             KeyCode::Char('.') => {
-                if !self.spell.is_enabled() {
-                    self.message = " Spellcheck is off (press F7 to enable)".into();
-                } else if let Some(range) = page
-                    .misspelling_at_cursor(self.tabs[active].selection.cursor)
-                    .cloned()
-                {
-                    let anchor = page
-                        .misspelling_anchor(&range, top, height, bar.height())
-                        .unwrap_or((page.caret.1, bar.height()));
-                    self.open_spell_menu_for_word(range, anchor);
-                } else {
-                    self.message = " No misspelled word at cursor".into();
-                }
-                self.follow = !was_scrolled;
-                self.scrolled = was_scrolled;
+                let _ = self.run_command(palette::EditorCommand::SpellingSuggestions, ctx);
             }
             KeyCode::Char('i' | 'I') => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::Italic, ctx);
             }
             KeyCode::Char('s' | 'S') => {
-                let current = self.tabs[active].path.clone();
-                self.save_as.open_save_as(current.as_deref());
-                self.follow = false;
+                let _ = self.run_command(palette::EditorCommand::SaveAs, ctx);
             }
             KeyCode::Char(d @ '1'..='6') => {
-                let level = (d as u8 - b'0') as usize;
-                let tab = &self.tabs[active];
-                let op = editing::set_heading(tab.document.source(), tab.selection, level);
-                self.apply_edit(op);
+                let _ = self.run_command(palette::EditorCommand::Heading(d as u8 - b'0'), ctx);
             }
             _ => {}
         }

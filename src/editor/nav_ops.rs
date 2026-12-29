@@ -131,6 +131,8 @@ impl Editor {
                             self.rebind_path_in_history(new_id, path);
                         }
                     }
+                    self.follow = true;
+                    self.scrolled = false;
                     return;
                 }
                 Err(err) => {

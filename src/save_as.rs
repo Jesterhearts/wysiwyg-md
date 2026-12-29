@@ -202,6 +202,8 @@ impl SavePrompt {
             )
             | KeyCode::Tab
             | KeyCode::BackTab
+            | KeyCode::PageUp
+            | KeyCode::PageDown
                 if ctrl =>
             {
                 self.close();

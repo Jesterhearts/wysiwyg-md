@@ -52,11 +52,11 @@ pub const SECTIONS: &[Section] = &[
             },
             Shortcut {
                 keys: "Ctrl-N / Ctrl-Tab",
-                action: "Switch to next tab",
+                action: "Next tab (or Ctrl-PgDn)",
             },
             Shortcut {
-                keys: "Ctrl-P / Ctrl-Shift-Tab",
-                action: "Switch to previous tab",
+                keys: "Ctrl-Shift-Tab",
+                action: "Previous tab (or Ctrl-PgUp)",
             },
             Shortcut {
                 keys: "Ctrl-W",
@@ -97,7 +97,7 @@ pub const SECTIONS: &[Section] = &[
             },
             Shortcut {
                 keys: "Esc",
-                action: "Clear selection, or close bar/help",
+                action: "Clear selection, or close bar/palette/help",
             },
             Shortcut {
                 keys: "Ctrl-Backspace / Del",
@@ -194,6 +194,10 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Find, Replace, and Prompts",
         items: &[
+            Shortcut {
+                keys: "Ctrl-P",
+                action: "Open command palette",
+            },
             Shortcut {
                 keys: "Ctrl-F",
                 action: "Open Find bar",
@@ -402,7 +406,7 @@ impl HelpPane {
                 self.close();
                 HelpKey::Handled
             }
-            KeyCode::Char('q' | 'Q') if ctrl && !alt => {
+            KeyCode::Char('q' | 'Q' | 'p' | 'P') if ctrl && !alt => {
                 self.close();
                 HelpKey::PassThrough
             }

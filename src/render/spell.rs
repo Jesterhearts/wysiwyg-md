@@ -202,6 +202,7 @@ mod tests {
                 kitty_graphics: false,
                 curly_underlines: true,
                 spell_menu: Some(&menu_view),
+                ..DrawOptions::default()
             },
             None,
         )
@@ -232,6 +233,7 @@ mod tests {
                 kitty_graphics: false,
                 curly_underlines: false,
                 spell_menu: None,
+                ..DrawOptions::default()
             },
             None,
         )

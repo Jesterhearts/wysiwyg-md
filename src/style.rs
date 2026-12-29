@@ -38,3 +38,53 @@ impl Size {
         Self { width, height }
     }
 }
+
+/// Screen rectangle occupied by a floating popup or overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Rect {
+    pub const fn new(
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn contains(
+        self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        column >= self.x
+            && column < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
+
+    pub fn intersects(
+        self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+    ) -> bool {
+        let a_right = self.x.saturating_add(self.width);
+        let a_bottom = self.y.saturating_add(self.height);
+        let b_right = x.saturating_add(width);
+        let b_bottom = y.saturating_add(height);
+        self.x < b_right && x < a_right && self.y < b_bottom && y < a_bottom
+    }
+}

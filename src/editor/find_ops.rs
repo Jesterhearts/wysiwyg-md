@@ -913,7 +913,7 @@ mod tests {
         );
         assert_eq!(multi.active, 1);
         multi.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL)),
             40,
             6,
             now,

@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::num::NonZeroU16;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ use crate::images;
 use crate::layout;
 use crate::markdown;
 use crate::navigation::NavigationHistory;
+use crate::palette;
 use crate::render;
 use crate::save_as;
 use crate::selection::Clicks;
@@ -83,6 +85,8 @@ pub struct Editor {
     pub find: find::Find,
     pub save_as: save_as::SavePrompt,
     pub help: help::HelpPane,
+    pub palette: palette::CommandPalette,
+    pub(crate) absorb_left_release: bool,
     pub spell: spell::SpellChecker,
     pub spell_menu: spell::SpellMenu,
     pub history: NavigationHistory,
@@ -94,6 +98,9 @@ pub struct Editor {
     pub explicit_width: bool,
     pub kitty_graphics: bool,
     pub curly_underlines: bool,
+    pub kitty_mode: config::KittyMode,
+    pub auto_caps: Option<TerminalCapabilities>,
+    pub pending_kitty_cleanup: bool,
     pub theme: TerminalTheme,
     pub prose: config::ProseConfig,
 }
@@ -138,9 +145,32 @@ impl Editor {
         Self::with_config(tabs, caps, spell, config::ProseConfig::default())
     }
 
+    #[cfg(test)]
     pub fn with_config(
         tabs: Vec<Tab>,
         caps: TerminalCapabilities,
+        spell: spell::SpellChecker,
+        prose: config::ProseConfig,
+    ) -> Self {
+        let kitty_mode = if caps.sizing
+            && caps.explicit_width
+            && caps.graphics
+            && caps.curly_underlines
+        {
+            config::KittyMode::On
+        } else if !caps.sizing && !caps.explicit_width && !caps.graphics && !caps.curly_underlines {
+            config::KittyMode::Off
+        } else {
+            config::KittyMode::Auto
+        };
+        Self::with_session_config(tabs, caps, kitty_mode, Some(caps), spell, prose)
+    }
+
+    pub fn with_session_config(
+        tabs: Vec<Tab>,
+        caps: TerminalCapabilities,
+        kitty_mode: config::KittyMode,
+        auto_caps: Option<TerminalCapabilities>,
         spell: spell::SpellChecker,
         prose: config::ProseConfig,
     ) -> Self {
@@ -163,6 +193,8 @@ impl Editor {
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
             help: help::HelpPane::default(),
+            palette: palette::CommandPalette::default(),
+            absorb_left_release: false,
             spell,
             spell_menu: spell::SpellMenu::default(),
             history,
@@ -177,9 +209,132 @@ impl Editor {
             explicit_width: caps.explicit_width,
             kitty_graphics: caps.graphics,
             curly_underlines: caps.curly_underlines,
+            kitty_mode,
+            auto_caps,
+            pending_kitty_cleanup: false,
             theme: caps.theme,
             prose,
         }
+    }
+
+    pub(crate) fn has_modal_overlay(&self) -> bool {
+        self.help.is_open()
+            || self.palette.is_open()
+            || self.spell_menu.is_open()
+            || self.find.is_open()
+            || self.save_as.is_open()
+    }
+
+    pub(crate) fn config_snapshot(&self) -> palette::ConfigSnapshot {
+        palette::ConfigSnapshot {
+            centered: self.prose.centered,
+            line_wrap: self.prose.line_wrap,
+            spellcheck: self.spell.is_enabled(),
+            spell_lang: self.spell.requested_lang().map(str::to_owned),
+            kitty_mode: self.kitty_mode,
+            has_auto_kitty: self.auto_caps.is_some(),
+        }
+    }
+
+    /// Opens the command palette, or reports a status-bar message when the
+    /// terminal is smaller than 24x5. Active Find, Save As, or Help overlays
+    /// close before reaching here on Ctrl-P (matching how Ctrl-F closes Save
+    /// As and Ctrl-O closes Find) so the warning appears in the regular status
+    /// bar instead of adding a second banner overlay over document lines.
+    pub(crate) fn open_palette(
+        &mut self,
+        screen_width: u16,
+        screen_height: u16,
+    ) {
+        self.spell_menu.close();
+        if !palette::CommandPalette::can_display(screen_width, screen_height) {
+            self.message = " Palette needs 24x5".into();
+            return;
+        }
+        let snapshot = self.config_snapshot();
+        self.palette.open(snapshot);
+    }
+
+    pub(crate) fn set_line_wrap(
+        &mut self,
+        width: NonZeroU16,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        self.spell_menu.close();
+        self.prose.line_wrap = width;
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+        }
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
+        }
+        self.message = if self.prose.centered {
+            format!(" Line wrap width set to {width}")
+        } else {
+            format!(" Line wrap width set to {width} (centered mode is off)")
+        };
+    }
+
+    pub(crate) fn set_spell_lang(
+        &mut self,
+        lang: Option<String>,
+    ) -> io::Result<()> {
+        self.spell_menu.close();
+        self.spell.set_lang(lang)?;
+        self.message = if self.spell.is_enabled() {
+            format!(" Spellcheck language: {}", self.spell.source_label())
+        } else if let Some(requested) = self.spell.requested_lang() {
+            format!(" Spellcheck language set to {requested} (spellcheck is off)")
+        } else {
+            " Spellcheck language reset to auto (spellcheck is off)".into()
+        };
+        Ok(())
+    }
+
+    pub(crate) fn set_kitty_mode(
+        &mut self,
+        mode: config::KittyMode,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        let target = match mode {
+            config::KittyMode::Auto => self.auto_caps.unwrap_or(TerminalCapabilities::PLAIN),
+            config::KittyMode::On => TerminalCapabilities {
+                sizing: true,
+                explicit_width: true,
+                graphics: true,
+                curly_underlines: true,
+                theme: self.theme,
+            },
+            config::KittyMode::Off => TerminalCapabilities {
+                theme: self.theme,
+                ..TerminalCapabilities::PLAIN
+            },
+        };
+        let was_graphics = self.kitty_graphics;
+        self.kitty_mode = mode;
+        self.kitty = target.sizing;
+        self.explicit_width = target.explicit_width;
+        self.kitty_graphics = target.graphics;
+        self.curly_underlines = target.curly_underlines;
+        if was_graphics && !self.kitty_graphics {
+            self.pending_kitty_cleanup = true;
+            self.images.mark_all_untransmitted();
+        }
+        self.spell_menu.close();
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+            tab.stable_image_preview = None;
+        }
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
+        }
+        self.message = match mode {
+            config::KittyMode::Auto => " Kitty mode set to auto".into(),
+            config::KittyMode::On => " Kitty mode on".into(),
+            config::KittyMode::Off => " Kitty mode off (plain)".into(),
+        };
     }
 
     pub(crate) fn toggle_prose_mode(
@@ -325,7 +480,10 @@ impl Editor {
         } else if self.message.is_empty() {
             let count = self.tabs.len();
             let indicator = if count > 1 {
-                format!("[{}/{count}] ^N Next ^P Prev ^W Close | ", self.active + 1)
+                format!(
+                    "[{}/{count}] ^N Next ^PgUp Prev ^W Close | ",
+                    self.active + 1
+                )
             } else {
                 String::new()
             };
@@ -341,8 +499,8 @@ impl Editor {
                 format!(" {indicator}{}{dirty}  |  {preview}", tab.display_path())
             } else {
                 format!(
-                    " {indicator}{}{dirty}  |  F1 Help  ^F Find  ^S Save  ^Q Quit  ^Z Undo  ^Y \
-                     Redo  ^A Select all",
+                    " {indicator}{}{dirty}  |  ^P Commands  F1 Help  ^F Find  ^S Save  ^Q Quit  \
+                     ^Z Undo  ^Y Redo",
                     tab.display_path()
                 )
             }
@@ -999,6 +1157,8 @@ where
 pub fn edit(
     tabs: Vec<Tab>,
     caps: TerminalCapabilities,
+    kitty_mode: config::KittyMode,
+    auto_caps: Option<TerminalCapabilities>,
     late_probe_filter: Option<LateProbeFilter>,
     spell: spell::SpellChecker,
     prose: config::ProseConfig,
@@ -1008,7 +1168,7 @@ pub fn edit(
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
     .is_ok();
-    let _capture = Capture {
+    let mut capture = Capture {
         kitty_graphics: caps.graphics,
         keyboard_enhancement,
     };
@@ -1018,12 +1178,13 @@ pub fn edit(
         EnableShiftClick,
         EnableBracketedPaste
     )?;
-    let mut editor = Editor::with_config(tabs, caps, spell, prose);
+    let mut editor = Editor::with_session_config(tabs, caps, kitty_mode, auto_caps, spell, prose);
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
     let mut screen = render::Screen::new(0, 0);
     let mut last_title = None;
     loop {
+        capture.kitty_graphics |= editor.kitty_graphics;
         let size = terminal_size()?;
         let quit = step_editor_with_theme(
             &mut editor,
@@ -1037,9 +1198,18 @@ pub fn edit(
                     mark_title_modified();
                 }
                 let kitty_graphics = editor.kitty_graphics;
+                let clear_kitty_graphics = std::mem::take(&mut editor.pending_kitty_cleanup);
                 let curly_underlines = editor.curly_underlines;
                 let footer_rows = editor.footer_height(size.height, bar.height());
                 let spell_menu = editor.spell_menu.view(size.width, size.height);
+                let palette_view = editor.palette.view(size.width, size.height);
+                let draw_options = render::DrawOptions {
+                    kitty_graphics,
+                    clear_kitty_graphics,
+                    curly_underlines,
+                    spell_menu: spell_menu.as_ref(),
+                    palette: palette_view.as_ref(),
+                };
                 if editor.help.is_open() {
                     let help_view = editor.help.view(size.width, size.height);
                     render::draw_help(
@@ -1047,6 +1217,7 @@ pub fn edit(
                         size,
                         &help_view,
                         kitty_graphics,
+                        clear_kitty_graphics,
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else if editor.save_as.is_open() {
@@ -1059,11 +1230,7 @@ pub fn edit(
                         height,
                         render::Footer::Save(&save_bar),
                         bar,
-                        render::DrawOptions {
-                            kitty_graphics,
-                            curly_underlines,
-                            spell_menu: spell_menu.as_ref(),
-                        },
+                        draw_options,
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else if editor.find.is_open() {
@@ -1076,11 +1243,7 @@ pub fn edit(
                         height,
                         render::Footer::Find(&find_bar),
                         bar,
-                        render::DrawOptions {
-                            kitty_graphics,
-                            curly_underlines,
-                            spell_menu: spell_menu.as_ref(),
-                        },
+                        draw_options,
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else {
@@ -1094,11 +1257,7 @@ pub fn edit(
                         height,
                         render::Footer::Status(&status),
                         bar,
-                        render::DrawOptions {
-                            kitty_graphics,
-                            curly_underlines,
-                            spell_menu: spell_menu.as_ref(),
-                        },
+                        draw_options,
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 }

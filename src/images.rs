@@ -832,6 +832,18 @@ impl ImageStore {
         }
     }
 
+    /// Marks every cached image as not yet transmitted to the terminal.
+    ///
+    /// Call this whenever terminal image memory is cleared (for example when
+    /// disabling Kitty graphics mid-session) so re-enabling Kitty mode later
+    /// retransmits cached RGBA canvases.
+    pub fn mark_all_untransmitted(&mut self) {
+        for entry in self.decoded.values_mut() {
+            entry.transmitted = false;
+        }
+        self.pending_deletes.clear();
+    }
+
     /// Drop all cached image headers, decoded canvases, and failures so the
     /// next frame reloads fresh images from disk and frees old terminal data.
     pub fn refresh(&mut self) {
