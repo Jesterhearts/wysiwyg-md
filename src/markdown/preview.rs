@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use crop::Rope;
+use md_syntax::Block;
 use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::HeadingStyle;
@@ -16,6 +17,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::BlockContext;
 use super::DetailsBlock;
+use super::EnclosingContainer;
+use super::EnclosingListItem;
 use super::Index;
 use super::RopeSource;
 use super::Style;
@@ -25,9 +28,7 @@ use super::index::build_index_from_blocks_with_html;
 use super::index::clean_setext_heading;
 use super::index::clean_top_level_table_range;
 use super::index::frontmatter_details_block;
-use super::index::line_content_end_after;
 use super::index::line_full_end_after;
-use super::index::line_start_source;
 use super::index::strip_trailing_line_end;
 use super::is_details_open;
 use super::md_syntax_options;
@@ -417,7 +418,8 @@ impl Preview {
                 BlockKind::Paragraph { lines, .. } | BlockKind::Heading { lines, .. }
                     if lines.len() > 1
                         && offset >= block.range.start()
-                        && offset <= line_content_end_after(&source, block.range.end()) =>
+                        && offset
+                            <= markdown_line_content_end_after(&source, block.range.end()) =>
                 {
                     multiline_para = Some(block.range);
                 }
@@ -448,7 +450,7 @@ impl Preview {
                         &block.kind
                         && lines.len() > 1
                         && offset >= block.range.start()
-                        && offset <= line_content_end_after(&source, block.range.end())
+                        && offset <= markdown_line_content_end_after(&source, block.range.end())
                     {
                         multiline_para = Some(block.range);
                     }
@@ -461,7 +463,7 @@ impl Preview {
         // cache).
         if let Some(para_range) = multiline_para {
             let parsed = self.parser.blocks_in_range(&source, para_range);
-            let offset_line_start = line_start_source(&source, offset);
+            let offset_line_start = markdown_line_start(&source, offset);
             let mut suppressed = false;
             md_syntax::walk_blocks(&parsed, |block| {
                 if suppressed {
@@ -487,8 +489,8 @@ impl Preview {
                         if offset < start || inl.range.end() < offset_line_start {
                             return;
                         }
-                        if source.slice_range(inl.range).contains('\n')
-                            && offset <= line_content_end_after(&source, inl.range.end())
+                        if source.slice_range(inl.range).contains(['\n', '\r'])
+                            && offset <= markdown_line_content_end_after(&source, inl.range.end())
                         {
                             suppressed = true;
                         }
@@ -542,6 +544,26 @@ impl Preview {
     ) -> Option<Range<usize>> {
         let source = RopeSource(&self.rope);
         super::list_selection::list_item_selection_bounds_at(&source, &self.parser, offset)
+    }
+
+    /// Returns the innermost list item that directly owns the leaf block at
+    /// `offset`, if any.
+    ///
+    /// Returns `None` when `offset` sits inside a nested container inside the
+    /// list item (such as a blockquote or footnote definition) or inside a
+    /// block where Enter should not insert a new list entry (such as a table,
+    /// code block, HTML block, thematic break, or frontmatter).
+    pub fn enclosing_list_item_at(
+        &self,
+        offset: usize,
+    ) -> Option<EnclosingListItem> {
+        let len = self.rope.byte_len();
+        if offset > len {
+            return None;
+        }
+        let source = RopeSource(&self.rope);
+        let blocks = self.parser.block_structure_at(offset);
+        find_enclosing_list_item(&source, &blocks, offset)
     }
 
     /// Resolves the double-click word range at `offset` on lines containing
@@ -1046,6 +1068,167 @@ impl Preview {
         });
         out
     }
+}
+
+fn find_enclosing_list_item(
+    source: &dyn TextSource,
+    mut blocks: &[Block],
+    offset: usize,
+) -> Option<EnclosingListItem> {
+    enum RawAncestor<'a> {
+        BlockQuote(&'a [TextRange]),
+        ListItem {
+            marker_start: usize,
+            indent_cols: usize,
+        },
+        FootnoteDefinition {
+            marker_start: usize,
+        },
+    }
+
+    struct FoundItem {
+        marker: Range<usize>,
+        kind: md_syntax::ListKind,
+        is_task: bool,
+        ancestor_depth: usize,
+    }
+
+    let mut raw_ancestors: Vec<RawAncestor<'_>> = Vec::new();
+    let mut innermost: Option<FoundItem> = None;
+
+    while let Some(block) = find_entry_at(blocks, |b| b.range, source, offset) {
+        match &block.kind {
+            BlockKind::List { kind, items, .. } => {
+                let item = find_entry_at(items, |it| it.range, source, offset)?;
+                innermost = Some(FoundItem {
+                    marker: item.marker.start()..item.marker.end(),
+                    kind: *kind,
+                    is_task: item.task.is_some(),
+                    ancestor_depth: raw_ancestors.len(),
+                });
+                raw_ancestors.push(RawAncestor::ListItem {
+                    marker_start: item.marker.start(),
+                    indent_cols: item.indent_cols,
+                });
+                blocks = &item.children;
+            }
+            BlockKind::BlockQuote {
+                marker_ranges,
+                children,
+                ..
+            } => {
+                raw_ancestors.push(RawAncestor::BlockQuote(marker_ranges));
+                innermost = None;
+                blocks = children;
+            }
+            BlockKind::FootnoteDefinition {
+                marker_range,
+                children,
+                ..
+            } => {
+                raw_ancestors.push(RawAncestor::FootnoteDefinition {
+                    marker_start: marker_range.start(),
+                });
+                innermost = None;
+                blocks = children;
+            }
+            BlockKind::Paragraph { .. }
+            | BlockKind::Heading { .. }
+            | BlockKind::LinkDefinition(_) => {
+                let found = innermost?;
+                let marker_start = found.marker.start;
+                let marker_line_start = markdown_line_start(source, marker_start);
+                let ancestors = raw_ancestors[..found.ancestor_depth]
+                    .iter()
+                    .map(|ancestor| match ancestor {
+                        RawAncestor::BlockQuote(markers) => {
+                            let idx = markers.partition_point(|m| m.start() < marker_line_start);
+                            let marker_on_line = markers
+                                .get(idx)
+                                .map(|m| m.start())
+                                .filter(|&pos| pos < marker_start);
+                            EnclosingContainer::BlockQuote { marker_on_line }
+                        }
+                        RawAncestor::ListItem {
+                            marker_start: outer_start,
+                            indent_cols,
+                        } => EnclosingContainer::ListItem {
+                            indent_cols: *indent_cols,
+                            same_line: *outer_start >= marker_line_start
+                                && *outer_start < marker_start,
+                        },
+                        RawAncestor::FootnoteDefinition {
+                            marker_start: fn_start,
+                        } => EnclosingContainer::FootnoteDefinition {
+                            same_line: *fn_start >= marker_line_start && *fn_start < marker_start,
+                        },
+                    })
+                    .collect();
+                return Some(EnclosingListItem {
+                    marker: found.marker,
+                    kind: found.kind,
+                    is_task: found.is_task,
+                    ancestors,
+                });
+            }
+            BlockKind::Frontmatter { .. }
+            | BlockKind::CodeBlock { .. }
+            | BlockKind::HtmlBlock { .. }
+            | BlockKind::Table { .. }
+            | BlockKind::ThematicBreak { .. } => return None,
+        }
+    }
+    None
+}
+
+fn markdown_line_start(
+    source: &dyn TextSource,
+    offset: usize,
+) -> usize {
+    let mut i = offset.min(source.byte_len());
+    while i > 0 {
+        i -= 1;
+        if matches!(source.byte_at(i), Some(b'\n' | b'\r')) {
+            return i + 1;
+        }
+    }
+    0
+}
+
+fn markdown_line_content_end_after(
+    source: &dyn TextSource,
+    offset: usize,
+) -> usize {
+    let len = source.byte_len();
+    let mut i = offset.min(len);
+    while i < len && !matches!(source.byte_at(i), Some(b'\n' | b'\r')) {
+        i += 1;
+    }
+    i
+}
+
+fn find_entry_at<'a, T>(
+    entries: &'a [T],
+    range_of: impl Fn(&T) -> TextRange,
+    source: &dyn TextSource,
+    offset: usize,
+) -> Option<&'a T> {
+    let mut end_boundary = None;
+    for entry in entries {
+        let range = range_of(entry);
+        let start = range.start();
+        let end = strip_trailing_line_end(source, start, range.end());
+        if offset < start || offset > end {
+            continue;
+        }
+        // Prefer an entry starting at or strictly containing `offset` over an
+        // earlier sibling whose exclusive end coincides with `offset`.
+        if start == offset || offset < end {
+            return Some(entry);
+        }
+        end_boundary.get_or_insert(entry);
+    }
+    end_boundary
 }
 
 fn cache_covers_point(
