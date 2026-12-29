@@ -3,16 +3,23 @@ use std::sync::Arc;
 use super::HtmlDetailsBlock;
 use super::HtmlImage;
 use super::HtmlScanner;
+use super::ScanScope;
 use super::details::build_details_blocks_in_bounds;
+use super::mapping::NormalizedHtml;
 use super::mapping::SourceMap;
 use super::mapping::normalize_code_lines;
 use super::mapping::normalize_fenced_code_block;
 use super::mapping::normalize_html_lines;
 use super::mapping::normalize_text_lines;
+use super::text::append_html_plain_text;
+use super::text::collapse_plain_text;
+use super::text::extract_inline_texts;
+use super::text::for_each_unsuppressed_subrange;
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
 use crate::ast::HeadingLevel;
+use crate::ast::HtmlLine;
 use crate::ast::Inline;
 use crate::ast::InlineKind;
 use crate::ast::ListItem;
@@ -62,7 +69,8 @@ pub struct HtmlLink {
 }
 
 /// Matched HTML `<h1>...</h1>` through `<h6>...</h6>` heading with exact
-/// opening and closing tag byte ranges and optional `id` attribute.
+/// opening and closing tag byte ranges, optional `id` attribute, extracted
+/// plain text, and optional standalone HTML block line range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HtmlHeading {
     pub level: HeadingLevel,
@@ -70,20 +78,39 @@ pub struct HtmlHeading {
     pub open_tag: TextRange,
     pub close_tag: TextRange,
     pub id: Option<String>,
+    /// Whitespace-normalized plain heading text (HTML tags stripped and
+    /// entities decoded; Markdown delimiters are preserved literally for
+    /// `HtmlBlock` headings and interpreted for inline paragraph headings).
+    pub text: String,
+    /// Full container-stripped `HtmlBlock` line range when this heading is the
+    /// sole non-whitespace content on a single HTML block line.
+    pub standalone_line: Option<TextRange>,
 }
 
-/// HTML `<hr>` horizontal rule void tag with exact source byte range.
+/// HTML `<hr>` horizontal rule void tag with exact source byte range and
+/// optional standalone HTML block line range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtmlRule {
     pub range: TextRange,
+    /// Full container-stripped `HtmlBlock` line range when this `<hr>` is the
+    /// sole non-whitespace content on a single HTML block line.
+    pub standalone_line: Option<TextRange>,
+}
+
+/// Decoded HTML character reference inside unsuppressed `HtmlBlock` text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlEntity {
+    pub range: TextRange,
+    pub decoded: String,
 }
 
 /// Document-level HTML analysis produced by [`analyze_html`].
 ///
 /// Gives Markdown renderers and editors all HTML-derived images, `<details>`
 /// blocks, inline formatting spans, matched links, headings, horizontal rules,
-/// spellcheckable `<summary>` text, image/spell suppression intervals, and
-/// `<a href="...">` link intervals without driving HTML lexing manually.
+/// HTML block character entities, spellcheckable `<summary>` text, image/spell
+/// suppression intervals, and `<a href="...">` link intervals without driving
+/// HTML lexing manually.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HtmlDocument {
     /// `<img ...>` tags discovered in HTML blocks and inline HTML outside
@@ -104,6 +131,10 @@ pub struct HtmlDocument {
     /// `<hr>` horizontal rule void tags outside Markdown headings and tables,
     /// in source order.
     pub rules: Vec<HtmlRule>,
+    /// Semicolon-terminated HTML character references inside unsuppressed
+    /// `HtmlBlock` text (outside tags, attributes, comments, CDATA, and
+    /// raw-text elements), in source order.
+    pub entities: Vec<HtmlEntity>,
     /// Spellcheckable `<summary>` text ranges inside HTML blocks and inline
     /// HTML remainders outside headings and tables, in source order.
     pub summary_text: Vec<TextRange>,
@@ -277,9 +308,22 @@ pub fn analyze_html(
                     }
                     BlockKind::HtmlBlock { lines, .. } => {
                         if heading_depth == 0 && table_depth == 0 {
+                            let headings_before = scanner.doc.headings.len();
+                            let rules_before = scanner.doc.rules.len();
                             let norm = normalize_html_lines(source, lines);
-                            scanner.scan_normalized(&norm, true);
+                            scanner.scan_html_block(&norm);
                             scanner.clear_local_elements();
+                            finalize_html_block_headings(
+                                source,
+                                lines,
+                                &norm,
+                                &scanner.doc.suppressed_images,
+                                &mut scanner.doc.headings[headings_before..],
+                            );
+                            for rule in &mut scanner.doc.rules[rules_before..] {
+                                rule.standalone_line =
+                                    standalone_html_line(source, lines, rule.range);
+                            }
                         }
                     }
                     BlockKind::Table { header, rows, .. } => {
@@ -301,7 +345,7 @@ pub fn analyze_html(
                             source,
                             lines,
                             inlines,
-                            false,
+                            ScanScope::StateOnly,
                             &mut scanner,
                             &mut html_spans_buf,
                         );
@@ -314,14 +358,38 @@ pub fn analyze_html(
                         }
                     }
                     BlockKind::Paragraph { lines, inlines } => {
+                        let scope = if heading_depth == 0 && table_depth == 0 {
+                            ScanScope::InlineContent
+                        } else {
+                            ScanScope::StateOnly
+                        };
+                        let headings_before = scanner.doc.headings.len();
                         visit_text_block(
                             source,
                             lines,
                             inlines,
-                            heading_depth == 0 && table_depth == 0,
+                            scope,
                             &mut scanner,
                             &mut html_spans_buf,
                         );
+                        if scope.collects_content() && scanner.doc.headings.len() > headings_before
+                        {
+                            let new_headings = &mut scanner.doc.headings[headings_before..];
+                            let targets: Vec<TextRange> = new_headings
+                                .iter()
+                                .map(|h| TextRange::new(h.open_tag.end(), h.close_tag.start()))
+                                .collect();
+                            let texts = extract_inline_texts(
+                                source,
+                                lines,
+                                inlines,
+                                &scanner.doc.suppressed_images,
+                                &targets,
+                            );
+                            for (heading, text) in new_headings.iter_mut().zip(texts) {
+                                heading.text = text;
+                            }
+                        }
                     }
                     BlockKind::BlockQuote { children, .. } => {
                         quote_depth += 1;
@@ -376,7 +444,7 @@ fn visit_text_block(
     source: &dyn TextSource,
     lines: &[TextLine],
     inlines: &[Inline],
-    collect_content: bool,
+    scope: ScanScope,
     scanner: &mut HtmlScanner,
     html_spans_buf: &mut Vec<(TextRange, usize)>,
 ) {
@@ -395,7 +463,7 @@ fn visit_text_block(
         first_line.range.start(),
         last_line.range.end(),
         html_spans_buf,
-        collect_content,
+        scope,
         scanner,
     );
 }
@@ -420,7 +488,7 @@ fn visit_table_row(
         row.range.start(),
         row.range.end(),
         html_spans_buf,
-        false,
+        ScanScope::StateOnly,
         scanner,
     );
 }
@@ -433,13 +501,14 @@ fn visit_table_row(
 /// - While not suppressed, scans only `InlineHtml` nodes outside `Image` alt
 ///   text, clearing local inline/link/heading stacks whenever moving across
 ///   table cell groups or finishing the region.
+#[allow(clippy::too_many_arguments)]
 fn visit_inline_html_region(
     full_text: &str,
     full_map: SourceMap<'_>,
     region_start: usize,
     region_end: usize,
     html_spans: &[(TextRange, usize)],
-    collect_content: bool,
+    scope: ScanScope,
     scanner: &mut HtmlScanner,
 ) {
     let mut norm_cursor = 0usize;
@@ -481,7 +550,7 @@ fn visit_inline_html_region(
                 continue;
             }
             let slice = &full_text[clamped_start..clamped_end];
-            scanner.scan_with_map(slice, full_map.shift(clamped_start), collect_content);
+            scanner.scan_with_map(slice, full_map.shift(clamped_start), scope);
             norm_cursor = clamped_end;
             src_cursor = span.end();
         }
@@ -534,4 +603,57 @@ fn contains_offset(
 ) -> bool {
     let idx = ranges.partition_point(|r| r.end() <= offset);
     ranges.get(idx).is_some_and(|r| r.start() <= offset)
+}
+
+fn finalize_html_block_headings(
+    source: &dyn TextSource,
+    lines: &[HtmlLine],
+    norm: &NormalizedHtml<'_>,
+    suppressed: &[TextRange],
+    headings: &mut [HtmlHeading],
+) {
+    let full_text = norm.as_str();
+    let full_map = norm.source_map();
+    for heading in headings {
+        heading.standalone_line = standalone_html_line(source, lines, heading.range);
+        let inner = TextRange::new(heading.open_tag.end(), heading.close_tag.start());
+        if inner.is_empty() {
+            continue;
+        }
+        let mut raw = String::with_capacity(inner.len());
+        for_each_unsuppressed_subrange(inner, suppressed, |sub| {
+            let norm_range = full_map.src_to_norm_range(sub, full_text.len());
+            append_html_plain_text(&full_text[norm_range], &mut raw);
+        });
+        heading.text = collapse_plain_text(&raw);
+    }
+}
+
+fn standalone_html_line(
+    source: &dyn TextSource,
+    lines: &[HtmlLine],
+    range: TextRange,
+) -> Option<TextRange> {
+    let idx = lines.partition_point(|line| line.range.end() <= range.start());
+    let line = lines.get(idx)?.range;
+    if line.start() > range.start() || range.end() > line.end() {
+        return None;
+    }
+    // Scan outward from `range` so sibling elements on the same line reject in
+    // O(1) without slicing the whole line. At most one element per line can
+    // pass both whitespace checks.
+    for i in range.end()..line.end() {
+        if !matches!(source.byte_at(i), Some(b' ' | b'\t' | b'\x0C')) {
+            return None;
+        }
+    }
+    for i in (line.start()..range.start()).rev() {
+        if !matches!(source.byte_at(i), Some(b' ' | b'\t' | b'\x0C')) {
+            return None;
+        }
+    }
+    if source.slice_range(range).contains(['\n', '\r']) {
+        return None;
+    }
+    Some(line)
 }

@@ -1,14 +1,11 @@
-use super::lexer::HtmlToken;
-use super::lexer::LexMode;
-use super::lexer::tokenize;
-use super::mapping::NormalizedHtml;
 use super::mapping::normalize_html_lines;
-use super::mapping::normalize_text_lines;
+use super::text::append_html_plain_text;
+use super::text::append_inline_texts_for_targets;
+use super::text::collapse_plain_text;
+use super::text::for_each_unsuppressed_subrange;
+use super::text::is_offset_suppressed;
 use crate::ast::Block;
 use crate::ast::BlockKind;
-use crate::ast::Inline;
-use crate::ast::InlineKind;
-use crate::ast::TextLine;
 use crate::source::TextSource;
 use crate::span::TextRange;
 
@@ -476,11 +473,9 @@ fn is_ws_or_html_comments(
 /// overlapping `content_range`.
 ///
 /// Reuses `suppressed` from [`super::analyze_html`] so comment/CDATA/raw-text
-/// suppression matches document scanning, and preserves Markdown code spans
-/// and math in blank-line summaries as literal text. Deliberate scoping
-/// boundary: code and math spans are checked as whole nodes at their start
-/// offset rather than split when suppression closes mid-span, and HTML
-/// declarations inside `<summary>` rely on normal HTML lexing.
+/// suppression matches document scanning, preserves visible tails when
+/// suppression closes mid-way inside code or math spans, and relies on normal
+/// HTML lexing for declarations inside `<summary>` HTML blocks.
 fn extract_summary_label(
     source: &dyn TextSource,
     blocks: &[Block],
@@ -519,7 +514,7 @@ fn extract_summary_label(
                 let full_map = norm.source_map();
                 for_each_unsuppressed_subrange(block_overlap, suppressed, |sub| {
                     let norm_range = full_map.src_to_norm_range(sub, full_text.len());
-                    append_html_summary_text(&full_text[norm_range], &mut joined);
+                    append_html_plain_text(&full_text[norm_range], &mut joined);
                 });
                 prev_block_end = Some(block_overlap.end());
             }
@@ -530,13 +525,15 @@ fn extract_summary_label(
                 let first = lines.partition_point(|l| l.range.end() <= content_range.start());
                 let count =
                     lines[first..].partition_point(|l| l.range.start() < content_range.end());
-                append_inline_summary_text(
+                let mut cached_norm = None;
+                append_inline_texts_for_targets(
                     source,
                     &lines[first..first + count],
                     inlines,
                     suppressed,
-                    content_range,
-                    &mut joined,
+                    &[content_range],
+                    &mut cached_norm,
+                    std::slice::from_mut(&mut joined),
                 );
                 prev_block_end = Some(block.range.end().min(content_range.end()));
             }
@@ -603,13 +600,7 @@ fn extract_summary_label(
         }
     }
 
-    let clean: String = joined
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let clean = collapse_plain_text(&joined);
     if clean.is_empty() {
         "Details".into()
     } else {
@@ -648,128 +639,17 @@ fn append_table_row_summary(
         {
             joined.push(' ');
         }
-        append_inline_summary_text(
+        let mut cached_norm = None;
+        append_inline_texts_for_targets(
             source,
             &[],
             &cell.inlines,
             suppressed,
-            content_range,
-            joined,
+            &[content_range],
+            &mut cached_norm,
+            std::slice::from_mut(joined),
         );
         *prev_end = Some(cell.range.end().min(content_range.end()));
-    }
-}
-
-fn append_inline_summary_text(
-    source: &dyn TextSource,
-    block_lines: &[TextLine],
-    inlines: &[Inline],
-    suppressed: &[TextRange],
-    content_range: TextRange,
-    joined: &mut String,
-) {
-    let mut cached_norm: Option<NormalizedHtml<'_>> = None;
-    let mut stack: Vec<&Inline> = inlines.iter().rev().collect();
-    while let Some(inl) = stack.pop() {
-        if inl.range.end() <= content_range.start() || inl.range.start() >= content_range.end() {
-            continue;
-        }
-        let overlap = TextRange::new(
-            inl.range.start().max(content_range.start()),
-            inl.range.end().min(content_range.end()),
-        );
-        match &inl.kind {
-            InlineKind::InlineHtml => {
-                for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
-                    let raw_piece;
-                    let text = if block_lines.is_empty() {
-                        raw_piece = source.slice_range(sub);
-                        raw_piece.as_ref()
-                    } else {
-                        let norm = cached_norm
-                            .get_or_insert_with(|| normalize_text_lines(source, block_lines));
-                        let range = norm
-                            .source_map()
-                            .src_to_norm_range(sub, norm.as_str().len());
-                        &norm.as_str()[range]
-                    };
-                    // Each unsuppressed inline HTML span uses a fresh local
-                    // lexer so HTML inside image descriptions cannot suppress
-                    // subsequent label text.
-                    append_html_summary_text(text, joined);
-                });
-            }
-            InlineKind::CodeSpan { value, .. } => {
-                if !is_offset_suppressed(suppressed, overlap.start()) {
-                    joined.push_str(&crate::text::replace_nul(value));
-                }
-            }
-            InlineKind::InlineMath { latex } | InlineKind::DisplayMath { latex } => {
-                if !is_offset_suppressed(suppressed, overlap.start()) {
-                    joined.push_str(&crate::text::replace_nul(latex));
-                }
-            }
-            InlineKind::Text => {
-                for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
-                    joined.push_str(&crate::text::replace_nul(&source.slice_range(sub)));
-                });
-            }
-            InlineKind::FootnoteReference { .. } => {}
-            InlineKind::Escape { ch } => {
-                if !is_offset_suppressed(suppressed, overlap.start()) {
-                    joined.push(*ch);
-                }
-            }
-            InlineKind::Entity { decoded } => {
-                if !is_offset_suppressed(suppressed, overlap.start()) {
-                    joined.push_str(decoded);
-                }
-            }
-            InlineKind::SoftBreak | InlineKind::HardBreak { .. } => {
-                if !is_offset_suppressed(suppressed, overlap.start()) {
-                    joined.push(' ');
-                }
-            }
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Insert { children }
-            | InlineKind::Highlight { children }
-            | InlineKind::Superscript { children }
-            | InlineKind::Subscript { children }
-            | InlineKind::Link { children, .. }
-            | InlineKind::Image { children, .. } => {
-                for child in children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-}
-
-/// Calls `visit` for every sub-range of `range` not covered by `suppressed`
-/// (sorted, non-overlapping ranges).
-fn for_each_unsuppressed_subrange(
-    range: TextRange,
-    suppressed: &[TextRange],
-    mut visit: impl FnMut(TextRange),
-) {
-    let mut cur = range.start();
-    let idx = suppressed.partition_point(|s| s.end() <= cur);
-    for sup in &suppressed[idx..] {
-        if sup.start() >= range.end() {
-            break;
-        }
-        if sup.start() > cur {
-            visit(TextRange::new(cur, sup.start()));
-        }
-        cur = cur.max(sup.end());
-        if cur >= range.end() {
-            return;
-        }
-    }
-    if cur < range.end() {
-        visit(TextRange::new(cur, range.end()));
     }
 }
 
@@ -793,34 +673,4 @@ fn is_separator_suppressed(
     } else {
         is_offset_suppressed(suppressed, next_start)
     }
-}
-
-fn is_offset_suppressed(
-    suppressed: &[TextRange],
-    offset: usize,
-) -> bool {
-    let idx = suppressed.partition_point(|r| r.end() <= offset);
-    suppressed.get(idx).is_some_and(|r| r.start() <= offset)
-}
-
-fn append_html_summary_text(
-    raw: &str,
-    joined: &mut String,
-) {
-    let mut mode = LexMode::Normal;
-    tokenize(raw, &mut mode, |token| {
-        match token {
-            HtmlToken::Text { decoded, .. } => {
-                joined.push_str(decoded);
-            }
-            HtmlToken::OpenTag { name, .. } if name == b"br" => {
-                joined.push(' ');
-            }
-            HtmlToken::OpenTag { .. }
-            | HtmlToken::CloseTag { .. }
-            | HtmlToken::SuppressStart { .. }
-            | HtmlToken::SuppressEnd { .. } => {}
-        }
-        true
-    });
 }

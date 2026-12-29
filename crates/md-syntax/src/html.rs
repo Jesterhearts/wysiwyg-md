@@ -33,10 +33,11 @@
 //! 5. Table-cell HTML attributes do not unescape GFM `\|` (images in tables are
 //!    already excluded), and `LinkDefinition` suppression closing scans the raw
 //!    definition range without stripping blockquote `>` prefixes.
-//! 6. `<summary>` label extraction skips Markdown code and math spans whose
-//!    start lies inside a suppressed HTML interval rather than splitting a
-//!    single span when suppression closes mid-span, and relies on normal HTML
-//!    lexing for declarations inside `<summary>` HTML blocks.
+//! 6. `<summary>` and HTML heading text extraction relies on normal HTML lexing
+//!    for declarations inside HTML blocks; when HTML suppression ends mid-way
+//!    inside a Markdown code or math span, the unsuppressed inner tail is
+//!    sliced directly from the container-stripped source (without GFM table
+//!    `\|` unescaping).
 //! 7. Cross-block raw-text closing matches the first HTML5 `</tag>` end tag
 //!    (matching CommonMark HTML Block Type 1) rather than preserving WHATWG
 //!    `<script>` escaped/double-escaped comment sub-states (`<!--<script>`)
@@ -55,11 +56,13 @@ mod attrs;
 mod details;
 mod lexer;
 mod mapping;
+mod text;
 
 use std::cmp::Reverse;
 use std::sync::Arc;
 
 pub use analyze::HtmlDocument;
+pub use analyze::HtmlEntity;
 pub use analyze::HtmlHeading;
 pub use analyze::HtmlInlineKind;
 pub use analyze::HtmlInlineStyle;
@@ -168,6 +171,32 @@ struct OpenHeading {
     level: HeadingLevel,
     open_tag: TextRange,
     id: Option<String>,
+}
+
+/// Which HTML constructs a scan pass collects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanScope {
+    /// Raw `BlockKind::HtmlBlock` body: collects content (`<img>`, `<hr>`,
+    /// headings, `<summary>` text) as well as HTML block character entities.
+    HtmlBlock,
+    /// `InlineHtml` inside a top-level/nested `Paragraph` outside headings and
+    /// tables: collects content (`<img>`, `<hr>`, headings, `<summary>` text)
+    /// while leaving entities to `InlineKind::Entity`.
+    InlineContent,
+    /// `InlineHtml` inside Markdown headings or tables: updates wrapper, link,
+    /// and inline-style state without emitting block-level images, headings,
+    /// rules, or `<summary>` text.
+    StateOnly,
+}
+
+impl ScanScope {
+    fn collects_content(self) -> bool {
+        matches!(self, Self::HtmlBlock | Self::InlineContent)
+    }
+
+    fn collects_entities(self) -> bool {
+        matches!(self, Self::HtmlBlock)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -454,23 +483,24 @@ impl HtmlScanner {
         Some(consumed)
     }
 
-    fn scan_normalized(
+    fn scan_html_block(
         &mut self,
         norm: &NormalizedHtml<'_>,
-        collect_content: bool,
     ) {
         if norm.as_str().is_empty() {
             return;
         }
-        self.scan_with_map(norm.as_str(), norm.source_map(), collect_content);
+        self.scan_with_map(norm.as_str(), norm.source_map(), ScanScope::HtmlBlock);
     }
 
     fn scan_with_map(
         &mut self,
         html: &str,
         map: SourceMap<'_>,
-        collect_content: bool,
+        scope: ScanScope,
     ) {
+        let collect_content = scope.collects_content();
+        let in_html_block = scope.collects_entities();
         let mut mode = self.mode;
         tokenize(html, &mut mode, |token| {
             match token {
@@ -481,6 +511,14 @@ impl HtmlScanner {
                     self.on_suppress_end(map.map_byte_end(pos), kind);
                 }
                 HtmlToken::Text { range, .. } => {
+                    if in_html_block {
+                        collect_html_block_entities(
+                            html,
+                            range.clone(),
+                            map,
+                            &mut self.doc.entities,
+                        );
+                    }
                     if collect_content
                         && !self.wrappers.summary_depths.is_empty()
                         && self.wrappers.code == 0
@@ -536,7 +574,10 @@ impl HtmlScanner {
                         }
                     } else if name == b"hr" {
                         if collect_content && let Some(mapped) = map.map_range(range) {
-                            self.doc.rules.push(HtmlRule { range: mapped });
+                            self.doc.rules.push(HtmlRule {
+                                range: mapped,
+                                standalone_line: None,
+                            });
                         }
                     } else if name == b"pre" {
                         self.on_code_wrapper_open(CodeWrapper::Pre, map.map_byte_end(range.end));
@@ -653,6 +694,8 @@ impl HtmlScanner {
                             open_tag: open.open_tag,
                             close_tag,
                             id: open.id,
+                            text: String::new(),
+                            standalone_line: None,
                         });
                     }
                 }
@@ -695,6 +738,84 @@ impl HtmlScanner {
             .sort_by_key(|h| (h.range.start(), Reverse(h.range.end())));
         self.doc.has_cross_block_html = has_cross_block_html;
         (self.doc, self.details_tags, self.comment_ranges)
+    }
+}
+
+/// Decodes a semicolon-terminated HTML5 character reference at the start of
+/// `input`.
+///
+/// Numeric references delegate directly to the `html5gum` tokenizer so leading
+/// zeros, Windows-1252 C1 remapping, and NUL/surrogate/overflow replacement
+/// stay identical to HTML5 text extraction without maintaining a separate
+/// table. Named references use `html_escape` so invalid names with a legacy
+/// semicolon-less prefix (such as `&notanentity;`) are rejected cleanly.
+fn decode_html5_entity(input: &str) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    if bytes.get(1) == Some(&b'#') {
+        let (is_hex, start) = match bytes.get(2) {
+            Some(b'x' | b'X') => (true, 3usize),
+            _ => (false, 2usize),
+        };
+        let mut i = start;
+        while let Some(&b) = bytes.get(i) {
+            let valid = if is_hex {
+                b.is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            };
+            if !valid {
+                break;
+            }
+            i += 1;
+        }
+        if i == start || bytes.get(i) != Some(&b';') {
+            return None;
+        }
+        let raw = &input[..=i];
+        let mut decoded = String::new();
+        let mut mode = LexMode::Normal;
+        tokenize(raw, &mut mode, |token| {
+            if let HtmlToken::Text { decoded: text, .. } = token {
+                decoded.push_str(text);
+            }
+            true
+        });
+        return (!decoded.is_empty()).then_some((decoded, i + 1));
+    }
+    crate::text::decode_named_entity(input)
+}
+
+fn collect_html_block_entities(
+    html: &str,
+    range: std::ops::Range<usize>,
+    map: SourceMap<'_>,
+    out: &mut Vec<HtmlEntity>,
+) {
+    let text = &html[range.clone()];
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'&') {
+        return;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some((decoded, len)) = decode_html5_entity(&text[i..])
+        {
+            if let Some(mapped) = map.map_range(range.start + i..range.start + i + len)
+                && mapped.len() == len
+            {
+                out.push(HtmlEntity {
+                    range: mapped,
+                    decoded,
+                });
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -1659,5 +1780,196 @@ mod tests {
         let mdoc = analyze_html(&many_unmatched, &mtree.blocks);
         assert_eq!(mdoc.inline_styles.len(), 1);
         assert_eq!(mdoc.inline_styles[0].kind, HtmlInlineKind::Bold);
+    }
+
+    #[test]
+    fn extracts_html_block_entities_heading_text_and_standalone_lines() {
+        let src = concat!(
+            "<h2>_config_</h2>\n",
+            "<h2>Research &amp; Development</h2>\n",
+            "<h3>Hello<!-- c --> &amp; <br>World</h3>\n",
+            "<p>Caf&eacute; <a href=\"https://example.com?a=1&amp;b=2\">link &lt;ok&gt;</a></p>\n",
+            "<!-- &amp; in comment -->\n",
+            "<script>let x = '&amp;';</script>\n",
+            "<hr class=\"s\">\n",
+            "\n",
+            "> <h2>First\n",
+            "> Second</h2>\n",
+            "\n",
+            "> <h1>Quoted</h1>\n",
+            "\n",
+            "> <hr>\n",
+            "\n",
+            "prefix <h2>**bold** &amp; <i>ital</i></h2> &amp;\n",
+            "<div>inline <hr> tail</div>\n",
+        );
+        let tree = parse(src, Options::extended());
+        let doc = analyze_html(&src, &tree.blocks);
+
+        // Heading text: literal Markdown preserved in HtmlBlock, interpreted in
+        // Paragraph; comments stripped, `<br>` -> space, entities decoded,
+        // blockquote prefixes stripped, standalone_line set only for full
+        // single-line HtmlBlock headings.
+        let heading_summary: Vec<(&str, bool)> = doc
+            .headings
+            .iter()
+            .map(|h| (h.text.as_str(), h.standalone_line.is_some()))
+            .collect();
+        assert_eq!(
+            heading_summary,
+            vec![
+                ("_config_", true),
+                ("Research & Development", true),
+                ("Hello & World", true),
+                ("First Second", false),
+                ("Quoted", true),
+                ("bold & ital", false),
+            ]
+        );
+        assert_eq!(
+            crate::heading_anchor_from_text(&doc.headings[0].text),
+            "_config_"
+        );
+        assert_eq!(
+            crate::heading_anchor_from_text(&doc.headings[1].text),
+            "research--development"
+        );
+
+        // Rules: standalone in top-level and blockquote, None when sharing a
+        // line with sibling content.
+        let rule_standalone: Vec<(&str, bool)> = doc
+            .rules
+            .iter()
+            .map(|r| (r.range.slice(src), r.standalone_line.is_some()))
+            .collect();
+        assert_eq!(
+            rule_standalone,
+            vec![("<hr class=\"s\">", true), ("<hr>", true), ("<hr>", false),]
+        );
+
+        // Entities: only unsuppressed HtmlBlock text entities (never
+        // attributes, comments, script bodies, or paragraph text handled by
+        // InlineKind::Entity).
+        let entities: Vec<(&str, &str)> = doc
+            .entities
+            .iter()
+            .map(|e| (e.range.slice(src), e.decoded.as_str()))
+            .collect();
+        assert_eq!(
+            entities,
+            vec![
+                ("&amp;", "&"),
+                ("&amp;", "&"),
+                ("&eacute;", "\u{00E9}"),
+                ("&lt;", "<"),
+                ("&gt;", ">"),
+            ]
+        );
+
+        // HTML5 numeric character references match html5gum heading text:
+        // Windows-1252 C1 remapping, leading zeros, NUL/surrogate/overflow ->
+        // U+FFFD, and rejection of unknown names with legacy prefixes.
+        let html5_refs = "<h2>&#128; &#00000065; &#x0; &#xD800; &#9999999999; &notanentity;</h2>";
+        let h5_tree = parse(html5_refs, Options::extended());
+        let h5_doc = analyze_html(&html5_refs, &h5_tree.blocks);
+        assert_eq!(
+            h5_doc.headings[0].text,
+            "\u{20AC} A \u{FFFD} \u{FFFD} \u{FFFD} \u{00AC}anentity;"
+        );
+        let h5_ents: Vec<(&str, &str)> = h5_doc
+            .entities
+            .iter()
+            .map(|e| (e.range.slice(html5_refs), e.decoded.as_str()))
+            .collect();
+        assert_eq!(
+            h5_ents,
+            vec![
+                ("&#128;", "\u{20AC}"),
+                ("&#00000065;", "A"),
+                ("&#x0;", "\u{FFFD}"),
+                ("&#xD800;", "\u{FFFD}"),
+                ("&#9999999999;", "\u{FFFD}"),
+            ]
+        );
+        // Verify full C1 range matches html5gum directly.
+        for cp in 0u32..=0xA0 {
+            let sample = format!("<h1>&#{cp};</h1>");
+            let stree = parse(&sample, Options::extended());
+            let sdoc = analyze_html(&sample, &stree.blocks);
+            assert_eq!(sdoc.entities.len(), 1);
+            if !sdoc.entities[0]
+                .decoded
+                .chars()
+                .all(|c| c.is_control() || c.is_whitespace())
+            {
+                assert_eq!(sdoc.headings[0].text, sdoc.entities[0].decoded);
+            }
+        }
+
+        // Many inline HTML headings nested inside deep Markdown emphasis scale
+        // linearly in a single traversal.
+        let depth = 1_000;
+        let mut many_headings = String::from("prefix ");
+        for _ in 0..depth {
+            many_headings.push_str("*a ");
+        }
+        for _ in 0..depth {
+            many_headings.push_str("<h1><i>x</i></h1>");
+        }
+        for _ in 0..depth {
+            many_headings.push_str(" a*");
+        }
+        let mh_tree = parse(&many_headings, Options::extended());
+        let mh_doc = analyze_html(&many_headings, &mh_tree.blocks);
+        assert_eq!(mh_doc.headings.len(), depth);
+        assert_eq!(mh_doc.headings[0].text, "x");
+        assert_eq!(mh_doc.headings[depth - 1].text, "x");
+
+        // Form-feed whitespace around standalone headings and `<hr>` is
+        // accepted as ASCII HTML whitespace.
+        let ff_doc_src = "<div>\n\x0C<h1>Title</h1>\n<hr>\x0C\n</div>\n";
+        let ff_tree = parse(ff_doc_src, Options::extended());
+        let ff_doc = analyze_html(&ff_doc_src, &ff_tree.blocks);
+        assert_eq!(ff_doc.headings.len(), 1);
+        assert!(ff_doc.headings[0].standalone_line.is_some());
+        assert_eq!(ff_doc.rules.len(), 1);
+        assert!(ff_doc.rules[0].standalone_line.is_some());
+
+        // Many `<hr>` tags on one HTML block line reject standalone status in
+        // O(1) per element without rescanning the full line.
+        let many_hr = format!("{}{}", "   ", "<hr>".repeat(4_000));
+        let hr_tree = parse(&many_hr, Options::extended());
+        let hr_doc = analyze_html(&many_hr, &hr_tree.blocks);
+        assert_eq!(hr_doc.rules.len(), 4_000);
+        assert!(hr_doc.rules.iter().all(|r| r.standalone_line.is_none()));
+
+        // Suppression ending mid-way inside Markdown code and math spans
+        // preserves visible tails (and strips blockquote prefixes) without
+        // leaking closing delimiters.
+        let mid_code = "prefix <h1>a<script>hidden `</script>shown` tail</h1>\n\nprefix \
+                        <h1>a<script>hidden `</script>` tail</h1>\n\nprefix <h1>x<script>hidden ` \
+                        </script>tail `suffix</h1>\n\nprefix <h1>x<script>hidden ` </script> \
+                        `suffix</h1>\n\nprefix <h1>a<script>hidden $</script>x+1$ \
+                        tail</h1>\n\nprefix <h1>a<script>hidden $$</script>y+2$$ tail</h1>\n\n> \
+                        prefix <h1>a<script>hidden `\n> line1</script>\n> shown` \
+                        tail</h1>\n\n<details><summary>\n\na<script>hidden `</script>shown` \
+                        tail</summary>\n\nbody\n</details>\n";
+        let mc_tree = parse(mid_code, Options::extended());
+        let mc_doc = analyze_html(&mid_code, &mc_tree.blocks);
+        let mc_texts: Vec<&str> = mc_doc.headings.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(
+            mc_texts,
+            vec![
+                "ashown tail",
+                "a tail",
+                "xtailsuffix",
+                "xsuffix",
+                "ax+1 tail",
+                "ay+2 tail",
+                "a shown tail",
+            ]
+        );
+        assert_eq!(mc_doc.details.len(), 1);
+        assert_eq!(mc_doc.details[0].summary, "ashown tail");
     }
 }

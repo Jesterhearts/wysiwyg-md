@@ -187,17 +187,21 @@ pub fn plain_text(
     out
 }
 
+/// Computes a GitHub-style heading anchor slug from plain heading text.
+pub fn heading_anchor_from_text(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(|&c| c.is_alphanumeric() || is_unicode_mark(c) || matches!(c, ' ' | '-' | '_'))
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
 /// Computes a GitHub-style heading anchor slug from a heading's parsed inlines.
 pub fn heading_anchor(
     source: &str,
     inlines: &[Inline],
 ) -> String {
-    plain_text(source, inlines)
-        .to_lowercase()
-        .chars()
-        .filter(|&c| c.is_alphanumeric() || is_unicode_mark(c) || matches!(c, ' ' | '-' | '_'))
-        .map(|c| if c == ' ' { '-' } else { c })
-        .collect()
+    heading_anchor_from_text(&plain_text(source, inlines))
 }
 
 #[cfg(test)]

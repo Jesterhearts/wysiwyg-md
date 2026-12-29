@@ -218,6 +218,24 @@ pub fn decode_entity(input: &str) -> Option<(String, usize)> {
         };
         return Some((ch.to_string(), semi + 1));
     }
+    decode_named_entity(input)
+}
+
+/// Parses a semicolon-terminated HTML5 named character reference (`&amp;`) at
+/// the start of `input`, rejecting invalid names even if they begin with a
+/// legacy semicolon-less entity prefix.
+pub(crate) fn decode_named_entity(input: &str) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    // Longest HTML5 entity name is 31 chars
+    // (`&CounterClockwiseContourIntegral;`).
+    let semi = bytes[1..bytes.len().min(34)]
+        .iter()
+        .position(|&b| b == b';')?
+        + 1;
+    let body = &input[1..semi];
     if body.len() < 2
         || !body.as_bytes()[0].is_ascii_alphabetic()
         || !body.bytes().all(|b| b.is_ascii_alphanumeric())

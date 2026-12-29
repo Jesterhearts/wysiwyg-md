@@ -59,6 +59,7 @@ pub use span::TextEdit;
 pub use span::TextRange;
 pub use text::LabelKey;
 pub use tree::heading_anchor;
+pub use tree::heading_anchor_from_text;
 pub use tree::parse;
 pub use tree::parse_with_defs;
 pub use tree::plain_text;
