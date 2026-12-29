@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::Glyph;
+use super::GlyphText;
 use super::Row;
 use super::has_match;
 use super::image::truncate_to_width;
@@ -218,7 +219,7 @@ fn build_header_row<'a>(
     row.end = end;
     row.preview_only = preview_only;
     row.glyphs.push(Glyph {
-        text: "",
+        text: GlyphText::Borrowed(""),
         x: 0,
         width: 0,
         explicit_width: None,
@@ -254,7 +255,7 @@ fn build_footer_row<'a>(
     row.width = width;
     row.end = end;
     row.glyphs.push(Glyph {
-        text: "",
+        text: GlyphText::Borrowed(""),
         x: 0,
         width: 0,
         explicit_width: None,

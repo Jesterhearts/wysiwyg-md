@@ -237,10 +237,10 @@ impl Editor {
                     let tab = &self.tabs[active];
                     if tab
                         .document
-                        .line_distance(drag_origin, tab.selection.cursor)
+                        .line_distance(drag_origin.cursor, tab.selection.cursor)
                         > 0
                     {
-                        let origin = location_at(tab, drag_origin);
+                        let origin = location_at(tab, drag_origin.cursor);
                         self.record_jump_from(origin);
                     }
                 }
@@ -846,6 +846,28 @@ impl Editor {
                 let select_image_range = on_rendered_image
                     .then(|| image_hit.as_ref().map(|h| h.range.clone()))
                     .flatten();
+                let word_range = self.clicks.double_click_context(m, now).and_then(|ctx| {
+                    let tab = &self.tabs[active];
+                    let index = tab.document.preview(&mut self.syntax);
+                    index.rendered_word_range(
+                        tab.document.source(),
+                        ctx.offset,
+                        ctx.reveal.cursor,
+                        ctx.reveal.anchor,
+                        ctx.active_match.as_ref(),
+                        self.kitty,
+                        ctx.window_bounds,
+                    )
+                });
+                let reveal_match = (m.kind == MouseEventKind::Down(MouseButton::Left))
+                    .then(|| {
+                        active_highlights(&self.find, &self.tabs[active])
+                            .active
+                            .cloned()
+                    })
+                    .flatten();
+                let window_bounds = (m.kind == MouseEventKind::Down(MouseButton::Left))
+                    .then_some(page.start..page.start + page.source.len());
                 let triple_click_bounds =
                     self.clicks.triple_click_offset(m, now).and_then(|offset| {
                         self.tabs[active]
@@ -860,7 +882,10 @@ impl Editor {
                     hit,
                     ClickTargets {
                         image_range: select_image_range,
+                        word_range,
                         triple_click_bounds,
+                        reveal_match,
+                        window_bounds,
                     },
                     tab.document.source(),
                     &mut self.clicks,
@@ -889,7 +914,11 @@ impl Editor {
                         .selection
                         .drag_reveal
                         .is_none()
-                        .then(|| before_sel.drag_reveal.unwrap_or(before_sel.cursor))
+                        .then(|| {
+                            before_sel
+                                .drag_reveal
+                                .map_or(before_sel.cursor, |r| r.cursor)
+                        })
                         .filter(|&origin_offset| {
                             tab.document
                                 .line_distance(origin_offset, tab.selection.cursor)
@@ -912,7 +941,9 @@ impl Editor {
                         );
                     }
                 } else if tab.selection != before_sel && tab.selection.drag_reveal.is_none() {
-                    let origin_offset = before_sel.drag_reveal.unwrap_or(before_sel.cursor);
+                    let origin_offset = before_sel
+                        .drag_reveal
+                        .map_or(before_sel.cursor, |r| r.cursor);
                     let completed_origin = (tab
                         .document
                         .line_distance(origin_offset, tab.selection.cursor)
@@ -2680,7 +2711,7 @@ mod tests {
                 Some((0, 0)),
                 crate::selection::ClickTargets {
                     image_range: Some(0..16),
-                    triple_click_bounds: None,
+                    ..Default::default()
                 },
                 sample,
                 &mut clicks,
@@ -2694,7 +2725,7 @@ mod tests {
                 Some((0, 0)),
                 crate::selection::ClickTargets {
                     image_range: Some(0..16),
-                    triple_click_bounds: None,
+                    ..Default::default()
                 },
                 sample,
                 &mut clicks,

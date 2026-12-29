@@ -973,7 +973,7 @@ mod tests {
             let row0 = page.rows[0]
                 .glyphs
                 .iter()
-                .map(|g| (g.x, g.width, g.explicit_width, g.text.to_owned()))
+                .map(|g| (g.x, g.width, g.explicit_width, g.text.as_str().to_owned()))
                 .collect();
             (row0, page.caret)
         };

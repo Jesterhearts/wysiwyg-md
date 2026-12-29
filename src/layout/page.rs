@@ -1217,7 +1217,13 @@ mod tests {
                             row.glyphs
                                 .iter()
                                 .map(|g| {
-                                    (g.offset, g.x, g.text.to_owned(), g.modifiers, g.foreground)
+                                    (
+                                        g.offset,
+                                        g.x,
+                                        g.text.as_str().to_owned(),
+                                        g.modifiers,
+                                        g.foreground,
+                                    )
                                 })
                                 .collect::<Vec<_>>(),
                         )

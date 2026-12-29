@@ -5,6 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::BreakHighlight;
 use super::DetailsContext;
 use super::Glyph;
+use super::GlyphText;
 use super::ImageContext;
 use super::ImageLabelKind;
 use super::InlineImageSpan;
@@ -15,11 +16,13 @@ use super::details::plan_details;
 use super::has_match;
 use super::image::build_inline_item;
 use super::image::plan_images;
+use super::is_breakable_whitespace;
 use super::printable;
 use super::row_scale;
 use super::table;
 use super::width::measure_glyph;
 use crate::find::Highlights;
+use crate::markdown::FormatText;
 use crate::markdown::Index;
 use crate::markdown::Visibility;
 use crate::selection::Selection;
@@ -76,15 +79,7 @@ fn break_kind(
 ) -> BreakKind {
     if raw == " " {
         BreakKind::Space
-    } else if raw == "\t"
-        || (symbol == raw
-            && !raw.is_empty()
-            && raw.chars().all(|c| {
-                c.is_whitespace()
-                    && !c.is_control()
-                    && !matches!(c, '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\u{FEFF}')
-            }))
-    {
+    } else if raw == "\t" || (symbol == raw && is_breakable_whitespace(raw)) {
         BreakKind::Whitespace
     } else {
         BreakKind::None
@@ -178,7 +173,7 @@ impl<'a> LineWrapper<'a> {
         visibility: Visibility,
         is_caret: bool,
     ) {
-        if visibility == Visibility::HiddenClosing {
+        if visibility.is_closing() {
             if let Some(last) = self.pending.last_mut()
                 && last.end_offset == offset
             {
@@ -196,7 +191,7 @@ impl<'a> LineWrapper<'a> {
         if is_caret {
             self.hidden_caret = Some(HiddenCaret {
                 index: self.pending.len(),
-                closing: visibility == Visibility::HiddenClosing,
+                closing: visibility.is_closing(),
             });
         }
     }
@@ -464,7 +459,8 @@ pub(super) fn rows<'a>(
     spell: Option<&mut SpellChecker>,
 ) -> Page<'a> {
     let cursor = selection.cursor;
-    let reveal_cursor = selection.drag_reveal.unwrap_or(cursor);
+    let reveal_cursor = selection.drag_reveal.map_or(cursor, |r| r.cursor);
+    let reveal_anchor = selection.drag_reveal.map_or(selection.anchor, |r| r.anchor);
     let selected = selection.range();
     let first = highlights
         .matches
@@ -472,10 +468,11 @@ pub(super) fn rows<'a>(
     let rest = &highlights.matches[first..];
     let count = rest.partition_point(|r| r.start < window.end);
     let window_matches = &rest[..count];
-    let markdown = index.formats_with_text_sizing(
+    let markdown = index.formats_for_selection(
         text,
         window.clone(),
         reveal_cursor,
+        reveal_anchor,
         highlights.active,
         view.kitty,
     );
@@ -547,6 +544,7 @@ pub(super) fn rows<'a>(
     let mut block_tail: Option<Row<'a>> = None;
     let mut pending_preview: Option<(Range<usize>, usize, Vec<Row<'a>>)> = None;
     let mut skipped_trailing_line = false;
+    let mut hard_break_matched = false;
     let mut input = text
         .grapheme_indices(true)
         .map(|(i, s)| (window.start + i, s))
@@ -678,9 +676,12 @@ pub(super) fn rows<'a>(
                     &mut active_match_rows,
                 )
             });
-            row.break_highlight = selected
-                .contains(&i)
-                .then_some((row.width, BreakHighlight::Selected));
+            if selected.contains(&i) {
+                row.break_highlight = Some((row.width, BreakHighlight::Selected));
+            } else if hard_break_matched && row.break_highlight.is_none() {
+                row.break_highlight = Some((row.width, BreakHighlight::Matched));
+            }
+            hard_break_matched = false;
             if cursor == i
                 && row.table_end_x.is_none()
                 && row.block_image.is_none()
@@ -706,105 +707,187 @@ pub(super) fn rows<'a>(
         }
         let end_offset = i + raw.len();
         if format.is_hidden() {
+            if format.visibility == Visibility::HiddenHardBreak
+                && has_match(window_matches, i..end_offset)
+            {
+                hard_break_matched = true;
+            }
             line.push_hidden(i, end_offset, format.visibility, cursor == i);
             continue;
         }
-        if format.rule {
-            let cells = line.scale;
-            let count = (limit.saturating_sub(line.used) / cells).max(1);
-            let matched = has_match(window_matches, i..end_offset);
-            for position in 0..count {
-                line.push_glyph(
-                    LineGlyph {
-                        glyph: Glyph {
-                            text: "\u{2500}",
-                            x: 0,
-                            width: cells,
-                            explicit_width: None,
-                            offset: i,
-                            modifiers: format.modifiers,
-                            script: None,
-                            foreground: format.foreground,
-                            selected: selected.contains(&i),
-                            matched,
-                            misspelled: false,
+        match format.text {
+            FormatText::Rule => {
+                let cells = line.scale;
+                let count = (limit.saturating_sub(line.used) / cells).max(1);
+                let matched = has_match(window_matches, i..end_offset);
+                for position in 0..count {
+                    line.push_glyph(
+                        LineGlyph {
+                            glyph: Glyph {
+                                text: GlyphText::Borrowed("\u{2500}"),
+                                x: 0,
+                                width: cells,
+                                explicit_width: None,
+                                offset: i,
+                                modifiers: format.modifiers,
+                                script: None,
+                                foreground: format.foreground,
+                                selected: selected.contains(&i),
+                                matched,
+                                misspelled: false,
+                            },
+                            end_offset,
+                            cells,
+                            is_caret: cursor == i && position == 0,
+                            break_kind: BreakKind::None,
+                            inline_image: None,
                         },
-                        end_offset,
-                        cells,
-                        is_caret: cursor == i && position == 0,
-                        break_kind: BreakKind::None,
-                        inline_image: None,
-                    },
-                    view,
-                    limit,
-                    &mut rows,
-                    &mut caret,
-                    follow_active,
-                    &mut active_match_rows,
-                );
+                        view,
+                        limit,
+                        &mut rows,
+                        &mut caret,
+                        follow_active,
+                        &mut active_match_rows,
+                    );
+                }
+                continue;
             }
-            continue;
+            FormatText::ListNumber(n) => {
+                let number = n.to_string();
+                let matched = has_match(window_matches, i..end_offset);
+                // Each generated digit wraps like ordinary text but hits the
+                // same source marker.
+                for (position, b) in number.bytes().enumerate() {
+                    let digit = (b - b'0') as usize;
+                    let mut text = GlyphText::Borrowed(&"0123456789"[digit..=digit]);
+                    let mut cells = line.scale;
+                    if cells > limit {
+                        text = GlyphText::Borrowed("?");
+                        cells = line.scale;
+                    }
+                    line.push_glyph(
+                        LineGlyph {
+                            glyph: Glyph {
+                                text,
+                                x: 0,
+                                width: cells,
+                                explicit_width: None,
+                                offset: i,
+                                modifiers: format.modifiers,
+                                script: None,
+                                foreground: format.foreground,
+                                selected: selected.contains(&i),
+                                matched,
+                                misspelled: false,
+                            },
+                            end_offset,
+                            cells,
+                            is_caret: cursor == i && position == 0,
+                            break_kind: BreakKind::None,
+                            inline_image: None,
+                        },
+                        view,
+                        limit,
+                        &mut rows,
+                        &mut caret,
+                        follow_active,
+                        &mut active_match_rows,
+                    );
+                }
+                continue;
+            }
+            _ => {}
         }
-        let number = format.list_number.map(|n| n.to_string());
-        let digits = number.iter().flat_map(|s| s.bytes()).map(|b| {
-            let digit = (b - b'0') as usize;
-            &"0123456789"[digit..=digit]
-        });
-        // Each generated digit wraps like ordinary text but hits the same
-        // source marker.
-        let original = number
-            .is_none()
-            .then_some(format.replacement.unwrap_or(raw));
-        let matched = has_match(window_matches, i..end_offset);
-        let misspelled = number.is_none()
-            && format.replacement.is_none()
-            && has_match(&misspellings, i..end_offset);
-        for (position, symbol) in original.into_iter().chain(digits).enumerate() {
-            let mut symbol = printable(symbol);
-            let measured = measure_glyph(symbol, view.explicit_width);
-            let mut explicit_width = measured.explicit_width;
-            let mut cells = u16::from(measured.base_width) * line.scale;
-            if cells > limit {
-                symbol = "?";
-                explicit_width = None;
-                cells = line.scale;
-            }
-            let break_kind = if number.is_none() && format.replacement.is_none() {
-                break_kind(raw, symbol)
-            } else {
-                BreakKind::None
-            };
-            line.push_glyph(
-                LineGlyph {
-                    glyph: Glyph {
-                        text: symbol,
-                        x: 0,
-                        width: cells,
-                        explicit_width,
-                        offset: i,
-                        modifiers: format.modifiers,
-                        script: (number.is_none() && format.replacement.is_none())
-                            .then_some(format.script)
-                            .flatten(),
-                        foreground: format.foreground,
-                        selected: selected.contains(&i),
-                        matched,
-                        misspelled,
-                    },
+        let (glyph_offset, glyph_text, consumed_end, match_range, is_source_text) =
+            match format.text {
+                FormatText::Source => (
+                    i,
+                    GlyphText::Borrowed(printable(raw)),
                     end_offset,
-                    cells,
-                    is_caret: cursor == i && position == 0,
-                    break_kind,
-                    inline_image: None,
-                },
-                view,
-                limit,
-                &mut rows,
-                &mut caret,
-                follow_active,
-                &mut active_match_rows,
-            );
+                    i..end_offset,
+                    true,
+                ),
+                FormatText::Escaped { prefix_len } => {
+                    let escape_start = i.saturating_sub(usize::from(prefix_len));
+                    (
+                        escape_start,
+                        GlyphText::Borrowed(printable(raw)),
+                        end_offset,
+                        escape_start..end_offset,
+                        true,
+                    )
+                }
+                FormatText::Static(s) => (
+                    i,
+                    GlyphText::Borrowed(printable(s)),
+                    end_offset,
+                    i..end_offset,
+                    false,
+                ),
+                FormatText::Entity(entity) => {
+                    let entity_end = i + usize::from(entity.source_len);
+                    let mut consumed = end_offset;
+                    while let Some((off, seg)) = input.next_if(|(offset, _)| *offset < entity_end) {
+                        consumed = off + seg.len();
+                    }
+                    (
+                        i,
+                        GlyphText::Inline(entity.text),
+                        consumed,
+                        i..consumed,
+                        true,
+                    )
+                }
+                FormatText::Rule | FormatText::ListNumber(_) => unreachable!(),
+            };
+        let mut text = glyph_text;
+        let measured = measure_glyph(text.as_str(), view.explicit_width);
+        let mut explicit_width = measured.explicit_width;
+        let mut cells = u16::from(measured.base_width) * line.scale;
+        if cells > limit {
+            text = GlyphText::Borrowed("?");
+            explicit_width = None;
+            cells = line.scale;
         }
+        let break_kind = if is_source_text {
+            let source_raw = if matches!(format.text, FormatText::Entity(_)) {
+                text.as_str()
+            } else {
+                raw
+            };
+            break_kind(source_raw, text.as_str())
+        } else {
+            BreakKind::None
+        };
+        line.push_glyph(
+            LineGlyph {
+                glyph: Glyph {
+                    text,
+                    x: 0,
+                    width: cells,
+                    explicit_width,
+                    offset: glyph_offset,
+                    modifiers: format.modifiers,
+                    script: is_source_text.then_some(format.script).flatten(),
+                    foreground: format.foreground,
+                    selected: selected.start < consumed_end && glyph_offset < selected.end,
+                    matched: has_match(window_matches, match_range),
+                    misspelled: is_source_text
+                        && has_match(&misspellings, glyph_offset..consumed_end),
+                },
+                end_offset: consumed_end,
+                cells,
+                is_caret: cursor == glyph_offset,
+                break_kind,
+                inline_image: None,
+            },
+            view,
+            limit,
+            &mut rows,
+            &mut caret,
+            follow_active,
+            &mut active_match_rows,
+        );
     }
     if skipped_trailing_line && !rows.is_empty() {
         if cursor == window.end {
@@ -1491,7 +1574,7 @@ mod tests {
                             row.break_highlight,
                             row.glyphs
                                 .iter()
-                                .map(|g| (g.offset, g.x, g.text.to_owned()))
+                                .map(|g| (g.offset, g.x, g.text.as_str().to_owned()))
                                 .collect::<Vec<_>>(),
                         )
                     })

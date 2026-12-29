@@ -12,6 +12,7 @@ use md_syntax::TextEdit;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
 use md_syntax::html::analyze_html;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::BlockContext;
 use super::DetailsBlock;
@@ -541,6 +542,199 @@ impl Preview {
     ) -> Option<Range<usize>> {
         let source = RopeSource(&self.rope);
         super::list_selection::list_item_selection_bounds_at(&source, &self.parser, offset)
+    }
+
+    /// Resolves the double-click word range at `offset` on lines containing
+    /// decoded HTML entities or backslash escapes (`clich&eacute;`,
+    /// `isn&apos;t`, `isn\'t`, `a &mdash; b`, `a\*b`).
+    ///
+    /// Design rationale: only decoded entities and escaped punctuation are
+    /// collapsed to their displayed characters for word splitting. Paired
+    /// Markdown delimiters (`**`, `*`, `[...]`, `(url)`) and list markers are
+    /// intentionally kept as literal source characters so they remain word
+    /// boundaries. Skipping hidden Markdown delimiters would cross formatting
+    /// boundaries (for example selecting `abc**def` out of `abc**def**`) and
+    /// leave unmatched syntax behind on replacement, diverging from the
+    /// editor's raw-source word behavior. Keeping raw digits also preserves
+    /// full multi-digit list numbers (such as `99.` displayed as `2.`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rendered_word_range(
+        &self,
+        text: &str,
+        offset: usize,
+        reveal_cursor: usize,
+        reveal_anchor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
+        window_bounds: Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        if offset >= text.len() || !text.is_char_boundary(offset) {
+            return None;
+        }
+        let mut line_start = text[..offset].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+        let mut line_end = text[offset..]
+            .find(['\n', '\r'])
+            .map_or(text.len(), |i| offset + i);
+        if let Some(bounds) = window_bounds {
+            line_start = line_start.max(bounds.start.min(text.len()));
+            line_end = line_end.min(bounds.end.min(text.len()));
+        }
+        if offset < line_start
+            || offset >= line_end
+            || !text.is_char_boundary(line_start)
+            || !text.is_char_boundary(line_end)
+        {
+            return None;
+        }
+        let line = &text[line_start..line_end];
+        if !line.contains('&') && !line.contains('\\') {
+            return None;
+        }
+        let md = if let Some(full) = &self.html.full_index {
+            full.formats_for_selection(
+                line,
+                line_start..line_end,
+                reveal_cursor,
+                reveal_anchor,
+                active_match,
+                text_sizing,
+            )
+        } else {
+            let cached = {
+                let guard = self.window_cache.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|c| c.covered.start <= line_start && line_end <= c.covered.end)
+                    .map(|c| {
+                        c.index.formats_for_selection(
+                            line,
+                            line_start..line_end,
+                            reveal_cursor,
+                            reveal_anchor,
+                            active_match,
+                            text_sizing,
+                        )
+                    })
+            };
+            cached.unwrap_or_else(|| {
+                self.window(line_start..line_end).formats_for_selection(
+                    line,
+                    line_start..line_end,
+                    reveal_cursor,
+                    reveal_anchor,
+                    active_match,
+                    text_sizing,
+                )
+            })
+        };
+
+        fn push_hidden_boundaries(
+            line: &str,
+            line_start: usize,
+            from: usize,
+            to: usize,
+            display: &mut String,
+            pieces: &mut Vec<(Range<usize>, Range<usize>)>,
+        ) {
+            let mut p = from;
+            while p < to {
+                let Some(ch) = line[p - line_start..].chars().next() else {
+                    break;
+                };
+                let src_end = (p + ch.len_utf8()).min(to);
+                let d_start = display.len();
+                // Emit a non-word boundary sentinel so hidden delimiters such
+                // as emphasis `_` never merge into adjacent words.
+                display.push('\u{001F}');
+                pieces.push((d_start..display.len(), p..src_end));
+                p = src_end;
+            }
+        }
+
+        let mut display = String::with_capacity(line.len());
+        let mut pieces: Vec<(Range<usize>, Range<usize>)> = Vec::with_capacity(line.len());
+        let mut pos = line_start;
+        while pos < line_end {
+            let fmt = md.formats[pos];
+            if let super::FormatText::Entity(entity) = fmt.text {
+                let src_end = (pos + usize::from(entity.source_len)).min(line_end);
+                let d_start = display.len();
+                display.push_str(entity.text.as_str());
+                pieces.push((d_start..display.len(), pos..src_end));
+                pos = src_end;
+                continue;
+            }
+            if matches!(fmt.text, super::FormatText::ListNumber(_)) {
+                let mut end = pos + 1;
+                while end < line_end
+                    && md.formats[end].visibility == super::Visibility::HiddenClosing
+                    && line.as_bytes()[end - line_start].is_ascii_digit()
+                {
+                    end += 1;
+                }
+                let d_start = display.len();
+                display.push_str(&line[pos - line_start..end - line_start]);
+                pieces.push((d_start..display.len(), pos..end));
+                pos = end;
+                continue;
+            }
+            if fmt.visibility == super::Visibility::HiddenOpening {
+                let mut scan = pos + 1;
+                while scan < line_end
+                    && md.formats[scan].visibility == super::Visibility::HiddenOpening
+                {
+                    scan += 1;
+                }
+                if scan < line_end
+                    && let super::FormatText::Escaped { prefix_len } = md.formats[scan].text
+                    && scan >= pos + usize::from(prefix_len)
+                {
+                    let escape_start = scan - usize::from(prefix_len);
+                    push_hidden_boundaries(
+                        line,
+                        line_start,
+                        pos,
+                        escape_start,
+                        &mut display,
+                        &mut pieces,
+                    );
+                    let ch = line[scan - line_start..].chars().next()?;
+                    let src_end = scan + ch.len_utf8();
+                    let d_start = display.len();
+                    display.push(ch);
+                    pieces.push((d_start..display.len(), escape_start..src_end));
+                    pos = src_end;
+                } else {
+                    push_hidden_boundaries(line, line_start, pos, scan, &mut display, &mut pieces);
+                    pos = scan;
+                }
+                continue;
+            }
+            let ch = line[pos - line_start..].chars().next()?;
+            let src_end = pos + ch.len_utf8();
+            let d_start = display.len();
+            if fmt.is_hidden() {
+                display.push('\u{001F}');
+            } else {
+                display.push(ch);
+            }
+            pieces.push((d_start..display.len(), pos..src_end));
+            pos = src_end;
+        }
+
+        let target_piece = pieces.iter().find(|(_, src)| src.contains(&offset))?;
+        let display_pos = target_piece.0.start;
+        let word_disp = display
+            .split_word_bound_indices()
+            .map(|(start, part)| start..start + part.len())
+            .find(|r| r.contains(&display_pos))?;
+        let first = pieces
+            .iter()
+            .find(|(d, _)| d.end > word_disp.start && d.start < word_disp.end)?;
+        let last = pieces
+            .iter()
+            .rfind(|(d, _)| d.end > word_disp.start && d.start < word_disp.end)?;
+        Some(first.1.start..last.1.end)
     }
 
     pub fn quote_markers_in(

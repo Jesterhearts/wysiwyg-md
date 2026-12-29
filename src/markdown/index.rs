@@ -18,9 +18,11 @@ use md_syntax::TextSource;
 use md_syntax::html::HtmlDocument;
 use md_syntax::html::HtmlImage;
 use md_syntax::html::analyze_html;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::BlockSpan;
 use super::Callout;
+use super::DecodedText;
 use super::DetailsBlock;
 use super::Image;
 use super::ImageKind;
@@ -548,14 +550,53 @@ fn visit_inlines(
                 }
 
                 match &inl.kind {
-                    InlineKind::Text | InlineKind::Escape { .. } | InlineKind::Entity { .. } => {
+                    InlineKind::Text => {
                         if autolink_depth == 0 {
                             push_unsuppressed_spellable(r, &html_doc.suppressed_spell, spellable);
                         }
                     }
-                    InlineKind::SoftBreak
-                    | InlineKind::HardBreak { .. }
-                    | InlineKind::InlineHtml => {}
+                    InlineKind::Escape { ch } => {
+                        if autolink_depth == 0 {
+                            push_unsuppressed_spellable(
+                                r.clone(),
+                                &html_doc.suppressed_spell,
+                                spellable,
+                            );
+                        }
+                        if r.len() >= 2
+                            && ch.is_ascii()
+                            && u8::try_from(r.len() - 1).is_ok()
+                            && source.byte_at(r.end - 1) == Some(*ch as u8)
+                            && (r.start..r.end - 1).all(|b| source.byte_at(b) == Some(b'\\'))
+                            && is_standalone_delimiter(source, TextRange::new(r.start, r.end - 1))
+                        {
+                            result.push(r, Style::Escape);
+                        }
+                    }
+                    InlineKind::Entity { decoded } => {
+                        if autolink_depth == 0 {
+                            push_unsuppressed_spellable(
+                                r.clone(),
+                                &html_doc.suppressed_spell,
+                                spellable,
+                            );
+                        }
+                        if let Some(text) = renderable_entity(source, inl.range, decoded) {
+                            result.push(r, Style::Entity(text));
+                        }
+                    }
+                    InlineKind::HardBreak { backslash } => {
+                        if *backslash
+                            && source.byte_at(r.start) == Some(b'\\')
+                            && is_standalone_delimiter(source, TextRange::new(r.start, r.start + 1))
+                            && (source.byte_at(r.start + 1) == Some(b'\n')
+                                || (source.byte_at(r.start + 1) == Some(b'\r')
+                                    && source.byte_at(r.start + 2) == Some(b'\n')))
+                        {
+                            result.push(r.start..r.start + 1, Style::HardBreak);
+                        }
+                    }
+                    InlineKind::SoftBreak | InlineKind::InlineHtml => {}
                     InlineKind::Emphasis { children, .. } => {
                         push_delimited_style(inl, Effects::ITALIC, result);
                         for child in children.iter().rev() {
@@ -894,6 +935,36 @@ fn has_html_image_in(
         .images
         .get(idx)
         .is_some_and(|img| img.range.start() < inner.end())
+}
+
+/// Validates that an HTML character entity can safely replace its source span
+/// with a single rendered glyph.
+///
+/// Only single-grapheme decoded clusters are rendered; multi-grapheme HTML5
+/// named entities (such as `&fjlig;` -> `"fj"` and `&ThickSpace;`) are
+/// intentionally left literal. Keeping a 1-to-1 mapping between each decoded
+/// entity and a single laid-out glyph avoids mid-entity line wrapping, which
+/// would otherwise split one source span across visual rows and break caret
+/// placement and hit-testing. Every numeric entity and almost all named
+/// entities (including two-codepoint base+combining pairs like
+/// `&NotEqualTilde;`) are single grapheme clusters.
+fn renderable_entity(
+    source: &dyn TextSource,
+    range: TextRange,
+    decoded: &str,
+) -> Option<DecodedText> {
+    if range.len() < 2 || u8::try_from(range.len()).is_err() {
+        return None;
+    }
+    let mut graphemes = decoded.graphemes(true);
+    let grapheme = graphemes.next()?;
+    if graphemes.next().is_some() || crate::layout::printable(grapheme) != grapheme {
+        return None;
+    }
+    if !is_standalone_delimiter(source, range) {
+        return None;
+    }
+    DecodedText::new(decoded)
 }
 
 fn is_standalone_delimiter(

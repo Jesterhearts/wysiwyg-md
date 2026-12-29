@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
 use std::ops::Range;
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::find::Highlights;
 use crate::images::DecodeKey;
+use crate::markdown::DecodedText;
 use crate::markdown::Link;
 use crate::markdown::Preview;
 use crate::markdown::Script;
@@ -36,8 +39,81 @@ use wrap::PendingInlineImage;
 use wrap::overlaps_active;
 use wrap::rows;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphText<'a> {
+    Borrowed(&'a str),
+    Inline(DecodedText),
+}
+
+impl<'a> GlyphText<'a> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Inline(d) => d.as_str(),
+        }
+    }
+}
+
+impl Deref for GlyphText<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for GlyphText<'_> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<'a> From<&'a str> for GlyphText<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::Borrowed(text)
+    }
+}
+
+impl PartialEq<&str> for GlyphText<'_> {
+    fn eq(
+        &self,
+        other: &&str,
+    ) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for GlyphText<'_> {
+    fn eq(
+        &self,
+        other: &str,
+    ) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl fmt::Display for GlyphText<'_> {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'a> FromIterator<GlyphText<'a>> for String {
+    fn from_iter<I: IntoIterator<Item = GlyphText<'a>>>(iter: I) -> Self {
+        let mut out = String::new();
+        for text in iter {
+            out.push_str(text.as_str());
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Glyph<'a> {
-    pub text: &'a str,
+    pub text: GlyphText<'a>,
     pub x: u16,
     /// Total laid-out terminal cell span (already multiplied by `row.scale`).
     pub width: u16,
@@ -483,6 +559,15 @@ pub(super) fn has_match(
 ) -> bool {
     let index = matches.partition_point(|m| m.end <= range.start);
     matches.get(index).is_some_and(|m| m.start < range.end)
+}
+
+pub(super) fn is_breakable_whitespace(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            c.is_whitespace()
+                && !c.is_control()
+                && !matches!(c, '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\u{FEFF}')
+        })
 }
 
 pub(crate) fn printable(raw: &str) -> &str {

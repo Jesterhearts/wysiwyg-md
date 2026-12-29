@@ -1,7 +1,13 @@
 use std::ops::Range;
 
+use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::GraphemeIncomplete;
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::Callout;
+use super::DecodedEntity;
 use super::Format;
+use super::FormatText;
 use super::Formats;
 use super::Index;
 use super::Markdown;
@@ -23,11 +29,24 @@ impl Index {
         self.formats_with_text_sizing(text, window, cursor, active_match, false)
     }
 
+    #[cfg(test)]
     pub fn formats_with_text_sizing(
         &self,
         text: &str,
         window: Range<usize>,
         cursor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
+    ) -> Markdown {
+        self.formats_for_selection(text, window, cursor, cursor, active_match, text_sizing)
+    }
+
+    pub fn formats_for_selection(
+        &self,
+        text: &str,
+        window: Range<usize>,
+        cursor: usize,
+        selection_anchor: usize,
         active_match: Option<&Range<usize>>,
         text_sizing: bool,
     ) -> Markdown {
@@ -38,6 +57,7 @@ impl Index {
         let mut tasks = Vec::new();
         let mut images = Vec::new();
         let mut hidden_lines = Vec::new();
+        let mut entity_starts = Vec::new();
         let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
         let first = self.spans.partition_point(|s| s.furthest_end <= base);
         let local = |i: usize| i.clamp(base, window.end) - base;
@@ -129,8 +149,8 @@ impl Index {
                             revealed: is_revealed,
                         });
                         if !is_revealed {
-                            result[start].replacement =
-                                Some(if checked { "\u{2611}" } else { "\u{2610}" });
+                            result[start].text =
+                                FormatText::Static(if checked { "\u{2611}" } else { "\u{2610}" });
                             result[start].foreground = Some(
                                 if checked {
                                     AnsiColor::Green
@@ -156,7 +176,7 @@ impl Index {
                             || active_match.is_some_and(|m| overlaps(m, range.clone()));
                         if !revealed {
                             let local_bar = range.start - base;
-                            result[local_bar].replacement = Some("\u{2502}");
+                            result[local_bar].text = FormatText::Static("\u{2502}");
                             result[local_bar].foreground = Some(color);
                         }
                     }
@@ -227,6 +247,66 @@ impl Index {
                             number,
                             local_cursor,
                             local_active.as_ref(),
+                        );
+                    }
+                    continue;
+                }
+                Style::Escape => {
+                    if range.start >= base
+                        && range.end <= window.end
+                        && range.len() >= 2
+                        && range.start >= revealed
+                        && !(range.start < cursor && cursor < range.end)
+                        && !(range.start < selection_anchor && selection_anchor < range.end)
+                        && !active_match.is_some_and(|m| overlaps(m, range.start..range.end - 1))
+                        && let Ok(prefix_len) = u8::try_from(range.len() - 1)
+                    {
+                        hide(
+                            &mut result,
+                            local(range.start)..local(range.end - 1),
+                            Visibility::HiddenOpening,
+                        );
+                        result[local(range.end - 1)].text = FormatText::Escaped { prefix_len };
+                    }
+                    continue;
+                }
+                Style::HardBreak => {
+                    if range.start >= base
+                        && range.end <= window.end
+                        && range.start >= revealed
+                        && !(range.start..=range.end).contains(&cursor)
+                        && !(range.start..=range.end).contains(&selection_anchor)
+                        && !active_match.is_some_and(|m| overlaps(m, range.clone()))
+                    {
+                        hide(
+                            &mut result,
+                            local(range.start)..local(range.end),
+                            Visibility::HiddenHardBreak,
+                        );
+                    }
+                    continue;
+                }
+                Style::Entity(decoded) => {
+                    if range.start >= base
+                        && range.end <= window.end
+                        && range.len() >= 2
+                        && range.start >= revealed
+                        && !(range.start < cursor && cursor < range.end)
+                        && !(range.start < selection_anchor && selection_anchor < range.end)
+                        && !active_match.is_some_and(|m| overlaps(m, range.clone()))
+                        && let Ok(source_len) = u8::try_from(range.len())
+                    {
+                        let local_start = range.start - base;
+                        let local_end = range.end - base;
+                        result[local_start].text = FormatText::Entity(DecodedEntity {
+                            text: decoded,
+                            source_len,
+                        });
+                        entity_starts.push(local_start);
+                        hide(
+                            &mut result,
+                            local_start + 1..local_end,
+                            Visibility::HiddenClosing,
                         );
                     }
                     continue;
@@ -320,6 +400,9 @@ impl Index {
                 Visibility::HiddenClosing,
             );
         }
+        if !entity_starts.is_empty() {
+            revert_merging_entities(text, &mut result, &entity_starts);
+        }
         let first_no_img = self.no_images.partition_point(|r| r.end <= base);
         for range in self.no_images[first_no_img..]
             .iter()
@@ -408,7 +491,7 @@ fn number_item(
     if digits == number.to_string() {
         return;
     }
-    formats[start].list_number = Some(number);
+    formats[start].text = FormatText::ListNumber(number);
     hide(formats, start + 1..end, Visibility::HiddenClosing);
 }
 
@@ -426,7 +509,7 @@ fn bullet_item(
         return;
     }
     let local = range.start - base;
-    formats[local].replacement = Some(match depth {
+    formats[local].text = FormatText::Static(match depth {
         0 => "\u{2022}",
         1 => "\u{25E6}",
         _ => "\u{25AA}",
@@ -484,7 +567,7 @@ fn horizontal_rule(
     {
         return;
     }
-    formats[local_start].rule = true;
+    formats[local_start].text = FormatText::Rule;
     formats[local_start].foreground = Some(AnsiColor::BrightBlack.into());
     if local_start + 1 < local_end {
         hide(
@@ -503,6 +586,150 @@ fn hide(
     for format in &mut formats[range] {
         format.visibility = visibility;
     }
+}
+
+/// Reverts any decoded entity that would merge into one grapheme cluster with
+/// its actual rendered neighbor on screen (after all hidden Markdown syntax has
+/// been resolved), such as `&#x1F1FA;&#x1F1F8;`, `[&#x1F1FA;](url)&#x1F1F8;`,
+/// or `[&#x1F44D;](url)\u{1F3FD}`.
+fn revert_merging_entities(
+    text: &str,
+    formats: &mut [Format],
+    entity_starts: &[usize],
+) {
+    let bytes = text.as_bytes();
+    let limit = bytes.len().min(formats.len().saturating_sub(1));
+    for &local_start in entity_starts {
+        let FormatText::Entity(entity) = formats[local_start].text else {
+            continue;
+        };
+        let local_end = local_start + usize::from(entity.source_len);
+        if local_end > limit {
+            continue;
+        }
+        let ent_str = entity.text.as_str();
+        let mut merges = false;
+
+        // Check the immediately preceding visible glyph on this line.
+        let mut k = local_start;
+        while k > 0 {
+            if matches!(bytes[k - 1], b'\n' | b'\r') {
+                break;
+            }
+            if !formats[k - 1].is_hidden() {
+                let prev = k - 1;
+                merges = match formats[prev].text {
+                    FormatText::Entity(prev_ent) => !two_graphemes(prev_ent.text.as_str(), ent_str),
+                    FormatText::Static(s) => !two_graphemes(s, ent_str),
+                    FormatText::ListNumber(_) | FormatText::Rule => false,
+                    FormatText::Source | FormatText::Escaped { .. } => {
+                        let end = prev + 1;
+                        if text.is_char_boundary(end) {
+                            !two_graphemes(last_grapheme_before(text, end), ent_str)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                break;
+            }
+            k -= 1;
+        }
+
+        // Check the immediately following non-entity visible glyph on this line
+        // (adjacent decoded entities are handled by the later entity's left
+        // check so the first stays decoded and the second stays literal, unless
+        // a Unicode Prepend character would still merge with the reverted `&`).
+        if !merges {
+            let mut n = local_end;
+            while n < limit {
+                if matches!(bytes[n], b'\n' | b'\r') {
+                    break;
+                }
+                if !formats[n].is_hidden() {
+                    merges = match formats[n].text {
+                        FormatText::Entity(_) => !two_graphemes(ent_str, "&"),
+                        FormatText::ListNumber(_) | FormatText::Rule => false,
+                        FormatText::Static(s) => !two_graphemes(ent_str, s),
+                        FormatText::Source | FormatText::Escaped { .. } => {
+                            if text.is_char_boundary(n) {
+                                let next_g = text[n..].graphemes(true).next().unwrap_or("");
+                                !two_graphemes(ent_str, next_g)
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    break;
+                }
+                n += 1;
+            }
+        }
+
+        if merges {
+            formats[local_start].text = FormatText::Source;
+            for format in &mut formats[local_start + 1..local_end] {
+                format.visibility = Visibility::Visible;
+            }
+        }
+    }
+}
+
+fn last_grapheme_before(
+    text: &str,
+    end: usize,
+) -> &str {
+    if end == 0 {
+        return "";
+    }
+    const CHUNK: usize = 64;
+    let mut chunk_end = end;
+    let mut chunk_start = chunk_end.saturating_sub(CHUNK);
+    while chunk_start > 0 && !text.is_char_boundary(chunk_start) {
+        chunk_start -= 1;
+    }
+    let mut cursor = GraphemeCursor::new(end, text.len(), true);
+    loop {
+        match cursor.prev_boundary(&text[chunk_start..chunk_end], chunk_start) {
+            Ok(Some(start)) => return &text[start..end],
+            Ok(None) => return &text[..end],
+            Err(GraphemeIncomplete::PreContext(needed)) => {
+                if needed == 0 {
+                    return &text[..end];
+                }
+                let mut prev_start = needed.saturating_sub(CHUNK);
+                while prev_start > 0 && !text.is_char_boundary(prev_start) {
+                    prev_start -= 1;
+                }
+                cursor.provide_context(&text[prev_start..needed], prev_start);
+            }
+            Err(GraphemeIncomplete::PrevChunk) => {
+                if chunk_start == 0 {
+                    return &text[..end];
+                }
+                chunk_end = chunk_start;
+                chunk_start = chunk_end.saturating_sub(CHUNK);
+                while chunk_start > 0 && !text.is_char_boundary(chunk_start) {
+                    chunk_start -= 1;
+                }
+            }
+            Err(_) => return "",
+        }
+    }
+}
+
+fn two_graphemes(
+    left: &str,
+    right: &str,
+) -> bool {
+    if left.is_empty() || right.is_empty() || (left.is_ascii() && right.is_ascii()) {
+        return true;
+    }
+    let mut combined = String::with_capacity(left.len() + right.len());
+    combined.push_str(left);
+    combined.push_str(right);
+    let mut cursor = GraphemeCursor::new(left.len(), combined.len(), true);
+    matches!(cursor.is_boundary(&combined, 0), Ok(true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -817,7 +1044,7 @@ mod tests {
         let code_glyphs: Vec<_> = table_page.rows[2]
             .glyphs
             .iter()
-            .filter(|g| matches!(g.text, "`" | "x" | "y"))
+            .filter(|g| matches!(g.text.as_str(), "`" | "x" | "y"))
             .collect();
         assert_eq!(code_glyphs.len(), 4);
         assert!(
@@ -1184,7 +1411,10 @@ mod tests {
             Selection {
                 anchor: 0,
                 cursor: eof.len(),
-                drag_reveal: Some(0),
+                drag_reveal: Some(crate::selection::DragReveal {
+                    anchor: 0,
+                    cursor: 0,
+                }),
             },
             60,
             20,
@@ -1308,5 +1538,526 @@ mod tests {
         let md = index.formats(doc, 0..doc.len(), doc.len(), Some(&(sec..sec + 3)));
         assert!(!md.formats[sec].is_hidden());
         assert!(md.formats[doc.find("intro").unwrap()].is_hidden());
+    }
+
+    #[test]
+    fn backslash_escapes_hard_breaks_and_html_entities_render_and_reveal_on_edit() {
+        // Escaped punctuation hides `\` outside the escape and reveals it when
+        // editing inside.
+        let esc = "Show \\*literal\\* and a\\\\b";
+        assert_eq!(preview(esc, esc.len()), "Show *literal* and a\\b");
+        assert_eq!(
+            preview(esc, esc.find('*').unwrap()),
+            "Show \\*literal* and a\\b"
+        );
+
+        // Backslash hard breaks hide `\` when outside and reveal when the
+        // cursor or selection anchor touches the backslash.
+        let br = "line1\\\nline2\r\nline3\\\r\nline4";
+        assert_eq!(preview(br, br.len()), "line1\nline2\nline3\nline4");
+        let bs = br.find('\\').unwrap();
+        assert_eq!(preview(br, bs), "line1\\\nline2\nline3\nline4");
+        assert_eq!(preview(br, bs + 1), "line1\\\nline2\nline3\nline4");
+        let anchor_br = crate::layout::test_selected_layout(
+            br,
+            Selection {
+                anchor: bs + 1,
+                cursor: 0,
+                drag_reveal: None,
+            },
+            40,
+            10,
+            false,
+        );
+        let anchor_br_row0: String = anchor_br.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(anchor_br_row0, "line1\\");
+
+        // Single-grapheme HTML entities (including two-codepoint base+combining
+        // entities like `&NotEqualTilde;`) decode in prose and tables, and
+        // inherit OSC 66 explicit width and script sizing.
+        let ent =
+            "A &mdash; B &copy; ^&alpha;^ &#x27; &NotEqualTilde;\n\n| &amp; |\n| --- |\n| &lt; |";
+        let page = crate::layout::test_layout_with_caps(ent, ent.len(), 60, 20, true, true);
+        let row0: String = page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(row0, "A \u{2014} B \u{00A9} \u{03B1} ' \u{2242}\u{0338}");
+        let dash = page.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.text == "\u{2014}")
+            .unwrap();
+        assert_eq!(dash.explicit_width, Some(2));
+        let alpha = page.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.text == "\u{03B1}")
+            .unwrap();
+        assert_eq!(alpha.script, Some(crate::markdown::Script::Superscript));
+        let tbl_row: String = page.rows[2].glyphs.iter().map(|g| g.text).collect();
+        assert!(tbl_row.contains('&'), "table header row: {tbl_row:?}");
+        let tbl_body: String = page.rows[4].glyphs.iter().map(|g| g.text).collect();
+        assert!(tbl_body.contains('<'), "table body row: {tbl_body:?}");
+
+        // Cursor inside `&mdash;` reveals raw entity source.
+        let inside_ent = ent.find("mdash").unwrap();
+        let edited = crate::layout::test_layout_with_caps(ent, inside_ent, 60, 20, true, true);
+        let edited_row0: String = edited.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(edited_row0.starts_with("A &mdash; B \u{00A9}"));
+
+        // Control chars, zero-width entities, combining-mark-attached entities,
+        // multi-grapheme HTML5 entities, and decoded modifiers that would merge
+        // with adjacent graphemes stay literal.
+        let literal = "x &#10; &ZeroWidthSpace; &amp;\u{301} &fjlig; \
+                       &ThickSpace;\n\u{1F44D}&#x1F3FD; &#x1F44D;\u{1F3FD} e&#x301; y";
+        assert_eq!(preview(literal, literal.len()), literal);
+
+        // Adjacent rendered entities whose decoded forms would merge into one
+        // grapheme stay literal, even across hidden Markdown syntax like links,
+        // while visible separators allow both to decode.
+        let adj = "&#x1F1FA;&#x1F1F8; &#x1F1FA;+&#x1F1F8; [&#x1F1FA;](u)&#x1F1F8; \
+                   [&#x1F1FA;](u)\u{1F1F8} \u{1F44D}[&#x1F3FD;](u) &mdash;&mdash;";
+        assert_eq!(
+            preview(adj, adj.len()),
+            "\u{1F1FA}&#x1F1F8; \u{1F1FA}+\u{1F1F8} \u{1F1FA}&#x1F1F8; &#x1F1FA;\u{1F1F8} \
+             \u{1F44D}&#x1F3FD; \u{2014}\u{2014}"
+        );
+
+        // Decoded breakable space entities wrap like literal spaces, while
+        // nonbreaking spaces stay intact in prose and table cells.
+        let ws = "abc&#32;def";
+        let ws_page = layout(ws, ws.len(), 6, 10, false);
+        assert_eq!(crate::layout::row_texts(&ws_page), ["abc", "def"]);
+        assert_eq!(ws_page.rows[1].home(), ws.find("def").unwrap());
+
+        let nbsp_tbl = "| &nbsp;label | a&nbsp;b |\n| --- | --- |\n";
+        let nbsp_page = layout(nbsp_tbl, nbsp_tbl.len(), 40, 10, false);
+        let nbsp_row: String = nbsp_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(nbsp_row.contains("\u{00A0}label"), "row: {nbsp_row:?}");
+        assert!(nbsp_row.contains("a\u{00A0}b"), "row: {nbsp_row:?}");
+
+        // Partial selection anchored inside an entity keeps it expanded so
+        // selected bytes stay visible, and clicking outside keeps the anchor
+        // revealed until mouse-up so the click does not shift the target.
+        let partial = "&amp; tail";
+        let mut sel = Selection {
+            anchor: 1,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        let partial_page = crate::layout::test_selected_layout(partial, sel, 40, 10, false);
+        let partial_row: String = partial_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(partial_row, "&amp; tail");
+
+        let t_col = 6u16;
+        let t_offset = partial.find('t').unwrap();
+        assert_eq!(partial_page.hit(t_col, 0, 0, 10), Some((0, t_offset)));
+        let mut clicks = crate::selection::Clicks::default();
+        let now = std::time::Instant::now();
+        let down = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: t_col,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert_eq!(
+            sel.mouse(
+                down,
+                partial_page.hit(t_col, 0, 0, 10),
+                partial,
+                &mut clicks,
+                now,
+            ),
+            Some(0)
+        );
+        let mid_click_page = crate::layout::test_selected_layout(partial, sel, 40, 10, false);
+        let mid_click_row: String = mid_click_page.rows[0]
+            .glyphs
+            .iter()
+            .map(|g| g.text)
+            .collect();
+        assert_eq!(mid_click_row, "&amp; tail");
+        let up = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: t_col,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert_eq!(
+            sel.mouse(
+                up,
+                mid_click_page.hit(t_col, 0, 0, 10),
+                partial,
+                &mut clicks,
+                now,
+            ),
+            Some(0)
+        );
+        assert_eq!(sel, Selection::at(t_offset));
+
+        // GFM table cells with `\\|` map to a three-byte Escape node; hide
+        // both backslashes when outside and reveal them when editing inside.
+        let escaped_pipe_tbl = "| a\\\\|b | c\\\\\\|d |\n| --- | --- |\n";
+        let tbl_page = layout(escaped_pipe_tbl, escaped_pipe_tbl.len(), 40, 10, false);
+        let tbl_row: String = tbl_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert!(tbl_row.contains("a|b"), "row: {tbl_row:?}");
+        assert!(tbl_row.contains("c\\|d"), "row: {tbl_row:?}");
+        let inside_tbl_escape = escaped_pipe_tbl.find("\\\\|").unwrap() + 1;
+        let tbl_edit_page = layout(escaped_pipe_tbl, inside_tbl_escape, 40, 10, false);
+        let tbl_edit_row: String = tbl_edit_page.rows[0]
+            .glyphs
+            .iter()
+            .map(|g| g.text)
+            .collect();
+        assert!(tbl_edit_row.contains("a\\\\|b"), "row: {tbl_edit_row:?}");
+
+        // Non-active search matches inside entities and hidden escape prefixes
+        // highlight the rendered glyph in both prose and tables.
+        let dup = "&amp; and &amp; and \\*one\\*\n| &amp; | a\\\\|b |\n| --- | --- |\n";
+        let m_ent1 = 1..4;
+        let m_ent2 = 11..14;
+        let m_esc1 = dup.find("\\*").unwrap()..dup.find("\\*").unwrap() + 1;
+        let m_esc2 = dup.rfind("\\*").unwrap()..dup.rfind("\\*").unwrap() + 1;
+        let m_tbl_ent = dup.rfind("amp").unwrap()..dup.rfind("amp").unwrap() + 3;
+        let m_tbl_esc = dup.find("\\\\|").unwrap()..dup.find("\\\\|").unwrap() + 1;
+        let matches = vec![m_ent1.clone(), m_ent2, m_esc1, m_esc2, m_tbl_ent, m_tbl_esc];
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let match_page = crate::layout::layout(
+            dup,
+            Selection::at(m_ent1.end),
+            crate::find::Highlights {
+                matches: &matches,
+                active: Some(&m_ent1),
+            },
+            60,
+            10,
+            false,
+            &mut cache,
+        );
+        let second_amp = match_page.rows[0]
+            .glyphs
+            .iter()
+            .rfind(|g| g.text == "&")
+            .unwrap();
+        assert!(second_amp.matched);
+        let escaped_stars: Vec<_> = match_page.rows[0]
+            .glyphs
+            .iter()
+            .filter(|g| g.text == "*")
+            .collect();
+        assert_eq!(escaped_stars.len(), 2);
+        assert!(escaped_stars.iter().all(|g| g.matched));
+        let tbl_amp = match_page.rows[1]
+            .glyphs
+            .iter()
+            .find(|g| g.text == "&")
+            .unwrap();
+        assert!(tbl_amp.matched);
+        let tbl_pipe = match_page.rows[1]
+            .glyphs
+            .iter()
+            .find(|g| g.text == "|")
+            .unwrap();
+        assert!(tbl_pipe.matched);
+
+        // Non-active search matches on hidden hard-break backslashes highlight
+        // the line's break cell.
+        let hb_doc = "one\\\ntwo\\\nthree";
+        let hb1 = hb_doc.find('\\').unwrap()..hb_doc.find('\\').unwrap() + 1;
+        let hb2 = hb_doc.rfind('\\').unwrap()..hb_doc.rfind('\\').unwrap() + 1;
+        let hb_matches = vec![hb1.clone(), hb2];
+        let hb_page = crate::layout::layout(
+            hb_doc,
+            Selection::at(hb1.end),
+            crate::find::Highlights {
+                matches: &hb_matches,
+                active: Some(&hb1),
+            },
+            40,
+            10,
+            false,
+            &mut cache,
+        );
+        let hb_row0: String = hb_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(hb_row0, "one\\");
+        let hb_row1: String = hb_page.rows[1].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(hb_row1, "two");
+        assert_eq!(
+            hb_page.rows[1].break_highlight,
+            Some((
+                hb_page.rows[1].width,
+                crate::layout::BreakHighlight::Matched
+            ))
+        );
+
+        // Wrapped table whitespace entities preserve selection and search-match
+        // highlights without changing wrap positions when the line fills the
+        // full column width.
+        let tbl_ws = "| ab&#32;def | x |\n| --- | --- |\n| abc&#32;def | y |\n";
+        let sp1 = tbl_ws.find("&#32;").unwrap()..tbl_ws.find("&#32;").unwrap() + 5;
+        let sp2 = tbl_ws.rfind("&#32;").unwrap()..tbl_ws.rfind("&#32;").unwrap() + 5;
+        let sp_matches = vec![sp1.clone(), sp2.clone()];
+        let tbl_ws_plain = layout(tbl_ws, tbl_ws.len(), 10, 10, false);
+        let tbl_ws_page = crate::layout::layout(
+            tbl_ws,
+            Selection::at(tbl_ws.len()),
+            crate::find::Highlights {
+                matches: &sp_matches,
+                active: None,
+            },
+            10,
+            10,
+            false,
+            &mut cache,
+        );
+        assert_eq!(tbl_ws_page.rows.len(), tbl_ws_plain.rows.len());
+        assert!(
+            tbl_ws_page
+                .rows
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .filter(|g| g.matched)
+                .count()
+                >= 2,
+            "wrapped &#32; entities should keep search match highlights"
+        );
+        let tbl_ws_sel = crate::layout::test_selected_layout(
+            tbl_ws,
+            Selection {
+                anchor: sp2.start,
+                cursor: sp2.end,
+                drag_reveal: None,
+            },
+            10,
+            10,
+            false,
+        );
+        assert_eq!(tbl_ws_sel.rows.len(), tbl_ws_plain.rows.len());
+        assert!(
+            tbl_ws_sel
+                .rows
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .any(|g| g.selected),
+            "selected wrapped &#32; entity should stay highlighted"
+        );
+
+        // Newline-terminated unclosed tables preserve edge highlights set by
+        // `table::reflow` for trailing wrapped whitespace entities.
+        for eof_tbl in [
+            "a | b\n--- | ---\nx | abc&#32;\n",
+            "a | b\n--- | ---\nx | abc&#32;",
+        ] {
+            let start = eof_tbl.find("&#32;").unwrap();
+            let sel_page = crate::layout::test_selected_layout(
+                eof_tbl,
+                Selection {
+                    anchor: start,
+                    cursor: start + 5,
+                    drag_reveal: None,
+                },
+                8,
+                10,
+                false,
+            );
+            assert!(
+                sel_page.rows.iter().any(|r| matches!(
+                    r.break_highlight,
+                    Some((_, crate::layout::BreakHighlight::Selected))
+                )),
+                "expected preserved table edge break_highlight for {eof_tbl:?}"
+            );
+            let match_range = start..start + 5;
+            let match_vec = vec![match_range];
+            let m_page = crate::layout::layout(
+                eof_tbl,
+                Selection::at(0),
+                crate::find::Highlights {
+                    matches: &match_vec,
+                    active: None,
+                },
+                8,
+                10,
+                false,
+                &mut cache,
+            );
+            assert!(
+                m_page.rows.iter().any(|r| matches!(
+                    r.break_highlight,
+                    Some((_, crate::layout::BreakHighlight::Matched))
+                )),
+                "expected preserved table edge match highlight for {eof_tbl:?}"
+            );
+        }
+
+        // Hit-testing an escaped character returns the start of the escape so
+        // dragging `a` to `*` in `a\*b` (or `x` to `|` in `| x\|y |`) selects
+        // only the preceding text and never splits the backslash off.
+        let esc_hit = "a\\*b";
+        let esc_page = layout(esc_hit, esc_hit.len(), 20, 10, false);
+        assert_eq!(esc_page.rows[0].hit(0), 0);
+        assert_eq!(esc_page.rows[0].hit(1), 1);
+        assert_eq!(esc_page.rows[0].hit(2), 3);
+
+        let tbl_esc_hit = "| x\\|y |\n| --- |\n";
+        let tbl_esc_page = layout(tbl_esc_hit, tbl_esc_hit.len(), 20, 10, false);
+        let pipe_col = tbl_esc_page.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.text == "|")
+            .unwrap()
+            .x;
+        assert_eq!(
+            tbl_esc_page.rows[0].hit(pipe_col),
+            tbl_esc_hit.find("\\|").unwrap()
+        );
+
+        // Double-click word selection resolves across decoded HTML entities and
+        // escapes while keeping Markdown delimiters and multi-digit list
+        // numbers intact as boundaries.
+        let word_doc = "clich&eacute; isn&apos;t a &mdash; b a\\*b abc**def**";
+        let word_prev = crate::markdown::Preview::new(word_doc, &mut cache);
+        let eacute = word_doc.find("&eacute;").unwrap();
+        assert_eq!(
+            word_prev.rendered_word_range(
+                word_doc,
+                0,
+                word_doc.len(),
+                word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(0.."clich&eacute;".len())
+        );
+        assert_eq!(
+            word_prev.rendered_word_range(
+                word_doc,
+                eacute,
+                word_doc.len(),
+                word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(0.."clich&eacute;".len())
+        );
+        let apos = word_doc.find("&apos;").unwrap();
+        let isnt_start = word_doc.find("isn").unwrap();
+        assert_eq!(
+            word_prev.rendered_word_range(
+                word_doc,
+                apos,
+                word_doc.len(),
+                word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(isnt_start..isnt_start + "isn&apos;t".len())
+        );
+        let mdash = word_doc.find("&mdash;").unwrap();
+        assert_eq!(
+            word_prev.rendered_word_range(
+                word_doc,
+                mdash,
+                word_doc.len(),
+                word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(mdash..mdash + "&mdash;".len())
+        );
+        let esc_star = word_doc.find("\\*").unwrap();
+        assert_eq!(
+            word_prev.rendered_word_range(
+                word_doc,
+                esc_star,
+                word_doc.len(),
+                word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(esc_star..esc_star + 2)
+        );
+        let abc_start = word_doc.find("abc").unwrap();
+        assert_eq!(
+            word_prev.rendered_word_range(
+                word_doc,
+                abc_start,
+                word_doc.len(),
+                word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(abc_start..abc_start + 3)
+        );
+
+        let list_word_doc = "1. first\n99. clich&eacute; _foo caf&eacute;_ foo_bar";
+        let list_word_prev = crate::markdown::Preview::new(list_word_doc, &mut cache);
+        let ninety_nine = list_word_doc.find("99").unwrap();
+        assert_eq!(
+            list_word_prev.rendered_word_range(
+                list_word_doc,
+                ninety_nine,
+                list_word_doc.len(),
+                list_word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(ninety_nine..ninety_nine + 2)
+        );
+        let em_cafe = list_word_doc.find("caf&eacute;").unwrap();
+        assert_eq!(
+            list_word_prev.rendered_word_range(
+                list_word_doc,
+                em_cafe,
+                list_word_doc.len(),
+                list_word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(em_cafe..em_cafe + "caf&eacute;".len())
+        );
+        let snake = list_word_doc.find("foo_bar").unwrap();
+        assert_eq!(
+            list_word_prev.rendered_word_range(
+                list_word_doc,
+                snake,
+                list_word_doc.len(),
+                list_word_doc.len(),
+                None,
+                false,
+                None,
+            ),
+            Some(snake..snake + "foo_bar".len())
+        );
+
+        // Text-sizing mode matches layout visibility inside edited scripts:
+        // when Kitty sizing is active and the cursor is inside
+        // `^clich&eacute;^`, `&eacute;` is revealed so double-clicking `eacute`
+        // selects `eacute`.
+        let script_word = "^clich&eacute;^";
+        let script_prev = crate::markdown::Preview::new(script_word, &mut cache);
+        let eacute_word = script_word.find("eacute").unwrap();
+        assert_eq!(
+            script_prev.rendered_word_range(script_word, eacute_word, 2, 2, None, true, None),
+            Some(eacute_word..eacute_word + "eacute".len())
+        );
+        assert_eq!(
+            script_prev.rendered_word_range(
+                script_word,
+                script_word.find("&eacute;").unwrap(),
+                2,
+                2,
+                None,
+                false,
+                None,
+            ),
+            Some(1..script_word.len() - 1)
+        );
     }
 }

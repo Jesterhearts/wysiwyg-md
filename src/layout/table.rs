@@ -4,10 +4,13 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::BreakHighlight;
 use super::Glyph;
+use super::GlyphText;
 use super::Row;
 use super::has_match;
+use super::is_breakable_whitespace;
 use super::printable;
 use super::width::measure_glyph;
+use crate::markdown::FormatText;
 use crate::markdown::Formats;
 use crate::selection::Selection;
 
@@ -37,9 +40,21 @@ struct Line<'a> {
     cells: Vec<Cell<'a>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellSpace {
+    None,
+    /// Literal source whitespace that can be trimmed as pipe padding or broken
+    /// across wrapped lines.
+    Padding,
+    /// Decoded breakable whitespace entity (such as `&#32;`) that can break
+    /// across wrapped lines without being trimmed as pipe padding.
+    Breakable,
+}
+
 struct CellGlyph<'a> {
     glyph: Glyph<'a>,
     active: bool,
+    space: CellSpace,
 }
 
 struct Cell<'a> {
@@ -88,8 +103,9 @@ fn parse_line<'a>(
         content_end: end,
         glyphs: Vec::new(),
     };
+    let mut iter = source.grapheme_indices(true).peekable();
     let mut escaped = false;
-    for (i, raw) in source.grapheme_indices(true) {
+    while let Some((i, raw)) = iter.next() {
         let offset = start + i;
         // GFM section 4.10 treats any pipe immediately preceded by `\` as
         // escaped during table cell splitting, even after an even backslash
@@ -109,26 +125,81 @@ fn parse_line<'a>(
                 glyphs: Vec::new(),
             };
         } else if !formats[offset].is_hidden() {
-            let text = printable(raw);
-            let measured = measure_glyph(text, explicit_width);
+            let format = formats[offset];
+            let (glyph_offset, text, span, match_range, space) = match format.text {
+                FormatText::Entity(entity) => {
+                    let entity_end = offset + usize::from(entity.source_len);
+                    let mut consumed = offset + raw.len();
+                    while let Some((next_i, next_raw)) =
+                        iter.next_if(|(next_i, _)| start + *next_i < entity_end)
+                    {
+                        escaped = next_raw == "\\";
+                        consumed = start + next_i + next_raw.len();
+                    }
+                    let space = if is_breakable_whitespace(entity.text.as_str()) {
+                        CellSpace::Breakable
+                    } else {
+                        CellSpace::None
+                    };
+                    (
+                        offset,
+                        GlyphText::Inline(entity.text),
+                        offset..consumed,
+                        offset..consumed,
+                        space,
+                    )
+                }
+                FormatText::Escaped { prefix_len } => {
+                    let escape_start = offset.saturating_sub(usize::from(prefix_len));
+                    let span = escape_start..offset + raw.len();
+                    (
+                        escape_start,
+                        GlyphText::Borrowed(printable(raw)),
+                        span.clone(),
+                        span,
+                        CellSpace::None,
+                    )
+                }
+                FormatText::Static(s) => {
+                    let span = offset..offset + raw.len();
+                    (
+                        offset,
+                        GlyphText::Borrowed(s),
+                        span.clone(),
+                        span,
+                        CellSpace::None,
+                    )
+                }
+                FormatText::Source | FormatText::ListNumber(_) | FormatText::Rule => {
+                    let text = printable(raw);
+                    let span = offset..offset + raw.len();
+                    let space = if is_breakable_whitespace(text) {
+                        CellSpace::Padding
+                    } else {
+                        CellSpace::None
+                    };
+                    (offset, GlyphText::Borrowed(text), span.clone(), span, space)
+                }
+            };
+            let measured = measure_glyph(text.as_str(), explicit_width);
             let cell_width = u16::from(measured.base_width);
             width += usize::from(cell_width);
-            let span = offset..offset + raw.len();
             cell.glyphs.push(CellGlyph {
                 glyph: Glyph {
                     text,
                     x: 0,
                     width: cell_width,
                     explicit_width: measured.explicit_width,
-                    offset,
-                    modifiers: formats[offset].modifiers,
-                    script: formats[offset].script,
-                    foreground: formats[offset].foreground,
-                    selected: selected.contains(&offset),
-                    matched: has_match(matches, span.clone()),
+                    offset: glyph_offset,
+                    modifiers: format.modifiers,
+                    script: format.script,
+                    foreground: format.foreground,
+                    selected: selected.start < span.end && span.start < selected.end,
+                    matched: has_match(matches, match_range),
                     misspelled: has_match(misspellings, span.clone()),
                 },
                 active: active_match.is_some_and(|m| m.start < span.end && span.start < m.end),
+                space,
             });
         }
     }
@@ -207,6 +278,7 @@ pub(super) fn reflow<'a>(
         // Widths are shared, but only source pipes create cell boundaries.
         // In particular, typing "|a|" starts the next cell just after the pipe.
         let mut final_cell_start = x;
+        let mut edge_highlights = Vec::new();
         for (column, (cell, &width)) in line.cells.iter().zip(&widths).enumerate() {
             final_cell_start = x;
             let layout = if index == 1 {
@@ -214,7 +286,16 @@ pub(super) fn reflow<'a>(
             } else {
                 alignments.get(column).copied().unwrap_or(CellLayout::Left)
             };
-            place_cell(&mut table, first, cell, x, width, selection.cursor, layout);
+            place_cell(
+                &mut table,
+                first,
+                cell,
+                x,
+                width,
+                selection.cursor,
+                layout,
+                &mut edge_highlights,
+            );
             x += width;
             if cell.range.end < line.end {
                 // A typed pipe has its own position after any source padding.
@@ -257,7 +338,7 @@ pub(super) fn reflow<'a>(
                         .filter(|g| g.x < start + width)
                         .map_or(cell.content_end, |g| g.offset);
                     blanks.push(Glyph {
-                        text: " ",
+                        text: GlyphText::Borrowed(" "),
                         x: start,
                         width: 1,
                         explicit_width: None,
@@ -281,12 +362,12 @@ pub(super) fn reflow<'a>(
                     record_active_row(&mut border_active_rows, first + i);
                 }
                 row.glyphs.push(Glyph {
-                    text: match (index, column) {
+                    text: GlyphText::Borrowed(match (index, column) {
                         (1, 0) => "├",
                         (1, c) if c + 1 == x => "┤",
                         (1, _) => "┼",
                         _ => "│",
-                    },
+                    }),
                     x: column,
                     width: 1,
                     explicit_width: None,
@@ -307,6 +388,20 @@ pub(super) fn reflow<'a>(
         table.rows[last].break_highlight = selected
             .contains(&line.end)
             .then_some((table.rows[last].width, BreakHighlight::Selected));
+        // Full-width wrapped table cells have no spare cell inside the column
+        // to show a consumed space's selection or match state; highlight the
+        // column divider (or right edge) instead of altering wrap positions.
+        for (row_idx, edge_x, edge_selected, edge_matched) in edge_highlights {
+            let row = &mut table.rows[row_idx];
+            if let Some(glyph) = row.glyphs.iter_mut().find(|g| g.x == edge_x) {
+                glyph.selected |= edge_selected;
+                glyph.matched |= edge_matched;
+            } else if edge_selected {
+                row.break_highlight = Some((edge_x, BreakHighlight::Selected));
+            } else if edge_matched && row.break_highlight.is_none() {
+                row.break_highlight = Some((edge_x, BreakHighlight::Matched));
+            }
+        }
     }
     // Prefer rows with matched cell text over repeated pipe borders so a match
     // ending in `|` scrolls to the cell text rather than an earlier border
@@ -337,15 +432,12 @@ fn column_widths(
     for (index, line) in lines.iter_mut().enumerate() {
         for (column, cell) in line.cells.iter_mut().enumerate() {
             let glyphs = &mut cell.glyphs;
-            while glyphs
-                .last()
-                .is_some_and(|g| g.glyph.text.trim().is_empty())
-            {
+            while glyphs.last().is_some_and(|g| g.space == CellSpace::Padding) {
                 cell.content_end = glyphs.pop()?.glyph.offset;
             }
             let leading = glyphs
                 .iter()
-                .take_while(|g| g.glyph.text.trim().is_empty())
+                .take_while(|g| g.space == CellSpace::Padding)
                 .count();
             glyphs.drain(..leading);
             if index == 1 {
@@ -382,6 +474,7 @@ fn column_widths(
     Some(widths.into_iter().map(|w| w as u16).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_cell<'a>(
     table: &mut Table<'a>,
     first: usize,
@@ -390,6 +483,7 @@ fn place_cell<'a>(
     width: u16,
     cursor: usize,
     layout: CellLayout,
+    edge_highlights: &mut Vec<(usize, u16, bool, bool)>,
 ) {
     let mut glyphs = cell.glyphs.as_slice();
     let mut y = first;
@@ -449,19 +543,20 @@ fn place_cell<'a>(
         // closes the row. Padding must not move this insertion point.
         row.width = column;
         row.end = glyphs.first().map_or(cell.range.end, |g| g.glyph.offset);
-        while glyphs
-            .first()
-            .is_some_and(|g| g.glyph.text.trim().is_empty())
-        {
+        let mut break_selected = false;
+        let mut break_matched = false;
+        while glyphs.first().is_some_and(|g| g.space != CellSpace::None) {
             if pending && cursor <= glyphs[0].glyph.offset {
                 table.caret = Some((y, column));
                 pending = false;
             }
+            break_selected |= glyphs[0].glyph.selected;
+            break_matched |= glyphs[0].glyph.matched;
             glyphs = &glyphs[1..];
         }
         if column < x + width {
             row.glyphs.push(Glyph {
-                text: " ",
+                text: GlyphText::Borrowed(" "),
                 x: column,
                 width: 1,
                 explicit_width: None,
@@ -469,10 +564,12 @@ fn place_cell<'a>(
                 modifiers: Default::default(),
                 script: None,
                 foreground: Default::default(),
-                selected: false,
-                matched: false,
+                selected: break_selected,
+                matched: break_matched,
                 misspelled: false,
             });
+        } else if break_selected || break_matched {
+            edge_highlights.push((y, column, break_selected, break_matched));
         }
         if glyphs.is_empty() {
             if pending {
@@ -498,7 +595,7 @@ fn delimiter_glyphs(
         let colon = (i == 0 || i + 1 == width) && marker.is_some_and(|g| g.glyph.text == ":");
         (
             Glyph {
-                text: if colon { ":" } else { "─" },
+                text: GlyphText::Borrowed(if colon { ":" } else { "─" }),
                 x: x + i,
                 width: 1,
                 explicit_width: None,
@@ -525,12 +622,12 @@ fn wrap_at(
         let glyph = &cell_glyph.glyph;
         used += usize::from(glyph.width);
         if used > usize::from(width) {
-            if glyph.text.trim().is_empty() {
+            if cell_glyph.space != CellSpace::None {
                 return i;
             }
             return word.unwrap_or(i);
         }
-        if glyph.text.trim().is_empty() && i > 0 {
+        if cell_glyph.space != CellSpace::None && i > 0 {
             word = Some(i);
         }
     }
@@ -604,7 +701,7 @@ mod tests {
                     while line.chars().count() < g.x as usize {
                         line.push(' ');
                     }
-                    line.push_str(g.text);
+                    line.push_str(&g.text);
                 }
                 line
             })
@@ -655,7 +752,7 @@ mod tests {
         }
         assert_eq!(wide, 3);
         assert_eq!(links, 1);
-        assert_eq!(page.rows.last().unwrap().hit(3), text.find("y|").unwrap());
+        assert_eq!(page.rows.last().unwrap().hit(2), text.find("y|").unwrap());
         assert_eq!(page.caret, (page.rows.len() - 1, 8));
     }
 

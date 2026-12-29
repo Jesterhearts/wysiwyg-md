@@ -643,7 +643,9 @@ mod tests {
         assert_eq!(ed.tabs[0].document.source(), text);
 
         // Right-click misspelled `clich&eacute;x` replaces the entire token.
-        let bad_col = text.find("clich&eacute;x").unwrap() as u16;
+        // Rendered text is `isn't cliché clichéx`, so column 13 hits
+        // `clich&eacute;x`.
+        let bad_col = "isn't clich\u{00e9} ".chars().count() as u16;
         ed.send(right_click(bad_col, 0), 80, 12, now);
         assert!(ed.spell_menu.is_open());
         ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 12, now);

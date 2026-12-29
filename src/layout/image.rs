@@ -7,6 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::BreakKind;
 use super::Glyph;
+use super::GlyphText;
 use super::LineGlyph;
 use super::PendingInlineImage;
 use super::Row;
@@ -897,7 +898,7 @@ fn push_ready_block_rows<'a>(
         row.end = line_end;
         row.preview_only = preview_only;
         row.glyphs.push(Glyph {
-            text: "",
+            text: GlyphText::Borrowed(""),
             x: 0,
             width: 0,
             explicit_width: None,
@@ -970,7 +971,7 @@ fn push_loading_block_rows<'a>(
         row.end = line_end;
         row.preview_only = preview_only;
         row.glyphs.push(Glyph {
-            text: "",
+            text: GlyphText::Borrowed(""),
             x: 0,
             width: 0,
             explicit_width: None,
@@ -1033,7 +1034,7 @@ fn build_label_row<'a>(
     row.end = line_end;
     row.preview_only = preview_only;
     row.glyphs.push(Glyph {
-        text: "",
+        text: GlyphText::Borrowed(""),
         x: 0,
         width: 0,
         explicit_width: None,
@@ -1099,7 +1100,7 @@ pub(super) fn build_inline_item<'a>(
     };
     LineGlyph {
         glyph: Glyph {
-            text: "",
+            text: GlyphText::Borrowed(""),
             x: 0,
             width: cols,
             explicit_width: None,

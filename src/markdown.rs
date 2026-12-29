@@ -215,6 +215,15 @@ pub enum Visibility {
     Visible,
     HiddenOpening,
     HiddenClosing,
+    /// Hidden trailing `\` of a backslash hard line break so non-active search
+    /// matches can highlight the line's break cell.
+    HiddenHardBreak,
+}
+
+impl Visibility {
+    pub fn is_closing(self) -> bool {
+        matches!(self, Self::HiddenClosing | Self::HiddenHardBreak)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,12 +232,62 @@ pub enum Script {
     Subscript,
 }
 
+/// Inline UTF-8 storage for a single-grapheme decoded HTML character entity.
+///
+/// Every CommonMark/HTML5 character reference decodes to at most two Unicode
+/// scalar values (at most 8 UTF-8 bytes). Storing it inline keeps `Style`,
+/// `Format`, and `Glyph` `Copy` with no heap allocations or side tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedText {
+    bytes: [u8; 8],
+    len: u8,
+}
+
+impl DecodedText {
+    pub fn new(text: &str) -> Option<Self> {
+        if text.is_empty() || text.len() > 8 {
+            return None;
+        }
+        let mut bytes = [0u8; 8];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Some(Self {
+            bytes,
+            len: text.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .expect("DecodedText always stores valid UTF-8")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedEntity {
+    pub text: DecodedText,
+    pub source_len: u8,
+}
+
+/// How the layout engine renders the visible grapheme starting at a byte.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum FormatText {
+    #[default]
+    Source,
+    /// Escaped ASCII punctuation preceded by `prefix_len` hidden `\` bytes
+    /// (1 normally, 2 for GFM table `\\|`).
+    Escaped {
+        prefix_len: u8,
+    },
+    Static(&'static str),
+    ListNumber(u64),
+    Entity(DecodedEntity),
+    Rule,
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Format {
     pub visibility: Visibility,
-    pub list_number: Option<u64>,
-    pub replacement: Option<&'static str>,
-    pub rule: bool,
+    pub text: FormatText,
     pub heading: Option<usize>,
     pub modifiers: Effects,
     pub script: Option<Script>,
@@ -323,6 +382,9 @@ enum Style {
         underline_full_end: usize,
     },
     Number(u64),
+    Escape,
+    HardBreak,
+    Entity(DecodedText),
     Inline(usize, Effects),
     Script {
         open: usize,

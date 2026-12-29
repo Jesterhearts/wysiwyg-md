@@ -20,12 +20,18 @@ pub use drag_scroll::DragScroll;
 pub use drag_scroll::ScrollBounds;
 pub use drag_scroll::ScrollDirection;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragReveal {
+    pub anchor: usize,
+    pub cursor: usize,
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Selection {
     pub anchor: usize,
     pub cursor: usize,
     // Keep Markdown delimiters stationary under the pointer until release.
-    pub drag_reveal: Option<usize>,
+    pub drag_reveal: Option<DragReveal>,
 }
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -33,7 +39,18 @@ const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ClickTargets {
     pub image_range: Option<Range<usize>>,
+    pub word_range: Option<Range<usize>>,
     pub triple_click_bounds: Option<Range<usize>>,
+    pub reveal_match: Option<Range<usize>>,
+    pub window_bounds: Option<Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoubleClickContext {
+    pub offset: usize,
+    pub reveal: DragReveal,
+    pub active_match: Option<Range<usize>>,
+    pub window_bounds: Option<Range<usize>>,
 }
 
 #[derive(Default)]
@@ -47,6 +64,9 @@ struct Click {
     time: Instant,
     offset: usize,
     image_range: Option<Range<usize>>,
+    reveal: DragReveal,
+    active_match: Option<Range<usize>>,
+    window_bounds: Option<Range<usize>>,
     kind: ClickKind,
 }
 
@@ -74,6 +94,27 @@ impl Clicks {
         m.kind == MouseEventKind::Up(MouseButton::Left)
             && click.kind == ClickKind::Single
             && click.cell == (m.column, m.row)
+    }
+
+    pub fn double_click_context(
+        &self,
+        m: MouseEvent,
+        now: Instant,
+    ) -> Option<DoubleClickContext> {
+        if m.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let click = self.last.as_ref()?;
+        (click.kind == ClickKind::Single
+            && click.image_range.is_none()
+            && click.cell == (m.column, m.row)
+            && now.duration_since(click.time) <= MULTI_CLICK_WINDOW)
+            .then(|| DoubleClickContext {
+                offset: click.offset,
+                reveal: click.reveal,
+                active_match: click.active_match.clone(),
+                window_bounds: click.window_bounds.clone(),
+            })
     }
 
     pub fn triple_click_offset(
@@ -174,6 +215,7 @@ impl Selection {
                         let range = click
                             .image_range
                             .clone()
+                            .or_else(|| targets.word_range.clone())
                             .filter(|r| r.end <= text.len())
                             .map(|r| snap_range_to_graphemes(text, r))
                             .unwrap_or_else(|| word(text, click.offset));
@@ -189,15 +231,22 @@ impl Selection {
                 return hit.map(|(index, _)| index);
             }
             let (index, offset) = hit?;
+            let reveal = DragReveal {
+                anchor: self.anchor,
+                cursor: self.cursor,
+            };
             clicks.last = Some(Click {
                 modifiers: m.modifiers,
                 cell,
                 time: now,
                 offset,
                 image_range: targets.image_range,
+                reveal,
+                active_match: targets.reveal_match,
+                window_bounds: targets.window_bounds,
                 kind: ClickKind::Single,
             });
-            self.drag_reveal = Some(self.cursor);
+            self.drag_reveal = Some(reveal);
             self.anchor = offset;
             self.cursor = offset;
             return Some(index);
