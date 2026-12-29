@@ -12,6 +12,7 @@ use super::mapping::normalize_text_lines;
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
+use crate::ast::HeadingLevel;
 use crate::ast::Inline;
 use crate::ast::InlineKind;
 use crate::ast::ListItem;
@@ -19,11 +20,70 @@ use crate::ast::TextLine;
 use crate::source::TextSource;
 use crate::span::TextRange;
 
+/// Inline HTML formatting style matched from an opening and closing tag pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HtmlInlineKind {
+    /// `<b>` or `<strong>`
+    Bold,
+    /// `<i>` or `<em>`
+    Italic,
+    /// `<s>`, `<del>`, or `<strike>`
+    Strikethrough,
+    /// `<u>` or `<ins>`
+    Underline,
+    /// `<mark>`
+    Highlight,
+    /// `<code>` or `<kbd>`
+    Code,
+    /// `<sup>`
+    Superscript,
+    /// `<sub>`
+    Subscript,
+}
+
+/// Matched inline HTML formatting element with exact opening and closing tag
+/// byte ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HtmlInlineStyle {
+    pub kind: HtmlInlineKind,
+    pub range: TextRange,
+    pub open_tag: TextRange,
+    pub close_tag: TextRange,
+}
+
+/// Matched HTML `<a href="...">...</a>` anchor with exact opening and closing
+/// tag byte ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlLink {
+    pub range: TextRange,
+    pub open_tag: TextRange,
+    pub close_tag: TextRange,
+    pub href: Arc<str>,
+}
+
+/// Matched HTML `<h1>...</h1>` through `<h6>...</h6>` heading with exact
+/// opening and closing tag byte ranges and optional `id` attribute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlHeading {
+    pub level: HeadingLevel,
+    pub range: TextRange,
+    pub open_tag: TextRange,
+    pub close_tag: TextRange,
+    pub id: Option<String>,
+}
+
+/// HTML `<hr>` horizontal rule void tag with exact source byte range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HtmlRule {
+    pub range: TextRange,
+}
+
 /// Document-level HTML analysis produced by [`analyze_html`].
 ///
 /// Gives Markdown renderers and editors all HTML-derived images, `<details>`
-/// blocks, spellcheckable `<summary>` text, image/spell suppression intervals,
-/// and `<a href="...">` link intervals without driving HTML lexing manually.
+/// blocks, inline formatting spans, matched links, headings, horizontal rules,
+/// spellcheckable `<summary>` text, image/spell suppression intervals, and
+/// `<a href="...">` link intervals without driving HTML lexing manually.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HtmlDocument {
     /// `<img ...>` tags discovered in HTML blocks and inline HTML outside
@@ -31,6 +91,19 @@ pub struct HtmlDocument {
     pub images: Vec<HtmlImage>,
     /// Matched collapsible `<details>` blocks, ordered outer-before-inner.
     pub details: Vec<HtmlDetailsBlock>,
+    /// Matched inline HTML formatting elements (`<b>`, `<strong>`, `<i>`,
+    /// `<em>`, `<s>`, `<del>`, `<strike>`, `<u>`, `<ins>`, `<mark>`, `<code>`,
+    /// `<kbd>`, `<sup>`, `<sub>`), ordered outer-before-inner in source order.
+    pub inline_styles: Vec<HtmlInlineStyle>,
+    /// Matched single-block/single-cell `<a href="...">...</a>` anchors, in
+    /// source order.
+    pub links: Vec<HtmlLink>,
+    /// Matched `<h1>...</h1>` through `<h6>...</h6>` headings outside Markdown
+    /// headings and tables, in source order.
+    pub headings: Vec<HtmlHeading>,
+    /// `<hr>` horizontal rule void tags outside Markdown headings and tables,
+    /// in source order.
+    pub rules: Vec<HtmlRule>,
     /// Spellcheckable `<summary>` text ranges inside HTML blocks and inline
     /// HTML remainders outside headings and tables, in source order.
     pub summary_text: Vec<TextRange>,
@@ -38,8 +111,8 @@ pub struct HtmlDocument {
     /// sections, or raw-text elements suppress Markdown images and math.
     pub suppressed_images: Vec<TextRange>,
     /// Sorted, non-overlapping source intervals where HTML comments, CDATA
-    /// sections, raw-text elements, or `<code>`/`<pre>` wrappers suppress
-    /// spellchecking.
+    /// sections, raw-text elements, or `<code>`/`<kbd>`/`<pre>` wrappers
+    /// suppress spellchecking.
     pub suppressed_spell: Vec<TextRange>,
     /// Sorted, non-overlapping source intervals wrapped by an enclosing
     /// `<a href="...">` tag, sharing the anchor's `Arc<str>` URL target.
@@ -131,7 +204,7 @@ pub fn analyze_html(
     let mut heading_depth = 0usize;
     let mut table_depth = 0usize;
     let mut has_cross_block_html = false;
-    let mut html_spans_buf: Vec<TextRange> = Vec::new();
+    let mut html_spans_buf: Vec<(TextRange, usize)> = Vec::new();
 
     let mut stack: Vec<Action<'_>> = Vec::with_capacity(blocks.len() * 2);
     for block in blocks.iter().rev() {
@@ -206,6 +279,7 @@ pub fn analyze_html(
                         if heading_depth == 0 && table_depth == 0 {
                             let norm = normalize_html_lines(source, lines);
                             scanner.scan_normalized(&norm, true);
+                            scanner.clear_local_elements();
                         }
                     }
                     BlockKind::Table { header, rows, .. } => {
@@ -304,10 +378,10 @@ fn visit_text_block(
     inlines: &[Inline],
     collect_content: bool,
     scanner: &mut HtmlScanner,
-    html_spans_buf: &mut Vec<TextRange>,
+    html_spans_buf: &mut Vec<(TextRange, usize)>,
 ) {
     html_spans_buf.clear();
-    collect_inline_html_spans(inlines, html_spans_buf);
+    collect_inline_html_spans(inlines, 0, html_spans_buf);
     if !scanner.suppresses_images() && html_spans_buf.is_empty() {
         return;
     }
@@ -330,11 +404,11 @@ fn visit_table_row(
     source: &dyn TextSource,
     row: &crate::ast::TableRow,
     scanner: &mut HtmlScanner,
-    html_spans_buf: &mut Vec<TextRange>,
+    html_spans_buf: &mut Vec<(TextRange, usize)>,
 ) {
     html_spans_buf.clear();
-    for cell in &row.cells {
-        collect_inline_html_spans(&cell.inlines, html_spans_buf);
+    for (cell_idx, cell) in row.cells.iter().enumerate() {
+        collect_inline_html_spans(&cell.inlines, cell_idx, html_spans_buf);
     }
     if !scanner.suppresses_images() && html_spans_buf.is_empty() {
         return;
@@ -357,19 +431,21 @@ fn visit_table_row(
 ///   delimiters across inline boundaries (`[^ref]]>`, `<https://...-->`,
 ///   `![[x](-->)](a)`) work automatically.
 /// - While not suppressed, scans only `InlineHtml` nodes outside `Image` alt
-///   text.
+///   text, clearing local inline/link/heading stacks whenever moving across
+///   table cell groups or finishing the region.
 fn visit_inline_html_region(
     full_text: &str,
     full_map: SourceMap<'_>,
     region_start: usize,
     region_end: usize,
-    html_spans: &[TextRange],
+    html_spans: &[(TextRange, usize)],
     collect_content: bool,
     scanner: &mut HtmlScanner,
 ) {
     let mut norm_cursor = 0usize;
     let mut src_cursor = region_start;
     let mut span_idx = 0usize;
+    let mut active_group: Option<usize> = None;
     loop {
         if scanner.suppresses_images() {
             if norm_cursor >= full_text.len() {
@@ -386,13 +462,17 @@ fn visit_inline_html_region(
             norm_cursor += consumed;
             src_cursor = full_map.map_byte_end(norm_cursor).unwrap_or(region_end);
         } else {
-            while span_idx < html_spans.len() && html_spans[span_idx].end() <= src_cursor {
+            while span_idx < html_spans.len() && html_spans[span_idx].0.end() <= src_cursor {
                 span_idx += 1;
             }
-            let Some(&span) = html_spans.get(span_idx) else {
+            let Some(&(span, group)) = html_spans.get(span_idx) else {
                 break;
             };
             span_idx += 1;
+            if active_group.is_some_and(|prev| prev != group) {
+                scanner.clear_local_elements();
+            }
+            active_group = Some(group);
             let span_norm = full_map.src_to_norm_range(span, full_text.len());
             let clamped_start = span_norm.start.max(norm_cursor);
             let clamped_end = span_norm.end.min(full_text.len());
@@ -406,20 +486,22 @@ fn visit_inline_html_region(
             src_cursor = span.end();
         }
     }
+    scanner.clear_local_elements();
     scanner.break_delimiter_run();
 }
 
-/// Collects `InlineKind::InlineHtml` spans in source order while skipping
-/// `InlineKind::Image` subtrees so HTML inside image alt text cannot open
-/// wrappers or emit images.
+/// Collects `InlineKind::InlineHtml` spans tagged with `group` in source order
+/// while skipping `InlineKind::Image` subtrees so HTML inside image alt text
+/// cannot open wrappers or emit elements.
 fn collect_inline_html_spans(
     inlines: &[Inline],
-    out: &mut Vec<TextRange>,
+    group: usize,
+    out: &mut Vec<(TextRange, usize)>,
 ) {
     let mut stack: Vec<&Inline> = inlines.iter().rev().collect();
     while let Some(inl) = stack.pop() {
         match &inl.kind {
-            InlineKind::InlineHtml => out.push(inl.range),
+            InlineKind::InlineHtml => out.push((inl.range, group)),
             InlineKind::Image { .. } => {}
             InlineKind::Emphasis { children, .. }
             | InlineKind::Strong { children, .. }

@@ -733,7 +733,10 @@ where
 }
 
 fn tag_needs_attrs(name: &[u8]) -> bool {
-    matches!(name, b"a" | b"img" | b"details")
+    matches!(
+        name,
+        b"a" | b"img" | b"details" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
+    )
 }
 
 fn attr_bit(name: &[u8]) -> u8 {
@@ -744,6 +747,7 @@ fn attr_bit(name: &[u8]) -> u8 {
         b"width" => 1 << 3,
         b"height" => 1 << 4,
         b"open" => 1 << 5,
+        b"id" => 1 << 6,
         _ => 0,
     }
 }

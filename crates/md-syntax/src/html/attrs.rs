@@ -55,6 +55,18 @@ pub(super) fn extract_href(attrs: &[TagAttr]) -> Option<String> {
     None
 }
 
+pub(super) fn extract_id(attrs: &[TagAttr]) -> Option<String> {
+    for attr in attrs {
+        if attr.name == b"id"
+            && let Some(val) = attr.value.as_deref()
+            && !val.is_empty()
+        {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
 pub(super) fn build_image(
     attrs: &[TagAttr],
     range: TextRange,
