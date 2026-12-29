@@ -28,6 +28,14 @@ pub struct Selection {
     pub drag_reveal: Option<usize>,
 }
 
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ClickTargets {
+    pub image_range: Option<Range<usize>>,
+    pub triple_click_bounds: Option<Range<usize>>,
+}
+
 #[derive(Default)]
 pub struct Clicks {
     last: Option<Click>,
@@ -66,6 +74,21 @@ impl Clicks {
         m.kind == MouseEventKind::Up(MouseButton::Left)
             && click.kind == ClickKind::Single
             && click.cell == (m.column, m.row)
+    }
+
+    pub fn triple_click_offset(
+        &self,
+        m: MouseEvent,
+        now: Instant,
+    ) -> Option<usize> {
+        if m.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let click = self.last.as_ref()?;
+        (click.kind == ClickKind::Double
+            && click.cell == (m.column, m.row)
+            && now.duration_since(click.time) <= MULTI_CLICK_WINDOW)
+            .then_some(click.offset)
     }
 
     pub fn released(
@@ -116,14 +139,14 @@ impl Selection {
         clicks: &mut Clicks,
         now: Instant,
     ) -> Option<usize> {
-        self.mouse_with_image(m, hit, None, text, clicks, now)
+        self.mouse_with_targets(m, hit, ClickTargets::default(), text, clicks, now)
     }
 
-    pub fn mouse_with_image(
+    pub fn mouse_with_targets(
         &mut self,
         m: MouseEvent,
         hit: Option<(usize, usize)>,
-        image_range: Option<Range<usize>>,
+        targets: ClickTargets,
         text: &str,
         clicks: &mut Clicks,
         now: Instant,
@@ -131,9 +154,9 @@ impl Selection {
         let cell = (m.column, m.row);
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             let last = clicks.last.take();
-            if let Some(mut click) = last.filter(|c| {
-                c.cell == cell && now.duration_since(c.time) <= Duration::from_millis(400)
-            }) {
+            if let Some(mut click) =
+                last.filter(|c| c.cell == cell && now.duration_since(c.time) <= MULTI_CLICK_WINDOW)
+            {
                 // Revealing Markdown after the first click can shift the text
                 // or reflow rows so the original cell no longer has a fresh
                 // hit. Resolve same-cell multi-clicks before requiring `hit`.
@@ -144,7 +167,9 @@ impl Selection {
                         clicks.last = Some(click);
                         return None;
                     }
-                    ClickKind::Double => paragraph(text, click.offset),
+                    ClickKind::Double => {
+                        paragraph_in_bounds(text, click.offset, targets.triple_click_bounds)
+                    }
                     ClickKind::Single => {
                         let range = click
                             .image_range
@@ -169,7 +194,7 @@ impl Selection {
                 cell,
                 time: now,
                 offset,
-                image_range,
+                image_range: targets.image_range,
                 kind: ClickKind::Single,
             });
             self.drag_reveal = Some(self.cursor);
@@ -388,6 +413,25 @@ fn word(
         .map(|(start, part)| base + start..base + start + part.len())
         .find(|range| range.contains(&offset))
         .unwrap_or(offset..offset)
+}
+
+fn paragraph_in_bounds(
+    text: &str,
+    offset: usize,
+    bounds: Option<Range<usize>>,
+) -> Range<usize> {
+    let Some(bounds) = bounds else {
+        return paragraph(text, offset);
+    };
+    let start = bounds.start.min(text.len());
+    let end = bounds.end.min(text.len());
+    if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return paragraph(text, offset);
+    }
+    let sub = &text[start..end];
+    let local = offset.clamp(start, end) - start;
+    let range = paragraph(sub, local);
+    (start + range.start)..(start + range.end)
 }
 
 fn paragraph(

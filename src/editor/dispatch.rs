@@ -29,6 +29,7 @@ use crate::navigation::adjust_offset;
 use crate::render;
 use crate::save_as;
 use crate::selection;
+use crate::selection::ClickTargets;
 use crate::selection::Clicks;
 use crate::selection::DragAction;
 use crate::selection::DragScroll;
@@ -845,12 +846,22 @@ impl Editor {
                 let select_image_range = on_rendered_image
                     .then(|| image_hit.as_ref().map(|h| h.range.clone()))
                     .flatten();
+                let triple_click_bounds =
+                    self.clicks.triple_click_offset(m, now).and_then(|offset| {
+                        self.tabs[active]
+                            .document
+                            .preview(&mut self.syntax)
+                            .list_item_selection_bounds_at(offset)
+                    });
                 let tab = &mut self.tabs[active];
                 let before_sel = tab.selection;
-                if let Some(index) = tab.selection.mouse_with_image(
+                if let Some(index) = tab.selection.mouse_with_targets(
                     m,
                     hit,
-                    select_image_range,
+                    ClickTargets {
+                        image_range: select_image_range,
+                        triple_click_bounds,
+                    },
                     tab.document.source(),
                     &mut self.clicks,
                     now,
@@ -2636,8 +2647,8 @@ mod tests {
              leaves the cell without a hit"
         );
 
-        // Also directly verify Selection::mouse_with_image when hit == None on
-        // the second click at the same cell.
+        // Also directly verify Selection::mouse_with_targets when hit == None
+        // on the second click at the same cell.
         let mut sel = Selection::at(0);
         let mut clicks = crate::selection::Clicks::default();
         let sample = "![alt](demo.png) after";
@@ -2652,19 +2663,39 @@ mod tests {
             ..down
         };
         assert_eq!(
-            sel.mouse_with_image(down, Some((0, 0)), Some(0..16), sample, &mut clicks, now),
+            sel.mouse_with_targets(
+                down,
+                Some((0, 0)),
+                crate::selection::ClickTargets {
+                    image_range: Some(0..16),
+                    triple_click_bounds: None,
+                },
+                sample,
+                &mut clicks,
+                now
+            ),
             Some(0)
         );
         assert_eq!(
-            sel.mouse_with_image(up, Some((0, 0)), Some(0..16), sample, &mut clicks, now),
+            sel.mouse_with_targets(
+                up,
+                Some((0, 0)),
+                crate::selection::ClickTargets {
+                    image_range: Some(0..16),
+                    triple_click_bounds: None,
+                },
+                sample,
+                &mut clicks,
+                now
+            ),
             Some(0)
         );
         // Second click at the exact same cell, now with hit == None after
         // reflow.
-        let _ = sel.mouse_with_image(
+        let _ = sel.mouse_with_targets(
             down,
             None,
-            None,
+            crate::selection::ClickTargets::default(),
             sample,
             &mut clicks,
             now + Duration::from_millis(100),
@@ -3701,5 +3732,131 @@ mod tests {
             "abc\n<details>\n<summary>First</summary>\nBody\n</details>\n"
         );
         assert_eq!(editor.tabs[0].selection, Selection::at(0));
+    }
+
+    #[test]
+    fn triple_clicking_in_lists_selects_the_clicked_item_not_the_full_list() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let triple_click = |editor: &mut super::Editor, column: u16, row: u16, start: Instant| {
+            for step in 0..3 {
+                let t = start + Duration::from_millis(step * 100);
+                for kind in [
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Up(MouseButton::Left),
+                ] {
+                    editor.send(
+                        Event::Mouse(MouseEvent {
+                            kind,
+                            column,
+                            row,
+                            modifiers: KeyModifiers::NONE,
+                        }),
+                        60,
+                        20,
+                        t,
+                    );
+                }
+            }
+        };
+
+        let now = Instant::now();
+
+        // 1. Tight bullet list with inline Markdown that reveals and shifts
+        //    text on the first click.
+        let bullets = "- first\n- **bold** item\n- third";
+        let mut ed = super::Editor::new(
+            vec![Tab::new("list.md".into(), Document::new(bullets.into()))],
+            false,
+        );
+        triple_click(&mut ed, 4, 1, now);
+        assert_eq!(&bullets[ed.tabs[0].selection.range()], "- **bold** item");
+        // Clicking the rendered bullet glyph also selects only that item.
+        triple_click(&mut ed, 0, 0, now + Duration::from_millis(600));
+        assert_eq!(&bullets[ed.tabs[0].selection.range()], "- first");
+
+        // 2. Auto-renumbered ordered list selects only the clicked item.
+        let ordered = "1. alpha\n1. beta\n1. gamma";
+        let mut ord_ed = super::Editor::new(
+            vec![Tab::new("ord.md".into(), Document::new(ordered.into()))],
+            false,
+        );
+        triple_click(&mut ord_ed, 4, 1, now);
+        assert_eq!(&ordered[ord_ed.tabs[0].selection.range()], "1. beta");
+
+        // 3. Task list: triple-clicking item text selects only that task item.
+        let tasks = "- [ ] one\n- [x] two\n- [ ] three";
+        let mut task_ed = super::Editor::new(
+            vec![Tab::new("task.md".into(), Document::new(tasks.into()))],
+            false,
+        );
+        triple_click(&mut task_ed, 6, 1, now);
+        assert_eq!(&tasks[task_ed.tabs[0].selection.range()], "- [x] two");
+
+        // 4. Nested list: parent selects only parent text, child selects only
+        //    child with its indentation.
+        let nested = "- parent\n  - child 1\n  - child 2\n- sibling";
+        let mut nested_ed = super::Editor::new(
+            vec![Tab::new("nested.md".into(), Document::new(nested.into()))],
+            false,
+        );
+        triple_click(&mut nested_ed, 3, 0, now);
+        assert_eq!(&nested[nested_ed.tabs[0].selection.range()], "- parent");
+        triple_click(&mut nested_ed, 6, 1, now + Duration::from_millis(600));
+        assert_eq!(&nested[nested_ed.tabs[0].selection.range()], "  - child 1");
+
+        // 5. Code block with an internal blank line inside a list item stops at
+        //    the internal blank line and does not bleed into the next item.
+        let code_in_list = "- ```rust\n  fn a() {}\n\n  fn b() {}\n  ```\n- next";
+        let mut code_ed = super::Editor::new(
+            vec![Tab::new(
+                "code_list.md".into(),
+                Document::new(code_in_list.into()),
+            )],
+            false,
+        );
+        triple_click(&mut code_ed, 4, 1, now);
+        assert_eq!(
+            &code_in_list[code_ed.tabs[0].selection.range()],
+            "- ```rust\n  fn a() {}"
+        );
+        triple_click(&mut code_ed, 4, 3, now + Duration::from_millis(600));
+        assert_eq!(
+            &code_in_list[code_ed.tabs[0].selection.range()],
+            "  fn b() {}\n  ```"
+        );
+
+        // 6. Multi-line list item selects all lines of the item's paragraph and
+        //    records jump history so Alt-Left returns to before the jump.
+        let multi = "- line 1\n  line 2\n  line 3\n- next";
+        let mut multi_ed = super::Editor::new(
+            vec![Tab::new("multi.md".into(), Document::new(multi.into()))],
+            false,
+        );
+        triple_click(&mut multi_ed, 3, 0, now);
+        assert_eq!(
+            &multi[multi_ed.tabs[0].selection.range()],
+            "- line 1\n  line 2\n  line 3"
+        );
+        multi_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+            60,
+            20,
+            now + Duration::from_millis(600),
+        );
+        assert_eq!(multi_ed.tabs[0].selection.cursor, 6);
+
+        // 7. Blank line inside a loose list still selects the blank line.
+        let loose = "- one\n\n- two";
+        let mut loose_ed = super::Editor::new(
+            vec![Tab::new("loose.md".into(), Document::new(loose.into()))],
+            false,
+        );
+        triple_click(&mut loose_ed, 0, 1, now);
+        assert_eq!(&loose[loose_ed.tabs[0].selection.range()], "\n");
     }
 }

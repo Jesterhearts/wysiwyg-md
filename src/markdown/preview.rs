@@ -473,6 +473,14 @@ impl Preview {
         found
     }
 
+    pub fn list_item_selection_bounds_at(
+        &self,
+        offset: usize,
+    ) -> Option<Range<usize>> {
+        let source = RopeSource(&self.rope);
+        super::list_selection::list_item_selection_bounds_at(&source, &self.parser, offset)
+    }
+
     pub fn quote_markers_in(
         &self,
         range: Range<usize>,

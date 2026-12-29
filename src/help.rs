@@ -249,7 +249,7 @@ pub const SECTIONS: &[Section] = &[
             },
             Shortcut {
                 keys: "Double / Triple-Click",
-                action: "Select word or image / paragraph",
+                action: "Select word or image / paragraph or list item",
             },
             Shortcut {
                 keys: "Drag",

@@ -11,6 +11,7 @@ mod common;
 mod details;
 mod format;
 mod index;
+mod list_selection;
 mod preview;
 mod syntax;
 
