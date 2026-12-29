@@ -4,8 +4,8 @@ Yet another TUI Markdown editor. What makes this one any different?
 
 - A focus on what-you-see-is-what-you-get. Headings, images, tables, and styling are fully rendered.
 - Styled elements remain styled as you edit them.
-- Headings are rendered using the kitty text sizing protocol so they appear properly styled rather
-  than as simple colored elements.
+- Headings, superscripts, and subscripts use the Kitty text sizing protocol so they appear properly
+  sized and positioned rather than as simple colored elements.
 - Images render inline using the kitty image protocols, allowing for rich document presentation.
 
 <details>
@@ -33,14 +33,27 @@ Yet another TUI Markdown editor. What makes this one any different?
 
 ## Markdown formatting
 
-- **Inline styles**: Move inside **bold**, *italic*, _**nested emphasis**_, `inline code`, or
-  ~~strikethrough~~ to reveal the Markdown delimiters while keeping the style. Move outside to hide
-  the delimiters again. Use Ctrl-B (bold), Ctrl-I or Alt-I (italic), Ctrl-E (inline code), and
-  Ctrl-K (link) to toggle or insert formatting around the cursor or selection.
-- **Headings**: Type one to six `#` characters followed by a space, or press Ctrl-1 through Ctrl-6
-  (or Alt-1 through Alt-6) to toggle a heading level on the current line. The heading grows as you
-  type and stays large while you edit the line. Use `--kitty` to force scaled headings and images,
-  or `--plain` to disable them.
+- **Inline styles**: Move inside **bold** (`**text**`, `<b>`, `<strong>`), *italic* (`*text*`,
+  `<i>`, `<em>`), _**nested emphasis**_, `inline code` (`` `code` ``, `<code>`, `<kbd>`),
+  ~~strikethrough~~ (`~~text~~`, `<s>`, `<del>`, `<strike>`), underline (`++text++`, `<u>`,
+  `<ins>`), or highlight (`==text==`, `<mark>`) to reveal the Markdown delimiters or HTML tags while
+  keeping the style. Move outside to hide them again. Use Ctrl-B (bold), Ctrl-I or Alt-I (italic),
+  Ctrl-E (inline code), and Ctrl-K (link) to toggle or insert formatting around the cursor or
+  selection.
+- **Superscript and subscript**: Use `^sup^` or `<sup>sup</sup>` for superscript and `~sub~` or
+  `<sub>sub</sub>` for subscript. Terminals with Kitty text sizing support render the text smaller
+  and shifted up or down, hiding the delimiters when the cursor is outside. In `--plain` mode or
+  terminals without text sizing support, the delimiters stay visible so the markup stays clear.
+- **Escapes, hard line breaks, and HTML entities**: Backslash escapes (`\*`, `\|`), trailing
+  backslash hard line breaks (`\` at the end of a line), and single-grapheme HTML character entities
+  (`&amp;`, `&mdash;`, `&#x27;`, in both Markdown and HTML blocks) render cleanly when the cursor is
+  outside and reveal the raw source when editing.
+- **Headings**: Type one to six `#` characters followed by a space (optional trailing `{#id .class}`
+  attributes hide when the cursor leaves the line), underline text with `===` or `---` (Setext H1
+  and H2), write standalone HTML headings (`<h1>` through `<h6>`), or press Ctrl-1 through Ctrl-6
+  (or Alt-1 through Alt-6) to toggle a heading level on the current line. Headings grow as you type
+  and stay large while you edit the line; inline HTML heading tags render as bold. Use `--kitty` to
+  force scaled headings, scripts, and images, or `--plain` to disable them.
 - **Lists and task lists**: Ordered lists count up automatically from the first number, even if you
   type `1.` on each line. Unordered bullets render with nested bullet glyphs when the cursor is
   outside the marker. Task list checkboxes (`- [ ]` and `- [x]`) render as checkboxes; click a
@@ -50,10 +63,10 @@ Yet another TUI Markdown editor. What makes this one any different?
   Markdown.
 - **Blockquotes, callouts, and rules**: Blockquotes render with vertical bars, and GitHub alerts
   (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) color their bars and
-  bold header labels. Horizontal rules (`---`, `***`, `___`) draw across the line width until the
-  cursor moves onto them.
-- **YAML frontmatter**: A leading `--- ... ---` YAML metadata block renders as a collapsible
-  `Frontmatter` section with YAML syntax highlighting when expanded.
+  bold header labels. Horizontal rules (`---`, `***`, `___`, or standalone `<hr>`) draw across the
+  line width until the cursor moves onto them.
+- **Frontmatter**: A leading YAML (`--- ... ---`) or TOML (`+++ ... +++`) metadata block renders as
+  a collapsible `Frontmatter` section with syntax highlighting when expanded.
 - **Fenced code**: Add a language name or file extension after the opening backticks or tildes (for
   example ```` ```rust ```` or `~~~py`) for syntax highlighting using your terminal palette. Set
   `NO_COLOR` to disable syntax colors.
@@ -99,13 +112,16 @@ renders equation text to match.
 
 ## Links and footnotes
 
-- Markdown link delimiters and URLs hide when the cursor is outside the link and reveal when editing
-  inside it. Moving the cursor onto a link previews its target in the status bar.
+- Markdown links (`[label](url)`), angle-bracket autolinks (`<https://example.com>`,
+  `<user@example.com>`), and HTML links (`<a href="...">text</a>`) hide their link syntax when the
+  cursor is outside and reveal it when editing inside. Moving the cursor onto a link previews its
+  target in the status bar. Bare URLs in plain text are not auto-detected as links.
 - Click an underlined link to follow it. To edit a link instead, Shift-click it, drag to select, or
   move into it with the arrow keys.
 - Click a local file link to open it in the current tab, or Ctrl-click to open it in a new tab.
   Links also open in a new tab when the current file has unsaved edits. Use `#heading-name` to jump
-  to a heading in the current file or another file.
+  to a Markdown or HTML heading (by explicit `#id` or heading slug) in the current file or another
+  file.
 - Click a footnote reference (`[^note]`) to jump to its definition, and click the definition marker
   (`[^note]:`) to jump back.
 - HTTP, HTTPS, and mailto links open in your system's default application.
@@ -132,8 +148,8 @@ renders equation text to match.
   active field, or Esc to close the bar. Press F3 or Shift-F3 after closing to repeat the search.
 - **Spellcheck**: Misspelled words in prose, headings, lists, blockquotes, tables, and link text
   appear with a red curly underline (or a red underline in `--plain` mode). Code blocks, inline
-  code, YAML frontmatter, math equations, HTML tags, URLs, emails, and technical identifiers are
-  skipped.
+  code, `<kbd>` tags, YAML and TOML frontmatter, math equations, HTML tags, URLs, emails, and
+  technical identifiers are skipped.
   - Right-click a misspelled word, or press Alt-. with the cursor on it, to open the suggestions
     menu. Choose a suggestion to replace the word (undoable with Ctrl-Z), add the word to your
     personal dictionary (`md-edit/dictionary.txt` in your config directory), or ignore it for the
