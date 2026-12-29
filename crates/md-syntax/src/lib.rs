@@ -3,6 +3,7 @@
 pub mod ast;
 mod ast_ops;
 pub mod block;
+pub mod html;
 pub mod incremental;
 pub mod inline;
 pub mod options;
