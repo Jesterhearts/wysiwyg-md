@@ -28,7 +28,7 @@ use super::Image;
 use super::ImageKind;
 use super::ImageSizeHint;
 use super::Index;
-use super::Link;
+use super::IndexLink;
 use super::Script;
 use super::Style;
 use super::SyntaxCache;
@@ -384,7 +384,7 @@ pub(super) fn build_index_from_blocks_with_html(
                     } => {
                         let mr = marker_range.start()..marker_range.end();
                         if clip_overlaps(clip_window.as_ref(), &mr) {
-                            result.link(Link::new(mr, None, Target::Reference(label.clone())));
+                            result.link(IndexLink::new(mr, None, Target::Reference(label.clone())));
                         }
                         for child in children.iter().rev() {
                             stack.push(Action::Enter(child));
@@ -720,7 +720,11 @@ fn visit_inlines(
                             let label = label_range
                                 .filter(|lr| !lr.is_empty())
                                 .map(|lr| lr.start()..lr.end());
-                            result.link(Link::new(r, label, Target::Url(Arc::clone(destination))));
+                            result.link(IndexLink::new(
+                                r,
+                                label,
+                                Target::Url(Arc::clone(destination)),
+                            ));
                         }
                         if matches!(
                             kind,
@@ -768,7 +772,7 @@ fn visit_inlines(
                         }
                     }
                     InlineKind::FootnoteReference { label } => {
-                        result.link(Link::new(r, None, Target::Definition(label.clone())));
+                        result.link(IndexLink::new(r, None, Target::Definition(label.clone())));
                     }
                 }
             }

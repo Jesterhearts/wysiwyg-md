@@ -12,6 +12,7 @@ use super::image::truncate_to_width;
 use crate::images::AdmitOutcome;
 use crate::images::ImageMode;
 use crate::images::ImageStore;
+use crate::markdown::Link;
 use crate::markdown::Target;
 use crate::markdown::Task;
 use crate::style::Effects;
@@ -611,26 +612,25 @@ impl Page<'_> {
     fn innermost_link_at(
         &self,
         offset: usize,
-    ) -> Option<&Target> {
+    ) -> Option<&Link> {
         self.links
             .iter()
             .filter(|link| link.range.contains(&offset))
             .min_by_key(|link| link.span_len)
-            .map(|link| &link.target)
     }
 
     pub fn link_at_cursor(
         &self,
         cursor: usize,
     ) -> Option<&Target> {
-        self.innermost_link_at(cursor)
+        self.innermost_link_at(cursor).map(|link| &link.target)
     }
 
-    pub fn link(
+    fn link_at(
         &self,
         column: u16,
         (row, offset): (usize, usize),
-    ) -> Option<&Target> {
+    ) -> Option<&Link> {
         // A click in the right margin can hit the next wrapped row's first
         // offset.
         if column >= self.rows[row].width {
@@ -646,6 +646,27 @@ impl Page<'_> {
             return None;
         }
         self.innermost_link_at(offset)
+    }
+
+    pub fn link(
+        &self,
+        column: u16,
+        hit: (usize, usize),
+    ) -> Option<&Target> {
+        self.link_at(column, hit).map(|link| &link.target)
+    }
+
+    /// Returns a link target only when the link is in pretty display mode
+    /// (not revealed for editing), so plain clicks inside a link being edited
+    /// move the cursor instead of navigating.
+    pub fn clickable_link(
+        &self,
+        column: u16,
+        hit: (usize, usize),
+    ) -> Option<&Target> {
+        self.link_at(column, hit)
+            .filter(|link| !link.revealed)
+            .map(|link| &link.target)
     }
 
     pub fn hit_row(

@@ -1540,11 +1540,11 @@ mod tests {
         assert_eq!(
             a.links
                 .iter()
-                .map(|l| (&l.range, &l.label, &l.target))
+                .map(|l| (&l.range, &l.target, l.revealed))
                 .collect::<Vec<_>>(),
             b.links
                 .iter()
-                .map(|l| (&l.range, &l.label, &l.target))
+                .map(|l| (&l.range, &l.target, l.revealed))
                 .collect::<Vec<_>>()
         );
     }

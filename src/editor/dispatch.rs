@@ -1035,12 +1035,8 @@ impl Editor {
             if let Some(img) = image_hit {
                 if img.mode == images::ImageMode::Inline && !img.revealed {
                     tab.revealed_inline_image = Some(img.range.start);
-                } else if img.mode == images::ImageMode::Inline
-                    && let Some(target) = page.link(m.column, hit).cloned()
-                {
-                    self.follow_link(target, false);
                 }
-            } else if let Some(target) = page.link(m.column, hit).cloned() {
+            } else if let Some(target) = page.clickable_link(m.column, hit).cloned() {
                 self.follow_link(target, false);
             }
         }
@@ -3901,5 +3897,319 @@ mod tests {
         );
         triple_click(&mut loose_ed, 0, 1, now);
         assert_eq!(&loose[loose_ed.tabs[0].selection.range()], "\n");
+    }
+
+    #[test]
+    fn clicking_inside_revealed_link_moves_cursor_while_pretty_and_ctrl_click_open() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let click_at = |ed: &mut crate::editor::Editor,
+                        column: u16,
+                        row: u16,
+                        modifiers: KeyModifiers,
+                        t: Instant| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                ed.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column,
+                        row,
+                        modifiers,
+                    }),
+                    80,
+                    15,
+                    t,
+                );
+            }
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.md");
+        let other_path = dir.path().join("other.md");
+        std::fs::write(&other_path, "# Other File\n").unwrap();
+
+        let text = "See [docs](other.md) and [sec](#heading)\n\n# Heading\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(main_path.clone(), Document::new(text.into()))],
+            false,
+        );
+        let mut now = Instant::now();
+
+        // 1. Shift-click `[docs](other.md)` to enter editing mode. In pretty
+        //    display mode row 0 is `See docs and sec`, so col 5 hits `o`
+        //    (offset 6).
+        click_at(&mut editor, 5, 0, KeyModifiers::SHIFT, now);
+        assert_eq!(editor.tabs.len(), 1);
+        assert_eq!(editor.tabs[0].selection, Selection::at(6));
+
+        // 2. While editing inside `[docs](other.md)`, row 0 renders `See
+        //    [docs](other.md) and sec`. Plain clicks inside the URL, label,
+        //    opening `[`, and closing `)` move the cursor without opening
+        //    `other.md`.
+        now += Duration::from_secs(1);
+        let other_col = text.find("other").unwrap() as u16 + 2;
+        click_at(&mut editor, other_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(editor.tabs.len(), 1);
+        assert_eq!(editor.tabs[0].path.as_deref(), Some(main_path.as_path()));
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(usize::from(other_col))
+        );
+
+        now += Duration::from_secs(1);
+        let close_col = text.find(')').unwrap() as u16;
+        click_at(&mut editor, close_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(editor.tabs.len(), 1);
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(usize::from(close_col))
+        );
+
+        // Double-clicking a word inside the revealed link selects that word
+        // instead of opening the link.
+        now += Duration::from_secs(1);
+        let word_col = text.find("other").unwrap() as u16 + 1;
+        click_at(&mut editor, word_col, 0, KeyModifiers::NONE, now);
+        now += Duration::from_millis(100);
+        click_at(&mut editor, word_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(editor.tabs.len(), 1);
+        assert_eq!(&text[editor.tabs[0].selection.range()], "other.md");
+
+        // Clicking `[` moves cursor to the start boundary without opening the
+        // link (and collapses the link on the next frame).
+        now += Duration::from_secs(1);
+        let open_col = text.find('[').unwrap() as u16;
+        click_at(&mut editor, open_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(editor.tabs.len(), 1);
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(usize::from(open_col))
+        );
+
+        // 3. Now cursor is at `[` (pretty display mode again). Plain click on
+        //    `sec` follows `#heading`.
+        now += Duration::from_secs(1);
+        let sec_pretty_col = "See docs and ".len() as u16 + 1;
+        click_at(&mut editor, sec_pretty_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(text.find("# Heading").unwrap())
+        );
+
+        // 4. Re-enter `[docs](other.md)` via Shift-click, then verify clicking
+        //    the second (still pretty) link `sec` opens `#heading`, and verify
+        //    Ctrl-click inside the revealed `[docs](other.md)` opens `other.md`
+        //    in a new tab.
+        now += Duration::from_secs(1);
+        click_at(&mut editor, 5, 0, KeyModifiers::SHIFT, now);
+        assert_eq!(editor.tabs[0].selection, Selection::at(6));
+
+        now += Duration::from_secs(1);
+        let sec_when_first_revealed = "See [docs](other.md) and ".len() as u16 + 1;
+        click_at(
+            &mut editor,
+            sec_when_first_revealed,
+            0,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].selection,
+            Selection::at(text.find("# Heading").unwrap())
+        );
+
+        // Enter `[docs](other.md)` again and Ctrl-click inside its URL.
+        now += Duration::from_secs(1);
+        click_at(&mut editor, 5, 0, KeyModifiers::SHIFT, now);
+        assert_eq!(editor.tabs[0].selection, Selection::at(6));
+
+        now += Duration::from_secs(1);
+        click_at(&mut editor, other_col, 0, KeyModifiers::CONTROL, now);
+        assert_eq!(editor.tabs.len(), 2);
+        assert_eq!(editor.active, 1);
+        assert_eq!(editor.tabs[1].path.as_deref(), Some(other_path.as_path()));
+
+        // 5. After Ctrl-K inserts `[text](url)`, clicking on `url` moves the
+        //    cursor inside `url` instead of trying to follow it.
+        let mut ctrl_k_ed = crate::editor::Editor::new(
+            vec![Tab::new("new.md".into(), Document::new("hello ".into()))],
+            false,
+        );
+        ctrl_k_ed.tabs[0].selection = Selection::at(6);
+        ctrl_k_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(ctrl_k_ed.tabs[0].document.source(), "hello [text](url)");
+        now += Duration::from_secs(1);
+        let url_col = "hello [text](u".len() as u16;
+        click_at(&mut ctrl_k_ed, url_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(
+            ctrl_k_ed.tabs[0].selection,
+            Selection::at(usize::from(url_col))
+        );
+        assert!(
+            !ctrl_k_ed.message.contains("Cannot follow link"),
+            "unexpected message: {}",
+            ctrl_k_ed.message
+        );
+    }
+
+    #[test]
+    fn revealed_multiline_html_table_footnote_and_linked_image_clicks_stay_in_place() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let click_at = |ed: &mut crate::editor::Editor,
+                        column: u16,
+                        row: u16,
+                        modifiers: KeyModifiers,
+                        t: Instant| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                ed.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column,
+                        row,
+                        modifiers,
+                    }),
+                    80,
+                    15,
+                    t,
+                );
+            }
+        };
+
+        let mut now = Instant::now();
+
+        // 1. Multiline blockquoted HTML link: editing on line 1 suppresses
+        //    plain click on line 2, while Ctrl-click still jumps.
+        let html_text = "> <a href=\"#dest\">first\n> second</a>\n\n# Dest\n";
+        let mut html_ed = crate::editor::Editor::new(
+            vec![Tab::new("h.md".into(), Document::new(html_text.into()))],
+            false,
+        );
+        let first_off = html_text.find("first").unwrap();
+        let second_off = html_text.find("second").unwrap();
+        html_ed.tabs[0].selection = Selection::at(first_off);
+        click_at(&mut html_ed, 4, 1, KeyModifiers::NONE, now);
+        assert_eq!(html_ed.tabs[0].selection, Selection::at(second_off + 2));
+        now += Duration::from_secs(1);
+        click_at(&mut html_ed, 4, 1, KeyModifiers::CONTROL, now);
+        assert_eq!(
+            html_ed.tabs[0].selection,
+            Selection::at(html_text.find("# Dest").unwrap())
+        );
+
+        // 2. Link inside a GFM table: pretty click jumps; editing inside moves
+        //    cursor; Ctrl-click still jumps.
+        let table_text = "| [go](#dest) |\n| --- |\n\n# Dest\n";
+        let mut table_ed = crate::editor::Editor::new(
+            vec![Tab::new("t.md".into(), Document::new(table_text.into()))],
+            false,
+        );
+        table_ed.tabs[0].selection = Selection::at(table_text.len());
+        // Pretty table row 0 is ` go `; col 1 is `g` (offset 3), col 2 is `o`
+        // (offset 4).
+        now += Duration::from_secs(1);
+        click_at(&mut table_ed, 1, 0, KeyModifiers::SHIFT, now);
+        assert_eq!(
+            table_ed.tabs[0].selection,
+            Selection::at(table_text.find("go").unwrap())
+        );
+        // Revealed row 0 is ` [go](#dest) `; col 7 is `d` in `#dest`.
+        now += Duration::from_secs(1);
+        click_at(&mut table_ed, 7, 0, KeyModifiers::NONE, now);
+        assert_eq!(
+            table_ed.tabs[0].selection,
+            Selection::at(table_text.find("dest").unwrap())
+        );
+        now += Duration::from_secs(1);
+        click_at(&mut table_ed, 7, 0, KeyModifiers::CONTROL, now);
+        assert_eq!(
+            table_ed.tabs[0].selection,
+            Selection::at(table_text.find("# Dest").unwrap())
+        );
+
+        // 3. Inline image wrapped in a Markdown link: click 1 reveals image and
+        //    link; click 2 inside revealed image or URL moves cursor;
+        //    Ctrl-click follows the wrapping link.
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("thumb.png"), 40, 20, [200, 100, 50, 255]);
+        let img_text = "Click [![alt](thumb.png)](#dest) now\n\n# Dest\n";
+        let mut img_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("img.md"),
+                Document::new(img_text.into()),
+            )],
+            true,
+        );
+        img_ed.images = crate::images::ImageStore::synchronous();
+        now += Duration::from_secs(1);
+        // Click collapsed thumbnail at col 7: reveals inline image and link.
+        click_at(&mut img_ed, 7, 0, KeyModifiers::NONE, now);
+        let img_start = img_text.find("![").unwrap();
+        assert_eq!(img_ed.tabs[0].selection, Selection::at(img_start));
+        assert_eq!(img_ed.tabs[0].revealed_inline_image, Some(img_start));
+
+        // Plain click inside revealed image source `thumb.png` moves cursor
+        // instead of following `#dest`.
+        now += Duration::from_secs(1);
+        let thumb_col = img_text.find("thumb").unwrap() as u16 + 2;
+        click_at(&mut img_ed, thumb_col, 0, KeyModifiers::NONE, now);
+        assert_eq!(
+            img_ed.tabs[0].selection,
+            Selection::at(usize::from(thumb_col))
+        );
+
+        // Ctrl-click inside revealed image source still follows `#dest`.
+        now += Duration::from_secs(1);
+        click_at(&mut img_ed, thumb_col, 0, KeyModifiers::CONTROL, now);
+        assert_eq!(
+            img_ed.tabs[0].selection,
+            Selection::at(img_text.find("# Dest").unwrap())
+        );
+
+        // 4. Footnote reference: plain click from outside jumps, editing inside
+        //    moves cursor, Ctrl-click still jumps.
+        let foot_text = "See [^note]\n\n[^note]: body\n";
+        let mut foot_ed = crate::editor::Editor::new(
+            vec![Tab::new("f.md".into(), Document::new(foot_text.into()))],
+            false,
+        );
+        now += Duration::from_secs(1);
+        click_at(&mut foot_ed, 6, 0, KeyModifiers::NONE, now);
+        let def_off = foot_text.find("[^note]:").unwrap();
+        assert_eq!(foot_ed.tabs[0].selection, Selection::at(def_off));
+        // Clicking `[^note]:` while cursor is at its start boundary jumps back.
+        now += Duration::from_secs(1);
+        click_at(&mut foot_ed, 2, 2, KeyModifiers::NONE, now);
+        let ref_off = foot_text.find("[^note]").unwrap();
+        assert_eq!(foot_ed.tabs[0].selection, Selection::at(ref_off));
+        // Move strictly inside `[^note]` via Shift-click, then plain click
+        // inside moves cursor instead of jumping.
+        now += Duration::from_secs(1);
+        click_at(&mut foot_ed, 6, 0, KeyModifiers::SHIFT, now);
+        assert_eq!(foot_ed.tabs[0].selection, Selection::at(6));
+        now += Duration::from_secs(1);
+        click_at(&mut foot_ed, 8, 0, KeyModifiers::NONE, now);
+        assert_eq!(foot_ed.tabs[0].selection, Selection::at(8));
+        now += Duration::from_secs(1);
+        click_at(&mut foot_ed, 8, 0, KeyModifiers::CONTROL, now);
+        assert_eq!(foot_ed.tabs[0].selection, Selection::at(def_off));
     }
 }

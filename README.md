@@ -119,8 +119,9 @@ renders equation text to match.
   `<user@example.com>`), and HTML links (`<a href="...">text</a>`) hide their link syntax when the
   cursor is outside and reveal it when editing inside. Moving the cursor onto a link previews its
   target in the status bar. Bare URLs in plain text are not auto-detected as links.
-- Click an underlined link to follow it. To edit a link instead, Shift-click it, drag to select, or
-  move into it with the arrow keys.
+- Click an underlined link in display mode to follow it. To edit a link instead, Shift-click it,
+  drag to select, or move into it with the arrow keys. While editing inside a link, clicking moves
+  the cursor instead of following it; Ctrl-click still opens it in a new tab.
 - Click a local file link to open it in the current tab, or Ctrl-click to open it in a new tab.
   Links also open in a new tab when the current file has unsaved edits. Use `#heading-name` to jump
   to a Markdown or HTML heading (by explicit `#id` or heading slug) in the current file or another

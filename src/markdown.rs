@@ -99,43 +99,81 @@ impl Image {
 }
 
 #[derive(Clone)]
-pub struct Link {
-    pub range: Range<usize>,
-    pub label: Option<Range<usize>>,
-    pub target: Target,
+pub(super) enum LinkSyntax {
+    /// Single-span link whose opening and closing delimiters around `label`
+    /// are hidden in pretty display mode.
+    Inline { label: Range<usize> },
+    /// Segment of a multiline or suppressed-overlap HTML link whose full
+    /// `outer` span hides `open`/`close` tags via `Style::LinkSyntax`.
+    Segmented {
+        outer: Range<usize>,
+        open: usize,
+        close: usize,
+    },
+    /// Link without hidden delimiters (footnotes, empty-label links,
+    /// non-hidable HTML anchors, or standalone anchor image wrappers).
+    Plain { outer: Range<usize> },
+}
+
+/// Cursor-independent link record stored in [`Index`].
+#[derive(Clone)]
+pub(super) struct IndexLink {
+    pub(super) range: Range<usize>,
+    pub(super) syntax: LinkSyntax,
+    pub(super) target: Target,
     /// Full enclosing link length used to pick the innermost link when nested
     /// Markdown and HTML links overlap, even when a multiline HTML link is
     /// split into per-line segments.
-    pub(crate) span_len: usize,
+    pub(super) span_len: usize,
 }
 
-impl Link {
-    pub(crate) fn new(
+impl IndexLink {
+    pub(super) fn new(
         range: Range<usize>,
         label: Option<Range<usize>>,
         target: Target,
     ) -> Self {
         let span_len = range.len();
+        let syntax = match label {
+            Some(label) => LinkSyntax::Inline { label },
+            None => LinkSyntax::Plain {
+                outer: range.clone(),
+            },
+        };
         Self {
             range,
-            label,
+            syntax,
             target,
             span_len,
         }
     }
 
-    pub(crate) fn segment(
+    pub(super) fn segment(
         range: Range<usize>,
+        syntax: LinkSyntax,
         span_len: usize,
         target: Target,
     ) -> Self {
         Self {
             range,
-            label: None,
+            syntax,
             target,
             span_len,
         }
     }
+}
+
+#[derive(Clone)]
+pub struct Link {
+    pub range: Range<usize>,
+    pub target: Target,
+    /// True when the link is currently revealed for editing rather than in
+    /// pretty display mode.
+    pub revealed: bool,
+    /// Full enclosing link length used to pick the innermost link when nested
+    /// Markdown and HTML links overlap, even when a multiline HTML link is
+    /// split into per-line segments.
+    pub(crate) span_len: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,7 +564,7 @@ pub(crate) struct BlockSpan {
 #[derive(Default)]
 pub struct Index {
     spans: Vec<Span>,
-    links: Vec<Link>,
+    links: Vec<IndexLink>,
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
     no_spell: Vec<Range<usize>>,
@@ -633,7 +671,7 @@ impl Index {
 
     fn link(
         &mut self,
-        link: Link,
+        link: IndexLink,
     ) {
         self.push(link.range.clone(), Style::Link(self.links.len()));
         self.links.push(link);

@@ -9,7 +9,8 @@ use md_syntax::html::HtmlLink;
 
 use super::Image;
 use super::Index;
-use super::Link;
+use super::IndexLink;
+use super::LinkSyntax;
 use super::Script;
 use super::Style;
 use super::Target;
@@ -138,7 +139,7 @@ fn apply_html_links(
         let multiline = has_line_break(source, link.range);
         let has_suppressed = overlaps_text_ranges(&html_doc.suppressed_images, link.range);
         if !multiline && !has_suppressed {
-            result.link(Link::new(
+            result.link(IndexLink::new(
                 range,
                 can_hide.then_some(inner.start()..inner.end()),
                 Target::Url(Arc::clone(&link.href)),
@@ -149,20 +150,26 @@ fn apply_html_links(
             // and raw-text bodies) while hiding/revealing the opening and
             // closing tags as one unit.
             let full_len = range.len();
-            if can_hide {
-                result.push(
-                    range.clone(),
-                    Style::LinkSyntax {
-                        open: link.open_tag.len(),
-                        close: link.close_tag.len(),
-                    },
-                );
-            }
+            let syntax = if can_hide {
+                let open = link.open_tag.len();
+                let close = link.close_tag.len();
+                result.push(range.clone(), Style::LinkSyntax { open, close });
+                LinkSyntax::Segmented {
+                    outer: range.clone(),
+                    open,
+                    close,
+                }
+            } else {
+                LinkSyntax::Plain {
+                    outer: range.clone(),
+                }
+            };
             emit_html_link_segments(
                 source,
                 content_lines,
                 &html_doc.suppressed_images,
                 range,
+                &syntax,
                 full_len,
                 &link.href,
                 result,
@@ -182,11 +189,15 @@ fn apply_html_links(
             // enclosing tag and keeps nested Markdown links of equal inner
             // length higher priority.
             let span_len = wrap_range.len().max(img_range.len()).saturating_add(1);
+            let syntax = LinkSyntax::Plain {
+                outer: wrap_range.start()..wrap_range.end(),
+            };
             emit_html_link_segments(
                 source,
                 content_lines,
                 &html_doc.suppressed_images,
                 img_range,
+                &syntax,
                 span_len,
                 href,
                 result,
@@ -285,18 +296,25 @@ fn apply_html_rules_and_entities(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_html_link_segments(
     source: &dyn TextSource,
     content_lines: &[TextRange],
     suppressed: &[TextRange],
     range: Range<usize>,
+    syntax: &LinkSyntax,
     span_len: usize,
     href: &Arc<str>,
     result: &mut Index,
 ) {
     for_each_content_segment(source, content_lines, range, |content_seg| {
         for_each_unsuppressed_segment(suppressed, content_seg, |seg| {
-            result.link(Link::segment(seg, span_len, Target::Url(Arc::clone(href))));
+            result.link(IndexLink::segment(
+                seg,
+                syntax.clone(),
+                span_len,
+                Target::Url(Arc::clone(href)),
+            ));
         });
     });
 }

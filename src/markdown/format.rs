@@ -10,6 +10,8 @@ use super::Format;
 use super::FormatText;
 use super::Formats;
 use super::Index;
+use super::Link;
+use super::LinkSyntax;
 use super::Markdown;
 use super::Style;
 use super::Task;
@@ -76,12 +78,11 @@ impl Index {
             let (open, close, style) = match span.style {
                 Style::Link(i) => {
                     let link = &self.links[i];
-                    links.push(link.clone());
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.modifiers |= Effects::UNDERLINE;
                     }
-                    if let Some(label) = &link.label {
-                        hide_syntax_pair(
+                    let revealed = match &link.syntax {
+                        LinkSyntax::Inline { label } => hide_syntax_pair(
                             &mut result,
                             base,
                             window.end,
@@ -90,13 +91,27 @@ impl Index {
                             label.end..range.end,
                             cursor,
                             active_match,
-                        );
-                    }
+                        ),
+                        LinkSyntax::Segmented { outer, open, close } => is_syntax_revealed(
+                            outer,
+                            outer.start..outer.start.saturating_add(*open),
+                            outer.end.saturating_sub(*close)..outer.end,
+                            cursor,
+                            active_match,
+                        ),
+                        LinkSyntax::Plain { outer } => outer.start < cursor && cursor < outer.end,
+                    };
+                    links.push(Link {
+                        range: link.range.clone(),
+                        target: link.target.clone(),
+                        revealed,
+                        span_len: link.span_len,
+                    });
                     continue;
                 }
                 Style::LinkSyntax { open, close } => {
                     if range.len() > open + close {
-                        hide_syntax_pair(
+                        let _ = hide_syntax_pair(
                             &mut result,
                             base,
                             window.end,
@@ -600,6 +615,18 @@ fn horizontal_rule(
     }
 }
 
+fn is_syntax_revealed(
+    outer: &Range<usize>,
+    open: Range<usize>,
+    close: Range<usize>,
+    cursor: usize,
+    active_match: Option<&Range<usize>>,
+) -> bool {
+    let cursor_inside = outer.start < cursor && cursor < outer.end;
+    let match_in_syntax = active_match.is_some_and(|m| overlaps(m, open) || overlaps(m, close));
+    cursor_inside || match_in_syntax
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hide_syntax_pair(
     formats: &mut [Format],
@@ -610,12 +637,9 @@ fn hide_syntax_pair(
     close: Range<usize>,
     cursor: usize,
     active_match: Option<&Range<usize>>,
-) {
-    let cursor_inside = outer.start < cursor && cursor < outer.end;
-    let match_in_syntax =
-        active_match.is_some_and(|m| overlaps(m, open.clone()) || overlaps(m, close.clone()));
-    if cursor_inside || match_in_syntax {
-        return;
+) -> bool {
+    if is_syntax_revealed(&outer, open.clone(), close.clone(), cursor, active_match) {
+        return true;
     }
     let local = |i: usize| i.clamp(base, window_end) - base;
     hide(
@@ -628,6 +652,7 @@ fn hide_syntax_pair(
         local(close.start)..local(close.end),
         Visibility::HiddenClosing,
     );
+    false
 }
 
 fn hide(
@@ -2891,5 +2916,199 @@ mod tests {
         let ital_start = after_str.find("ital").unwrap();
         assert!(md.formats[ital_start].modifiers.contains(Effects::ITALIC));
         assert!(md.formats[ital_start - 1].is_hidden());
+    }
+
+    #[test]
+    fn clickable_link_matches_pretty_display_mode_across_link_forms() {
+        // 1. Standard Markdown link: pretty mode is clickable; cursor inside or
+        //    an active Find match on closing syntax reveals it and suppresses
+        //    plain click while keeping `Page::link` (Ctrl-click) intact.
+        let text = "See [docs](#target) and <https://example.org> and [](empty.md)";
+        let outside = layout(text, 0, 80, 10, false);
+        let docs_col = "See ".len() as u16;
+        let docs_hit = outside.hit(docs_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            outside.clickable_link(docs_col, docs_hit),
+            Some(&Target::Url("#target".into()))
+        );
+        assert_eq!(
+            outside.link(docs_col, docs_hit),
+            Some(&Target::Url("#target".into()))
+        );
+
+        let inside_docs = text.find("docs").unwrap();
+        let revealed = layout(text, inside_docs, 80, 10, false);
+        let url_col = text.find("#target").unwrap() as u16;
+        let url_hit = revealed.hit(url_col, 0, 0, 10).unwrap();
+        assert_eq!(revealed.clickable_link(url_col, url_hit), None);
+        assert_eq!(
+            revealed.link(url_col, url_hit),
+            Some(&Target::Url("#target".into()))
+        );
+
+        // Active Find match on the closing `)` reveals `[docs](#target)` even
+        // though `cursor == outer.end`.
+        let close_paren = text.find(')').unwrap();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let active_range = close_paren..close_paren + 1;
+        let matched = crate::layout::layout(
+            text,
+            Selection {
+                anchor: close_paren,
+                cursor: close_paren + 1,
+                drag_reveal: None,
+            },
+            crate::find::Highlights {
+                matches: std::slice::from_ref(&active_range),
+                active: Some(&active_range),
+            },
+            80,
+            10,
+            false,
+            &mut cache,
+        );
+        let matched_hit = matched.hit(url_col, 0, 0, 10).unwrap();
+        assert_eq!(matched.clickable_link(url_col, matched_hit), None);
+        assert_eq!(
+            matched.link(url_col, matched_hit),
+            Some(&Target::Url("#target".into()))
+        );
+
+        // Empty-label link is clickable when cursor is outside, not when
+        // inside.
+        let empty_start = text.find("[](empty.md)").unwrap();
+        let empty_col = outside.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.offset == empty_start + 3)
+            .unwrap()
+            .x;
+        let empty_hit = outside.hit(empty_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            outside.clickable_link(empty_col, empty_hit),
+            Some(&Target::Url("empty.md".into()))
+        );
+        let inside_empty = layout(text, empty_start + 1, 80, 10, false);
+        let inside_empty_col = inside_empty.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.offset == empty_start + 3)
+            .unwrap()
+            .x;
+        let inside_empty_hit = inside_empty.hit(inside_empty_col, 0, 0, 10).unwrap();
+        assert_eq!(
+            inside_empty.clickable_link(inside_empty_col, inside_empty_hit),
+            None
+        );
+        assert_eq!(
+            inside_empty.link(inside_empty_col, inside_empty_hit),
+            Some(&Target::Url("empty.md".into()))
+        );
+
+        // 2. Multiline HTML link: editing on line 1 reveals line 2 as well, and
+        //    an active match on `</a>` reveals both lines.
+        let multi = "> <a href=\"#target\">first\n> second</a>";
+        let multi_outside = layout(multi, multi.len(), 60, 10, false);
+        let line2_hit = multi_outside.hit(2, 1, 0, 10).unwrap();
+        assert_eq!(
+            multi_outside.clickable_link(2, line2_hit),
+            Some(&Target::Url("#target".into()))
+        );
+
+        let multi_edit = layout(multi, multi.find("first").unwrap(), 60, 10, false);
+        let line2_edit_hit = multi_edit.hit(2, 1, 0, 10).unwrap();
+        assert_eq!(multi_edit.clickable_link(2, line2_edit_hit), None);
+        assert_eq!(
+            multi_edit.link(2, line2_edit_hit),
+            Some(&Target::Url("#target".into()))
+        );
+
+        let close_tag = multi.find("</a>").unwrap()..multi.len();
+        let multi_matched = crate::layout::layout(
+            multi,
+            Selection {
+                anchor: close_tag.start,
+                cursor: close_tag.end,
+                drag_reveal: None,
+            },
+            crate::find::Highlights {
+                matches: std::slice::from_ref(&close_tag),
+                active: Some(&close_tag),
+            },
+            60,
+            10,
+            false,
+            &mut cache,
+        );
+        let line1_first_x = multi_matched.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.offset == multi.find("first").unwrap())
+            .unwrap()
+            .x;
+        let line1_hit = multi_matched.hit(line1_first_x, 0, 0, 10).unwrap();
+        assert_eq!(multi_matched.clickable_link(line1_first_x, line1_hit), None);
+        assert_eq!(
+            multi_matched.link(line1_first_x, line1_hit),
+            Some(&Target::Url("#target".into()))
+        );
+
+        // 3. Nested HTML + Markdown link: editing outer keeps inner pretty link
+        //    clickable; editing inner reveals both without falling back to
+        //    outer.
+        let nested = "<a href=\"#outer\">outer [inner](#inner)</a>";
+        let on_outer = layout(nested, nested.find("outer ").unwrap(), 80, 10, false);
+        let outer_x = on_outer.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.offset == nested.find("outer ").unwrap())
+            .unwrap()
+            .x;
+        let inner_x = on_outer.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.offset == nested.find("inner").unwrap())
+            .unwrap()
+            .x;
+        assert_eq!(
+            on_outer.clickable_link(outer_x, on_outer.hit(outer_x, 0, 0, 10).unwrap()),
+            None
+        );
+        assert_eq!(
+            on_outer.clickable_link(inner_x, on_outer.hit(inner_x, 0, 0, 10).unwrap()),
+            Some(&Target::Url("#inner".into()))
+        );
+
+        let on_inner = layout(nested, nested.find("inner").unwrap(), 80, 10, false);
+        let inner_edit_x = on_inner.rows[0]
+            .glyphs
+            .iter()
+            .find(|g| g.offset == nested.find("inner").unwrap())
+            .unwrap()
+            .x;
+        let inner_edit_hit = on_inner.hit(inner_edit_x, 0, 0, 10).unwrap();
+        assert_eq!(on_inner.clickable_link(inner_edit_x, inner_edit_hit), None);
+        assert_eq!(
+            on_inner.link(inner_edit_x, inner_edit_hit),
+            Some(&Target::Url("#inner".into()))
+        );
+
+        // 4. Footnote markers: clickable when cursor is at boundary, revealed
+        //    when cursor is strictly inside.
+        let foot = "See [^note]\n\n[^note]: body";
+        let def_start = foot.find("[^note]:").unwrap();
+        let at_def_start = layout(foot, def_start, 60, 10, false);
+        let def_hit = at_def_start.hit(2, 2, 0, 10).unwrap();
+        assert_eq!(
+            at_def_start.clickable_link(2, def_hit),
+            Some(&Target::Reference("note".into()))
+        );
+        let inside_def = layout(foot, def_start + 2, 60, 10, false);
+        let inside_def_hit = inside_def.hit(3, 2, 0, 10).unwrap();
+        assert_eq!(inside_def.clickable_link(3, inside_def_hit), None);
+        assert_eq!(
+            inside_def.link(3, inside_def_hit),
+            Some(&Target::Reference("note".into()))
+        );
     }
 }
