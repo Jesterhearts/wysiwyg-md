@@ -1468,7 +1468,11 @@ impl<'a> BlockParser<'a> {
                 ..
             } => {
                 let task = if self.options.task_lists {
-                    extract_task_marker(self.source, &mut children)
+                    extract_task_marker(
+                        self.source,
+                        &mut children,
+                        self.options.extended_task_lists,
+                    )
                 } else {
                     None
                 };
@@ -1748,6 +1752,7 @@ mod tests {
     use crate::ast::HeadingStyle;
     use crate::ast::HtmlBlockKind;
     use crate::ast::ListKind;
+    use crate::ast::TaskState;
     use crate::options::Options;
     use crate::span::TextRange;
     use crate::text::LabelKey;
@@ -1974,13 +1979,13 @@ mod tests {
         assert_eq!(*kind, ListKind::Bullet { marker: b'-' });
         assert!(*tight);
         assert_eq!(items.len(), 5);
-        assert!(!items[0].task.unwrap().checked);
-        assert!(!items[1].task.unwrap().checked);
+        assert_eq!(items[0].task.unwrap().state, TaskState::Unchecked);
+        assert_eq!(items[1].task.unwrap().state, TaskState::Unchecked);
         assert_eq!(items[1].task.unwrap().range.slice(src), "[\t]");
-        assert!(items[2].task.unwrap().checked);
-        assert!(!items[3].task.unwrap().checked);
+        assert_eq!(items[2].task.unwrap().state, TaskState::Checked);
+        assert_eq!(items[3].task.unwrap().state, TaskState::Unchecked);
         assert!(items[3].children.is_empty());
-        assert!(items[4].task.unwrap().checked);
+        assert_eq!(items[4].task.unwrap().state, TaskState::Checked);
         assert_eq!(items[4].children.len(), 1);
 
         let BlockKind::FootnoteDefinition {
@@ -2530,11 +2535,11 @@ mod tests {
             panic!("expected task list");
         };
         assert_eq!(items.len(), 3);
-        assert!(items[0].task.unwrap().checked);
+        assert_eq!(items[0].task.unwrap().state, TaskState::Checked);
         assert_eq!(items[0].task.unwrap().range.len(), 3);
-        assert!(!items[1].task.unwrap().checked);
+        assert_eq!(items[1].task.unwrap().state, TaskState::Unchecked);
         assert_eq!(items[1].task.unwrap().range.len(), 3);
-        assert!(!items[2].task.unwrap().checked);
+        assert_eq!(items[2].task.unwrap().state, TaskState::Unchecked);
         assert_eq!(items[2].task.unwrap().range.len(), 3);
     }
 
@@ -2610,7 +2615,7 @@ mod tests {
         let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
             panic!("expected list");
         };
-        assert!(items[0].task.unwrap().checked);
+        assert_eq!(items[0].task.unwrap().state, TaskState::Checked);
         assert_eq!(items[0].task.unwrap().range.slice(task_after_def), "[x]");
 
         // Raw multiline link reference label preserves line endings and
@@ -3063,15 +3068,40 @@ mod tests {
         assert_eq!(ordered.marker_bytes, 3);
         assert_eq!(ordered.marker_width, 4);
 
-        let task = parse_task_marker("[x]  done\n").expect("task");
-        assert!(task.checked);
+        let task = parse_task_marker("[x]  done\n", false).expect("task");
+        assert_eq!(task.state, TaskState::Checked);
         assert_eq!(task.marker_bytes, 3);
         assert_eq!(task.trailing_ws_bytes, 2);
-        assert!(parse_task_marker("[x]tight").is_none());
+        assert!(parse_task_marker("[x]tight", false).is_none());
         assert_eq!(
-            parse_task_marker("[ ]").map(|t| t.trailing_ws_bytes),
-            Some(0)
+            parse_task_marker("[ ]", false).map(|t| (t.state, t.trailing_ws_bytes)),
+            Some((TaskState::Unchecked, 0))
         );
+
+        // Extended partial and canceled markers require `extended: true`.
+        assert!(parse_task_marker("[~] wip", false).is_none());
+        assert!(parse_task_marker("[/] wip", false).is_none());
+        assert!(parse_task_marker("[-] dropped", false).is_none());
+
+        let partial_tilde = parse_task_marker("[~] wip\n", true).expect("partial tilde");
+        assert_eq!(partial_tilde.state, TaskState::Partial);
+        assert_eq!(partial_tilde.marker_bytes, 3);
+        assert_eq!(partial_tilde.trailing_ws_bytes, 1);
+
+        let partial_slash = parse_task_marker("[/]\twip", true).expect("partial slash");
+        assert_eq!(partial_slash.state, TaskState::Partial);
+        assert_eq!(partial_slash.marker_bytes, 3);
+        assert_eq!(partial_slash.trailing_ws_bytes, 1);
+
+        let canceled = parse_task_marker("[-]", true).expect("canceled");
+        assert_eq!(canceled.state, TaskState::Canceled);
+        assert_eq!(canceled.marker_bytes, 3);
+        assert_eq!(canceled.trailing_ws_bytes, 0);
+
+        assert!(parse_task_marker("[~]tight", true).is_none());
+        assert!(parse_task_marker("[/]tight", true).is_none());
+        assert!(parse_task_marker("[-]tight", true).is_none());
+        assert!(parse_task_marker("[-]: /url", true).is_none());
 
         let tbl = parse_blocks("| a | b |\n| - | - |\nc | d\n", Options::gfm());
         let BlockKind::Table { header, rows, .. } = &tbl.blocks[0].kind else {

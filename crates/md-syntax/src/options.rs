@@ -5,6 +5,9 @@ pub struct Options {
     pub tables: bool,
     /// GitHub Flavored Markdown task list checkboxes (`[ ]`, `[x]`).
     pub task_lists: bool,
+    /// Extended task list checkbox states (`[~]` and `[/]` for partial, `[-]`
+    /// for canceled) when `task_lists` is enabled.
+    pub extended_task_lists: bool,
     /// GitHub Flavored Markdown strikethrough (`~~text~~`, and `~text~` when
     /// `subscript` is disabled).
     pub strikethrough: bool,
@@ -47,6 +50,7 @@ impl Options {
         Self {
             tables: false,
             task_lists: false,
+            extended_task_lists: false,
             strikethrough: false,
             autolinks: false,
             alerts: false,
@@ -76,11 +80,12 @@ impl Options {
         }
     }
 
-    /// Full extended profile: GFM plus math, superscript, subscript, insert,
-    /// highlight, YAML (`---`) and TOML (`+++`) frontmatter, and heading
-    /// attributes.
+    /// Full extended profile: GFM plus extended task lists, math, superscript,
+    /// subscript, insert, highlight, YAML (`---`) and TOML (`+++`)
+    /// frontmatter, and heading attributes.
     pub const fn extended() -> Self {
         Self {
+            extended_task_lists: true,
             math: true,
             superscript: true,
             subscript: true,

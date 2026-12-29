@@ -4,6 +4,7 @@ use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::ListKind;
 use crate::ast::TaskMarker;
+use crate::ast::TaskState;
 use crate::span::TextRange;
 use crate::text::advance_columns;
 use crate::text::replace_nul;
@@ -408,29 +409,36 @@ fn strip_at_line_end(text: &str) -> &str {
     }
 }
 
-/// Parsed GFM task list checkbox (`[ ]`, `[x]`, `[X]`) at the start of a line.
+/// Parsed task list checkbox at the start of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParsedTaskMarker {
-    pub checked: bool,
+    pub state: TaskState,
     /// Byte length of the checkbox token itself (always `3`).
     pub marker_bytes: usize,
-    /// Byte length of GFM task whitespace immediately following the checkbox.
+    /// Byte length of ASCII task whitespace immediately following the checkbox.
     pub trailing_ws_bytes: usize,
 }
 
-/// Parses a GFM task list checkbox at the start of `text` (stopping at `\r` or
+/// Parses a task list checkbox at the start of `text` (stopping at `\r` or
 /// `\n`).
-pub fn parse_task_marker(text: &str) -> Option<ParsedTaskMarker> {
+///
+/// Always recognizes GFM checkboxes (`[ ]` / ASCII task whitespace and `[x]` /
+/// `[X]`). When `extended` is true, also recognizes `[~]` and `[/]` as
+/// [`TaskState::Partial`] and `[-]` as [`TaskState::Canceled`].
+pub fn parse_task_marker(
+    text: &str,
+    extended: bool,
+) -> Option<ParsedTaskMarker> {
     let bytes = text.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'[' || bytes[2] != b']' {
         return None;
     }
-    let checked = if matches!(bytes[1], b'x' | b'X') {
-        true
-    } else if is_task_ascii_ws(bytes[1]) {
-        false
-    } else {
-        return None;
+    let state = match bytes[1] {
+        b'x' | b'X' => TaskState::Checked,
+        b if is_task_ascii_ws(b) => TaskState::Unchecked,
+        b'~' | b'/' if extended => TaskState::Partial,
+        b'-' if extended => TaskState::Canceled,
+        _ => return None,
     };
     if let Some(&after) = bytes.get(3)
         && !is_task_ascii_ws(after)
@@ -443,18 +451,20 @@ pub fn parse_task_marker(text: &str) -> Option<ParsedTaskMarker> {
         .take_while(|&&b| is_task_ascii_ws(b))
         .count();
     Some(ParsedTaskMarker {
-        checked,
+        state,
         marker_bytes: 3,
         trailing_ws_bytes,
     })
 }
 
-/// Extracts a 3-byte GFM task list marker (`[ ]`, `[\t]`, `[\x0B]`, `[\x0C]`,
-/// `[x]`, `[X]`) from the start of a list item's first paragraph, updating or
-/// removing the paragraph when only the checkbox occupied the first line.
+/// Extracts a 3-byte task list marker (`[ ]`, `[\t]`, `[\x0B]`, `[\x0C]`,
+/// `[x]`, `[X]`, and when `extended` is true, `[~]`, `[/]`, `[-]`) from the
+/// start of a list item's first paragraph, updating or removing the paragraph
+/// when only the checkbox occupied the first line.
 pub(crate) fn extract_task_marker(
     source: &str,
     children: &mut Vec<Block>,
+    extended: bool,
 ) -> Option<TaskMarker> {
     let first_idx = children
         .iter()
@@ -465,7 +475,7 @@ pub(crate) fn extract_task_marker(
     };
     let first_line = lines.first_mut()?;
     let slice = first_line.range.slice(source);
-    let parsed = parse_task_marker(slice)?;
+    let parsed = parse_task_marker(slice, extended)?;
     let task_range = TextRange::new(
         first_line.range.start(),
         first_line.range.start() + parsed.marker_bytes,
@@ -500,7 +510,7 @@ pub(crate) fn extract_task_marker(
     }
     Some(TaskMarker {
         range: task_range,
-        checked: parsed.checked,
+        state: parsed.state,
     })
 }
 

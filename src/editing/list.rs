@@ -645,7 +645,10 @@ fn parse_list_marker_at(
         }
     };
     let after_ws = &line[marker_pos + parsed.marker_bytes + parsed.ws_bytes..];
-    if let Some(task) = md_syntax::parse_task_marker(after_ws) {
+    if let Some(task) = md_syntax::parse_task_marker(
+        after_ws,
+        crate::markdown::md_syntax_options().extended_task_lists,
+    ) {
         let task_len = task.marker_bytes + task.trailing_ws_bytes.min(1);
         return Some(ListMarkerInfo {
             indent_len: parsed.indent_bytes,
@@ -1335,13 +1338,31 @@ mod tests {
         };
 
         // 5. Empty task marker without trailing space clears cleanly on Enter.
-        let mut editor = crate::editor::Editor::new(
-            vec![Tab::new("et.md".into(), Document::new("- [ ]\n".into()))],
-            false,
-        );
-        editor.tabs[0].selection = Selection::at(5);
-        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(editor.tabs[0].document.source(), "\n");
+        for marker in ["- [ ]\n", "- [~]\n", "- [/]\n", "- [-]\n"] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("et.md".into(), Document::new(marker.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(5);
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), "\n");
+        }
+
+        // Partial and canceled task items continue with an unchecked marker.
+        for (line, expected) in [
+            ("- [~] wip", "- [~] wip\n- [ ] "),
+            ("- [/] wip", "- [/] wip\n- [ ] "),
+            ("- [-] dropped", "- [-] dropped\n- [ ] "),
+            ("1. [~] step", "1. [~] step\n2. [ ] "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("pt.md".into(), Document::new(line.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(line.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), expected);
+        }
     }
 
     #[test]

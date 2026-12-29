@@ -143,7 +143,7 @@ pub(super) fn build_index_from_blocks_with_html(
                 if let Some(task) = item.task {
                     let tr = task.range.start()..task.range.end();
                     if clip_overlaps(clip_window.as_ref(), &tr) {
-                        result.push(tr, Style::Task(task.checked));
+                        result.push(tr, Style::Task(task.state));
                     }
                 }
                 for child in item.children.iter().rev() {

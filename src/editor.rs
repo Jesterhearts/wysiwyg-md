@@ -633,7 +633,7 @@ impl Editor {
         if check_range.end > tab.document.text.byte_len() {
             return;
         }
-        let replacement = if task.checked { " " } else { "x" };
+        let replacement = toggled_task_marker(task.state);
         let changed = tab.document.text.byte_slice(check_range.clone()) != replacement;
         tab.adjust_details_after_edit(&check_range, replacement.len());
         update_stable_preview(
@@ -789,6 +789,13 @@ impl Editor {
         let quit = self.dispatch(input, &bar, view, height, page, top, now);
         self.images.set_gesture_frozen(self.is_dragging());
         quit
+    }
+}
+
+fn toggled_task_marker(state: markdown::TaskState) -> &'static str {
+    match state {
+        markdown::TaskState::Unchecked | markdown::TaskState::Partial => "x",
+        markdown::TaskState::Checked | markdown::TaskState::Canceled => " ",
     }
 }
 

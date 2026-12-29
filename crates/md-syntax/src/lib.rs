@@ -38,6 +38,7 @@ pub use ast::SyntaxTree;
 pub use ast::TableCell;
 pub use ast::TableRow;
 pub use ast::TaskMarker;
+pub use ast::TaskState;
 pub use ast::TextLine;
 pub use ast_ops::shift_block;
 pub use ast_ops::shift_inlines;

@@ -13,6 +13,7 @@ use super::Index;
 use super::Markdown;
 use super::Style;
 use super::Task;
+use super::TaskState;
 use super::Visibility;
 use crate::style::AnsiColor;
 use crate::style::Effects;
@@ -144,7 +145,7 @@ impl Index {
                     );
                     continue;
                 }
-                Style::Task(checked) => {
+                Style::Task(state) => {
                     if range.start >= base && range.end <= window.end {
                         let start = range.start - base;
                         let end = range.end - base;
@@ -152,20 +153,13 @@ impl Index {
                             || active_match.is_some_and(|m| overlaps(m, range.clone()));
                         tasks.push(Task {
                             range: range.clone(),
-                            checked,
+                            state,
                             revealed: is_revealed,
                         });
                         if !is_revealed {
-                            result[start].text =
-                                FormatText::Static(if checked { "\u{2611}" } else { "\u{2610}" });
-                            result[start].foreground = Some(
-                                if checked {
-                                    AnsiColor::Green
-                                } else {
-                                    AnsiColor::Cyan
-                                }
-                                .into(),
-                            );
+                            let (glyph, color) = task_glyph_and_color(state);
+                            result[start].text = FormatText::Static(glyph);
+                            result[start].foreground = Some(color.into());
                             hide(&mut result, start + 1..end, Visibility::HiddenClosing);
                         }
                     }
@@ -512,6 +506,15 @@ fn number_item(
     }
     formats[start].text = FormatText::ListNumber(number);
     hide(formats, start + 1..end, Visibility::HiddenClosing);
+}
+
+fn task_glyph_and_color(state: TaskState) -> (&'static str, AnsiColor) {
+    match state {
+        TaskState::Unchecked => ("\u{2610}", AnsiColor::Cyan),
+        TaskState::Checked => ("\u{2611}", AnsiColor::Green),
+        TaskState::Partial => ("\u{25E9}", AnsiColor::Yellow),
+        TaskState::Canceled => ("\u{2612}", AnsiColor::Red),
+    }
 }
 
 fn bullet_item(
@@ -1233,6 +1236,155 @@ mod tests {
             );
         }
         assert_eq!(rendered_line(&mut editor, 0), "\u{2022} [x] Todo");
+    }
+
+    #[test]
+    fn partial_and_canceled_task_checkboxes_render_colors_reveal_and_toggle() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let text = "- [~] Tilde\n- [/] Slash\n- [-] Dropped\n";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("tasks.md".into(), Document::new(text.into()))],
+            false,
+        );
+        // Move cursor to the end so every checkbox renders collapsed.
+        editor.tabs[0].selection = Selection::at(text.len());
+        let view = crate::layout::View {
+            width: 40,
+            height: 6,
+            kitty: false,
+            explicit_width: false,
+        };
+        let row_snapshot = |editor: &mut crate::editor::Editor,
+                            row_idx: usize|
+         -> (String, Option<crate::style::Color>) {
+            let tab = &mut editor.tabs[0];
+            let index = tab.document.preview(&mut editor.syntax);
+            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let page = view.page(&window, index, tab.selection, Default::default());
+            let line: String = page.rows[row_idx].glyphs.iter().map(|g| g.text).collect();
+            let color = page.rows[row_idx].glyphs[2].foreground;
+            (line, color)
+        };
+
+        assert_eq!(
+            row_snapshot(&mut editor, 0),
+            (
+                "\u{2022} \u{25E9} Tilde".to_string(),
+                Some(AnsiColor::Yellow.into())
+            )
+        );
+        assert_eq!(
+            row_snapshot(&mut editor, 1),
+            (
+                "\u{2022} \u{25E9} Slash".to_string(),
+                Some(AnsiColor::Yellow.into())
+            )
+        );
+        assert_eq!(
+            row_snapshot(&mut editor, 2),
+            (
+                "\u{2022} \u{2612} Dropped".to_string(),
+                Some(AnsiColor::Red.into())
+            )
+        );
+
+        let now = Instant::now();
+        let click = |editor: &mut crate::editor::Editor,
+                     col: u16,
+                     row: u16,
+                     modifiers: KeyModifiers,
+                     at: Instant| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                editor.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: col,
+                        row,
+                        modifiers,
+                    }),
+                    40,
+                    7,
+                    at,
+                );
+            }
+        };
+
+        // Clicking [~] marks it checked ([x], green).
+        click(&mut editor, 2, 0, KeyModifiers::NONE, now);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "- [x] Tilde\n- [/] Slash\n- [-] Dropped\n"
+        );
+        assert_eq!(
+            row_snapshot(&mut editor, 0),
+            (
+                "\u{2022} \u{2611} Tilde".to_string(),
+                Some(AnsiColor::Green.into())
+            )
+        );
+
+        // Pressing Space on [/] marks it checked ([x], green).
+        let slash_start = editor.tabs[0]
+            .document
+            .source()
+            .find("[/]")
+            .expect("slash task");
+        editor.tabs[0].selection = Selection::at(slash_start);
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            40,
+            7,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "- [x] Tilde\n- [x] Slash\n- [-] Dropped\n"
+        );
+        assert_eq!(
+            row_snapshot(&mut editor, 1),
+            (
+                "\u{2022} \u{2611} Slash".to_string(),
+                Some(AnsiColor::Green.into())
+            )
+        );
+
+        // Clicking [-] resets it to unchecked ([ ], cyan).
+        let t2 = now + Duration::from_secs(1);
+        click(&mut editor, 2, 2, KeyModifiers::NONE, t2);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "- [x] Tilde\n- [x] Slash\n- [ ] Dropped\n"
+        );
+        assert_eq!(
+            row_snapshot(&mut editor, 2),
+            (
+                "\u{2022} \u{2610} Dropped".to_string(),
+                Some(AnsiColor::Cyan.into())
+            )
+        );
+
+        // Undo restores [-] and Shift-click reveals its raw brackets.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            40,
+            7,
+            t2,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "- [x] Tilde\n- [x] Slash\n- [-] Dropped\n"
+        );
+        let t3 = t2 + Duration::from_secs(1);
+        click(&mut editor, 2, 2, KeyModifiers::SHIFT, t3);
+        assert_eq!(row_snapshot(&mut editor, 2).0, "\u{2022} [-] Dropped");
     }
 
     #[test]

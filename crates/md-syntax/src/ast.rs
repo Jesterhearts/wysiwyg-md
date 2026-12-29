@@ -152,12 +152,26 @@ pub enum ListKind {
     Ordered { start: u64, delimiter: u8 },
 }
 
-/// Task list checkbox (`[ ]`, `[x]`, `[X]`).
+/// Completion state of a task list checkbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskState {
+    /// Unchecked checkbox (`[ ]` or ASCII task whitespace).
+    Unchecked,
+    /// Checked checkbox (`[x]` or `[X]`).
+    Checked,
+    /// Partially completed checkbox (`[~]` or `[/]`).
+    Partial,
+    /// Canceled checkbox (`[-]`).
+    Canceled,
+}
+
+/// Task list checkbox (`[ ]`, `[x]`, `[X]`, and when extended task lists are
+/// enabled, `[~]`, `[/]`, `[-]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TaskMarker {
-    /// Byte range of the 3-byte `[ ]` or `[x]` token.
+    /// Byte range of the 3-byte checkbox token.
     pub range: TextRange,
-    pub checked: bool,
+    pub state: TaskState,
 }
 
 /// One item inside a bullet or ordered list.

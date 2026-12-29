@@ -13,6 +13,7 @@ use md_syntax::LabelKey;
 use md_syntax::LinkKind;
 use md_syntax::ListKind;
 use md_syntax::Options;
+use md_syntax::TaskState;
 use md_syntax::heading_anchor;
 use md_syntax::parse;
 use md_syntax::plain_text;
@@ -607,8 +608,8 @@ Text with [^fn1] and [^missing].
     match &gfm.blocks[1].kind {
         BlockKind::List { items, .. } => {
             assert_eq!(items.len(), 2);
-            assert_eq!(items[0].task.map(|t| t.checked), Some(false));
-            assert_eq!(items[1].task.map(|t| t.checked), Some(true));
+            assert_eq!(items[0].task.map(|t| t.state), Some(TaskState::Unchecked));
+            assert_eq!(items[1].task.map(|t| t.state), Some(TaskState::Checked));
         }
         other => panic!("expected task list, got {other:?}"),
     }
@@ -801,6 +802,57 @@ x^2^ + H~2~O + ~~old~~ + ++new++ + ==mark== + $a_1 + b^2$ + $$\\sum_{i=1}^n i$$
             | InlineKind::InlineMath { .. }
             | InlineKind::DisplayMath { .. }
     )));
+
+    // Extended task list markers (`[~]`, `[/]`, `[-]`) parse under
+    // `Options::extended()` and stay plain text under `Options::gfm()` or
+    // when `task_lists` is disabled.
+    let task_src = "- [~] wip\n- [/] half\n- [-] dropped\n- [~]tight\n- [-]: /url\n- [/]\n";
+    let task_ext = parse(task_src, Options::extended());
+    let BlockKind::List { items, .. } = &task_ext.blocks[0].kind else {
+        panic!("expected extended task list");
+    };
+    assert_eq!(items.len(), 6);
+    assert_eq!(items[0].task.map(|t| t.state), Some(TaskState::Partial));
+    assert_eq!(items[0].task.unwrap().range.slice(task_src), "[~]");
+    assert_eq!(
+        plain_text(task_src, paragraph_inlines(&items[0].children[0])),
+        "wip"
+    );
+    assert_eq!(items[1].task.map(|t| t.state), Some(TaskState::Partial));
+    assert_eq!(items[1].task.unwrap().range.slice(task_src), "[/]");
+    assert_eq!(
+        plain_text(task_src, paragraph_inlines(&items[1].children[0])),
+        "half"
+    );
+    assert_eq!(items[2].task.map(|t| t.state), Some(TaskState::Canceled));
+    assert_eq!(items[2].task.unwrap().range.slice(task_src), "[-]");
+    assert_eq!(
+        plain_text(task_src, paragraph_inlines(&items[2].children[0])),
+        "dropped"
+    );
+    assert!(items[3].task.is_none());
+    assert!(items[4].task.is_none());
+    assert_eq!(items[5].task.map(|t| t.state), Some(TaskState::Partial));
+    assert!(items[5].children.is_empty());
+
+    let task_gfm = parse(task_src, Options::gfm());
+    let BlockKind::List { items, .. } = &task_gfm.blocks[0].kind else {
+        panic!("expected GFM list");
+    };
+    assert!(items.iter().all(|it| it.task.is_none()));
+
+    let task_disabled = parse(
+        task_src,
+        Options {
+            task_lists: false,
+            extended_task_lists: true,
+            ..Options::commonmark()
+        },
+    );
+    let BlockKind::List { items, .. } = &task_disabled.blocks[0].kind else {
+        panic!("expected plain list");
+    };
+    assert!(items.iter().all(|it| it.task.is_none()));
 }
 
 #[test]

@@ -27,6 +27,7 @@ pub use details::is_details_open;
 pub(crate) use index::frontmatter_end;
 #[cfg(test)]
 pub use index::parse;
+pub use md_syntax::TaskState;
 pub use preview::Preview;
 pub use syntax::SyntaxCache;
 
@@ -140,7 +141,7 @@ impl Link {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Task {
     pub range: Range<usize>,
-    pub checked: bool,
+    pub state: TaskState,
     pub revealed: bool,
 }
 
@@ -429,7 +430,7 @@ enum Style {
     Math {
         display: bool,
     },
-    Task(bool),
+    Task(TaskState),
     Bullet(u8),
     QuoteBar(Color),
     AlertTag(Callout),

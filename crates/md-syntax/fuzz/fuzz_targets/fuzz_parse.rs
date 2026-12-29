@@ -10,7 +10,7 @@ use md_syntax::plain_text;
 use md_syntax::walk_blocks;
 use md_syntax::walk_inlines;
 
-/// Bit-packed `Options` flags (2 bytes instead of 14) so short fuzz runs
+/// Bit-packed `Options` flags (2 bytes instead of 15) so short fuzz runs
 /// starting from an empty corpus decode valid inputs immediately.
 #[derive(Arbitrary, Debug)]
 struct FuzzOptions(u16);
@@ -20,6 +20,7 @@ impl From<FuzzOptions> for Options {
         Self {
             tables: (bits & (1 << 0)) != 0,
             task_lists: (bits & (1 << 1)) != 0,
+            extended_task_lists: (bits & (1 << 14)) != 0,
             strikethrough: (bits & (1 << 2)) != 0,
             autolinks: (bits & (1 << 3)) != 0,
             alerts: (bits & (1 << 4)) != 0,

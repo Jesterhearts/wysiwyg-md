@@ -97,6 +97,7 @@ mod tests {
             "\u{25C6}", // black diamond
             "\u{25CB}", // white circle
             "\u{25CF}", // black circle
+            "\u{25E9}", // square with upper left diagonal half black
             "\u{25EF}", // large circle
             "\u{25F0}", // white square with upper left quadrant
             "\u{25FB}", // white medium square
