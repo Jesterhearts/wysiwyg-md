@@ -215,13 +215,17 @@ impl Editor {
                     && !self.spell_menu.is_open()
                     && !self.find.is_open()
                     && !self.save_as.is_open()
-                    && matches!(k.code, KeyCode::Char(_))
-                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                    && matches!(
+                        k.code,
+                        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                    )
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT) =>
             {
                 Some(now)
             }
             _ => {
-                self.tabs[active].document.last_typed = None;
+                self.tabs[active].document.break_edit_group();
                 None
             }
         };
@@ -1315,6 +1319,7 @@ impl Editor {
         {
             match k.code {
                 KeyCode::Enter | KeyCode::Char(' ') => {
+                    tab.document.break_edit_group();
                     set_details_open(
                         &mut tab.details_open,
                         open_tag_start,
@@ -1397,7 +1402,9 @@ impl Editor {
             tab.newline,
             k.modifiers,
         ) {
-            Action::Ignore => {}
+            Action::Ignore => {
+                tab.document.break_edit_group();
+            }
             Action::Move(offset) => {
                 let (row, x) = page.caret;
                 tab.preferred_caret = match k.code {
@@ -3591,5 +3598,108 @@ mod tests {
         );
         assert_eq!(editor.tabs[0].document.source(), " world** foo");
         assert_eq!(editor.tabs[0].selection, Selection::at(1));
+    }
+
+    #[test]
+    fn backspace_and_delete_coalesce_within_pause_and_rebase_details_on_undo() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let text = "abcdef\n<details>\n<summary>First</summary>\nBody\n</details>\n";
+        let details_start = text.find("<details>").unwrap();
+        let mut editor = super::Editor::new(
+            vec![Tab::new("note.md".into(), Document::new(text.into()))],
+            false,
+        );
+        editor.tabs[0].details_open.insert(details_start, true);
+        editor.tabs[0].selection = Selection::at(6);
+        let start = Instant::now();
+        let send_at = |editor: &mut super::Editor, code: KeyCode, mods: KeyModifiers, ms: u64| {
+            editor.send(
+                Event::Key(KeyEvent::new(code, mods)),
+                60,
+                12,
+                start + Duration::from_millis(ms),
+            );
+        };
+
+        // Three quick backspaces coalesce into one undo step, then a pause
+        // starts a second undo step.
+        send_at(&mut editor, KeyCode::Backspace, KeyModifiers::NONE, 0);
+        send_at(&mut editor, KeyCode::Backspace, KeyModifiers::NONE, 200);
+        send_at(&mut editor, KeyCode::Backspace, KeyModifiers::NONE, 400);
+        send_at(&mut editor, KeyCode::Backspace, KeyModifiers::NONE, 1200);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "ab\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        assert_eq!(
+            editor.tabs[0].details_open.get(&(details_start - 4)),
+            Some(&true)
+        );
+
+        // Undo restores the post-pause backspace first, then the 3-char burst,
+        // rebasing details_open at each step.
+        send_at(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL, 1300);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "abc\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(3));
+        assert_eq!(
+            editor.tabs[0].details_open.get(&(details_start - 3)),
+            Some(&true)
+        );
+
+        send_at(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL, 1400);
+        assert_eq!(editor.tabs[0].document.source(), text);
+        assert_eq!(editor.tabs[0].selection, Selection::at(6));
+        assert_eq!(editor.tabs[0].details_open.get(&details_start), Some(&true));
+
+        // Redo re-applies the 3-char backspace burst in one step.
+        send_at(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL, 1500);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "abc\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        assert_eq!(
+            editor.tabs[0].details_open.get(&(details_start - 3)),
+            Some(&true)
+        );
+
+        // Arrow navigation breaks a backspace group even within TYPING_PAUSE.
+        send_at(&mut editor, KeyCode::Backspace, KeyModifiers::NONE, 1600);
+        send_at(&mut editor, KeyCode::Left, KeyModifiers::NONE, 1700);
+        send_at(&mut editor, KeyCode::Right, KeyModifiers::NONE, 1800);
+        send_at(&mut editor, KeyCode::Backspace, KeyModifiers::NONE, 1900);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "a\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        send_at(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL, 2000);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "ab\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        send_at(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL, 2100);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "abc\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+
+        // Plain Delete keys also coalesce within TYPING_PAUSE.
+        editor.tabs[0].selection = Selection::at(0);
+        send_at(&mut editor, KeyCode::Delete, KeyModifiers::NONE, 2200);
+        send_at(&mut editor, KeyCode::Delete, KeyModifiers::NONE, 2400);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "c\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        send_at(&mut editor, KeyCode::Char('z'), KeyModifiers::CONTROL, 2500);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "abc\n<details>\n<summary>First</summary>\nBody\n</details>\n"
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(0));
     }
 }

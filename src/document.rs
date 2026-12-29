@@ -73,6 +73,91 @@ pub fn save(
     Ok(SaveOutcome::Saved)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditBurstKind {
+    Insert,
+    Backspace,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditBurst {
+    kind: EditBurstKind,
+    at: Instant,
+}
+
+fn classify_edit_burst(
+    selection: Selection,
+    range: &Range<usize>,
+    insert: &str,
+) -> Option<EditBurstKind> {
+    if !insert.is_empty() {
+        return Some(EditBurstKind::Insert);
+    }
+    if range.is_empty() || !selection.range().is_empty() {
+        return None;
+    }
+    if range.end == selection.cursor {
+        Some(EditBurstKind::Backspace)
+    } else if range.start == selection.cursor {
+        Some(EditBurstKind::Delete)
+    } else {
+        None
+    }
+}
+
+fn try_coalesce_change(
+    change: &mut Change,
+    kind: EditBurstKind,
+    selection: Selection,
+    range: &Range<usize>,
+    insert_len: usize,
+    after: &Rope,
+    after_selection: Selection,
+) -> bool {
+    if change.deltas.len() != 1 || change.after_selection != selection {
+        return false;
+    }
+    let delta = &mut change.deltas[0];
+    match kind {
+        EditBurstKind::Insert => {
+            if !range.is_empty()
+                || !selection.range().is_empty()
+                || range.start != delta.start + delta.inserted_len
+            {
+                return false;
+            }
+            delta.inserted_len += insert_len;
+        }
+        EditBurstKind::Backspace => {
+            if insert_len != 0
+                || range.is_empty()
+                || !selection.range().is_empty()
+                || delta.inserted_len != 0
+                || range.end != delta.start
+            {
+                return false;
+            }
+            delta.start = range.start;
+            delta.removed_len += range.len();
+        }
+        EditBurstKind::Delete => {
+            if insert_len != 0
+                || range.is_empty()
+                || !selection.range().is_empty()
+                || delta.inserted_len != 0
+                || range.start != delta.start
+            {
+                return false;
+            }
+            delta.removed_len += range.len();
+        }
+    }
+    change.after = after.clone();
+    change.after_selection = after_selection;
+    true
+}
+
 struct Change {
     before: Rope,
     selection: Selection,
@@ -92,7 +177,7 @@ pub struct Document {
     clean: Rope,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
-    pub last_typed: Option<Instant>,
+    edit_burst: Option<EditBurst>,
     pub(crate) source: OnceCell<String>,
     markdown: OnceCell<markdown::Preview>,
 }
@@ -117,7 +202,7 @@ impl Document {
             text,
             undo: VecDeque::new(),
             redo: Vec::new(),
-            last_typed: None,
+            edit_burst: None,
             source: OnceCell::from(source),
             markdown: OnceCell::new(),
         }
@@ -180,13 +265,17 @@ impl Document {
         self.save_with_baseline(path, false, confirmed)
     }
 
+    pub fn break_edit_group(&mut self) {
+        self.edit_burst = None;
+    }
+
     fn save_with_baseline(
         &mut self,
         path: &Path,
         use_saved: bool,
         confirmed: Option<&str>,
     ) -> io::Result<SaveOutcome> {
-        self.last_typed = None;
+        self.edit_burst = None;
         let baseline = use_saved.then_some(self.saved.as_ref()).flatten();
         let outcome = save(path, &self.text, baseline, confirmed)?;
         if outcome == SaveOutcome::Saved {
@@ -213,7 +302,7 @@ impl Document {
         &mut self,
         direction: History,
     ) -> Option<(Selection, Vec<EditDelta>)> {
-        self.last_typed = None;
+        self.edit_burst = None;
         let (selection, adjustments) = match direction {
             History::Undo => {
                 let change = self.undo.pop_back()?;
@@ -333,20 +422,28 @@ impl Document {
         typed_at: Option<Instant>,
         explicit_deltas: Option<Vec<EditDelta>>,
     ) -> Selection {
-        let previous = self.last_typed.take();
+        let previous = self.edit_burst.take();
         let end = range.start + insert.len();
         if self.text.byte_slice(range.clone()) == insert {
             return after_selection
                 .map(|s| self.snap_selection(s))
                 .unwrap_or_else(|| Selection::at(self.snap_cursor(end)));
         }
-        let continuing = explicit_deltas.is_none()
-            && after_selection.is_none()
-            && range.is_empty()
-            && previous
-                .zip(typed_at)
-                .is_some_and(|(last, now)| now.duration_since(last) < TYPING_PAUSE);
-        self.last_typed = typed_at;
+        let current_burst = (explicit_deltas.is_none() && after_selection.is_none())
+            .then(|| {
+                let at = typed_at?;
+                let kind = classify_edit_burst(selection, &range, insert)?;
+                Some(EditBurst { kind, at })
+            })
+            .flatten();
+        let continuing = previous.zip(current_burst).is_some_and(|(last, current)| {
+            last.kind == current.kind
+                && current
+                    .at
+                    .checked_duration_since(last.at)
+                    .is_some_and(|elapsed| elapsed < TYPING_PAUSE)
+        });
+        self.edit_burst = current_burst;
         let before = self.text.clone();
         self.text.replace(range.clone(), insert);
         self.source.take();
@@ -361,14 +458,18 @@ impl Document {
             .unwrap_or_else(|| Selection::at(cursor));
         self.redo.clear();
         if continuing
+            && let Some(burst) = current_burst
             && let Some(change) = self.undo.back_mut()
-            && change.deltas.len() == 1
-            && change.after_selection == Selection::at(selection.cursor)
-            && range.start == change.deltas[0].start + change.deltas[0].inserted_len
+            && try_coalesce_change(
+                change,
+                burst.kind,
+                selection,
+                &range,
+                insert.len(),
+                &self.text,
+                final_selection,
+            )
         {
-            change.after = self.text.clone();
-            change.after_selection = final_selection;
-            change.deltas[0].inserted_len += insert.len();
             return final_selection;
         }
         if self.undo.len() == HISTORY_LIMIT {
@@ -625,6 +726,194 @@ mod tests {
         assert_eq!(doc.source(), "a 界");
         assert_eq!(doc.restore(History::Redo).unwrap().cursor, "a 界!".len());
         assert_eq!(doc.source(), "a 界!");
+    }
+
+    #[test]
+    fn backspace_pause_is_measured_from_the_last_deletion() {
+        let mut doc = Document::new("a 界!".into());
+        let start = Instant::now();
+        let mut cursor = doc.text.byte_len();
+        for (ms, removed) in [(0, "!"), (500, "界"), (1000, " "), (1750, "a")] {
+            let now = start + Duration::from_millis(ms);
+            let next = cursor - removed.len();
+            cursor = doc.replace(Selection::at(cursor), next..cursor, "", Some(now));
+        }
+        assert_eq!(doc.source(), "");
+        assert_eq!(cursor, 0);
+
+        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(sel, Selection::at(1));
+        assert_eq!(doc.source(), "a");
+        assert_eq!(
+            deltas,
+            vec![crate::editing::EditDelta {
+                start: 0,
+                removed_len: 0,
+                inserted_len: 1,
+            }]
+        );
+
+        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(sel, Selection::at("a 界!".len()));
+        assert_eq!(doc.source(), "a 界!");
+        assert!(!doc.dirty());
+        assert_eq!(
+            deltas,
+            vec![crate::editing::EditDelta {
+                start: 1,
+                removed_len: 0,
+                inserted_len: " 界!".len(),
+            }]
+        );
+
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, 1);
+        assert_eq!(doc.source(), "a");
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, 0);
+        assert_eq!(doc.source(), "");
+    }
+
+    #[test]
+    fn delete_pause_is_measured_from_the_last_deletion() {
+        let mut doc = Document::new("a 界!".into());
+        let start = Instant::now();
+        for (ms, removed) in [(0, "a"), (500, " "), (1000, "界"), (1750, "!")] {
+            let now = start + Duration::from_millis(ms);
+            let cursor = doc.replace(Selection::at(0), 0..removed.len(), "", Some(now));
+            assert_eq!(cursor, 0);
+        }
+        assert_eq!(doc.source(), "");
+
+        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(sel, Selection::at(0));
+        assert_eq!(doc.source(), "!");
+        assert_eq!(
+            deltas,
+            vec![crate::editing::EditDelta {
+                start: 0,
+                removed_len: 0,
+                inserted_len: 1,
+            }]
+        );
+
+        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(sel, Selection::at(0));
+        assert_eq!(doc.source(), "a 界!");
+        assert!(!doc.dirty());
+        assert_eq!(
+            deltas,
+            vec![crate::editing::EditDelta {
+                start: 0,
+                removed_len: 0,
+                inserted_len: "a 界".len(),
+            }]
+        );
+
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, 0);
+        assert_eq!(doc.source(), "!");
+        assert_eq!(doc.restore(History::Redo).unwrap().cursor, 0);
+        assert_eq!(doc.source(), "");
+    }
+
+    #[test]
+    fn typing_backspace_delete_and_selection_deletes_do_not_merge_across_kinds() {
+        let mut doc = Document::new("abXYcd".into());
+        let start = Instant::now();
+        let at = |ms| Some(start + Duration::from_millis(ms));
+
+        // 1. Insert burst at offset 2: "ab12XYcd"
+        doc.replace(Selection::at(2), 2..2, "1", at(0));
+        doc.replace(Selection::at(3), 3..3, "2", at(100));
+        assert_eq!(doc.source(), "ab12XYcd");
+
+        // 2. Backspace burst immediately after insert: "abXYcd"
+        doc.replace(Selection::at(4), 3..4, "", at(200));
+        doc.replace(Selection::at(3), 2..3, "", at(300));
+        assert_eq!(doc.source(), "abXYcd");
+
+        // 3. Forward delete burst immediately after backspace: "abcd"
+        doc.replace(Selection::at(2), 2..3, "", at(400));
+        doc.replace(Selection::at(2), 2..3, "", at(500));
+        assert_eq!(doc.source(), "abcd");
+
+        // 4. Selection delete ("cd") does not merge with a following backspace.
+        let sel = Selection {
+            anchor: 2,
+            cursor: 4,
+            drag_reveal: None,
+        };
+        doc.replace(sel, 2..4, "", at(600));
+        assert_eq!(doc.source(), "ab");
+        doc.replace(Selection::at(2), 1..2, "", at(700));
+        assert_eq!(doc.source(), "a");
+
+        // Undo walks back through each distinct group in reverse order.
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(2));
+        assert_eq!(doc.source(), "ab");
+        assert_eq!(doc.restore(History::Undo).unwrap(), sel);
+        assert_eq!(doc.source(), "abcd");
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(2));
+        assert_eq!(doc.source(), "abXYcd");
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(4));
+        assert_eq!(doc.source(), "ab12XYcd");
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(2));
+        assert_eq!(doc.source(), "abXYcd");
+        assert!(!doc.dirty());
+    }
+
+    #[test]
+    fn backspace_joining_a_grapheme_starts_a_new_undo_step_on_next_delete() {
+        let mut doc = Document::new("xa\n\u{301}b".into());
+        let start = Instant::now();
+        let at = |ms| Some(start + Duration::from_millis(ms));
+
+        // Deleting '\n' joins 'a' and '\u{301}', snapping cursor forward to 4.
+        let cursor = doc.replace(Selection::at(3), 2..3, "", at(0));
+        assert_eq!(doc.source(), "xa\u{301}b");
+        assert_eq!(cursor, "xa\u{301}".len());
+
+        // Next backspace removes the joined grapheme "a\u{301}" (1..4), which
+        // spans past the previous delta start (2) and starts a new undo step.
+        let cursor = doc.replace(Selection::at(cursor), 1..cursor, "", at(100));
+        assert_eq!(doc.source(), "xb");
+        assert_eq!(cursor, 1);
+
+        // Deleting 'x' (0..1) is contiguous with 1..4 and coalesces with it.
+        let cursor = doc.replace(Selection::at(cursor), 0..1, "", at(200));
+        assert_eq!(doc.source(), "b");
+        assert_eq!(cursor, 0);
+
+        assert_eq!(
+            doc.restore(History::Undo).unwrap(),
+            Selection::at("xa\u{301}".len())
+        );
+        assert_eq!(doc.source(), "xa\u{301}b");
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(3));
+        assert_eq!(doc.source(), "xa\n\u{301}b");
+        assert!(!doc.dirty());
+    }
+
+    #[test]
+    fn saving_and_breaking_groups_end_backspace_bursts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let mut doc = Document::new("abcd".into());
+        let now = Some(Instant::now());
+
+        doc.replace(Selection::at(4), 3..4, "", now);
+        doc.save(&path, None).unwrap();
+        doc.replace(Selection::at(3), 2..3, "", now);
+        doc.break_edit_group();
+        doc.replace(Selection::at(2), 1..2, "", now);
+        assert_eq!(doc.source(), "a");
+
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(2));
+        assert_eq!(doc.source(), "ab");
+        assert!(doc.dirty());
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(3));
+        assert_eq!(doc.source(), "abc");
+        assert!(!doc.dirty());
+        assert_eq!(doc.restore(History::Undo).unwrap(), Selection::at(4));
+        assert_eq!(doc.source(), "abcd");
     }
 
     #[test]
