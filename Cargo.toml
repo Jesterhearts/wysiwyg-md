@@ -19,9 +19,9 @@ encoding_rs           = "0.8.44"
 harper-core           = { version = "3.2.0", default-features = false }
 html-escape           = "0.3.1"
 image                 = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+md-syntax             = { path = "crates/md-syntax", version = "0.1.0" }
 open                  = "5.4.5"
 percent-encoding      = "2.3.2"
-pulldown-cmark        = { version = "0.13.6", default-features = false }
 ratatui               = { version = "0.30.2", default-features = false, features = ["crossterm", "underline-color"] }
 ratex-layout          = "0.1.16"
 ratex-parser          = "0.1.16"
@@ -29,8 +29,9 @@ ratex-svg             = { version = "0.1.16", features = ["embed-fonts", "standa
 ratex-types           = "0.1.16"
 resvg                 = "0.51.0"
 spellbook             = "0.4.2"
-syntect               = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+syntect               = { version = "5.3", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 tempfile              = "3.27.0"
+two-face              = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 unicode-normalization = "0.1.26"
 unicode-segmentation  = "1.14.0"
 unicode-width         = "0.2.3"

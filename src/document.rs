@@ -132,7 +132,7 @@ impl Document {
         syntax: &mut markdown::SyntaxCache,
     ) -> &markdown::Preview {
         self.markdown
-            .get_or_init(|| markdown::Preview::new(self.source(), syntax))
+            .get_or_init(|| markdown::Preview::from_rope(self.text.clone(), syntax))
     }
 
     pub fn details_blocks_if_present(
@@ -142,11 +142,22 @@ impl Document {
         if let Some(preview) = self.markdown.get() {
             return preview.details_blocks();
         }
-        let has_frontmatter = self
-            .text
-            .chunks()
-            .next()
-            .is_some_and(|c| c.starts_with("---"));
+        let mut prefix = [0u8; 3];
+        let mut filled = 0usize;
+        for chunk in self.text.chunks() {
+            for &b in chunk.as_bytes() {
+                if filled < 3 {
+                    prefix[filled] = b;
+                    filled += 1;
+                } else {
+                    break;
+                }
+            }
+            if filled == 3 {
+                break;
+            }
+        }
+        let has_frontmatter = filled == 3 && (prefix == *b"---" || prefix == *b"+++");
         if has_frontmatter || self.text.chunks().any(|c| c.contains('<')) {
             return self.preview(syntax).details_blocks();
         }

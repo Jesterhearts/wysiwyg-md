@@ -1,33 +1,27 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use pulldown_cmark::BlockQuoteKind;
-use pulldown_cmark::Event;
-use pulldown_cmark::Parser;
-use pulldown_cmark::Tag;
-use pulldown_cmark::TagEnd;
+use md_syntax::AlertKind;
+use md_syntax::BlockKind;
+use md_syntax::InlineKind;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 
 mod common;
 mod details;
 mod format;
-mod html_image;
-mod parser;
+mod index;
 mod preview;
 mod syntax;
 
-pub(crate) use common::advance_columns;
-pub(crate) use common::collapsed_ref_end;
-pub(crate) use common::find_bracket_label_close;
-pub(crate) use common::leading_horizontal_ws_start;
-pub(crate) use common::options;
-pub(crate) use common::step_quote_marker;
+pub(crate) use common::RopeSource;
+pub(crate) use common::md_syntax_options;
+pub(crate) use common::md_syntax_options_no_frontmatter;
 pub use details::DetailsBlock;
 pub use details::is_details_open;
-pub(crate) use parser::frontmatter_end;
-pub use parser::parse;
-use parser::parse_fragment;
+pub(crate) use index::frontmatter_end;
+#[cfg(test)]
+pub use index::parse;
 pub use preview::Preview;
 pub use syntax::SyntaxCache;
 
@@ -37,10 +31,28 @@ pub enum HtmlDimension {
     Percent(u16),
 }
 
+impl From<md_syntax::html::HtmlDimension> for HtmlDimension {
+    fn from(dim: md_syntax::html::HtmlDimension) -> Self {
+        match dim {
+            md_syntax::html::HtmlDimension::Pixels(px) => Self::Pixels(px),
+            md_syntax::html::HtmlDimension::Percent(pct) => Self::Percent(pct),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 pub struct ImageSizeHint {
     pub width: Option<HtmlDimension>,
     pub height: Option<HtmlDimension>,
+}
+
+impl From<md_syntax::html::HtmlImageSize> for ImageSizeHint {
+    fn from(size: md_syntax::html::HtmlImageSize) -> Self {
+        Self {
+            width: size.width.map(HtmlDimension::from),
+            height: size.height.map(HtmlDimension::from),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,14 +90,6 @@ impl Image {
             ImageKind::Math { .. } => panic!("expected file image, got math"),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn file_size(&self) -> ImageSizeHint {
-        match &self.kind {
-            ImageKind::File { size, .. } => *size,
-            ImageKind::Math { .. } => panic!("expected file image, got math"),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -109,25 +113,58 @@ pub enum Target {
     Reference(String),
 }
 
-fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    let body_start = frontmatter_end(text);
-    Parser::new_ext(&text[body_start..], options())
-        .into_offset_iter()
-        .map(move |(event, range)| (event, range.start + body_start..range.end + body_start))
-}
-
 pub fn footnote(
     text: &str,
     target: &Target,
 ) -> Option<usize> {
-    events(text).find_map(|(event, range)| {
-        let (name, label) = match (event, target) {
-            (Event::Start(Tag::FootnoteDefinition(name)), Target::Definition(label))
-            | (Event::FootnoteReference(name), Target::Reference(label)) => (name, label),
-            _ => return None,
-        };
-        (name.to_lowercase() == label.to_lowercase()).then_some(range.start)
-    })
+    let tree = md_syntax::parse(text, md_syntax_options());
+    let mut found = None;
+    match target {
+        Target::Definition(wanted) => {
+            let wanted_lower = wanted.to_lowercase();
+            md_syntax::walk_blocks(&tree.blocks, |block| {
+                if found.is_none()
+                    && let BlockKind::FootnoteDefinition { label, .. } = &block.kind
+                    && label.to_lowercase() == wanted_lower
+                {
+                    found = Some(block.range.start());
+                }
+            });
+        }
+        Target::Reference(wanted) => {
+            let wanted_lower = wanted.to_lowercase();
+            let visit = |inlines: &[md_syntax::Inline], found: &mut Option<usize>| {
+                md_syntax::walk_inlines(inlines, |inl| {
+                    if found.is_none()
+                        && let InlineKind::FootnoteReference { label } = &inl.kind
+                        && label.to_lowercase() == wanted_lower
+                    {
+                        *found = Some(inl.range.start());
+                    }
+                });
+            };
+            md_syntax::walk_blocks(&tree.blocks, |block| {
+                if found.is_some() {
+                    return;
+                }
+                match &block.kind {
+                    BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+                        visit(inlines, &mut found);
+                    }
+                    BlockKind::Table { header, rows, .. } => {
+                        for row in std::iter::once(header).chain(rows.iter()) {
+                            for cell in &row.cells {
+                                visit(&cell.inlines, &mut found);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+        Target::Url(_) => {}
+    }
+    found
 }
 
 pub fn anchor(
@@ -137,36 +174,36 @@ pub fn anchor(
     if fragment.is_empty() {
         return Some(0);
     }
-    let mut title = String::new();
-    let mut start = None;
-    let fragment = fragment.to_lowercase();
-    for (event, range) in events(text) {
-        match event {
-            Event::Start(Tag::Heading { .. }) => {
-                start = Some(range.start);
-                title.clear();
-            }
-            Event::Text(s) | Event::Code(s) | Event::InlineMath(s) | Event::DisplayMath(s)
-                if start.is_some() =>
-            {
-                title.push_str(&s);
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                let lowercase = title.to_lowercase();
-                let slug: String = lowercase
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-                    .map(|c| if c == ' ' { '-' } else { c })
-                    .collect();
-                if slug == fragment || lowercase == fragment {
-                    return start;
+    let tree = md_syntax::parse(text, md_syntax_options());
+    let fragment_lower = fragment.to_lowercase();
+    let mut exact_id = None;
+    let mut ci_id = None;
+    let mut slug_match = None;
+    md_syntax::walk_blocks(&tree.blocks, |block| {
+        if let BlockKind::Heading {
+            attributes,
+            inlines,
+            ..
+        } = &block.kind
+        {
+            if let Some(id) = attributes.as_ref().and_then(|a| a.id.as_deref()) {
+                if exact_id.is_none() && id == fragment {
+                    exact_id = Some(block.range.start());
+                } else if ci_id.is_none() && id.to_lowercase() == fragment_lower {
+                    ci_id = Some(block.range.start());
                 }
-                start = None;
             }
-            _ => {}
+            if slug_match.is_none() {
+                let slug = md_syntax::heading_anchor(text, inlines);
+                if slug == fragment_lower
+                    || md_syntax::plain_text(text, inlines).to_lowercase() == fragment_lower
+                {
+                    slug_match = Some(block.range.start());
+                }
+            }
         }
-    }
-    None
+    });
+    exact_id.or(ci_id).or(slug_match)
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -230,13 +267,13 @@ enum Callout {
 }
 
 impl Callout {
-    fn from_kind(kind: BlockQuoteKind) -> Self {
+    fn from_alert(kind: AlertKind) -> Self {
         match kind {
-            BlockQuoteKind::Note => Self::Note,
-            BlockQuoteKind::Tip => Self::Tip,
-            BlockQuoteKind::Important => Self::Important,
-            BlockQuoteKind::Warning => Self::Warning,
-            BlockQuoteKind::Caution => Self::Caution,
+            AlertKind::Note => Self::Note,
+            AlertKind::Tip => Self::Tip,
+            AlertKind::Important => Self::Important,
+            AlertKind::Warning => Self::Warning,
+            AlertKind::Caution => Self::Caution,
         }
     }
 
@@ -247,16 +284,6 @@ impl Callout {
             Self::Important => Color::Magenta,
             Self::Warning => Color::Yellow,
             Self::Caution => Color::Red,
-        }
-    }
-
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Note => "[!note]",
-            Self::Tip => "[!tip]",
-            Self::Important => "[!important]",
-            Self::Warning => "[!warning]",
-            Self::Caution => "[!caution]",
         }
     }
 }
@@ -270,13 +297,14 @@ enum Style {
     },
     Task(bool),
     Bullet(u8),
-    BlockQuote {
-        depth: u8,
-        container_col: u16,
-        callout: Option<Callout>,
-    },
+    QuoteBar(Color),
+    AlertTag(Callout),
     Rule,
-    Heading(usize),
+    Heading {
+        level: usize,
+        open_end: usize,
+        close: Option<(usize, usize)>,
+    },
     Number(u64),
     Inline(usize, Modifier),
     Color(Color),
@@ -313,8 +341,6 @@ pub struct Index {
     pub(crate) suppressed_blocks: Vec<BlockSpan>,
     pub tables: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
-    checkpoints: Vec<Range<usize>>,
-    unresolved_link: bool,
     pub(crate) has_cross_block_html: bool,
 }
 
@@ -376,25 +402,25 @@ impl Index {
         self.no_spell = merged;
     }
 
-    /// Sets `no_spell` to the complement of `spellable` within `0..total_len`.
-    pub(super) fn set_no_spell_from_spellable(
+    /// Sets `no_spell` to the complement of `spellable` within `scope`.
+    pub(super) fn set_no_spell_from_spellable_in_range(
         &mut self,
-        total_len: usize,
+        scope: Range<usize>,
         mut spellable: Vec<Range<usize>>,
     ) {
         self.no_spell.clear();
-        if total_len == 0 {
+        if scope.is_empty() {
             return;
         }
         if spellable.is_empty() {
-            self.no_spell.push(0..total_len);
+            self.no_spell.push(scope);
             return;
         }
         spellable.sort_unstable_by_key(|r| (r.start, r.end));
-        let mut covered = 0usize;
+        let mut covered = scope.start;
         for range in spellable {
-            let start = range.start.min(total_len);
-            let end = range.end.min(total_len);
+            let start = range.start.clamp(scope.start, scope.end);
+            let end = range.end.clamp(scope.start, scope.end);
             if start >= end {
                 continue;
             }
@@ -403,8 +429,17 @@ impl Index {
             }
             covered = covered.max(end);
         }
-        if covered < total_len {
-            self.no_spell.push(covered..total_len);
+        if covered < scope.end {
+            self.no_spell.push(covered..scope.end);
+        }
+    }
+
+    pub(super) fn sort_spans(&mut self) {
+        self.spans.sort_by_key(|s| s.range.start);
+        let mut furthest = 0usize;
+        for span in &mut self.spans {
+            furthest = furthest.max(span.range.end);
+            span.furthest_end = furthest;
         }
     }
 

@@ -77,21 +77,32 @@ use self::mapping::NormalizedHtml;
 use self::mapping::SourceMap;
 use crate::span::TextRange;
 
-/// Active HTML wrapper depths shared by [`HtmlScanner`] (outer document state)
-/// and closing-only reconciliation (local code-example balance).
+#[derive(Clone, Copy, Debug)]
+struct OpenSummaryFrame {
+    details: usize,
+    code: usize,
+    pre: usize,
+}
+
+/// Active HTML wrapper depths tracked by [`HtmlScanner`].
 #[derive(Clone, Debug, Default)]
 struct WrapperDepths {
     code: usize,
     pre: usize,
     details: usize,
-    /// Enclosing `details` depth for each open `<summary>` element so closing
-    /// `</details>` unwinds any unclosed `<summary>` opened inside it.
-    summary_depths: Vec<usize>,
+    /// Enclosing `(details, code, pre)` depths for each open `<summary>`
+    /// element so closing `</details>`, `</code>`, or `</pre>` unwinds any
+    /// unclosed `<summary>` opened inside it.
+    summary_depths: Vec<OpenSummaryFrame>,
 }
 
 impl WrapperDepths {
     fn open_summary(&mut self) {
-        self.summary_depths.push(self.details);
+        self.summary_depths.push(OpenSummaryFrame {
+            details: self.details,
+            code: self.code,
+            pre: self.pre,
+        });
     }
 
     fn close_summary(&mut self) -> bool {
@@ -104,11 +115,33 @@ impl WrapperDepths {
         while self
             .summary_depths
             .last()
-            .is_some_and(|&depth| depth > self.details)
+            .is_some_and(|frame| frame.details > self.details)
         {
             self.summary_depths.pop();
         }
         was_open
+    }
+
+    fn close_code(&mut self) {
+        self.code = self.code.saturating_sub(1);
+        while self
+            .summary_depths
+            .last()
+            .is_some_and(|frame| frame.code > self.code)
+        {
+            self.summary_depths.pop();
+        }
+    }
+
+    fn close_pre(&mut self) {
+        self.pre = self.pre.saturating_sub(1);
+        while self
+            .summary_depths
+            .last()
+            .is_some_and(|frame| frame.pre > self.pre)
+        {
+            self.summary_depths.pop();
+        }
     }
 
     fn has_open(&self) -> bool {
@@ -230,9 +263,9 @@ impl HtmlScanner {
         before_tag: Option<usize>,
     ) {
         if is_code {
-            self.wrappers.code = self.wrappers.code.saturating_sub(1);
+            self.wrappers.close_code();
         } else {
-            self.wrappers.pre = self.wrappers.pre.saturating_sub(1);
+            self.wrappers.close_pre();
         }
         if !self.suppresses_spell()
             && let Some(start) = self.spell_start.take()
@@ -1027,6 +1060,20 @@ mod tests {
         let doc = analyze_html(&self_closing_code, &tree.blocks);
         assert!(doc.summary_text.is_empty());
         assert!(doc.is_spell_suppressed(self_closing_code.find("hello").unwrap()));
+
+        // Closing `</pre>` or `</code>` unwinds any unclosed `<summary>` opened
+        // inside it so subsequent non-summary HTML does not leak into
+        // `summary_text`.
+        let unclosed_summary_in_pre = "<pre><summary>unclosed</pre><p>afterpre</p>\n\n<details>\\
+                                       n<summary>keep</summary>\nbody\n</details>";
+        let tree = parse(unclosed_summary_in_pre, Options::extended());
+        let doc = analyze_html(&unclosed_summary_in_pre, &tree.blocks);
+        let summary_slices: Vec<&str> = doc
+            .summary_text
+            .iter()
+            .map(|r| r.slice(unclosed_summary_in_pre))
+            .collect();
+        assert_eq!(summary_slices, vec!["keep"]);
 
         // Multiline raw-text closers spanning a fenced code opener and first
         // body line close active suppression cleanly.

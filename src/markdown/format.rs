@@ -11,7 +11,6 @@ use super::Markdown;
 use super::Style;
 use super::Task;
 use super::Visibility;
-use super::step_quote_marker;
 
 impl Index {
     pub fn formats(
@@ -128,35 +127,25 @@ impl Index {
                     continue;
                 }
                 Style::Bullet(depth) => {
-                    if range.start >= base {
-                        bullet_item(
-                            text,
-                            base,
-                            range.start..range.end.min(window.end),
-                            depth,
-                            cursor,
-                            active_match,
-                            &mut result,
-                        );
+                    if range.start >= base && range.end <= window.end {
+                        bullet_item(range, base, depth, cursor, active_match, &mut result);
                     }
                     continue;
                 }
-                Style::BlockQuote {
-                    depth,
-                    container_col,
-                    callout,
-                } => {
-                    blockquote(
-                        text,
-                        base,
-                        range,
-                        depth,
-                        container_col,
-                        callout,
-                        cursor,
-                        active_match,
-                        &mut result,
-                    );
+                Style::QuoteBar(color) => {
+                    if range.start >= base && range.end <= window.end {
+                        let revealed = (range.start..=range.end).contains(&cursor)
+                            || active_match.is_some_and(|m| overlaps(m, range.clone()));
+                        if !revealed {
+                            let local_bar = range.start - base;
+                            result[local_bar].replacement = Some("\u{2502}");
+                            result[local_bar].foreground = color;
+                        }
+                    }
+                    continue;
+                }
+                Style::AlertTag(callout) => {
+                    alert_tag(range, base, callout, cursor, active_match, &mut result);
                     continue;
                 }
                 Style::Rule => {
@@ -172,17 +161,30 @@ impl Index {
                     }
                     continue;
                 }
-                Style::Heading(level) => {
+                Style::Heading {
+                    level,
+                    open_end,
+                    close,
+                } => {
                     if range.start >= base {
-                        heading(text, range.start - base, level, local_cursor, &mut result);
+                        heading(
+                            text,
+                            base,
+                            range.start..range.end.min(window.end),
+                            level,
+                            open_end.min(window.end),
+                            close,
+                            local_cursor,
+                            &mut result,
+                        );
                     }
                     continue;
                 }
                 Style::Number(number) => {
-                    if range.start >= base {
+                    if range.start >= base && range.end <= window.end {
                         number_item(
                             &mut result,
-                            &text[local(range.start)..local(range.end)],
+                            &text[range.start - base..range.end - base],
                             range.start - base,
                             number,
                             local_cursor,
@@ -297,26 +299,22 @@ fn math_line_bounds(
 
 fn number_item(
     formats: &mut [Format],
-    source: &str,
-    offset: usize,
+    digits: &str,
+    start: usize,
     number: u64,
     cursor: usize,
     active_match: Option<&Range<usize>>,
 ) {
-    // The parser includes optional indentation in the item range.
-    let marker = source.trim_start_matches([' ', '\t']);
-    let start = offset + (source.len() - marker.len());
-    let digits = marker.bytes().take_while(u8::is_ascii_digit).count();
-    let end = start + digits;
+    let end = start + digits.len();
     // Keep the original digits editable, even when the preview is shorter.
-    if digits == 0
+    if digits.is_empty()
         || (start..=end).contains(&cursor)
         || active_match.is_some_and(|m| m.start < end && start < m.end)
     {
         return;
     }
     // Preserve individual click targets when the source is already correct.
-    if marker[..digits] == number.to_string() {
+    if digits == number.to_string() {
         return;
     }
     formats[start].list_number = Some(number);
@@ -324,36 +322,19 @@ fn number_item(
 }
 
 fn bullet_item(
-    text: &str,
+    range: &Range<usize>,
     base: usize,
-    range: Range<usize>,
     depth: u8,
     cursor: usize,
     active_match: Option<&Range<usize>>,
     formats: &mut [Format],
 ) {
-    let source = &text[range.start - base..range.end - base];
-    let ws = source.len() - source.trim_start_matches([' ', '\t']).len();
-    let rest = &source[ws..];
-    let Some(marker) = rest.as_bytes().first().copied() else {
-        return;
-    };
-    if !matches!(marker, b'-' | b'*' | b'+') {
-        return;
-    }
-    if rest
-        .as_bytes()
-        .get(1)
-        .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    if (range.start..=range.end).contains(&cursor)
+        || active_match.is_some_and(|m| overlaps(m, range.clone()))
     {
         return;
     }
-    let pos = range.start + ws;
-    if (pos..=pos + 1).contains(&cursor) || active_match.is_some_and(|m| overlaps(m, pos..pos + 1))
-    {
-        return;
-    }
-    let local = pos - base;
+    let local = range.start - base;
     formats[local].replacement = Some(match depth {
         0 => "\u{2022}",
         1 => "\u{25E6}",
@@ -362,139 +343,32 @@ fn bullet_item(
     formats[local].foreground = Color::Cyan;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn blockquote(
-    text: &str,
-    base: usize,
+fn alert_tag(
     range: &Range<usize>,
-    depth: u8,
-    container_col: u16,
-    callout: Option<Callout>,
+    base: usize,
+    callout: Callout,
     cursor: usize,
     active_match: Option<&Range<usize>>,
     formats: &mut [Format],
 ) {
-    let color = callout.map_or(Color::DarkGray, Callout::color);
-    let win_end = base + text.len();
-    let scan_end = range.end.min(win_end) - base;
-    let first_line_start = if range.start >= base {
-        text[..range.start - base].rfind('\n').map_or(0, |i| i + 1)
-    } else {
-        0
-    };
-    let mut line_start = first_line_start;
-    while line_start < scan_end {
-        let line_end = text[line_start..scan_end]
-            .find('\n')
-            .map_or(scan_end, |i| line_start + i);
-        let raw_line = text[line_start..line_end].trim_end_matches('\r');
-        let line_len = raw_line.len();
-        let is_first_line =
-            base + line_start <= range.start && range.start < base + line_start + line_len;
-        let bar_rel = if is_first_line {
-            let rel = range.start - (base + line_start);
-            (raw_line.as_bytes().get(rel) == Some(&b'>'))
-                .then_some(rel)
-                .or_else(|| nth_quote_marker(raw_line, depth, container_col))
-        } else {
-            nth_quote_marker(raw_line, depth, container_col)
-        };
-        if let Some(bar_rel) = bar_rel {
-            let bar_local = line_start + bar_rel;
-            let bar_global = base + bar_local;
-            if bar_global >= range.start && bar_global < range.end {
-                let revealed = (bar_global..=bar_global + 1).contains(&cursor)
-                    || active_match.is_some_and(|m| overlaps(m, bar_global..bar_global + 1));
-                if !revealed {
-                    formats[bar_local].replacement = Some("\u{2502}");
-                    formats[bar_local].foreground = color;
-                }
-            }
-            if let Some(kind) = callout
-                && is_first_line
-            {
-                style_callout_header(
-                    raw_line,
-                    bar_rel + 1,
-                    base + line_start,
-                    line_start,
-                    kind,
-                    cursor,
-                    active_match,
-                    formats,
-                );
-            }
-        }
-        line_start = if line_end < scan_end {
-            line_end + 1
-        } else {
-            scan_end
-        };
-    }
-}
-
-fn nth_quote_marker(
-    line: &str,
-    depth: u8,
-    container_col: u16,
-) -> Option<usize> {
-    let min_base = usize::from(container_col);
-    let mut pos = 0;
-    let mut col = 0;
-    let mut base_col = min_base;
-    for seen in 0..=depth {
-        let step = step_quote_marker(line, pos, col, base_col)?;
-        if seen == depth {
-            return Some(step.marker_byte);
-        }
-        pos = step.next_byte;
-        col = step.next_col;
-        base_col = step.next_base_col.max(min_base);
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn style_callout_header(
-    line: &str,
-    after_bar: usize,
-    line_global: usize,
-    line_local: usize,
-    kind: Callout,
-    cursor: usize,
-    active_match: Option<&Range<usize>>,
-    formats: &mut [Format],
-) {
-    let rest = &line[after_bar..];
-    let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let trimmed = &rest[ws..];
-    let tag = kind.tag();
-    if trimmed.len() < tag.len() || !trimmed[..tag.len()].eq_ignore_ascii_case(tag) {
-        return;
-    }
-    if !trimmed[tag.len()..].trim().is_empty() {
-        return;
-    }
-    let tag_local_start = line_local + after_bar + ws;
-    let tag_local_end = tag_local_start + tag.len();
-    let tag_global_start = line_global + after_bar + ws;
-    let tag_global_end = tag_global_start + tag.len();
-    let color = kind.color();
-    for format in &mut formats[tag_local_start..tag_local_end] {
+    let win_end = base + formats.len().saturating_sub(1);
+    let local = |i: usize| i.clamp(base, win_end) - base;
+    let color = callout.color();
+    for format in &mut formats[local(range.start)..local(range.end)] {
         format.modifiers |= Modifier::BOLD;
         format.foreground = color;
     }
-    let revealed = (tag_global_start..=tag_global_end).contains(&cursor)
-        || active_match.is_some_and(|m| overlaps(m, tag_global_start..tag_global_end));
-    if !revealed {
+    let revealed = (range.start..=range.end).contains(&cursor)
+        || active_match.is_some_and(|m| overlaps(m, range.clone()));
+    if !revealed && range.len() >= 3 {
         hide(
             formats,
-            tag_local_start..tag_local_start + 2,
+            local(range.start)..local(range.start + 2),
             Visibility::HiddenOpening,
         );
         hide(
             formats,
-            tag_local_end - 1..tag_local_end,
+            local(range.end - 1)..local(range.end),
             Visibility::HiddenClosing,
         );
     }
@@ -508,29 +382,25 @@ fn horizontal_rule(
     active_match: Option<&Range<usize>>,
     formats: &mut [Format],
 ) {
+    if range.is_empty() {
+        return;
+    }
     let local_start = range.start - base;
-    let raw = text[local_start..range.end - base].trim_end_matches(['\r', '\n']);
-    if raw.is_empty() {
-        return;
-    }
-    let ws = raw.len() - raw.trim_start_matches([' ', '\t']).len();
-    if ws >= raw.len() {
-        return;
-    }
+    let local_end = range.end - base;
     let full_line_start = text[..local_start].rfind('\n').map_or(0, |i| i + 1);
-    let local_end = local_start + raw.len();
-    let global_line_start = base + full_line_start;
-    let global_line_end = base + local_end;
-    if (global_line_start..=global_line_end).contains(&cursor)
-        || active_match.is_some_and(|m| overlaps(m, global_line_start..global_line_end))
+    if (base + full_line_start..=range.end).contains(&cursor)
+        || active_match.is_some_and(|m| overlaps(m, base + full_line_start..range.end))
     {
         return;
     }
-    let marker = local_start + ws;
-    formats[marker].rule = true;
-    formats[marker].foreground = Color::DarkGray;
-    if marker + 1 < local_end {
-        hide(formats, marker + 1..local_end, Visibility::HiddenClosing);
+    formats[local_start].rule = true;
+    formats[local_start].foreground = Color::DarkGray;
+    if local_start + 1 < local_end {
+        hide(
+            formats,
+            local_start + 1..local_end,
+            Visibility::HiddenClosing,
+        );
     }
 }
 
@@ -544,41 +414,37 @@ fn hide(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn heading(
     text: &str,
-    start: usize,
+    base: usize,
+    range: Range<usize>,
     level: usize,
+    open_end: usize,
+    close: Option<(usize, usize)>,
     cursor: usize,
     formats: &mut [Format],
 ) {
-    let line = text[start..]
-        .split('\n')
-        .next()
-        .unwrap()
-        .trim_end_matches('\r');
-    // CommonMark also accepts bare hashes and Setext headings.
-    if !line.starts_with(&"#".repeat(level))
-        || !matches!(line.as_bytes().get(level), Some(b' ' | b'\t'))
-    {
-        return;
-    }
-    let first = text[..start].rfind('\n').map_or(0, |i| i + 1);
-    let end = start + line.len();
-    for format in &mut formats[first..=end] {
+    let local_start = range.start - base;
+    let local_end = range.end - base;
+    let first = text[..local_start].rfind('\n').map_or(0, |i| i + 1);
+    for format in &mut formats[first..=local_end] {
         format.heading = Some(level);
         format.modifiers |= Modifier::BOLD;
     }
-    if !(first..=end).contains(&cursor) {
-        let body = line[level..].trim_start_matches([' ', '\t']);
-        hide(formats, start..end - body.len(), Visibility::HiddenOpening);
-        let trimmed = line.trim_end();
-        let body = trimmed.trim_end_matches('#');
-        if body.len() > level && body.ends_with([' ', '\t']) && body != trimmed {
-            hide(
-                formats,
-                start + body.trim_end().len()..end,
-                Visibility::HiddenClosing,
-            );
+    if !(first..=local_end).contains(&cursor) {
+        let local_open_end = open_end.clamp(range.start, range.end) - base;
+        hide(
+            formats,
+            local_start..local_open_end,
+            Visibility::HiddenOpening,
+        );
+        if let Some((cs, ce)) = close {
+            let local_cs = cs.clamp(range.start, range.end) - base;
+            let local_ce = ce.clamp(range.start, range.end) - base;
+            if local_cs < local_ce {
+                hide(formats, local_cs..local_ce, Visibility::HiddenClosing);
+            }
         }
     }
 }

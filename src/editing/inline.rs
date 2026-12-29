@@ -1,5 +1,9 @@
 use std::ops::Range;
 
+use md_syntax::BlockKind;
+use md_syntax::Inline;
+use md_syntax::InlineKind;
+
 use super::EditDelta;
 use super::EditOp;
 use super::doc::BlockSlice;
@@ -16,10 +20,12 @@ use super::doc::neighbor_styles_preserved;
 use super::doc::noop_edit;
 use super::doc::overlaps_atomic_interior;
 use super::doc::overlaps_code_interior;
+use super::doc::overlaps_inline_delimiter;
 use super::doc::preserve_ref_link;
 use super::doc::range_overlaps_parsed_delimiter;
 use super::doc::surrounding_code_span;
 use super::doc::trim_range;
+use super::doc::would_create_frontmatter;
 use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
@@ -63,16 +69,16 @@ pub fn toggle_inline(
             };
         }
         if parsed.blocks.len() >= 2 {
-            return toggle_inline_blocks(source, body_start, &parsed, marker);
+            return toggle_inline_blocks(source, body_start, selection, &parsed, marker);
         }
-        let (ref span, in_table) = parsed.block_contexts[0];
+        let (ref span, table_cell) = parsed.block_contexts[0];
         let ctx = BlockSlice {
             source,
             body_start,
             span,
-            in_table,
+            table_cell,
             ref_links: &parsed.ref_links,
-            all_ref_defs: &parsed.all_ref_defs,
+            ref_defs: &parsed.ref_defs,
         };
         if let Some(block) = parsed.blocks.first()
             && *block != trimmed
@@ -130,7 +136,16 @@ pub fn toggle_inline(
             deltas: None,
         }
     };
-    preserve_ref_link(source, op, &parsed.ref_links)
+    let op = preserve_ref_link(source, op, &parsed.ref_links);
+    if would_create_frontmatter(source, body_start, &op.range, &op.replacement) {
+        return EditOp {
+            range: cursor..cursor,
+            replacement: String::new(),
+            selection,
+            deltas: None,
+        };
+    }
+    op
 }
 
 fn toggle_inline_single(
@@ -193,7 +208,10 @@ fn toggle_inline_single_inner(
         if let Some(op) = merge_adjacent_emphasis(ctx, trimmed, parsed, marker) {
             return op;
         }
-        if crosses_inline_span(trimmed, &parsed.inlines) {
+        if crosses_inline_span(trimmed, &parsed.inlines)
+            || overlaps_inline_delimiter(trimmed, source, parsed)
+            || overlaps_inline_delimiter(range, source, parsed)
+        {
             return noop_edit(range);
         }
     }
@@ -255,10 +273,35 @@ fn unwrap_emphasis(
         return op;
     }
 
+    // Removing emphasis immediately before a table cell pipe (`**x\\**|ok`)
+    // would expose a trailing backslash that escapes `|` under GFM section
+    // 4.10. Encode the final backslash as `&#92;` so the table column split
+    // and rendered backslash stay intact.
+    if ctx.in_table() && inner.ends_with('\\') && source.as_bytes().get(outer.end) == Some(&b'|') {
+        let encoded = if let Some(head) = inner.strip_suffix("\\\\") {
+            format!("{head}&#92;")
+        } else {
+            format!("{}&#92;", &inner[..inner.len() - 1])
+        };
+        let check = outer.start..outer.start + encoded.len();
+        if edit_valid_in_context(ctx, outer, &encoded, marker, &check, false) {
+            return EditOp {
+                range: outer.clone(),
+                replacement: encoded,
+                selection: Selection {
+                    anchor: check.start,
+                    cursor: check.end,
+                    drag_reveal: None,
+                },
+                deltas: None,
+            };
+        }
+    }
+
     // Removing emphasis inside literal brackets (such as `[**foo**]` when
     // `[foo]: target.md` exists) can turn literal text into a reference link.
     // Escape the enclosing `[` so literal brackets stay intact.
-    if !ctx.all_ref_defs.is_empty()
+    if !ctx.ref_defs.is_empty()
         && let Some(open) = enclosing_open_bracket(ctx, outer.start)
     {
         let edit_range = open..outer.end;
@@ -771,44 +814,96 @@ fn merge_adjacent_emphasis(
     })
 }
 
-fn visible_signature(markdown: &str) -> String {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-
-    let opts = markdown::options();
-    let mut sig = String::with_capacity(markdown.len());
-    for event in Parser::new_ext(markdown, opts) {
-        match event {
-            Event::Text(t) => sig.push_str(&t),
-            Event::Code(t) => {
+fn visible_signature(
+    markdown_src: &str,
+    tree: &md_syntax::SyntaxTree,
+) -> String {
+    let mut sig = String::with_capacity(markdown_src.len());
+    let record_inlines = |inlines: &[Inline], sig: &mut String| {
+        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+            InlineKind::Text => sig.push_str(inl.range.slice(markdown_src)),
+            InlineKind::Escape { ch } => sig.push(*ch),
+            InlineKind::Entity { decoded } => sig.push_str(decoded),
+            InlineKind::CodeSpan { value, .. } => {
                 sig.push('\0');
                 sig.push('C');
-                sig.push_str(&t);
+                sig.push_str(value);
                 sig.push('\0');
             }
-            Event::InlineHtml(t) => {
+            InlineKind::InlineHtml => {
                 sig.push('\0');
                 sig.push('H');
-                sig.push_str(&t);
+                sig.push_str(inl.range.slice(markdown_src));
                 sig.push('\0');
             }
-            Event::InlineMath(t) => {
+            InlineKind::InlineMath { latex } => {
                 sig.push('\0');
                 sig.push('M');
-                sig.push_str(&t);
+                sig.push_str(latex);
                 sig.push('\0');
             }
-            Event::DisplayMath(t) => {
+            InlineKind::DisplayMath { latex } => {
                 sig.push('\0');
                 sig.push('D');
-                sig.push_str(&t);
+                sig.push_str(latex);
                 sig.push('\0');
             }
-            Event::SoftBreak => sig.push_str("\0S"),
-            Event::HardBreak => sig.push_str("\0B"),
+            InlineKind::Link { destination, .. } => {
+                sig.push('\0');
+                sig.push('L');
+                sig.push_str(destination);
+                sig.push('\0');
+            }
+            InlineKind::Image { destination, .. } => {
+                sig.push('\0');
+                sig.push('I');
+                sig.push_str(destination);
+                sig.push('\0');
+            }
+            InlineKind::FootnoteReference { label, .. } => {
+                sig.push('\0');
+                sig.push('F');
+                sig.push_str(label);
+                sig.push('\0');
+            }
+            InlineKind::Superscript { .. } => sig.push_str("\0^"),
+            InlineKind::Subscript { .. } => sig.push_str("\0~"),
+            InlineKind::SoftBreak => sig.push_str("\0S"),
+            InlineKind::HardBreak { .. } => sig.push_str("\0B"),
             _ => {}
+        });
+    };
+    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
+        BlockKind::Paragraph { inlines, .. } => record_inlines(inlines, &mut sig),
+        BlockKind::Heading { level, inlines, .. } => {
+            sig.push('\0');
+            sig.push('#');
+            sig.push(char::from(b'0' + level.as_u8()));
+            record_inlines(inlines, &mut sig);
         }
-    }
+        BlockKind::Table { header, rows, .. } => {
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    record_inlines(&cell.inlines, &mut sig);
+                }
+            }
+        }
+        BlockKind::CodeBlock { lines, .. } => {
+            sig.push_str("\0K");
+            for line in lines {
+                sig.push_str(line.range.slice(markdown_src));
+            }
+            sig.push('\0');
+        }
+        BlockKind::HtmlBlock { lines, .. } => {
+            sig.push_str("\0X");
+            for line in lines {
+                sig.push_str(line.range.slice(markdown_src));
+            }
+            sig.push('\0');
+        }
+        _ => {}
+    });
     sig
 }
 
@@ -820,21 +915,23 @@ fn edit_valid_in_context(
     check_range: &Range<usize>,
     expect_formatted: bool,
 ) -> bool {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
     let source = block.source;
+    if block.in_table()
+        && replacement.ends_with('\\')
+        && source.as_bytes().get(edit_range.end) == Some(&b'|')
+    {
+        return false;
+    }
+    if would_create_frontmatter(source, block.body_start, edit_range, replacement) {
+        return false;
+    }
     let (ctx, prefix) = local_block_context(block, edit_range);
-    let ref_defs = block.all_ref_defs;
-    let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
+    let mut before = String::with_capacity(prefix.len() + ctx.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
-    before.push_str(ref_defs);
 
     let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
-    let mut after =
-        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len() + 16);
+    let mut after = String::with_capacity(prefix.len() + ctx.len() + replacement.len() + 16);
     after.push_str(prefix);
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
@@ -847,9 +944,10 @@ fn edit_valid_in_context(
     } else {
         after.push_str(&source[edit_range.end..ctx.end]);
     }
-    after.push_str(ref_defs);
 
-    if visible_signature(&before) != visible_signature(&after) {
+    let before_tree = block.ref_defs.parse(&before);
+    let after_tree = block.ref_defs.parse(&after);
+    if visible_signature(&before, &before_tree) != visible_signature(&after, &after_tree) {
         return false;
     }
     let local_edit_start = edit_range.start - ctx.start + prefix.len();
@@ -858,25 +956,49 @@ fn edit_valid_in_context(
         replacement.starts_with('\\') && needs_leading_backslash_escape(source, edit_range.start),
     );
     let local_after_edit = local_edit_start + lead_bs..local_edit_start + replacement.len();
-    if neighbor_style_signature(&before, &local_before_edit)
-        != neighbor_style_signature(&after, &local_after_edit)
+    if neighbor_style_signature(&before, &before_tree, &local_before_edit)
+        != neighbor_style_signature(&after, &after_tree, &local_after_edit)
     {
         return false;
     }
     let local_check =
         check_range.start - ctx.start + prefix.len()..check_range.end - ctx.start + prefix.len();
-    let opts = markdown::options();
     let mut has_covering = false;
-    for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
-        let matches_kind = matches!(
-            (&event, marker),
-            (Event::Start(Tag::Emphasis), "*") | (Event::Start(Tag::Strong), "**")
-        );
-        if matches_kind && r.start <= local_check.start && r.end >= local_check.end {
-            has_covering = true;
-            break;
+    let scan_inlines = |inlines: &[Inline], has_covering: &mut bool| {
+        md_syntax::walk_inlines(inlines, |inl| {
+            if *has_covering {
+                return;
+            }
+            let matches_kind = matches!(
+                (&inl.kind, marker),
+                (InlineKind::Emphasis { .. }, "*") | (InlineKind::Strong { .. }, "**")
+            );
+            if matches_kind
+                && inl.range.start() <= local_check.start
+                && inl.range.end() >= local_check.end
+            {
+                *has_covering = true;
+            }
+        });
+    };
+    md_syntax::walk_blocks(&after_tree.blocks, |b| {
+        if has_covering {
+            return;
         }
-    }
+        match &b.kind {
+            BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+                scan_inlines(inlines, &mut has_covering);
+            }
+            BlockKind::Table { header, rows, .. } => {
+                for row in std::iter::once(header).chain(rows.iter()) {
+                    for cell in &row.cells {
+                        scan_inlines(&cell.inlines, &mut has_covering);
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
     has_covering == expect_formatted
 }
 
@@ -957,25 +1079,39 @@ fn escape_literal_asterisks_mapped(
     inner: &str,
     sel: Range<usize>,
 ) -> (String, Range<usize>) {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
-    let opts = markdown::options();
+    let tree = md_syntax::parse(inner, markdown::md_syntax_options_no_frontmatter());
     let mut protected = vec![false; inner.len()];
-    for (event, range) in Parser::new_ext(inner, opts).into_offset_iter() {
-        if matches!(
-            event,
-            Event::Code(_)
-                | Event::InlineMath(_)
-                | Event::DisplayMath(_)
-                | Event::Start(Tag::Emphasis | Tag::Strong)
-        ) {
-            for flag in &mut protected[range.start.min(inner.len())..range.end.min(inner.len())] {
-                *flag = true;
+    let mut mark_inlines = |inlines: &[Inline]| {
+        md_syntax::walk_inlines(inlines, |inl| {
+            if matches!(
+                inl.kind,
+                InlineKind::CodeSpan { .. }
+                    | InlineKind::InlineMath { .. }
+                    | InlineKind::DisplayMath { .. }
+                    | InlineKind::Emphasis { .. }
+                    | InlineKind::Strong { .. }
+            ) {
+                let s = inl.range.start().min(inner.len());
+                let e = inl.range.end().min(inner.len());
+                for flag in &mut protected[s..e] {
+                    *flag = true;
+                }
+            }
+        });
+    };
+    md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
+        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+            mark_inlines(inlines);
+        }
+        BlockKind::Table { header, rows, .. } => {
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    mark_inlines(&cell.inlines);
+                }
             }
         }
-    }
+        _ => {}
+    });
     let mut out = String::with_capacity(inner.len() + 4);
     let mut new_start = None;
     let mut new_end = None;
@@ -999,6 +1135,7 @@ fn escape_literal_asterisks_mapped(
 fn toggle_inline_blocks(
     source: &str,
     body_start: usize,
+    selection: Selection,
     parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
@@ -1012,14 +1149,14 @@ fn toggle_inline_blocks(
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
-    for (b, (block_ctx, in_table)) in blocks.iter().zip(&parsed.block_contexts) {
+    for (b, (block_ctx, table_cell)) in blocks.iter().zip(&parsed.block_contexts) {
         let ctx = BlockSlice {
             source,
             body_start,
             span: block_ctx,
-            in_table: *in_table,
+            table_cell: *table_cell,
             ref_links: &parsed.ref_links,
-            all_ref_defs: &parsed.all_ref_defs,
+            ref_defs: &parsed.ref_defs,
         };
         if all_formatted {
             let op = toggle_inline_single(ctx, b, b, parsed, marker);
@@ -1036,6 +1173,7 @@ fn toggle_inline_blocks(
             edits.push((op.range, op.replacement));
         } else if overlaps_code_interior(b, &parsed.code)
             || overlaps_atomic_interior(b, &parsed.atomic_inlines)
+            || overlaps_inline_delimiter(b, source, parsed)
             || crosses_inline_span(b, &parsed.inlines)
         {
             edits.push((b.clone(), source[b.clone()].to_owned()));
@@ -1090,6 +1228,15 @@ fn toggle_inline_blocks(
         cursor = r.end;
     }
     out.push_str(&source[cursor..span.end]);
+    if would_create_frontmatter(source, body_start, &span, &out) {
+        let r = selection.range();
+        return EditOp {
+            range: r.start..r.start,
+            replacement: String::new(),
+            selection,
+            deltas: None,
+        };
+    }
     let next_end = span.start + out.len();
     EditOp {
         range: span.clone(),
@@ -1550,15 +1697,19 @@ mod tests {
         press(&mut editor, KeyCode::Char('a'), KeyModifiers::CONTROL);
         press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
         let bolded = editor.tabs[0].document.source().to_owned();
+        let tree = md_syntax::parse(&bolded, crate::markdown::md_syntax_options());
         let mut text_out = String::new();
         let mut saw_strong = false;
-        for ev in pulldown_cmark::Parser::new(&bolded) {
-            match ev {
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => saw_strong = true,
-                pulldown_cmark::Event::Text(t) => text_out.push_str(&t),
-                _ => {}
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                    md_syntax::InlineKind::Strong { .. } => saw_strong = true,
+                    md_syntax::InlineKind::Text => text_out.push_str(inl.range.slice(&bolded)),
+                    md_syntax::InlineKind::Escape { ch } => text_out.push(*ch),
+                    _ => {}
+                });
             }
-        }
+        });
         assert!(saw_strong, "expected strong span in {bolded}");
         assert_eq!(text_out, "foo *literal");
         press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
@@ -2254,15 +2405,18 @@ mod tests {
         press(&mut editor, KeyCode::Char('i'), KeyModifiers::CONTROL);
         let after_ne = editor.tabs[0].document.source().to_owned();
         assert_eq!(after_ne, "first*second*");
+        let tree = md_syntax::parse(&after_ne, crate::markdown::md_syntax_options());
         let mut saw_strong = false;
         let mut saw_em = false;
-        for ev in pulldown_cmark::Parser::new(&after_ne) {
-            match ev {
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => saw_strong = true,
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis) => saw_em = true,
-                _ => {}
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                    md_syntax::InlineKind::Strong { .. } => saw_strong = true,
+                    md_syntax::InlineKind::Emphasis { .. } => saw_em = true,
+                    _ => {}
+                });
             }
-        }
+        });
         assert!(saw_em && !saw_strong, "unexpected styles in {after_ne:?}");
     }
 
@@ -2390,20 +2544,13 @@ mod tests {
     fn selecting_escaped_punctuation_preserves_literal_character() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 3. Selecting escaped punctuation (`*literal` in `x \*literal`) keeps
         //    the escape pair intact while leaving inserted link/formatting
@@ -2421,16 +2568,27 @@ mod tests {
         press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
         let after_k = editor.tabs[0].document.source().to_owned();
         assert_eq!(after_k, "x [\\*literal](url)");
-        let mut in_link = false;
+        let tree = md_syntax::parse(&after_k, crate::markdown::md_syntax_options());
         let mut link_text = String::new();
-        for ev in Parser::new_ext(&after_k, opts) {
-            match ev {
-                MdEvent::Start(Tag::Link { dest_url, .. }) if &*dest_url == "url" => in_link = true,
-                MdEvent::End(pulldown_cmark::TagEnd::Link) => in_link = false,
-                MdEvent::Text(t) if in_link => link_text.push_str(&t),
-                _ => {}
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if let BlockKind::Paragraph { inlines, .. } = &b.kind {
+                md_syntax::walk_inlines(inlines, |inl| {
+                    if let InlineKind::Link {
+                        destination,
+                        children,
+                        ..
+                    } = &inl.kind
+                        && destination.as_ref() == "url"
+                    {
+                        md_syntax::walk_inlines(children, |child| match &child.kind {
+                            InlineKind::Text => link_text.push_str(child.range.slice(&after_k)),
+                            InlineKind::Escape { ch } => link_text.push(*ch),
+                            _ => {}
+                        });
+                    }
+                });
             }
-        }
+        });
         assert_eq!(link_text, "*literal", "expected parsed link in {after_k:?}");
 
         let mut editor = crate::editor::Editor::new(
@@ -2462,20 +2620,13 @@ mod tests {
     fn removing_emphasis_or_code_in_literal_brackets_validates_all_ref_defs() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 1. Removing emphasis or code inside literal brackets `[**foo**]` /
         //    `[`foo`]` when `[foo]: target.md` exists escapes `[` so literal
@@ -2515,19 +2666,53 @@ mod tests {
             press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{key}");
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut saw_link = false;
             let mut text = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::Link { .. }) => saw_link = true,
-                    MdEvent::Text(t) => text.push_str(&t),
-                    _ => {}
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let BlockKind::Paragraph { inlines, .. } = &b.kind {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Link { .. } => saw_link = true,
+                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
+                        InlineKind::Escape { ch } => text.push(*ch),
+                        _ => {}
+                    });
                 }
-            }
+            });
             assert!(!saw_link, "unexpected link created in {src:?}");
             assert!(
                 text.starts_with('[') && text.ends_with(']'),
                 "lost brackets in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatting_shortcuts_reject_splitting_strikethrough_delimiters() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        let strike = "~~foo~~";
+        for key in ['b', 'i', 'e'] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("st.md".into(), Document::new(strike.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 1,
+                cursor: 6,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                strike,
+                "Ctrl-{key} split strikethrough delimiters"
             );
         }
     }

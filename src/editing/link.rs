@@ -1,4 +1,9 @@
+use md_syntax::BlockKind;
+use md_syntax::InlineKind;
+use md_syntax::LinkKind;
+
 use super::EditOp;
+use super::doc::BlockSlice;
 use super::doc::ParsedDoc;
 use super::doc::SpanIndex;
 use super::doc::crosses_inline_span;
@@ -6,11 +11,13 @@ use super::doc::cursor_in_parsed_delimiter;
 use super::doc::in_frontmatter;
 use super::doc::is_escaped_at;
 use super::doc::needs_leading_backslash_escape;
+use super::doc::neighbor_styles_preserved;
 use super::doc::noop_edit;
 use super::doc::overlaps_atomic_interior;
 use super::doc::overlaps_code_interior;
 use super::doc::overlaps_inline_delimiter;
 use super::doc::surrounding_code_span;
+use super::doc::would_create_frontmatter;
 use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
@@ -49,10 +56,14 @@ pub fn insert_link(
             return noop_edit(&range);
         }
         let (edit_start, prefix) = link_boundary_prefix(source, start);
+        let replacement = format!("{prefix}[text](url)");
+        if would_create_frontmatter(source, body_start, &(edit_start..start), &replacement) {
+            return noop_edit(&range);
+        }
         let link_origin = edit_start + prefix.len();
         return EditOp {
             range: edit_start..start,
-            replacement: format!("{prefix}[text](url)"),
+            replacement,
             selection: Selection {
                 anchor: link_origin + 1,
                 cursor: link_origin + 5,
@@ -86,6 +97,7 @@ pub fn insert_link(
     } else if overlaps_code_interior(&target, &parsed.code) {
         return noop_edit(&range);
     }
+    let selected = &source[target.clone()];
     if parsed.links.any_overlapping(&target, false, |_| true)
         || parsed.images.any_overlapping(&target, false, |img| {
             !(target.start <= img.start && img.end <= target.end)
@@ -98,24 +110,54 @@ pub fn insert_link(
     }
     let (edit_start, prefix) = link_boundary_prefix(source, target.start);
     let link_origin = edit_start + prefix.len();
-    let selected = &source[target.clone()];
+    let (block_span, table_cell) = &parsed.block_contexts[0];
+    let in_table = table_cell.is_some();
+    let ctx = BlockSlice {
+        source,
+        body_start,
+        span: block_span,
+        table_cell: *table_cell,
+        ref_links: &parsed.ref_links,
+        ref_defs: &parsed.ref_defs,
+    };
     let is_url = selected.starts_with("http://")
         || selected.starts_with("https://")
         || selected.starts_with("mailto:");
     if is_url {
-        let dest = escape_link_destination(selected);
+        let dest_input: std::borrow::Cow<'_, str> = if in_table && selected.contains("\\|") {
+            std::borrow::Cow::Owned(selected.replace("\\|", "|"))
+        } else {
+            std::borrow::Cow::Borrowed(selected)
+        };
+        let dest = escape_link_destination(&dest_input, in_table);
+        let replacement = format!("{prefix}[]({dest})");
+        let edit_range = edit_start..target.end;
+        let after_excl = edit_start + prefix.len()..edit_start + replacement.len();
+        if would_create_frontmatter(source, body_start, &edit_range, &replacement)
+            || !neighbor_styles_preserved(ctx, &target, &edit_range, &replacement, &after_excl)
+        {
+            return noop_edit(&range);
+        }
         return EditOp {
-            range: edit_start..target.end,
-            replacement: format!("{prefix}[]({dest})"),
+            range: edit_range,
+            replacement,
             selection: Selection::at(link_origin + 1),
             deltas: None,
         };
     }
     let label = escape_link_label(selected, &parsed.images, target.start);
+    let replacement = format!("{prefix}[{label}](url)");
+    let edit_range = edit_start..target.end;
+    let after_excl = edit_start + prefix.len()..edit_start + replacement.len();
+    if would_create_frontmatter(source, body_start, &edit_range, &replacement)
+        || !neighbor_styles_preserved(ctx, &target, &edit_range, &replacement, &after_excl)
+    {
+        return noop_edit(&range);
+    }
     let url_start = link_origin + 1 + label.len() + 2;
     EditOp {
-        range: edit_start..target.end,
-        replacement: format!("{prefix}[{label}](url)"),
+        range: edit_range,
+        replacement,
         selection: Selection {
             anchor: url_start,
             cursor: url_start + 3,
@@ -138,33 +180,32 @@ fn link_boundary_prefix(
     (offset, "")
 }
 
-fn escape_link_destination(dest: &str) -> String {
+fn escape_link_destination(
+    dest: &str,
+    in_table: bool,
+) -> String {
     let has_ws_or_ctrl = dest.chars().any(|c| c.is_whitespace() || c.is_control());
+    let mut out = String::with_capacity(dest.len() + 8);
     if has_ws_or_ctrl {
-        let mut out = String::with_capacity(dest.len() + 4);
         out.push('<');
-        for ch in dest.chars() {
-            match ch {
-                '\r' | '\n' => out.push(' '),
-                '\\' | '<' | '>' => {
-                    out.push('\\');
-                    out.push(ch);
-                }
-                _ => out.push(ch),
-            }
-        }
-        out.push('>');
-        return out;
     }
-    let mut out = String::with_capacity(dest.len() + 2);
     for ch in dest.chars() {
         match ch {
-            '\\' | '(' | ')' => {
+            '\r' | '\n' => out.push(' '),
+            '|' if in_table => out.push_str("&#124;"),
+            '\\' | '<' | '>' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '(' | ')' if !has_ws_or_ctrl => {
                 out.push('\\');
                 out.push(ch);
             }
             _ => out.push(ch),
         }
+    }
+    if has_ws_or_ctrl {
+        out.push('>');
     }
     out
 }
@@ -174,21 +215,12 @@ fn escape_link_label(
     parsed_images: &SpanIndex,
     label_offset: usize,
 ) -> String {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::LinkType;
-    use pulldown_cmark::Options;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
     // Prefix with a dummy letter so `label` is always parsed in inline context
     // (never as an indented code block, heading, list, or blockquote). Code
     // spans, images, autolinks, and inline HTML take precedence over or belong
     // inside link labels in CommonMark, so preserve their brackets intact.
     let probe = format!("x{label}");
-    let opts = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH;
+    let tree = md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
     let mut protected = vec![false; label.len()];
     let label_span = label_offset..label_offset + label.len();
     for img in parsed_images.overlapping(&label_span, false) {
@@ -198,32 +230,42 @@ fn escape_link_label(
             }
         }
     }
-    for (event, range) in Parser::new_ext(&probe, opts).into_offset_iter() {
-        let is_protected = matches!(
-            event,
-            Event::Code(_)
-                | Event::InlineHtml(_)
-                | Event::InlineMath(_)
-                | Event::DisplayMath(_)
-                | Event::Start(Tag::Image { .. })
-                | Event::Start(Tag::Link {
-                    link_type: LinkType::Autolink | LinkType::Email,
-                    ..
-                })
-        );
-        if is_protected && range.start >= 1 {
-            let start = (range.start - 1).min(label.len());
-            let raw_end = (range.end - 1).min(label.len());
-            let end = if let Event::Start(Tag::Image { link_type, .. }) = event {
-                markdown::collapsed_ref_end(label, raw_end, link_type)
-            } else {
-                raw_end
-            };
-            for flag in &mut protected[start..end] {
-                *flag = true;
+    let mut mark_inlines = |inlines: &[md_syntax::Inline]| {
+        md_syntax::walk_inlines(inlines, |inl| {
+            let is_protected = matches!(
+                &inl.kind,
+                InlineKind::CodeSpan { .. }
+                    | InlineKind::InlineHtml
+                    | InlineKind::InlineMath { .. }
+                    | InlineKind::DisplayMath { .. }
+                    | InlineKind::Image { .. }
+                    | InlineKind::Link {
+                        kind: LinkKind::Autolink | LinkKind::EmailAutolink,
+                        ..
+                    }
+            );
+            if is_protected && inl.range.start() >= 1 {
+                let start = (inl.range.start() - 1).min(label.len());
+                let end = (inl.range.end() - 1).min(label.len());
+                for flag in &mut protected[start..end] {
+                    *flag = true;
+                }
+            }
+        });
+    };
+    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
+        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+            mark_inlines(inlines);
+        }
+        BlockKind::Table { header, rows, .. } => {
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    mark_inlines(&cell.inlines);
+                }
             }
         }
-    }
+        _ => {}
+    });
     let mut out = String::with_capacity(label.len() + 4);
     for (i, ch) in label.char_indices() {
         if matches!(ch, '[' | ']') && !protected[i] && !is_escaped_at(label, i) {
@@ -334,19 +376,23 @@ mod tests {
             let mut codes = Vec::new();
             let mut texts = String::new();
             let mut saw_link = false;
-            for ev in pulldown_cmark::Parser::new(&src) {
-                match ev {
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
-                        dest_url, ..
-                    }) => {
-                        assert_eq!(&*dest_url, "url");
-                        saw_link = true;
-                    }
-                    pulldown_cmark::Event::Code(c) => codes.push(c.into_string()),
-                    pulldown_cmark::Event::Text(t) => texts.push_str(&t),
-                    _ => {}
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        md_syntax::InlineKind::Link { destination, .. } => {
+                            assert_eq!(destination.as_ref(), "url");
+                            saw_link = true;
+                        }
+                        md_syntax::InlineKind::CodeSpan { value, .. } => {
+                            codes.push(value.clone());
+                        }
+                        md_syntax::InlineKind::Text => texts.push_str(inl.range.slice(&src)),
+                        md_syntax::InlineKind::Escape { ch } => texts.push(*ch),
+                        _ => {}
+                    });
                 }
-            }
+            });
             assert!(saw_link, "expected parsed link in {src}");
             assert_eq!(codes, expected_code);
             assert_eq!(texts, expected_text);
@@ -447,20 +493,19 @@ mod tests {
             assert_eq!(src, expected_src, "{initial:?}");
             let mut saw_link = false;
             let mut saw_img = false;
-            for ev in pulldown_cmark::Parser::new(&src) {
-                match ev {
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }) => {
-                        saw_link = true
-                    }
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
-                        dest_url, ..
-                    }) => {
-                        assert_eq!(&*dest_url, "photo.png");
-                        saw_img = true;
-                    }
-                    _ => {}
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        md_syntax::InlineKind::Link { .. } => saw_link = true,
+                        md_syntax::InlineKind::Image { destination, .. } => {
+                            assert_eq!(destination.as_ref(), "photo.png");
+                            saw_img = true;
+                        }
+                        _ => {}
+                    });
                 }
-            }
+            });
             assert!(saw_link && saw_img, "expected linked image in {src:?}");
         }
     }
@@ -531,13 +576,16 @@ mod tests {
         let src = editor.tabs[0].document.source().to_owned();
         let mut saw_link = false;
         let mut saw_img = false;
-        for ev in pulldown_cmark::Parser::new(&src) {
-            match ev {
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }) => saw_link = true,
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => saw_img = true,
-                _ => {}
+        let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                    md_syntax::InlineKind::Link { .. } => saw_link = true,
+                    md_syntax::InlineKind::Image { .. } => saw_img = true,
+                    _ => {}
+                });
             }
-        }
+        });
         assert!(saw_link && !saw_img, "unexpected parse of {src:?}");
 
         let mut editor = crate::editor::Editor::new(
@@ -557,20 +605,11 @@ mod tests {
     fn ctrl_k_inside_reference_image_label_protects_image_syntax() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 2. Ctrl-K inside a reference-image label expands full alt selections
         //    to wrap the whole image (preserving its reference target) and
@@ -610,17 +649,24 @@ mod tests {
             assert_eq!(src, expected, "{initial:?}");
             let mut saw_link = false;
             let mut saw_image = false;
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::Link { dest_url, .. }) if &*dest_url == "url" => {
-                        saw_link = true;
-                    }
-                    MdEvent::Start(Tag::Image { dest_url, .. }) if &*dest_url == "photo.png" => {
-                        saw_image = true;
-                    }
-                    _ => {}
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        md_syntax::InlineKind::Link { destination, .. }
+                            if destination.as_ref() == "url" =>
+                        {
+                            saw_link = true;
+                        }
+                        md_syntax::InlineKind::Image { destination, .. }
+                            if destination.as_ref() == "photo.png" =>
+                        {
+                            saw_image = true;
+                        }
+                        _ => {}
+                    });
                 }
-            }
+            });
             assert!(saw_link && saw_image, "expected linked image in {src:?}");
         }
 
@@ -695,5 +741,261 @@ mod tests {
         };
         press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
         assert_eq!(editor.tabs[0].document.source(), "**[word](url)**");
+    }
+
+    #[test]
+    fn ctrl_k_extended_delims_bare_urls_and_frontmatter_guards() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Partial overlap on extended delimiters (`==word==`) or an angle
+        //    autolink is rejected.
+        for (initial, start, end) in [
+            ("==word==", 1, 5),
+            ("++word++", 1, 5),
+            ("2^10^", 1, 3),
+            ("<https://example.com/docs>", 0, 12),
+            ("<https://example.com/docs>", 8, 19),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new(
+                    "ext_noop.md".into(),
+                    Document::new(initial.into()),
+                )],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                initial,
+                "{initial:?} {start}..{end}"
+            );
+        }
+
+        // 2. Selecting a URL converts it to a Markdown link destination.
+        for (bare, expected) in [
+            ("https://example.com/docs", "[](https://example.com/docs)"),
+            ("mailto:foo@example.com", "[](mailto:foo@example.com)"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("bare_ok.md".into(), Document::new(bare.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 0,
+                cursor: bare.len(),
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{bare:?}");
+        }
+
+        // 3. Unwrapping formatting at offset 0 (single-block or multi-block)
+        //    never accidentally creates YAML or TOML frontmatter.
+        for (initial, start, end, key) in [
+            ("**---**\ntitle: hi\n---", 2, 5, 'b'),
+            ("`+++`\ntitle = 'hi'\n+++", 1, 4, 'e'),
+            ("# ---\ntitle: hi\n---", 3, 3, '1'),
+            (
+                "**+++**\n\n**title = 'hi'**\n\n**+++**",
+                0,
+                "**+++**\n\n**title = 'hi'**\n\n**+++**".len(),
+                'b',
+            ),
+            (
+                "`+++`\n\n`title = 'hi'`\n\n`+++`",
+                0,
+                "`+++`\n\n`title = 'hi'`\n\n`+++`".len(),
+                'e',
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new(
+                    "fm_guard.md".into(),
+                    Document::new(initial.into()),
+                )],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: start,
+                cursor: end,
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let after = editor.tabs[0].document.source();
+            assert_eq!(
+                crate::markdown::frontmatter_end(after),
+                0,
+                "edit created frontmatter from {initial:?} -> {after:?}"
+            );
+        }
+
+        // 4. Indented container padding before nested fenced code blocks stays
+        //    protected from cursor-only formatting shortcuts.
+        let nested_fence = "- item\n\n  ~~~rs\n  code\n  ~~~";
+        let fence_line_start = nested_fence.find("  ~~~rs").unwrap();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("nf.md".into(), Document::new(nested_fence.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(fence_line_start);
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), nested_fence);
+
+        // 5. Unwrapping a closing fence line when line 0 is already `---` is
+        //    still caught without copying the whole doc for ordinary edits.
+        let closing_guard = "---\ntitle: hi\n**---**";
+        let close_start = closing_guard.find("**---**").unwrap() + 2;
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "cg.md".into(),
+                Document::new(closing_guard.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: close_start,
+            cursor: close_start + 3,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            crate::markdown::frontmatter_end(editor.tabs[0].document.source()),
+            0
+        );
+
+        // 6. URL selections with embedded line breaks are wrapped in angle
+        //    brackets when normalized to spaces.
+        let split_url = "https://\nexample.com";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("su.md".into(), Document::new(split_url.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: split_url.len(),
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "[](<https:// example.com>)"
+        );
+
+        // 7. Filling a blank line 1 after `---` does not activate an existing
+        //    closing YAML frontmatter fence.
+        let blank_l1 = "---\r\rHello\r---\rBody";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("bl1.md".into(), Document::new(blank_l1.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(4);
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(
+            crate::markdown::frontmatter_end(editor.tabs[0].document.source()),
+            0
+        );
+
+        // 8. Footnote definitions are supplied to local edit validation so
+        //    formatting text immediately before `[^1]` succeeds.
+        let url_fn = "https://foo.com[^1]\n\n[^1]: A note.";
+        for (key, expected_prefix) in [
+            ('b', "**https://foo.com**[^1]"),
+            ('i', "*https://foo.com*[^1]"),
+            ('e', "`https://foo.com`[^1]"),
+            ('k', "[](https://foo.com)[^1]"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("ufn.md".into(), Document::new(url_fn.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection {
+                anchor: 0,
+                cursor: "https://foo.com".len(),
+                drag_reveal: None,
+            };
+            press(&mut editor, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert!(
+                editor.tabs[0]
+                    .document
+                    .source()
+                    .starts_with(expected_prefix),
+                "Ctrl-{key} failed before footnote: {:?}",
+                editor.tabs[0].document.source()
+            );
+        }
+
+        // 9. Unwrapping bold ending in `\\` immediately before a table cell
+        //    pipe preserves both the two-column table and the rendered `\`.
+        let tbl_bs = "A|B\n-|-\n**x\\\\**|ok";
+        let bs_s = tbl_bs.find("x\\\\").unwrap();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("tbs.md".into(), Document::new(tbl_bs.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: bs_s,
+            cursor: bs_s + 3,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let after_tbs = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after_tbs, "A|B\n-|-\nx&#92;|ok");
+        let page = crate::layout::test_layout(&after_tbs, 0, 80, 10, false);
+        let borders = page.rows[2].glyphs.iter().filter(|g| g.text == "│").count();
+        assert_eq!(borders, 1);
+        let tbs_tree = md_syntax::parse(&after_tbs, crate::markdown::md_syntax_options());
+        let mut tbs_cells = 0usize;
+        md_syntax::walk_blocks(&tbs_tree.blocks, |b| {
+            if let md_syntax::BlockKind::Table { rows, .. } = &b.kind {
+                tbs_cells = rows[0].cells.len();
+            }
+        });
+        assert_eq!(tbs_cells, 2);
+
+        // 10. Selecting a URL containing a GFM table escaped pipe (`\|`) inside
+        //     a table cell unescapes `\|` before encoding `|` as `&#124;` so
+        //     the resulting link destination has a literal `|` without an extra
+        //     backslash.
+        let tbl_url = "| url | next |\n| --- | --- |\n| https://example.com/a\\|b | ok |";
+        let url_start = tbl_url.find("https://").unwrap();
+        let url_len = "https://example.com/a\\|b".len();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("turl.md".into(), Document::new(tbl_url.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: url_start,
+            cursor: url_start + url_len,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let after_turl = editor.tabs[0].document.source().to_owned();
+        assert_eq!(
+            after_turl,
+            "| url | next |\n| --- | --- |\n| [](https://example.com/a&#124;b) | ok |"
+        );
+        let with_label = after_turl.replace("[]", "[go]");
+        let md = crate::markdown::parse(&with_label, &mut Default::default()).formats(
+            &with_label,
+            0..with_label.len(),
+            0,
+            None,
+        );
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(
+            md.links[0].target,
+            Target::Url("https://example.com/a|b".into())
+        );
     }
 }

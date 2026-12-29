@@ -413,8 +413,12 @@ fn is_inline_format_gap(gap: &str) -> bool {
     let bytes = gap.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if matches!(bytes[i], b'*' | b'_' | b'~') {
+        if matches!(bytes[i], b'*' | b'_' | b'~' | b'^') {
             i += 1;
+            continue;
+        }
+        if matches!(bytes[i], b'+' | b'=') && bytes.get(i + 1) == Some(&bytes[i]) {
+            i += 2;
             continue;
         }
         if bytes[i] == b'<'

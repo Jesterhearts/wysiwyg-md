@@ -1,10 +1,16 @@
 use std::ops::Range;
 
+use md_syntax::Block;
+use md_syntax::BlockKind;
+use md_syntax::Inline;
+use md_syntax::InlineKind;
+
 use super::EditDelta;
 use super::EditOp;
 use super::doc::BlockSlice;
 use super::doc::ParsedDoc;
 use super::doc::SpanIndex;
+use super::doc::TableCellContext;
 use super::doc::crosses_inline_span;
 use super::doc::enclosing_open_bracket;
 use super::doc::is_escaped_at;
@@ -13,11 +19,12 @@ use super::doc::needs_leading_backslash_escape;
 use super::doc::neighbor_style_signature;
 use super::doc::noop_edit;
 use super::doc::overlaps_atomic_interior;
+use super::doc::overlaps_inline_delimiter;
 use super::doc::preserve_ref_link;
 use super::doc::surrounding_code_span;
 use super::doc::trim_range;
+use super::doc::would_create_frontmatter;
 use super::inline::toggle_inline;
-use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
@@ -61,16 +68,16 @@ pub fn toggle_code(
         };
     }
     if parsed.blocks.len() >= 2 {
-        return toggle_code_blocks(source, body_start, &parsed);
+        return toggle_code_blocks(source, body_start, selection, &parsed);
     }
-    let (ref span, in_table) = parsed.block_contexts[0];
+    let (ref span, table_cell) = parsed.block_contexts[0];
     let ctx = BlockSlice {
         source,
         body_start,
         span,
-        in_table,
+        table_cell,
         ref_links: &parsed.ref_links,
-        all_ref_defs: &parsed.all_ref_defs,
+        ref_defs: &parsed.ref_defs,
     };
     if let Some(block) = parsed.blocks.first()
         && *block != trimmed
@@ -140,6 +147,8 @@ fn toggle_code_single_inner(
     }
     if overlaps_atomic_interior(trimmed, &parsed.atomic_inlines)
         || overlaps_atomic_interior(range, &parsed.atomic_inlines)
+        || overlaps_inline_delimiter(trimmed, source, parsed)
+        || overlaps_inline_delimiter(range, source, parsed)
         || crosses_inline_span(trimmed, &parsed.inlines)
     {
         return noop_edit(range);
@@ -153,7 +162,9 @@ fn toggle_code_single_inner(
     } else {
         trimmed
     };
-    let Some((replacement, prefix_len, pad)) = wrap_code_in_context(ctx, edit_target, inner) else {
+    let wrap_inner = &source[trimmed.clone()];
+    let Some((replacement, prefix_len, pad)) = wrap_code_in_context(ctx, edit_target, wrap_inner)
+    else {
         return noop_edit(range);
     };
     EditOp::single(
@@ -161,10 +172,79 @@ fn toggle_code_single_inner(
         replacement,
         Selection {
             anchor: edit_target.start + prefix_len + pad,
-            cursor: edit_target.start + prefix_len + pad + inner.len(),
+            cursor: edit_target.start + prefix_len + pad + wrap_inner.len(),
             drag_reveal: None,
         },
     )
+}
+
+/// Returns `(ctx_range, prefix, suffix)` for validating an edit inside a GFM
+/// table cell. Rows without a leading `|` before cell 0 use a pipe-less
+/// two-column synthetic table so block markers exposed at cell 0 (such as `- `
+/// or `# `) still interrupt the row just as in the real document.
+fn table_probe_framing(
+    block: BlockSlice<'_>,
+    table_cell: TableCellContext,
+    edit_range: &Range<usize>,
+) -> (Range<usize>, &'static str, &'static str) {
+    let source = block.source;
+    let span = block.span.start.min(edit_range.start)..block.span.end.max(edit_range.end);
+    let touching_pipe = source.as_bytes().get(span.end) == Some(&b'|');
+    if table_cell.has_pipe_before_cell {
+        let suffix = if touching_pipe { "|\n" } else { " |\n" };
+        (span, "| a |\n| - |\n| ", suffix)
+    } else {
+        let row_start = table_cell.row_start.min(span.start);
+        let before_cell = &source[row_start..span.start];
+        let ctx_start = if !before_cell.is_empty()
+            && before_cell.len() <= 3
+            && before_cell.bytes().all(|b| b == b' ')
+        {
+            row_start
+        } else {
+            span.start
+        };
+        let suffix = if touching_pipe { "|b\n" } else { " |b\n" };
+        (ctx_start..span.end, "a|b\n-|-\n", suffix)
+    }
+}
+
+fn unwrap_candidates(
+    raw: &str,
+    block: BlockSlice<'_>,
+    table_bs_before_pipe: bool,
+    allow_raw: bool,
+) -> Vec<String> {
+    let in_table = block.in_table();
+    let escape_source: std::borrow::Cow<'_, str> = if in_table && raw.contains("\\|") {
+        std::borrow::Cow::Owned(raw.replace("\\|", "|"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let esc_min = escape_markdown_literal(&escape_source, in_table, false);
+    let esc_all = escape_markdown_literal(&escape_source, in_table, true);
+    let mut out = Vec::with_capacity(6);
+    if allow_raw {
+        out.push(raw.to_owned());
+        if table_bs_before_pipe && let Some(head) = raw.strip_suffix('\\') {
+            out.push(format!("{head}&#92;"));
+        }
+    }
+    out.push(esc_min);
+    if table_bs_before_pipe && let Some(head) = escape_source.strip_suffix('\\') {
+        out.push(format!(
+            "{}&#92;",
+            escape_markdown_literal(head, in_table, false)
+        ));
+    }
+    out.push(esc_all);
+    if table_bs_before_pipe && let Some(head) = escape_source.strip_suffix('\\') {
+        out.push(format!(
+            "{}&#92;",
+            escape_markdown_literal(head, in_table, true)
+        ));
+    }
+    out
 }
 
 fn code_wrap_valid_in_context(
@@ -173,34 +253,81 @@ fn code_wrap_valid_in_context(
     replacement: &str,
     code_range: &Range<usize>,
 ) -> bool {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
     let source = block.source;
-    let (ctx, prefix) = local_block_context(block, edit_range);
-    let ref_defs = block.all_ref_defs;
+    if would_create_frontmatter(source, block.body_start, edit_range, replacement) {
+        return false;
+    }
+    let (ctx, prefix, suffix) = if let Some(table_cell) = block.table_cell {
+        table_probe_framing(block, table_cell, edit_range)
+    } else {
+        let (r, p) = local_block_context(block, edit_range);
+        (r, p, "")
+    };
+    let mut before = String::with_capacity(prefix.len() + ctx.len() + suffix.len());
+    before.push_str(prefix);
+    before.push_str(&source[ctx.clone()]);
+    before.push_str(suffix);
+
+    let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
     let mut after =
-        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
+        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + suffix.len() + 16);
     after.push_str(prefix);
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
-    after.push_str(&source[edit_range.end..ctx.end]);
-    after.push_str(ref_defs);
+    if let Some(rl) = enclosing_rl {
+        after.push_str(&source[edit_range.end..rl.close_bracket]);
+        after.push_str("][");
+        after.push_str(&source[rl.key.clone()]);
+        after.push(']');
+        after.push_str(&source[rl.full.end..ctx.end]);
+    } else {
+        after.push_str(&source[edit_range.end..ctx.end]);
+    }
+    after.push_str(suffix);
 
     let local_code =
         code_range.start - ctx.start + prefix.len()..code_range.end - ctx.start + prefix.len();
-    let opts = markdown::options();
+    let after_tree = block.ref_defs.parse(&after);
     let mut saw_code = false;
-    for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
-        if matches!(event, Event::Start(Tag::CodeBlock(_))) {
-            return false;
+    let mut saw_code_block = false;
+    md_syntax::walk_blocks(&after_tree.blocks, |b| match &b.kind {
+        BlockKind::CodeBlock { .. } => saw_code_block = true,
+        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+            md_syntax::walk_inlines(inlines, |inl| {
+                if matches!(inl.kind, InlineKind::CodeSpan { .. })
+                    && (inl.range.start()..inl.range.end()) == local_code
+                {
+                    saw_code = true;
+                }
+            });
         }
-        if matches!(event, Event::Code(_)) && r == local_code {
-            saw_code = true;
+        BlockKind::Table { header, rows, .. } => {
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    md_syntax::walk_inlines(&cell.inlines, |inl| {
+                        if matches!(inl.kind, InlineKind::CodeSpan { .. })
+                            && (inl.range.start()..inl.range.end()) == local_code
+                        {
+                            saw_code = true;
+                        }
+                    });
+                }
+            }
         }
+        _ => {}
+    });
+    if saw_code_block || !saw_code {
+        return false;
     }
-    saw_code
+    let before_tree = block.ref_defs.parse(&before);
+    let local_edit_start = edit_range.start - ctx.start + prefix.len();
+    let local_before_edit = local_edit_start..edit_range.end - ctx.start + prefix.len();
+    let lead_bs = usize::from(
+        replacement.starts_with('\\') && needs_leading_backslash_escape(source, edit_range.start),
+    );
+    let local_after_edit = local_edit_start + lead_bs..local_edit_start + replacement.len();
+    neighbor_style_signature(&before, &before_tree, &local_before_edit)
+        == neighbor_style_signature(&after, &after_tree, &local_after_edit)
 }
 
 fn wrap_code_in_context(
@@ -223,11 +350,17 @@ fn wrap_code_in_context(
     }
 }
 
-fn code_span_literal_text(raw: &str) -> String {
+fn code_span_literal_text(
+    raw: &str,
+    in_table: bool,
+) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\r' {
+        if ch == '\\' && in_table && chars.peek() == Some(&'|') {
+            chars.next();
+            out.push('|');
+        } else if ch == '\r' {
             if chars.peek() == Some(&'\n') {
                 chars.next();
             }
@@ -339,57 +472,119 @@ fn escape_markdown_literal(
     out
 }
 
-fn block_skeleton(markdown: &str) -> Vec<u8> {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::HeadingLevel;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-    use pulldown_cmark::TagEnd;
+fn block_skeleton(tree: &md_syntax::SyntaxTree) -> Vec<u8> {
+    enum Step<'a> {
+        Block(&'a Block),
+        Item(&'a md_syntax::ListItem),
+        Inlines(&'a [Inline]),
+        Inline(&'a Inline),
+        Tag(u8),
+    }
 
-    let opts = markdown::options();
     let mut out = Vec::new();
-    for event in Parser::new_ext(markdown, opts) {
-        let code = match event {
-            Event::Start(Tag::Paragraph) => 1,
-            Event::End(TagEnd::Paragraph) => 2,
-            Event::Start(Tag::Heading { level, .. }) => match level {
-                HeadingLevel::H1 => 11,
-                HeadingLevel::H2 => 12,
-                HeadingLevel::H3 => 13,
-                HeadingLevel::H4 => 14,
-                HeadingLevel::H5 => 15,
-                HeadingLevel::H6 => 16,
+    let mut stack: Vec<Step<'_>> = tree.blocks.iter().rev().map(Step::Block).collect();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Tag(code) => out.push(code),
+            Step::Item(item) => {
+                out.push(28);
+                stack.push(Step::Tag(29));
+                stack.extend(item.children.iter().rev().map(Step::Block));
+                if item.task.is_some() {
+                    stack.push(Step::Tag(41));
+                }
+            }
+            Step::Inlines(inlines) => {
+                stack.extend(inlines.iter().rev().map(Step::Inline));
+            }
+            Step::Inline(inl) => match &inl.kind {
+                InlineKind::Link {
+                    kind: md_syntax::LinkKind::ExtendedAutolink,
+                    children,
+                    ..
+                } => {
+                    stack.extend(children.iter().rev().map(Step::Inline));
+                }
+                InlineKind::Link { children, .. } => {
+                    out.push(42);
+                    stack.push(Step::Tag(43));
+                    stack.extend(children.iter().rev().map(Step::Inline));
+                }
+                InlineKind::Image { children, .. } => {
+                    out.push(44);
+                    stack.push(Step::Tag(45));
+                    stack.extend(children.iter().rev().map(Step::Inline));
+                }
+                InlineKind::Emphasis { children, .. }
+                | InlineKind::Strong { children, .. }
+                | InlineKind::Strikethrough { children, .. }
+                | InlineKind::Insert { children }
+                | InlineKind::Highlight { children }
+                | InlineKind::Superscript { children }
+                | InlineKind::Subscript { children } => {
+                    stack.extend(children.iter().rev().map(Step::Inline));
+                }
+                _ => {}
             },
-            Event::End(TagEnd::Heading(_)) => 19,
-            Event::Start(Tag::BlockQuote(_)) => 20,
-            Event::End(TagEnd::BlockQuote(_)) => 21,
-            Event::Start(Tag::CodeBlock(_)) => 22,
-            Event::End(TagEnd::CodeBlock) => 23,
-            Event::Start(Tag::HtmlBlock) => 24,
-            Event::End(TagEnd::HtmlBlock) => 25,
-            Event::Start(Tag::List(_)) => 26,
-            Event::End(TagEnd::List(_)) => 27,
-            Event::Start(Tag::Item) => 28,
-            Event::End(TagEnd::Item) => 29,
-            Event::Start(Tag::FootnoteDefinition(_)) => 30,
-            Event::End(TagEnd::FootnoteDefinition) => 31,
-            Event::Start(Tag::Table(_)) => 32,
-            Event::End(TagEnd::Table) => 33,
-            Event::Start(Tag::TableHead) => 34,
-            Event::End(TagEnd::TableHead) => 35,
-            Event::Start(Tag::TableRow) => 36,
-            Event::End(TagEnd::TableRow) => 37,
-            Event::Start(Tag::TableCell) => 38,
-            Event::End(TagEnd::TableCell) => 39,
-            Event::Rule => 40,
-            Event::TaskListMarker(_) => 41,
-            Event::Start(Tag::Link { .. }) => 42,
-            Event::End(TagEnd::Link) => 43,
-            Event::Start(Tag::Image { .. }) => 44,
-            Event::End(TagEnd::Image) => 45,
-            _ => continue,
-        };
-        out.push(code);
+            Step::Block(block) => match &block.kind {
+                BlockKind::Paragraph { inlines, .. } => {
+                    out.push(1);
+                    stack.push(Step::Tag(2));
+                    stack.push(Step::Inlines(inlines));
+                }
+                BlockKind::Heading { level, inlines, .. } => {
+                    out.push(10 + level.as_u8());
+                    stack.push(Step::Tag(19));
+                    stack.push(Step::Inlines(inlines));
+                }
+                BlockKind::BlockQuote { children, .. } => {
+                    out.push(20);
+                    stack.push(Step::Tag(21));
+                    stack.extend(children.iter().rev().map(Step::Block));
+                }
+                BlockKind::CodeBlock { .. } => {
+                    out.push(22);
+                    out.push(23);
+                }
+                BlockKind::HtmlBlock { .. } => {
+                    out.push(24);
+                    out.push(25);
+                }
+                BlockKind::List { items, .. } => {
+                    out.push(26);
+                    stack.push(Step::Tag(27));
+                    stack.extend(items.iter().rev().map(Step::Item));
+                }
+                BlockKind::FootnoteDefinition { children, .. } => {
+                    out.push(30);
+                    stack.push(Step::Tag(31));
+                    stack.extend(children.iter().rev().map(Step::Block));
+                }
+                BlockKind::Table { header, rows, .. } => {
+                    out.push(32);
+                    stack.push(Step::Tag(33));
+                    for row in rows.iter().rev() {
+                        stack.push(Step::Tag(37));
+                        for cell in row.cells.iter().rev() {
+                            stack.push(Step::Tag(39));
+                            stack.push(Step::Inlines(&cell.inlines));
+                            stack.push(Step::Tag(38));
+                        }
+                        stack.push(Step::Tag(36));
+                    }
+                    stack.push(Step::Tag(35));
+                    for cell in header.cells.iter().rev() {
+                        stack.push(Step::Tag(39));
+                        stack.push(Step::Inlines(&cell.inlines));
+                        stack.push(Step::Tag(38));
+                    }
+                    stack.push(Step::Tag(34));
+                }
+                BlockKind::ThematicBreak { .. } => out.push(40),
+                BlockKind::LinkDefinition(_) => out.push(46),
+                BlockKind::Frontmatter { .. } => out.push(47),
+            },
+        }
     }
     out
 }
@@ -410,31 +605,49 @@ fn code_unwrap_valid_in_context(
     mid_rel: &Range<usize>,
     expected_literal: &str,
 ) -> bool {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
-    if block.in_table && has_unescaped_pipe(&replacement[mid_rel.clone()]) {
+    if block.in_table()
+        && (has_unescaped_pipe(&replacement[mid_rel.clone()])
+            || (replacement.ends_with('\\')
+                && block.source.as_bytes().get(edit_range.end) == Some(&b'|')))
+    {
         return false;
     }
 
     let source = block.source;
-    let (ctx, prefix) = local_block_context(block, edit_range);
-    let ref_defs = block.all_ref_defs;
-    let mut before = String::with_capacity(prefix.len() + ctx.len() + ref_defs.len());
+    if would_create_frontmatter(source, block.body_start, edit_range, replacement) {
+        return false;
+    }
+    let (ctx, prefix, suffix) = if let Some(table_cell) = block.table_cell {
+        table_probe_framing(block, table_cell, edit_range)
+    } else {
+        let (r, p) = local_block_context(block, edit_range);
+        (r, p, "")
+    };
+    let mut before = String::with_capacity(prefix.len() + ctx.len() + suffix.len());
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
-    before.push_str(ref_defs);
+    before.push_str(suffix);
 
+    let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
     let mut after =
-        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + ref_defs.len());
+        String::with_capacity(prefix.len() + ctx.len() + replacement.len() + suffix.len() + 16);
     after.push_str(prefix);
     after.push_str(&source[ctx.start..edit_range.start]);
     after.push_str(replacement);
-    after.push_str(&source[edit_range.end..ctx.end]);
-    after.push_str(ref_defs);
+    if let Some(rl) = enclosing_rl {
+        after.push_str(&source[edit_range.end..rl.close_bracket]);
+        after.push_str("][");
+        after.push_str(&source[rl.key.clone()]);
+        after.push(']');
+        after.push_str(&source[rl.full.end..ctx.end]);
+    } else {
+        after.push_str(&source[edit_range.end..ctx.end]);
+    }
+    after.push_str(suffix);
 
-    if block_skeleton(&before) != block_skeleton(&after) {
+    let before_tree = block.ref_defs.parse(&before);
+    let after_tree = block.ref_defs.parse(&after);
+    if block_skeleton(&before_tree) != block_skeleton(&after_tree) {
         return false;
     }
 
@@ -443,55 +656,98 @@ fn code_unwrap_valid_in_context(
     let local_after_edit = local_edit_start..local_edit_start + replacement.len();
     let local_check = local_edit_start + mid_rel.start..local_edit_start + mid_rel.end;
 
-    let opts = markdown::options();
     let mut rendered = String::with_capacity(expected_literal.len());
-    for (event, r) in Parser::new_ext(&after, opts).into_offset_iter() {
-        let overlaps = r.start < local_check.end && r.end > local_check.start;
-        if !overlaps {
-            continue;
+    let mut invalid = false;
+
+    let check_inlines = |inlines: &[Inline], invalid: &mut bool, rendered: &mut String| {
+        md_syntax::walk_inlines(inlines, |inl| {
+            if *invalid {
+                return;
+            }
+            let r = inl.range.start()..inl.range.end();
+            let overlaps = r.start < local_check.end && r.end > local_check.start;
+            if !overlaps {
+                return;
+            }
+            let strictly_encloses = r.start < local_check.start && r.end > local_check.end;
+            match &inl.kind {
+                InlineKind::Emphasis { .. }
+                | InlineKind::Strong { .. }
+                | InlineKind::Strikethrough { .. }
+                | InlineKind::Insert { .. }
+                | InlineKind::Highlight { .. }
+                | InlineKind::Superscript { .. }
+                | InlineKind::Subscript { .. }
+                | InlineKind::Link { .. }
+                | InlineKind::Image { .. } => {
+                    if !strictly_encloses {
+                        *invalid = true;
+                    }
+                }
+                InlineKind::CodeSpan { .. }
+                | InlineKind::InlineHtml
+                | InlineKind::FootnoteReference { .. }
+                | InlineKind::InlineMath { .. }
+                | InlineKind::DisplayMath { .. }
+                | InlineKind::HardBreak { .. } => *invalid = true,
+                InlineKind::Text => {
+                    let s = local_check.start.max(r.start);
+                    let e = local_check.end.min(r.end);
+                    rendered.push_str(&after[s..e]);
+                }
+                InlineKind::Escape { ch } => {
+                    if r.start >= local_check.start && r.end <= local_check.end {
+                        rendered.push(*ch);
+                    } else {
+                        *invalid = true;
+                    }
+                }
+                InlineKind::Entity { decoded } => {
+                    if r.start >= local_check.start && r.end <= local_check.end {
+                        rendered.push_str(decoded);
+                    } else {
+                        *invalid = true;
+                    }
+                }
+                InlineKind::SoftBreak
+                    if r.start >= local_check.start && r.end <= local_check.end =>
+                {
+                    rendered.push(' ');
+                }
+                InlineKind::SoftBreak => {}
+            }
+        });
+    };
+
+    md_syntax::walk_blocks(&after_tree.blocks, |b| {
+        if invalid {
+            return;
         }
-        let strictly_encloses = r.start < local_check.start && r.end > local_check.end;
-        match event {
-            Event::Start(
-                Tag::Emphasis
-                | Tag::Strong
-                | Tag::Strikethrough
-                | Tag::Link { .. }
-                | Tag::Image { .. },
-            ) => {
-                if !strictly_encloses {
-                    return false;
-                }
+        match &b.kind {
+            BlockKind::HtmlBlock { .. }
+                if b.range.start() < local_check.end && b.range.end() > local_check.start =>
+            {
+                invalid = true;
             }
-            Event::Code(_)
-            | Event::InlineHtml(_)
-            | Event::Html(_)
-            | Event::FootnoteReference(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_)
-            | Event::HardBreak => return false,
-            Event::Text(t) => {
-                if r.start >= local_check.start && r.end <= local_check.end {
-                    rendered.push_str(&t);
-                } else if t.len() == r.len() {
-                    let s = local_check.start.saturating_sub(r.start);
-                    let e = local_check.end.min(r.end) - r.start;
-                    rendered.push_str(&t[s..e]);
-                } else {
-                    return false;
-                }
+            BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+                check_inlines(inlines, &mut invalid, &mut rendered);
             }
-            Event::SoftBreak if r.start >= local_check.start && r.end <= local_check.end => {
-                rendered.push(' ');
+            BlockKind::Table { header, rows, .. } => {
+                for row in std::iter::once(header).chain(rows.iter()) {
+                    for cell in &row.cells {
+                        check_inlines(&cell.inlines, &mut invalid, &mut rendered);
+                    }
+                }
             }
             _ => {}
         }
-    }
-    if rendered != expected_literal {
+    });
+
+    if invalid || rendered != expected_literal {
         return false;
     }
-    neighbor_style_signature(&before, &local_before_edit)
-        == neighbor_style_signature(&after, &local_after_edit)
+    neighbor_style_signature(&before, &before_tree, &local_before_edit)
+        == neighbor_style_signature(&after, &after_tree, &local_after_edit)
 }
 
 fn unwrap_code_span_in_context(
@@ -500,14 +756,18 @@ fn unwrap_code_span_in_context(
     outer: &Range<usize>,
     raw: &str,
 ) -> EditOp {
-    let expected = code_span_literal_text(raw);
+    let in_table = ctx.in_table();
+    let expected = code_span_literal_text(raw, in_table);
+    let escape_source: std::borrow::Cow<'_, str> = if in_table && raw.contains("\\|") {
+        std::borrow::Cow::Owned(raw.replace("\\|", "|"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     let may_resolve_ref = raw.contains('[') && raw.contains(']') && ctx.source.contains("]:");
-    let candidates = [
-        (!may_resolve_ref).then(|| raw.to_owned()),
-        Some(escape_markdown_literal(raw, ctx.in_table, false)),
-        Some(escape_markdown_literal(raw, ctx.in_table, true)),
-    ];
-    for candidate in candidates.into_iter().flatten() {
+    let table_bs_before_pipe =
+        in_table && raw.ends_with('\\') && ctx.source.as_bytes().get(outer.end) == Some(&b'|');
+    let candidates = unwrap_candidates(raw, ctx, table_bs_before_pipe, !may_resolve_ref);
+    for candidate in candidates {
         let rel = 0..candidate.len();
         if code_unwrap_valid_in_context(ctx, outer, &candidate, &rel, &expected) {
             return EditOp {
@@ -525,15 +785,15 @@ fn unwrap_code_span_in_context(
     // Removing inline code inside literal brackets (such as `[`foo`]` when
     // `[foo]: target.md` exists) can turn literal text into a reference link.
     // Retry escaping the enclosing `[` so literal brackets stay intact.
-    if !ctx.all_ref_defs.is_empty()
+    if !ctx.ref_defs.is_empty()
         && let Some(open) = enclosing_open_bracket(ctx, outer.start)
     {
         let edit_range = open..outer.end;
         let prefix_inner = &ctx.source[open + 1..outer.start];
         let retry = [
             raw.to_owned(),
-            escape_markdown_literal(raw, ctx.in_table, false),
-            escape_markdown_literal(raw, ctx.in_table, true),
+            escape_markdown_literal(&escape_source, in_table, false),
+            escape_markdown_literal(&escape_source, in_table, true),
         ];
         for cand in retry {
             let replacement = format!("\\[{prefix_inner}{cand}");
@@ -610,19 +870,19 @@ fn split_or_merge_code_span(
             let (w, _, _) = wrap_code_span(right_core);
             suffix_part.push_str(&w);
         }
-        let expected = code_span_literal_text(mid);
+        let expected = code_span_literal_text(mid, ctx.in_table());
         let may_resolve_ref = mid.contains('[') && mid.contains(']') && source.contains("]:");
-        let candidates = [
-            (!may_resolve_ref).then(|| mid.to_owned()),
-            Some(escape_markdown_literal(mid, ctx.in_table, false)),
-            Some(escape_markdown_literal(mid, ctx.in_table, true)),
-        ];
-        for mid_cand in candidates.into_iter().flatten() {
+        let table_bs_before_pipe = suffix_part.is_empty()
+            && ctx.in_table()
+            && mid.ends_with('\\')
+            && source.as_bytes().get(code_range.end) == Some(&b'|');
+        let candidates = unwrap_candidates(mid, ctx, table_bs_before_pipe, !may_resolve_ref);
+        for mid_cand in &candidates {
             let mut out =
                 String::with_capacity(prefix_part.len() + mid_cand.len() + suffix_part.len());
             out.push_str(&prefix_part);
             let mid_rel_start = out.len();
-            out.push_str(&mid_cand);
+            out.push_str(mid_cand);
             let mid_rel_end = out.len();
             out.push_str(&suffix_part);
             if code_unwrap_valid_in_context(
@@ -666,6 +926,7 @@ fn split_or_merge_code_span(
     let union_end = trimmed.end.max(overlapping[overlapping.len() - 1].end);
     let union = union_start..union_end;
     if overlaps_atomic_interior(&union, &parsed.atomic_inlines)
+        || overlaps_inline_delimiter(&union, source, parsed)
         || crosses_inline_span(&union, &parsed.inlines)
     {
         return Some(noop_edit(orig_range));
@@ -712,10 +973,10 @@ fn split_or_merge_code_span(
         pos = c.end;
     }
     if pos < union_end {
-        if sel_start.is_none() && trimmed.start >= pos {
+        if sel_start.is_none() && pos <= trimmed.start && trimmed.start <= union_end {
             sel_start = Some(merged.len() + (trimmed.start - pos));
         }
-        if sel_end.is_none() && trimmed.end >= pos {
+        if sel_end.is_none() && pos <= trimmed.end && trimmed.end <= union_end {
             sel_end = Some(merged.len() + (trimmed.end - pos));
         }
         merged.push_str(&source[pos..union_end]);
@@ -755,6 +1016,7 @@ fn wrap_code_span(text: &str) -> (String, usize, usize) {
 fn toggle_code_blocks(
     source: &str,
     body_start: usize,
+    selection: Selection,
     parsed: &ParsedDoc,
 ) -> EditOp {
     let blocks = &parsed.blocks;
@@ -765,14 +1027,14 @@ fn toggle_code_blocks(
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
-    for (b, (block_ctx, in_table)) in blocks.iter().zip(&parsed.block_contexts) {
+    for (b, (block_ctx, table_cell)) in blocks.iter().zip(&parsed.block_contexts) {
         let ctx = BlockSlice {
             source,
             body_start,
             span: block_ctx,
-            in_table: *in_table,
+            table_cell: *table_cell,
             ref_links: &parsed.ref_links,
-            all_ref_defs: &parsed.all_ref_defs,
+            ref_defs: &parsed.ref_defs,
         };
         if all_code {
             let op = toggle_code_single(ctx, b, b, parsed);
@@ -786,6 +1048,7 @@ fn toggle_code_blocks(
             let op = preserve_ref_link(source, op, &parsed.ref_links);
             edits.push((op.range, op.replacement));
         } else if overlaps_atomic_interior(b, &parsed.atomic_inlines)
+            || overlaps_inline_delimiter(b, source, parsed)
             || crosses_inline_span(b, &parsed.inlines)
         {
             edits.push((b.clone(), source[b.clone()].to_owned()));
@@ -840,6 +1103,15 @@ fn toggle_code_blocks(
         cursor = r.end;
     }
     out.push_str(&source[cursor..span.end]);
+    if would_create_frontmatter(source, body_start, &span, &out) {
+        let r = selection.range();
+        return EditOp {
+            range: r.start..r.start,
+            replacement: String::new(),
+            selection,
+            deltas: None,
+        };
+    }
     let next_end = span.start + out.len();
     EditOp {
         range: span.clone(),
@@ -1095,18 +1367,22 @@ mod tests {
         press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
         let after_code = editor.tabs[0].document.source().to_owned();
         assert_eq!(after_code, "`a` \\`hi\\` `b`");
+        let tree = md_syntax::parse(&after_code, crate::markdown::md_syntax_options());
         let mut visible = String::new();
         let mut codes = Vec::new();
-        for ev in pulldown_cmark::Parser::new(&after_code) {
-            match ev {
-                pulldown_cmark::Event::Code(c) => {
-                    visible.push_str(&c);
-                    codes.push(c.into_string());
-                }
-                pulldown_cmark::Event::Text(t) => visible.push_str(&t),
-                _ => {}
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
+                md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                    md_syntax::InlineKind::CodeSpan { value, .. } => {
+                        visible.push_str(value);
+                        codes.push(value.clone());
+                    }
+                    md_syntax::InlineKind::Text => visible.push_str(inl.range.slice(&after_code)),
+                    md_syntax::InlineKind::Escape { ch } => visible.push(*ch),
+                    _ => {}
+                });
             }
-        }
+        });
         assert_eq!(visible, "a `hi` b");
         assert_eq!(codes, vec!["a", "b"]);
     }
@@ -1262,20 +1538,13 @@ mod tests {
     fn removing_inline_code_escapes_syntax_triggering_content() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 1. Removing inline code escapes syntax-triggering content so the
         //    visible literal text and block structure stay intact, while
@@ -1305,16 +1574,19 @@ mod tests {
             press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected_src, "{initial:?}");
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut rendered = String::new();
             let mut saw_non_para = false;
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Text(t) => rendered.push_str(&t),
-                    MdEvent::Start(Tag::Paragraph)
-                    | MdEvent::End(pulldown_cmark::TagEnd::Paragraph) => {}
-                    _ => saw_non_para = true,
+            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
+                BlockKind::Paragraph { inlines, .. } => {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Text => rendered.push_str(inl.range.slice(&src)),
+                        InlineKind::Escape { ch } => rendered.push(*ch),
+                        _ => saw_non_para = true,
+                    });
                 }
-            }
+                _ => saw_non_para = true,
+            });
             assert!(!saw_non_para, "unexpected syntax in {src:?}");
             assert_eq!(rendered, expected_text, "literal mismatch in {src:?}");
         }
@@ -1336,5 +1608,101 @@ mod tests {
         press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
         let split_src = editor.tabs[0].document.source().to_owned();
         assert_eq!(split_src, "`a` \\&amp; `c`");
+    }
+
+    #[test]
+    fn ctrl_e_table_pipes_and_pipeless_row_structure() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // Escaped table pipes alongside emphasis unwrap cleanly without
+        // double-escaping the pipe backslash.
+        let pipe_em = "| A | B |\n| - | - |\n| a\\|*b* | x |\n";
+        let pe_start = pipe_em.find("a\\|*b*").unwrap();
+        let pe_end = pe_start + "a\\|*b*".len();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("pe_tbl.md".into(), Document::new(pipe_em.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: pe_start,
+            cursor: pe_end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert!(editor.tabs[0].document.source().contains("`a\\|*b*`"));
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let after_pe = editor.tabs[0].document.source().to_owned();
+        assert!(
+            !after_pe.contains('`'),
+            "code span did not unwrap: {after_pe:?}"
+        );
+        let pe_tree = md_syntax::parse(&after_pe, crate::markdown::md_syntax_options());
+        let mut cell_text = None;
+        md_syntax::walk_blocks(&pe_tree.blocks, |b| {
+            if let md_syntax::BlockKind::Table { rows, .. } = &b.kind {
+                cell_text = Some(md_syntax::plain_text(&after_pe, &rows[0].cells[0].inlines));
+            }
+        });
+        assert_eq!(cell_text.as_deref(), Some("a|*b*"));
+
+        // Splitting an existing code span around an escaped table pipe with
+        // emphasis preserves the literal text and table structure.
+        let split_pipe = "| A | B |\n| - | - |\n| `foo a\\|*b* end` | x |\n";
+        let sp_start = split_pipe.find("a\\|*b*").unwrap();
+        let sp_end = sp_start + "a\\|*b*".len();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "sp_tbl.md".into(),
+                Document::new(split_pipe.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: sp_start,
+            cursor: sp_end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let after_sp = editor.tabs[0].document.source().to_owned();
+        assert_eq!(
+            after_sp,
+            "| A | B |\n| - | - |\n| `foo` a\\|\\*b\\* `end` | x |\n"
+        );
+
+        // Pipe-less table row cell 0 starting with `- item` inside inline code
+        // escapes `-` on unwrap so the row does not turn into a list item.
+        let pipeless_tbl = "x|y\n-|-\n`- item`|ok";
+        let cell_start = pipeless_tbl.find("- item").unwrap();
+        let cell_end = cell_start + "- item".len();
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ptbl.md".into(),
+                Document::new(pipeless_tbl.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection {
+            anchor: cell_start,
+            cursor: cell_end,
+            drag_reveal: None,
+        };
+        press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let after_ptbl = editor.tabs[0].document.source().to_owned();
+        assert_eq!(after_ptbl, "x|y\n-|-\n\\- item|ok");
+        let ptbl_tree = md_syntax::parse(&after_ptbl, crate::markdown::md_syntax_options());
+        assert_eq!(ptbl_tree.blocks.len(), 1);
+        match &ptbl_tree.blocks[0].kind {
+            md_syntax::BlockKind::Table { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].cells.len(), 2);
+            }
+            other => panic!("expected table to remain intact, got {other:?}"),
+        }
     }
 }

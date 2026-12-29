@@ -7,16 +7,15 @@ use std::path::PathBuf;
 
 pub use backend::SpellChecker;
 pub use backend::SpellConfig;
+use md_syntax::BlockKind;
+use md_syntax::InlineKind;
+use md_syntax::LinkKind;
 pub use menu::MenuRect;
 pub use menu::SpellMenu;
 pub use menu::SpellMenuAction;
 pub use menu::SpellMenuKey;
 pub use menu::SpellMenuRow;
 pub use menu::SpellMenuView;
-use pulldown_cmark::Event;
-use pulldown_cmark::LinkType;
-use pulldown_cmark::Parser;
-use pulldown_cmark::Tag;
 pub use scan::scan_window;
 
 use crate::editing::EditOp;
@@ -83,47 +82,51 @@ fn enclosing_shortcut_or_collapsed_ref(
     if range.start < body_start || range.end > source.len() {
         return None;
     }
+    let tree = md_syntax::parse(source, markdown::md_syntax_options());
     let mut best: Option<(Range<usize>, Range<usize>)> = None;
-    for (event, event_range) in Parser::new_ext(&source[body_start..], markdown::options())
-        .into_offset_iter()
-        .map(|(e, r)| (e, r.start + body_start..r.end + body_start))
-    {
-        let (link_type, prefix_len) = match event {
-            Event::Start(Tag::Link { link_type, .. }) => (link_type, 1usize),
-            Event::Start(Tag::Image { link_type, .. }) => (link_type, 2usize),
-            _ => continue,
-        };
-        if !matches!(link_type, LinkType::Shortcut | LinkType::Collapsed) {
-            continue;
+    let mut visit_inlines = |inlines: &[md_syntax::Inline]| {
+        md_syntax::walk_inlines(inlines, |inl| {
+            let (kind, label_range) = match &inl.kind {
+                InlineKind::Link {
+                    kind, label_range, ..
+                }
+                | InlineKind::Image {
+                    kind, label_range, ..
+                } => (*kind, *label_range),
+                _ => return,
+            };
+            if !matches!(
+                kind,
+                LinkKind::ShortcutReference | LinkKind::CollapsedReference
+            ) {
+                return;
+            }
+            let Some(lr) = label_range else {
+                return;
+            };
+            let full = inl.range.start()..inl.range.end();
+            let label = lr.start()..lr.end();
+            if label.start <= range.start
+                && range.end <= label.end
+                && best.as_ref().is_none_or(|(b, _)| full.len() < b.len())
+            {
+                best = Some((full, label));
+            }
+        });
+    };
+    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
+        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+            visit_inlines(inlines);
         }
-        let full_end = markdown::collapsed_ref_end(source, event_range.end, link_type);
-        let full = event_range.start..full_end;
-        let Some(slice) = source.get(full.clone()) else {
-            continue;
-        };
-        let valid_prefix = if prefix_len == 2 {
-            slice.starts_with("![")
-        } else {
-            slice.starts_with('[')
-        };
-        let suffix_len = if link_type == LinkType::Collapsed && slice.ends_with("][]") {
-            3
-        } else if slice.ends_with(']') {
-            1
-        } else {
-            continue;
-        };
-        if !valid_prefix || full.len() <= prefix_len + suffix_len {
-            continue;
+        BlockKind::Table { header, rows, .. } => {
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    visit_inlines(&cell.inlines);
+                }
+            }
         }
-        let label = full.start + prefix_len..full.end - suffix_len;
-        if label.start <= range.start
-            && range.end <= label.end
-            && best.as_ref().is_none_or(|(b, _)| full.len() < b.len())
-        {
-            best = Some((full, label));
-        }
-    }
+        _ => {}
+    });
     best
 }
 

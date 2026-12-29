@@ -1,15 +1,14 @@
 use std::ops::Range;
 
 use crop::Rope;
+use md_syntax::ListKind;
+use md_syntax::text::advance_columns;
+use md_syntax::text::consume_indent;
 
 use super::EditDelta;
 use super::EditOp;
-use super::doc::list_marker_width;
-use super::doc::task_marker_len;
-use crate::markdown;
 use crate::markdown::BlockContext;
 use crate::markdown::Preview;
-use crate::markdown::advance_columns;
 use crate::selection::Selection;
 
 pub fn smart_enter(
@@ -138,11 +137,12 @@ pub fn indent_list(
         .next()
         .unwrap_or("")
         .trim_end_matches('\r');
+    let quote_markers = preview.quote_markers_in(first_line_start..last_line_end);
     let mut has_list_line = false;
     let mut scan_offset = first_line_start;
     for raw_line in block.split('\n') {
         let line = raw_line.trim_end_matches('\r');
-        let quote_cols = preview.quote_cols_in(scan_offset..scan_offset + line.len());
+        let quote_cols = line_quote_cols(scan_offset, line, &quote_markers);
         if parse_line_prefix(line, &quote_cols).is_some_and(|p| p.is_list) {
             has_list_line = true;
             break;
@@ -153,7 +153,15 @@ pub fn indent_list(
         return None;
     }
 
-    let step = list_indent_step(text, first_line_idx, first_line, outdent, preview);
+    let first_quote_cols = line_quote_cols(first_line_start, first_line, &quote_markers);
+    let step = list_indent_step(
+        text,
+        first_line_idx,
+        first_line,
+        &first_quote_cols,
+        outdent,
+        preview,
+    );
     let spaces = " ".repeat(step);
 
     let mut out = String::with_capacity(block.len() + step * 2);
@@ -169,7 +177,7 @@ pub fn indent_list(
             out.push('\n');
         }
         let line = raw_line.trim_end_matches('\r');
-        let quote_cols = preview.quote_cols_in(line_offset..line_offset + line.len());
+        let quote_cols = line_quote_cols(line_offset, line, &quote_markers);
         let quote_len = quote_prefix_len(line, &quote_cols);
         let insert_pos = line_offset + quote_len;
         if !outdent {
@@ -192,7 +200,7 @@ pub fn indent_list(
         } else {
             let after_quote = &raw_line[quote_len..];
             let base_col = advance_columns(0, &raw_line[..quote_len]);
-            let (remove, pad_spaces) = outdent_leading_ws(after_quote, base_col, step);
+            let (remove, _, pad_spaces) = consume_indent(after_quote, base_col, step);
             out.push_str(&raw_line[..quote_len]);
             for _ in 0..pad_spaces {
                 out.push(' ');
@@ -241,22 +249,49 @@ pub fn indent_list(
     })
 }
 
+fn line_quote_cols(
+    line_offset: usize,
+    line: &str,
+    quote_markers: &[usize],
+) -> Vec<usize> {
+    if quote_markers.is_empty() {
+        return Vec::new();
+    }
+    let line_end = line_offset + line.len();
+    let first = quote_markers.partition_point(|&m| m < line_offset);
+    let mut cols = Vec::new();
+    for &pos in &quote_markers[first..] {
+        if pos > line_end {
+            break;
+        }
+        let rel = pos - line_offset;
+        if line.is_char_boundary(rel) {
+            cols.push(advance_columns(0, &line[..rel]));
+        }
+    }
+    cols
+}
+
 fn list_indent_step(
     text: &Rope,
     first_line_idx: usize,
     first_line: &str,
+    first_quote_cols: &[usize],
     outdent: bool,
     preview: &Preview,
 ) -> usize {
     let first_start = text.byte_of_line(first_line_idx);
-    let first_quote_cols = preview.quote_cols_in(first_start..first_start + first_line.len());
-    let quote_len = quote_prefix_len(first_line, &first_quote_cols);
+    let quote_len = quote_prefix_len(first_line, first_quote_cols);
     let quote = &first_line[..quote_len];
     let cur_indent = leading_indent_cols(first_line, quote_len);
 
     // Look upward line-by-line for the enclosing list item at the same quote
-    // nesting so ordered items and padded markers nest cleanly without
-    // materializing the whole document.
+    // nesting, fetching quote markers in bounded, geometrically growing batches
+    // so short lists inside huge documents stay local while tall quoted lists
+    // stay linear.
+    let mut batch_start = first_start;
+    let mut batch_size = 4096usize;
+    let mut above_markers: Vec<usize> = Vec::new();
     let mut min_nonlist_indent = usize::MAX;
     for line_idx in (0..first_line_idx).rev() {
         let raw = text.line(line_idx).to_string();
@@ -265,7 +300,22 @@ fn list_indent_step(
             continue;
         }
         let prev_start = text.byte_of_line(line_idx);
-        let prev_quote_cols = preview.quote_cols_in(prev_start..prev_start + prev.len());
+        let prev_quote_cols = if !prev.contains('>') {
+            Vec::new()
+        } else {
+            if prev_start < batch_start {
+                let mut raw_start = prev_start.saturating_sub(batch_size);
+                while raw_start > 0 && !text.is_char_boundary(raw_start) {
+                    raw_start -= 1;
+                }
+                let new_start = text.byte_of_line(text.line_of_byte(raw_start));
+                let prev_end = prev_start + prev.len();
+                above_markers = preview.quote_markers_in(new_start..prev_end);
+                batch_start = new_start;
+                batch_size = batch_size.saturating_mul(2);
+            }
+            line_quote_cols(prev_start, prev, &above_markers)
+        };
         let prev_quote_len = quote_prefix_len(prev, &prev_quote_cols);
         if &prev[..prev_quote_len] != quote {
             break;
@@ -301,7 +351,7 @@ fn list_indent_step(
         }
     }
 
-    if let Some(prefix) = parse_line_prefix(first_line, &first_quote_cols)
+    if let Some(prefix) = parse_line_prefix(first_line, first_quote_cols)
         && prefix.is_list
     {
         return prefix.marker_width.clamp(2, 16);
@@ -317,40 +367,6 @@ fn leading_indent_cols(
     let rest = &line[quote_len..];
     let ws_bytes = rest.len() - rest.trim_start_matches([' ', '\t']).len();
     advance_columns(base_col, &rest[..ws_bytes]) - base_col
-}
-
-fn outdent_leading_ws(
-    after_quote: &str,
-    base_col: usize,
-    remove_cols: usize,
-) -> (usize, usize) {
-    let bytes = after_quote.as_bytes();
-    let mut i = 0;
-    let mut col = base_col;
-    let mut removed = 0;
-    while i < bytes.len() && removed < remove_cols {
-        match bytes[i] {
-            b' ' => {
-                i += 1;
-                col += 1;
-                removed += 1;
-            }
-            b'\t' => {
-                let next_col = (col / 4 + 1) * 4;
-                let width = next_col - col;
-                i += 1;
-                if removed + width <= remove_cols {
-                    col = next_col;
-                    removed += width;
-                } else {
-                    let leftover_spaces = removed + width - remove_cols;
-                    return (i, leftover_spaces);
-                }
-            }
-            _ => break,
-        }
-    }
-    (i, 0)
 }
 
 fn shift_after_replace(
@@ -393,96 +409,57 @@ enum PrefixSegment<'a> {
     },
 }
 
+struct ListMarkerInfo {
+    indent_len: usize,
+    marker_bytes: usize,
+    full_marker_bytes: usize,
+    marker_width: usize,
+    next_marker: String,
+    is_task: bool,
+    is_code: bool,
+}
+
 fn parse_list_marker_at(
     line: &str,
     pos: usize,
     allow_any_indent: bool,
-) -> Option<(usize, usize, usize, String, bool, bool)> {
-    let rest = &line[pos..];
-    let indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    if !allow_any_indent {
-        let base_col = advance_columns(0, &line[..pos]);
-        let indent_cols = advance_columns(base_col, &rest[..indent_len]) - base_col;
-        if indent_cols > 3 {
-            return None;
-        }
+) -> Option<ListMarkerInfo> {
+    let start_col = advance_columns(0, &line[..pos]);
+    let max_indent = (!allow_any_indent).then_some(3);
+    let parsed = md_syntax::parse_list_marker(&line[pos..], start_col, max_indent)?;
+    if parsed.ws_bytes == 0 {
+        return None;
     }
-    let after_indent = &rest[indent_len..];
-    let marker_pos = pos + indent_len;
-    let marker_start_col = advance_columns(0, &line[..marker_pos]);
-    let bytes = after_indent.as_bytes();
-
-    // Unordered list or task list: "- ", "* ", "+ ", "- [ ] ", "- [x] ".
-    if let Some(&marker @ (b'-' | b'*' | b'+')) = bytes.first()
-        && let Some(&ws @ (b' ' | b'\t')) = bytes.get(1)
-    {
-        let marker_char = marker as char;
-        let ws_char = ws as char;
-        let (ws_bytes, marker_width) = list_marker_width(marker_start_col, 1, &after_indent[1..]);
-        let after_marker_col = marker_start_col + 1;
-        let pad_cols =
-            advance_columns(after_marker_col, &after_indent[1..1 + ws_bytes]) - after_marker_col;
-        let after_bullet = &after_indent[1 + ws_bytes..];
-        if let Some(task_len) = task_marker_len(after_bullet) {
-            return Some((
-                indent_len,
-                1 + ws_bytes + task_len,
-                marker_width,
-                format!("{marker_char}{ws_char}[ ] "),
-                true,
-                false,
-            ));
+    let marker_pos = pos + parsed.indent_bytes;
+    let ws_char = line.as_bytes()[marker_pos + parsed.marker_bytes] as char;
+    let base_next = match parsed.kind {
+        ListKind::Bullet { marker } => format!("{}{ws_char}", marker as char),
+        ListKind::Ordered { start, delimiter } => {
+            format!("{}{}{ws_char}", start.saturating_add(1), delimiter as char)
         }
-        return Some((
-            indent_len,
-            1 + ws_bytes,
-            marker_width,
-            format!("{marker_char}{ws_char}"),
-            false,
-            pad_cols >= 5,
-        ));
+    };
+    let after_ws = &line[marker_pos + parsed.marker_bytes + parsed.ws_bytes..];
+    if let Some(task) = md_syntax::parse_task_marker(after_ws) {
+        let task_len = task.marker_bytes + task.trailing_ws_bytes.min(1);
+        return Some(ListMarkerInfo {
+            indent_len: parsed.indent_bytes,
+            marker_bytes: parsed.marker_bytes,
+            full_marker_bytes: parsed.marker_bytes + parsed.ws_bytes + task_len,
+            marker_width: parsed.marker_width,
+            next_marker: format!("{base_next}[ ] "),
+            is_task: true,
+            is_code: false,
+        });
     }
-
-    // Ordered list or ordered task list: "1. ", "1) ", "1. [ ] ", "1. [x] ".
-    let digits = after_indent.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=9).contains(&digits)
-        && let Some(&delim @ (b'.' | b')')) = bytes.get(digits)
-        && let Some(&ws @ (b' ' | b'\t')) = bytes.get(digits + 1)
-        && let Ok(num) = after_indent[..digits].parse::<u64>()
-    {
-        let next_num = num.saturating_add(1);
-        let delim_char = delim as char;
-        let ws_char = ws as char;
-        let marker_len = digits + 1;
-        let (ws_bytes, marker_width) =
-            list_marker_width(marker_start_col, marker_len, &after_indent[marker_len..]);
-        let after_marker_col = marker_start_col + marker_len;
-        let pad_cols = advance_columns(
-            after_marker_col,
-            &after_indent[marker_len..marker_len + ws_bytes],
-        ) - after_marker_col;
-        let after_num = &after_indent[marker_len + ws_bytes..];
-        if let Some(task_len) = task_marker_len(after_num) {
-            return Some((
-                indent_len,
-                marker_len + ws_bytes + task_len,
-                marker_width,
-                format!("{next_num}{delim_char}{ws_char}[ ] "),
-                true,
-                false,
-            ));
-        }
-        return Some((
-            indent_len,
-            marker_len + ws_bytes,
-            marker_width,
-            format!("{next_num}{delim_char}{ws_char}"),
-            false,
-            pad_cols >= 5,
-        ));
-    }
-
-    None
+    Some(ListMarkerInfo {
+        indent_len: parsed.indent_bytes,
+        marker_bytes: parsed.marker_bytes,
+        full_marker_bytes: parsed.marker_bytes + parsed.ws_bytes,
+        marker_width: parsed.marker_width,
+        next_marker: base_next,
+        is_task: false,
+        is_code: parsed.pad_cols >= 5,
+    })
 }
 
 fn parse_line_prefix(
@@ -516,19 +493,17 @@ fn parse_line_prefix(
             }
         }
         let allow_any_indent = !has_list;
-        if let Some((indent_len, full_marker_bytes, marker_width, next_marker, is_task, is_code)) =
-            parse_list_marker_at(line, pos, allow_any_indent)
-        {
+        if let Some(info) = parse_list_marker_at(line, pos, allow_any_indent) {
             if !has_list {
-                first_list_marker_width = marker_width;
+                first_list_marker_width = info.marker_width;
                 has_list = true;
             }
             last_seg_start = pos;
-            let indent = &line[pos..pos + indent_len];
-            let marker_pos = pos + indent_len;
-            let next_pos = marker_pos + full_marker_bytes;
-            let has_nested = !is_task
-                && !is_code
+            let indent = &line[pos..pos + info.indent_len];
+            let marker_pos = pos + info.indent_len;
+            let next_pos = marker_pos + info.full_marker_bytes;
+            let has_nested = !info.is_task
+                && !info.is_code
                 && (quote_prefix_len(&line[next_pos..], &[]) > 0
                     || parse_list_marker_at(line, next_pos, false).is_some());
             if has_nested {
@@ -537,7 +512,7 @@ fn parse_line_prefix(
                 segments.push(PrefixSegment::List {
                     indent,
                     outer_spaces: end_col - start_col,
-                    next_marker,
+                    next_marker: info.next_marker,
                 });
                 pos = next_pos;
                 continue;
@@ -545,21 +520,15 @@ fn parse_line_prefix(
             // For the innermost non-task list marker, consume just the marker
             // plus its single separating whitespace byte (preserving existing
             // cursor/empty-line semantics).
-            let consumed = if is_task {
-                full_marker_bytes
+            let consumed = if info.is_task {
+                info.full_marker_bytes
             } else {
-                let after_indent = &line[marker_pos..];
-                let marker_len = if matches!(after_indent.as_bytes()[0], b'-' | b'*' | b'+') {
-                    1
-                } else {
-                    after_indent.bytes().take_while(u8::is_ascii_digit).count() + 1
-                };
-                marker_len + 1
+                info.marker_bytes + 1
             };
             segments.push(PrefixSegment::List {
                 indent,
-                outer_spaces: marker_width,
-                next_marker,
+                outer_spaces: info.marker_width,
+                next_marker: info.next_marker,
             });
             pos = marker_pos + consumed;
             break;
@@ -618,6 +587,59 @@ fn parse_line_prefix(
     })
 }
 
+struct QuoteStep {
+    next_byte: usize,
+    next_col: usize,
+    next_base_col: usize,
+}
+
+fn step_quote_marker(
+    line: &str,
+    pos: usize,
+    col: usize,
+    allowed_base: usize,
+) -> Option<QuoteStep> {
+    let bytes = line.as_bytes();
+    let mut i = pos;
+    let mut c = col;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        if bytes[i] == b'\t' {
+            c = (c / 4 + 1) * 4;
+        } else {
+            c += 1;
+        }
+        i += 1;
+    }
+    if c > allowed_base + 3 || bytes.get(i) != Some(&b'>') {
+        return None;
+    }
+    i += 1;
+    c += 1;
+    let next_base_col = if bytes.get(i) == Some(&b' ') {
+        i += 1;
+        c += 1;
+        c
+    } else if bytes.get(i) == Some(&b'\t') {
+        let next_tab = (c / 4 + 1) * 4;
+        i += 1;
+        if next_tab - c == 1 {
+            c = next_tab;
+            c
+        } else {
+            let base = c + 1;
+            c = next_tab;
+            base
+        }
+    } else {
+        c
+    };
+    Some(QuoteStep {
+        next_byte: i,
+        next_col: c,
+        next_base_col,
+    })
+}
+
 fn quote_prefix_len(
     line: &str,
     quote_cols: &[usize],
@@ -626,7 +648,7 @@ fn quote_prefix_len(
     let mut col = 0;
     let mut base_col = 0;
     let mut depth = 0;
-    while let Some(step) = markdown::step_quote_marker(
+    while let Some(step) = step_quote_marker(
         line,
         pos,
         col,
@@ -782,15 +804,17 @@ mod tests {
         editor.tabs[0].selection = Selection::at(10);
         press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. one\n   1. two");
-        let nested_events: Vec<_> = pulldown_cmark::Parser::new(editor.tabs[0].document.source())
-            .filter(|e| {
-                matches!(
-                    e,
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
-                )
-            })
-            .collect();
-        assert_eq!(nested_events.len(), 2);
+        let count_lists = |src: &str| {
+            let tree = md_syntax::parse(src, crate::markdown::md_syntax_options());
+            let mut n = 0usize;
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if matches!(b.kind, md_syntax::BlockKind::List { .. }) {
+                    n += 1;
+                }
+            });
+            n
+        };
+        assert_eq!(count_lists(editor.tabs[0].document.source()), 2);
         press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
         assert_eq!(editor.tabs[0].document.source(), "1. one\n1. two");
 
@@ -804,15 +828,7 @@ mod tests {
         wide_ord.tabs[0].selection = Selection::at(11);
         press(&mut wide_ord, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(wide_ord.tabs[0].document.source(), "10. ten\n    1. sub");
-        let wide_nested: Vec<_> = pulldown_cmark::Parser::new(wide_ord.tabs[0].document.source())
-            .filter(|e| {
-                matches!(
-                    e,
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
-                )
-            })
-            .collect();
-        assert_eq!(wide_nested.len(), 2);
+        assert_eq!(count_lists(wide_ord.tabs[0].document.source()), 2);
     }
 
     #[test]
@@ -954,14 +970,16 @@ mod tests {
         editor.tabs[0].selection = Selection::at(padded.len());
         press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "-   parent\n    - child");
-        let list_count = pulldown_cmark::Parser::new(editor.tabs[0].document.source())
-            .filter(|e| {
-                matches!(
-                    e,
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::List(_))
-                )
-            })
-            .count();
+        let tree = md_syntax::parse(
+            editor.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        let mut list_count = 0usize;
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if matches!(b.kind, md_syntax::BlockKind::List { .. }) {
+                list_count += 1;
+            }
+        });
         assert_eq!(list_count, 2);
     }
 
@@ -1267,5 +1285,52 @@ mod tests {
         editor.tabs[0].selection = Selection::at(lazy_quote.len());
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "paragraph\n    > lazy\n");
+
+        // 4. Trailing spaces on the closing line of a multiline inline code
+        //    span still suppress Shift-Tab outdenting.
+        let trail_code = "a `b\n    c`   ";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("tc.md".into(), Document::new(trail_code.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(trail_code.len());
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), trail_code);
+
+        // 5. Quote marker batches align to complete lines when an enclosing
+        //    quoted ordered list item crosses the 4 KiB batch boundary.
+        let long_item = format!("    > 10. {}\n", "x".repeat(4086));
+        assert_eq!(long_item.len(), 4097);
+        let doc = format!("10. outer\n{long_item}    >     cont\n    > - child");
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("qb.md".into(), Document::new(doc.clone()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(doc.len());
+        press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(
+            editor.tabs[0]
+                .document
+                .source()
+                .ends_with("    >     - child"),
+            "expected 4-space indent matching `10. `, got tail: {:?}",
+            &editor.tabs[0].document.source()[doc.len() - 25..]
+        );
+
+        // 6. Quote marker batch alignment snaps to a UTF-8 char boundary when
+        //    `prev_start - 4096` lands inside a multibyte character.
+        let utf8_batch = format!("\u{00e9}{}\n> - first\n>   - second", "a".repeat(4094));
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ub.md".into(), Document::new(utf8_batch.clone()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(utf8_batch.len());
+        press(&mut editor, KeyCode::BackTab, KeyModifiers::NONE);
+        assert!(
+            editor.tabs[0]
+                .document
+                .source()
+                .ends_with("> - first\n> - second")
+        );
     }
 }

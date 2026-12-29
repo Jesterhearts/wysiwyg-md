@@ -1,11 +1,16 @@
 use std::ops::Range;
 
+use md_syntax::BlockKind;
+use md_syntax::CodeBlockKind;
+use md_syntax::HeadingStyle;
+use md_syntax::InlineKind;
+use md_syntax::SyntaxTree;
+use md_syntax::TextRange;
+
 use super::EditOp;
 use super::doc::adjust_offset;
-use super::doc::list_marker_width;
-use super::doc::task_marker_len;
+use super::doc::would_create_frontmatter;
 use crate::markdown;
-use crate::markdown::advance_columns;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
@@ -16,12 +21,28 @@ pub fn set_heading(
 ) -> EditOp {
     let level = level.clamp(1, 6);
     let cursor = selection.cursor.min(source.len());
-    let line_start = source[..cursor].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = source[line_start..]
-        .find('\n')
+    let bytes = source.as_bytes();
+    let line_scan_end =
+        if cursor > 0 && bytes[cursor - 1] == b'\r' && bytes.get(cursor) == Some(&b'\n') {
+            cursor - 1
+        } else {
+            cursor
+        };
+    let line_start = source[..line_scan_end]
+        .rfind(['\r', '\n'])
+        .map_or(0, |i| i + 1);
+    let line_text_end = source[line_start..]
+        .find(['\r', '\n'])
         .map_or(source.len(), |i| line_start + i);
-    let line = source[line_start..line_end].trim_end_matches('\r');
-    let line_text_end = line_start + line.len();
+    let line_end = if bytes.get(line_text_end) == Some(&b'\r')
+        && bytes.get(line_text_end + 1) == Some(&b'\n')
+    {
+        line_text_end + 2
+    } else if line_text_end < source.len() {
+        line_text_end + 1
+    } else {
+        source.len()
+    };
     let body_start = frontmatter_end(source);
     if line_start < body_start {
         return EditOp {
@@ -31,10 +52,20 @@ pub fn set_heading(
             deltas: None,
         };
     }
-    if let Some(op) = set_setext_heading(source, selection, level, line_start, line_text_end) {
+    let tree = md_syntax::parse(source, markdown::md_syntax_options());
+    if let Some(op) = set_setext_heading(
+        source,
+        &tree,
+        body_start,
+        selection,
+        level,
+        line_start,
+        line_text_end,
+    ) {
         return op;
     }
-    let Some(h_ctx) = heading_content_origin(source, line_start, line_text_end) else {
+    let Some(h_ctx) = heading_content_origin(source, &tree, line_start, line_text_end, line_end)
+    else {
         return EditOp {
             range: cursor..cursor,
             replacement: String::new(),
@@ -44,170 +75,225 @@ pub fn set_heading(
     };
     let content_origin = h_ctx.origin;
     let content_line = &source[content_origin..line_text_end];
-    let (edit_start, prefix_len, replacement) = match existing_heading_prefix(content_line) {
-        Some((indent, old_level, len)) if old_level == level => {
-            let prefix_start = content_origin + indent;
-            let content_start = prefix_start + len;
-            let closing_len = atx_closing_len(&content_line[indent + len..]);
-            let content_end = line_text_end - closing_len;
-            let content = &source[content_start..content_end];
-            let has_following_line = line_end < source.len();
-            let nl = if source[line_text_end..].starts_with("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let sep_line = format!(
-                "{nl}{}",
-                blank_quote_prefix(&source[line_start..prefix_start])
-            );
-            let esc_candidate = leading_block_escape_pos(content);
-            let before_sum = heading_removal_summary(&source[body_start..]);
-
-            let try_plan = |esc_pos: Option<usize>, add_sep: bool| -> Option<EditOp> {
-                if add_sep && !has_following_line {
-                    return None;
-                }
-                let sep = if add_sep { sep_line.as_str() } else { "" };
-                let mut replacement = String::with_capacity(
-                    content.len() + usize::from(esc_pos.is_some()) + sep.len(),
-                );
-                if let Some(pos) = esc_pos {
-                    replacement.push_str(&content[..pos]);
-                    replacement.push('\\');
-                    replacement.push_str(&content[pos..]);
-                } else {
-                    replacement.push_str(content);
-                }
-                replacement.push_str(sep);
-                let edit_range = prefix_start..line_text_end;
-                if !heading_removal_valid(
-                    source,
-                    body_start,
-                    &before_sum,
-                    &edit_range,
-                    &replacement,
-                ) {
-                    return None;
-                }
-                let new_anchor = adjust_heading_toggle_off(
-                    selection.anchor,
-                    prefix_start,
-                    content_start,
-                    content_end,
-                    line_text_end,
-                    esc_pos,
-                    sep.len(),
-                );
-                let new_cursor = adjust_heading_toggle_off(
-                    selection.cursor,
-                    prefix_start,
-                    content_start,
-                    content_end,
-                    line_text_end,
-                    esc_pos,
-                    sep.len(),
-                );
-                Some(EditOp {
-                    range: edit_range,
-                    replacement,
-                    selection: Selection {
-                        anchor: new_anchor,
-                        cursor: new_cursor,
-                        drag_reveal: None,
-                    },
-                    deltas: None,
-                })
-            };
-
-            if let Some(op) = try_plan(None, false)
-                .or_else(|| esc_candidate.and_then(|pos| try_plan(Some(pos), false)))
-                .or_else(|| try_plan(None, true))
-                .or_else(|| esc_candidate.and_then(|pos| try_plan(Some(pos), true)))
-            {
-                return op;
-            }
-            return EditOp {
-                range: cursor..cursor,
-                replacement: String::new(),
-                selection,
-                deltas: None,
-            };
-        }
-        Some((indent, _, len)) => (
-            content_origin + indent,
-            len,
-            format!("{} ", "#".repeat(level)),
-        ),
-        None => {
-            let lead_spaces = content_line.bytes().take_while(|&b| b == b' ').count();
-            let indent = if lead_spaces <= 3 { lead_spaces } else { 0 };
-            let edit_start = content_origin + indent;
-            let sep = if indent == 0 && source[line_start..content_origin].ends_with("]:") {
-                " "
-            } else {
-                ""
-            };
-            let prefix = format!("{sep}{} ", "#".repeat(level));
-            let body_end = h_ctx
-                .curr_hard_break_bs
-                .filter(|&bs| bs >= edit_start)
-                .unwrap_or(line_text_end);
-            let body = &source[edit_start..body_end];
-            let has_trailing_hashes = atx_closing_len(body) > 0;
-            let prev_bs = h_ctx.prev_hard_break_bs;
-            let has_curr_bs = body_end < line_text_end;
-            if has_trailing_hashes || prev_bs.is_some() || has_curr_bs {
-                let range_start = prev_bs.unwrap_or(edit_start);
-                let between = prev_bs.map_or("", |bs| &source[bs + 1..edit_start]);
-                let mut replacement =
-                    String::with_capacity(between.len() + prefix.len() + body.len() + 1);
-                replacement.push_str(between);
-                replacement.push_str(&prefix);
-                let content_dst = replacement.len();
-                replacement.push_str(body);
-                let esc_pos = if has_trailing_hashes {
-                    escape_trailing_atx_hashes(&mut replacement, content_dst)
-                } else {
-                    None
-                };
-                let repl_len = replacement.len();
-                let adjust = |offset: usize| {
-                    if offset < range_start {
-                        offset
-                    } else if prev_bs == Some(offset) {
-                        range_start
-                    } else if offset < edit_start {
-                        offset - usize::from(prev_bs.is_some())
-                    } else if offset <= body_end {
-                        let mut rel = content_dst + (offset - edit_start);
-                        if let Some(esc) = esc_pos
-                            && rel > esc
-                        {
-                            rel += 1;
-                        }
-                        range_start + rel
-                    } else if offset <= line_text_end {
-                        range_start + repl_len
-                    } else {
-                        offset - (line_text_end - range_start) + repl_len
+    let (edit_start, prefix_len, replacement) =
+        match existing_heading_prefix(content_line, h_ctx.virtual_spaces) {
+            Some((indent, old_level, len)) if old_level == level => {
+                let prefix_start = content_origin + indent;
+                let content_start = prefix_start + len;
+                let mut closing_range = h_ctx
+                    .atx_closing
+                    .map(|r| {
+                        let s = r.start.clamp(content_start, line_text_end);
+                        let e = r.end.clamp(s, line_text_end);
+                        s..e
+                    })
+                    .unwrap_or_else(|| {
+                        let closing_len = atx_closing_len(&content_line[indent + len..]);
+                        (line_text_end - closing_len)..line_text_end
+                    });
+                if closing_range.start == content_start && closing_range.end < line_text_end {
+                    while closing_range.end < line_text_end
+                        && matches!(source.as_bytes()[closing_range.end], b' ' | b'\t')
+                    {
+                        closing_range.end += 1;
                     }
+                }
+                let content_owned;
+                let content: &str = if closing_range.end == line_text_end {
+                    &source[content_start..closing_range.start]
+                } else {
+                    let mut s = String::with_capacity(
+                        (line_text_end - content_start).saturating_sub(closing_range.len()),
+                    );
+                    s.push_str(&source[content_start..closing_range.start]);
+                    s.push_str(&source[closing_range.end..line_text_end]);
+                    content_owned = s;
+                    &content_owned
                 };
+                let has_following_line = line_text_end < source.len();
+                let nl = if line_end > line_text_end {
+                    &source[line_text_end..line_end]
+                } else {
+                    "\n"
+                };
+                let sep_line = format!(
+                    "{nl}{}",
+                    blank_quote_prefix(&source[line_start..prefix_start])
+                );
+                let esc_candidate = leading_block_escape_pos(content);
+                let before_sum = heading_removal_summary(&source[body_start..]);
+
+                let try_plan = |esc_pos: Option<usize>, add_sep: bool| -> Option<EditOp> {
+                    if add_sep && !has_following_line {
+                        return None;
+                    }
+                    let sep = if add_sep { sep_line.as_str() } else { "" };
+                    let mut replacement = String::with_capacity(
+                        content.len() + usize::from(esc_pos.is_some()) + sep.len(),
+                    );
+                    if let Some(pos) = esc_pos {
+                        replacement.push_str(&content[..pos]);
+                        replacement.push('\\');
+                        replacement.push_str(&content[pos..]);
+                    } else {
+                        replacement.push_str(content);
+                    }
+                    replacement.push_str(sep);
+                    let edit_range = prefix_start..line_text_end;
+                    if !heading_removal_valid(
+                        source,
+                        body_start,
+                        &before_sum,
+                        &edit_range,
+                        &replacement,
+                    ) {
+                        return None;
+                    }
+                    let new_anchor = adjust_heading_toggle_off(
+                        selection.anchor,
+                        prefix_start,
+                        content_start,
+                        &closing_range,
+                        line_text_end,
+                        esc_pos,
+                        sep.len(),
+                    );
+                    let new_cursor = adjust_heading_toggle_off(
+                        selection.cursor,
+                        prefix_start,
+                        content_start,
+                        &closing_range,
+                        line_text_end,
+                        esc_pos,
+                        sep.len(),
+                    );
+                    Some(EditOp {
+                        range: edit_range,
+                        replacement,
+                        selection: Selection {
+                            anchor: new_anchor,
+                            cursor: new_cursor,
+                            drag_reveal: None,
+                        },
+                        deltas: None,
+                    })
+                };
+
+                if let Some(op) = try_plan(None, false)
+                    .or_else(|| esc_candidate.and_then(|pos| try_plan(Some(pos), false)))
+                    .or_else(|| try_plan(None, true))
+                    .or_else(|| esc_candidate.and_then(|pos| try_plan(Some(pos), true)))
+                {
+                    return op;
+                }
                 return EditOp {
-                    range: range_start..line_text_end,
-                    replacement,
-                    selection: Selection {
-                        anchor: adjust(selection.anchor),
-                        cursor: adjust(selection.cursor),
-                        drag_reveal: None,
-                    },
+                    range: cursor..cursor,
+                    replacement: String::new(),
+                    selection,
                     deltas: None,
                 };
             }
-            (edit_start, 0, prefix)
-        }
-    };
+            Some((indent, _, len)) => (
+                content_origin + indent,
+                len,
+                format!("{} ", "#".repeat(level)),
+            ),
+            None => {
+                let lead_spaces = content_line.bytes().take_while(|&b| b == b' ').count();
+                let indent = if h_ctx.virtual_spaces + lead_spaces <= 3 {
+                    lead_spaces
+                } else {
+                    0
+                };
+                let edit_start = content_origin + indent;
+                let sep = if indent == 0
+                    && content_origin > line_start
+                    && (source[line_start..content_origin].ends_with("]:")
+                        || matches!(
+                            source.as_bytes()[content_origin - 1],
+                            b'-' | b'*' | b'+' | b'.' | b')'
+                        )) {
+                    " "
+                } else {
+                    ""
+                };
+                let prefix = format!("{sep}{} ", "#".repeat(level));
+                let body_end = h_ctx
+                    .curr_hard_break_bs
+                    .filter(|&bs| bs >= edit_start)
+                    .unwrap_or(line_text_end);
+                let body = &source[edit_start..body_end];
+                let closing_hash_rel = atx_closing_hash_offset(level, body);
+                let prev_bs = h_ctx.prev_hard_break_bs;
+                let has_curr_bs = body_end < line_text_end;
+                if closing_hash_rel.is_some() || prev_bs.is_some() || has_curr_bs {
+                    let range_start = prev_bs.unwrap_or(edit_start);
+                    let between = prev_bs.map_or("", |bs| &source[bs + 1..edit_start]);
+                    let mut replacement =
+                        String::with_capacity(between.len() + prefix.len() + body.len() + 1);
+                    replacement.push_str(between);
+                    replacement.push_str(&prefix);
+                    let content_dst = replacement.len();
+                    replacement.push_str(body);
+                    let esc_pos = closing_hash_rel.map(|rel| {
+                        let pos = content_dst + rel;
+                        replacement.insert(pos, '\\');
+                        pos
+                    });
+                    let edit_range = range_start..line_text_end;
+                    if would_create_frontmatter(source, body_start, &edit_range, &replacement) {
+                        return EditOp {
+                            range: cursor..cursor,
+                            replacement: String::new(),
+                            selection,
+                            deltas: None,
+                        };
+                    }
+                    let repl_len = replacement.len();
+                    let adjust = |offset: usize| {
+                        if offset < range_start {
+                            offset
+                        } else if prev_bs == Some(offset) {
+                            range_start
+                        } else if offset < edit_start {
+                            offset - usize::from(prev_bs.is_some())
+                        } else if offset <= body_end {
+                            let mut rel = content_dst + (offset - edit_start);
+                            if let Some(esc) = esc_pos
+                                && rel > esc
+                            {
+                                rel += 1;
+                            }
+                            range_start + rel
+                        } else if offset <= line_text_end {
+                            range_start + repl_len
+                        } else {
+                            offset - (line_text_end - range_start) + repl_len
+                        }
+                    };
+                    return EditOp {
+                        range: edit_range,
+                        replacement,
+                        selection: Selection {
+                            anchor: adjust(selection.anchor),
+                            cursor: adjust(selection.cursor),
+                            drag_reveal: None,
+                        },
+                        deltas: None,
+                    };
+                }
+                (edit_start, 0, prefix)
+            }
+        };
     let edit_range = edit_start..edit_start + prefix_len;
+    if would_create_frontmatter(source, body_start, &edit_range, &replacement) {
+        return EditOp {
+            range: cursor..cursor,
+            replacement: String::new(),
+            selection,
+            deltas: None,
+        };
+    }
     let new_anchor = adjust_offset(selection.anchor, &edit_range, replacement.len());
     let new_cursor = adjust_offset(selection.cursor, &edit_range, replacement.len());
     EditOp {
@@ -294,36 +380,101 @@ struct HeadingRemovalSummary {
     visible: String,
 }
 
-fn heading_removal_summary(markdown: &str) -> HeadingRemovalSummary {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
-    let opts = markdown::options();
+fn heading_removal_summary(markdown_src: &str) -> HeadingRemovalSummary {
+    let tree = md_syntax::parse(markdown_src, markdown::md_syntax_options_no_frontmatter());
     let mut headings = 0usize;
     let mut non_para_blocks = [0usize; 10];
-    let mut visible = String::with_capacity(markdown.len());
-    for event in Parser::new_ext(markdown, opts) {
-        match event {
-            Event::Start(Tag::Heading { .. }) => headings += 1,
-            Event::Start(Tag::List(_)) => non_para_blocks[0] += 1,
-            Event::Start(Tag::Item) => non_para_blocks[1] += 1,
-            Event::Start(Tag::BlockQuote(_)) => non_para_blocks[2] += 1,
-            Event::Start(Tag::CodeBlock(_)) => non_para_blocks[3] += 1,
-            Event::Start(Tag::HtmlBlock) => non_para_blocks[4] += 1,
-            Event::Start(Tag::Table(_)) => non_para_blocks[5] += 1,
-            Event::Start(Tag::FootnoteDefinition(_)) => non_para_blocks[6] += 1,
-            Event::Rule => non_para_blocks[7] += 1,
-            Event::Start(Tag::Link { .. }) => non_para_blocks[8] += 1,
-            Event::Start(Tag::Image { .. }) => non_para_blocks[9] += 1,
-            Event::Text(t)
-            | Event::Code(t)
-            | Event::InlineHtml(t)
-            | Event::InlineMath(t)
-            | Event::DisplayMath(t) => visible.push_str(&t),
+    let mut visible = String::with_capacity(markdown_src.len());
+    let record_inlines = |src: &str,
+                          inlines: &[md_syntax::Inline],
+                          non_para_blocks: &mut [usize; 10],
+                          visible: &mut String| {
+        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+            InlineKind::Link { .. } => non_para_blocks[8] += 1,
+            InlineKind::Image { .. } => non_para_blocks[9] += 1,
+            InlineKind::Text | InlineKind::InlineHtml => {
+                visible.push_str(inl.range.slice(src));
+            }
+            InlineKind::Escape { ch } => visible.push(*ch),
+            InlineKind::Entity { decoded } => visible.push_str(decoded),
+            InlineKind::CodeSpan { value, .. } => visible.push_str(value),
+            InlineKind::InlineMath { latex } | InlineKind::DisplayMath { latex } => {
+                visible.push_str(latex);
+            }
             _ => {}
+        });
+    };
+    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
+        BlockKind::Heading {
+            content,
+            inlines,
+            attributes,
+            ..
+        } => {
+            headings += 1;
+            record_inlines(markdown_src, inlines, &mut non_para_blocks, &mut visible);
+            if let Some(attrs) = attributes {
+                let closing = block.atx_closing_range();
+                let gap_start = if content.is_empty() {
+                    attrs.range.start()
+                } else {
+                    match closing {
+                        Some(c) if c.end() <= attrs.range.start() => c.end(),
+                        _ => content.end(),
+                    }
+                };
+                if attrs.range.start() >= gap_start {
+                    // Parse attribute text as inline Markdown (prefixed with
+                    // `x` to keep leading spaces and prevent block triggers) so
+                    // entities and inline syntax compare identically with the
+                    // paragraph produced after heading removal.
+                    let probe = format!("x{}", &markdown_src[gap_start..attrs.range.end()]);
+                    let attr_tree =
+                        md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
+                    let before_len = visible.len();
+                    md_syntax::walk_blocks(&attr_tree.blocks, |ab| {
+                        if let BlockKind::Paragraph { inlines: ai, .. } = &ab.kind {
+                            record_inlines(&probe, ai, &mut non_para_blocks, &mut visible);
+                        }
+                    });
+                    if visible.as_bytes().get(before_len) == Some(&b'x') {
+                        visible.remove(before_len);
+                    }
+                }
+            }
         }
-    }
+        BlockKind::Paragraph { inlines, .. } => {
+            record_inlines(markdown_src, inlines, &mut non_para_blocks, &mut visible);
+        }
+        BlockKind::List { items, .. } => {
+            non_para_blocks[0] += 1;
+            non_para_blocks[1] += items.len();
+        }
+        BlockKind::BlockQuote { .. } => non_para_blocks[2] += 1,
+        BlockKind::CodeBlock { lines, .. } => {
+            non_para_blocks[3] += 1;
+            for line in lines {
+                visible.push_str(line.range.slice(markdown_src));
+            }
+        }
+        BlockKind::HtmlBlock { .. } => non_para_blocks[4] += 1,
+        BlockKind::Table { header, rows, .. } => {
+            non_para_blocks[5] += 1;
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    record_inlines(
+                        markdown_src,
+                        &cell.inlines,
+                        &mut non_para_blocks,
+                        &mut visible,
+                    );
+                }
+            }
+        }
+        BlockKind::FootnoteDefinition { .. } => non_para_blocks[6] += 1,
+        BlockKind::ThematicBreak { .. } => non_para_blocks[7] += 1,
+        BlockKind::Frontmatter { .. } | BlockKind::LinkDefinition(_) => {}
+    });
     HeadingRemovalSummary {
         headings,
         non_para_blocks,
@@ -338,6 +489,9 @@ fn heading_removal_valid(
     edit_range: &Range<usize>,
     replacement: &str,
 ) -> bool {
+    if would_create_frontmatter(source, body_start, edit_range, replacement) {
+        return false;
+    }
     let mut after = String::with_capacity(source.len() - body_start + replacement.len());
     after.push_str(&source[body_start..edit_range.start]);
     after.push_str(replacement);
@@ -353,23 +507,30 @@ fn adjust_heading_toggle_off(
     offset: usize,
     prefix_start: usize,
     content_start: usize,
-    content_end: usize,
+    closing: &Range<usize>,
     line_end: usize,
     escape_rel: Option<usize>,
     trailing_extra: usize,
 ) -> usize {
     let prefix_len = content_start - prefix_start;
     let extra = usize::from(escape_rel.is_some());
-    let removed = prefix_len + (line_end - content_end);
+    let removed = prefix_len + closing.len();
     if offset <= prefix_start {
         offset
     } else if offset < content_start {
         prefix_start
-    } else if offset <= content_end {
-        let bump = usize::from(escape_rel.is_some_and(|rel| offset > content_start + rel));
-        offset - prefix_len + bump
+    } else if offset <= closing.start {
+        let rel = offset - content_start;
+        let bump = usize::from(escape_rel.is_some_and(|e| rel > e));
+        prefix_start + rel + bump
+    } else if offset < closing.end {
+        let rel = closing.start - content_start;
+        let bump = usize::from(escape_rel.is_some_and(|e| rel > e));
+        prefix_start + rel + bump
     } else if offset <= line_end {
-        prefix_start + (content_end - content_start) + extra
+        let rel = (offset - content_start) - closing.len();
+        let bump = usize::from(escape_rel.is_some_and(|e| rel > e));
+        prefix_start + rel + bump
     } else {
         offset - removed + extra + trailing_extra
     }
@@ -377,364 +538,373 @@ fn adjust_heading_toggle_off(
 
 fn set_setext_heading(
     source: &str,
+    tree: &SyntaxTree,
+    body_start: usize,
     selection: Selection,
     level: usize,
     line_start: usize,
     line_text_end: usize,
 ) -> Option<EditOp> {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::HeadingLevel;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-    use pulldown_cmark::TagEnd;
-
-    let body_start = frontmatter_end(source);
-    if line_start < body_start {
+    let mut matched: Option<&md_syntax::Block> = None;
+    md_syntax::walk_blocks(&tree.blocks, |block| {
+        if matched.is_some() {
+            return;
+        }
+        if let BlockKind::Heading {
+            style: HeadingStyle::Setext,
+            ..
+        } = &block.kind
+        {
+            let trimmed = block.range.slice(source).trim_end_matches(['\r', '\n']);
+            let h_end = block.range.start() + trimmed.len();
+            if line_start <= h_end && line_text_end >= block.range.start() {
+                matched = Some(block);
+            }
+        }
+    });
+    let block = matched?;
+    let BlockKind::Heading {
+        level: h_level,
+        marker,
+        lines,
+        inlines,
+        ..
+    } = &block.kind
+    else {
+        return None;
+    };
+    let h_start = lines
+        .first()
+        .map_or(block.range.start(), |l| l.range.start());
+    let h_end = block.range.start()
+        + block
+            .range
+            .slice(source)
+            .trim_end_matches(['\r', '\n'])
+            .len();
+    let last_content_end = lines.last()?.range.end();
+    let bytes = source.as_bytes();
+    let mut prev_nl_start = last_content_end;
+    while prev_nl_start < marker.start() && matches!(bytes[prev_nl_start], b' ' | b'\t') {
+        prev_nl_start += 1;
+    }
+    let underline_line_start = if prev_nl_start < marker.start()
+        && bytes[prev_nl_start] == b'\r'
+        && prev_nl_start + 1 < marker.start()
+        && bytes[prev_nl_start + 1] == b'\n'
+    {
+        prev_nl_start + 2
+    } else if prev_nl_start < marker.start() && matches!(bytes[prev_nl_start], b'\n' | b'\r') {
+        prev_nl_start + 1
+    } else {
+        return None;
+    };
+    if prev_nl_start < h_start || underline_line_start > marker.start() {
         return None;
     }
-    let opts = markdown::options();
-    let mut in_code_block = false;
-    let mut containers: Vec<ActiveContainer> = Vec::new();
-    for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
-        let range = raw_range.start + body_start..raw_range.end + body_start;
-        if range.start > line_text_end {
-            break;
+    let old_level = usize::from(h_level.as_u8());
+
+    if old_level == level {
+        let remove = prev_nl_start..h_end;
+        let before_sum = heading_removal_summary(&source[body_start..]);
+        let replacement = if heading_removal_valid(source, body_start, &before_sum, &remove, "") {
+            Some(String::new())
+        } else {
+            let nl = &source[prev_nl_start..underline_line_start];
+            let underline_line = &source[underline_line_start..h_end];
+            let sep = format!("{nl}{}", blank_quote_prefix(underline_line));
+            heading_removal_valid(source, body_start, &before_sum, &remove, &sep).then_some(sep)
+        };
+        let Some(replacement) = replacement else {
+            let cursor = selection.cursor.min(source.len());
+            return Some(EditOp {
+                range: cursor..cursor,
+                replacement: String::new(),
+                selection,
+                deltas: None,
+            });
+        };
+        let sep_len = replacement.len();
+        let remove_len = remove.len();
+        let adjust = |offset: usize| {
+            if offset <= prev_nl_start {
+                offset
+            } else if offset <= h_end {
+                prev_nl_start
+            } else {
+                offset - remove_len + sep_len
+            }
+        };
+        return Some(EditOp {
+            range: remove,
+            replacement,
+            selection: Selection {
+                anchor: adjust(selection.anchor),
+                cursor: adjust(selection.cursor),
+                drag_reveal: None,
+            },
+            deltas: None,
+        });
+    }
+
+    let is_multiline = lines.len() > 1;
+    // Keep multiline Setext headings in Setext syntax when converting between
+    // H1 (`===`) and H2 (`---`) so the full multi-line heading body and line
+    // breaks stay intact.
+    if is_multiline && level <= 2 {
+        let new_ch = if level == 1 { '=' } else { '-' };
+        let run_range = marker.start()..marker.end();
+        let repl = std::iter::repeat_n(new_ch, run_range.len()).collect::<String>();
+        if would_create_frontmatter(source, body_start, &run_range, &repl) {
+            let cursor = selection.cursor.min(source.len());
+            return Some(EditOp::single(cursor..cursor, String::new(), selection));
         }
-        match event {
-            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
-            Event::End(TagEnd::CodeBlock) => in_code_block = false,
-            _ if in_code_block => {}
-            Event::Start(Tag::Item) => {
-                containers.push(active_item_container(
-                    source,
-                    body_start,
-                    range.start,
-                    &containers,
-                ));
+        return Some(EditOp {
+            range: run_range,
+            replacement: repl,
+            selection: Selection {
+                anchor: selection.anchor,
+                cursor: selection.cursor,
+                drag_reveal: None,
+            },
+            deltas: None,
+        });
+    }
+
+    let prefix = format!("{} ", "#".repeat(level));
+    let body = &source[h_start..prev_nl_start];
+    let mut replacement = String::with_capacity(prefix.len() + body.len() + 2);
+    replacement.push_str(&prefix);
+    let mut parts: Vec<(Range<usize>, usize)> = Vec::new();
+    if is_multiline {
+        let mut code_spans = Vec::new();
+        let mut hard_break_bs = Vec::new();
+        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+            InlineKind::CodeSpan { .. }
+            | InlineKind::InlineMath { .. }
+            | InlineKind::DisplayMath { .. } => {
+                code_spans.push(inl.range.start()..inl.range.end());
             }
-            Event::Start(Tag::BlockQuote(_)) => {
-                containers.push(active_quote_container(source, body_start, range.start));
+            InlineKind::HardBreak { backslash: true } => {
+                hard_break_bs.push(inl.range.start());
             }
-            Event::Start(Tag::FootnoteDefinition(_)) => {
-                containers.push(active_footnote_container(source, body_start, range.start));
-            }
-            Event::End(TagEnd::Item | TagEnd::BlockQuote(_) | TagEnd::FootnoteDefinition) => {
-                containers.pop();
-            }
-            Event::Start(Tag::Heading { level: h_level, .. }) => {
-                let trimmed = source[range.clone()].trim_end_matches(['\r', '\n']);
-                let h_end = range.start + trimmed.len();
-                if line_start > h_end || line_text_end < range.start {
-                    continue;
-                }
-                let first_nl = source[range.start..h_end]
-                    .find('\n')
-                    .map_or(h_end, |i| range.start + i);
-                let first_line = source[range.start..first_nl].trim_end_matches('\r');
-                if existing_heading_prefix(first_line).is_some() {
-                    return None;
-                }
-                // Setext heading: find the underline line (`===` or `---`) and
-                // the newline immediately before it.
-                let last_nl = source[range.start..h_end].rfind('\n')?;
-                let prev_nl_end = range.start + last_nl;
-                let prev_nl_start =
-                    if prev_nl_end > range.start && source.as_bytes()[prev_nl_end - 1] == b'\r' {
-                        prev_nl_end - 1
-                    } else {
-                        prev_nl_end
-                    };
-                let old_level = match h_level {
-                    HeadingLevel::H1 => 1,
-                    HeadingLevel::H2 => 2,
-                    HeadingLevel::H3 => 3,
-                    HeadingLevel::H4 => 4,
-                    HeadingLevel::H5 => 5,
-                    HeadingLevel::H6 => 6,
-                };
-                if old_level == level {
-                    let remove = prev_nl_start..h_end;
-                    let before_sum = heading_removal_summary(&source[body_start..]);
-                    let replacement =
-                        if heading_removal_valid(source, body_start, &before_sum, &remove, "") {
-                            Some(String::new())
-                        } else {
-                            let nl = &source[prev_nl_start..=prev_nl_end];
-                            let underline_line = &source[prev_nl_end + 1..h_end];
-                            let sep = format!("{nl}{}", blank_quote_prefix(underline_line));
-                            heading_removal_valid(source, body_start, &before_sum, &remove, &sep)
-                                .then_some(sep)
-                        };
-                    let Some(replacement) = replacement else {
-                        let cursor = selection.cursor.min(source.len());
-                        return Some(EditOp {
-                            range: cursor..cursor,
-                            replacement: String::new(),
-                            selection,
-                            deltas: None,
-                        });
-                    };
-                    let sep_len = replacement.len();
-                    let remove_len = remove.len();
-                    let adjust = |offset: usize| {
-                        if offset <= prev_nl_start {
-                            offset
-                        } else if offset <= h_end {
-                            prev_nl_start
-                        } else {
-                            offset - remove_len + sep_len
-                        }
-                    };
-                    return Some(EditOp {
-                        range: remove,
-                        replacement,
-                        selection: Selection {
-                            anchor: adjust(selection.anchor),
-                            cursor: adjust(selection.cursor),
-                            drag_reveal: None,
-                        },
-                        deltas: None,
-                    });
-                }
-                let body = &source[range.start..prev_nl_start];
-                // Keep multiline Setext headings in Setext syntax when
-                // converting between H1 (`===`) and H2 (`---`) so the full
-                // multi-line heading body and line breaks stay intact.
-                if body.contains('\n') && level <= 2 {
-                    let underline_start = prev_nl_end + 1;
-                    let underline = &source[underline_start..h_end];
-                    let trimmed_ul = underline.trim_end_matches([' ', '\t']);
-                    let old_byte = if old_level == 1 { b'=' } else { b'-' };
-                    let new_ch = if level == 1 { '=' } else { '-' };
-                    let run_len = trimmed_ul
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b == old_byte)
-                        .count();
-                    if run_len > 0 {
-                        let run_end = underline_start + trimmed_ul.len();
-                        let run_start = run_end - run_len;
-                        let repl = std::iter::repeat_n(new_ch, run_len).collect::<String>();
-                        return Some(EditOp {
-                            range: run_start..run_end,
-                            replacement: repl,
-                            selection: Selection {
-                                anchor: selection.anchor,
-                                cursor: selection.cursor,
-                                drag_reveal: None,
-                            },
-                            deltas: None,
-                        });
-                    }
-                }
-                let prefix = format!("{} ", "#".repeat(level));
-                let mut replacement = String::with_capacity(prefix.len() + body.len() + 2);
-                replacement.push_str(&prefix);
-                let mut parts: Vec<(Range<usize>, usize)> = Vec::new();
-                if body.contains('\n') {
-                    let (code_spans, hard_break_nls) =
-                        setext_heading_inlines(source, body_start, &(range.start..h_end));
-                    let in_code = |offset: usize| {
-                        code_spans
-                            .iter()
-                            .any(|c| c.start < offset && offset < c.end)
-                    };
-                    let lines: Vec<&str> = body.split('\n').collect();
-                    let last_idx = lines.len().saturating_sub(1);
-                    let mut seg_start = range.start;
-                    for (idx, raw_line) in lines.into_iter().enumerate() {
-                        let clean = raw_line.trim_end_matches('\r');
-                        let nl_pos = seg_start + raw_line.len();
-                        let start_in_code = in_code(seg_start);
-                        let end_in_code = idx < last_idx && in_code(nl_pos);
-                        let (lead_skip, mut content) = if idx == 0 {
-                            let c = if end_in_code {
-                                clean
-                            } else {
-                                clean.trim_end_matches([' ', '\t'])
-                            };
-                            (0, c)
-                        } else {
-                            let (stripped, _) =
-                                apply_active_containers(clean, seg_start, &containers);
-                            let after_prefix = &clean[stripped..];
-                            let lead_ws = if start_in_code {
-                                0
-                            } else {
-                                after_prefix.len()
-                                    - after_prefix.trim_start_matches([' ', '\t']).len()
-                            };
-                            let slice = &after_prefix[lead_ws..];
-                            let c = if end_in_code {
-                                slice
-                            } else {
-                                slice.trim_end_matches([' ', '\t'])
-                            };
-                            (stripped + lead_ws, c)
-                        };
-                        if idx < last_idx
-                            && !end_in_code
-                            && hard_break_nls.contains(&nl_pos)
-                            && content.ends_with('\\')
-                        {
-                            content = &content[..content.len() - 1];
-                        }
-                        if !content.is_empty() || end_in_code {
-                            if !parts.is_empty() {
-                                replacement.push(' ');
-                            }
-                            let dst_start = replacement.len();
-                            replacement.push_str(content);
-                            let src_start = seg_start + lead_skip;
-                            parts.push((src_start..src_start + content.len(), dst_start));
-                        }
-                        seg_start += raw_line.len() + 1;
-                    }
+            _ => {}
+        });
+        let in_code = |offset: usize| {
+            code_spans
+                .iter()
+                .any(|c| c.start < offset && offset < c.end)
+        };
+        let last_idx = lines.len().saturating_sub(1);
+        for (idx, tl) in lines.iter().enumerate() {
+            let seg_start = tl.range.start();
+            let seg_end = tl.range.end();
+            let raw_slice = &source[seg_start..seg_end];
+            let start_in_code = idx > 0 && in_code(seg_start);
+            let end_in_code = idx < last_idx && in_code(seg_end);
+            let (lead_skip, mut content) = if idx == 0 {
+                let c = if end_in_code {
+                    raw_slice
                 } else {
-                    let dst_start = replacement.len();
-                    replacement.push_str(body);
-                    parts.push((range.start..prev_nl_start, dst_start));
-                }
-                let escaped_at = escape_trailing_atx_hashes(&mut replacement, prefix.len());
-                if body.contains('\n')
-                    && !setext_conversion_preserves_content(
-                        source,
-                        body_start,
-                        &(range.start..h_end),
-                        &replacement,
-                    )
-                {
-                    let cursor = selection.cursor.min(source.len());
-                    return Some(EditOp::single(cursor..cursor, String::new(), selection));
-                }
-                let repl_len = replacement.len();
-                let adjust = |offset: usize| {
-                    if offset < range.start {
-                        return offset;
-                    }
-                    if offset > h_end {
-                        return offset - (h_end - range.start) + repl_len;
-                    }
-                    if offset > prev_nl_start {
-                        return range.start + repl_len;
-                    }
-                    let mut mapped_rel = prefix.len();
-                    for (src, dst) in &parts {
-                        if offset < src.start {
-                            mapped_rel = *dst;
-                            break;
-                        }
-                        if offset <= src.end {
-                            mapped_rel = dst + (offset - src.start);
-                            break;
-                        }
-                        mapped_rel = dst + src.len();
-                    }
-                    if let Some(esc) = escaped_at
-                        && mapped_rel > esc
-                    {
-                        mapped_rel += 1;
-                    }
-                    range.start + mapped_rel
+                    // CommonMark 6.7/6.8 strips only trailing ASCII spaces
+                    // before a soft or hard break; trailing tabs remain part of
+                    // the text content.
+                    raw_slice.trim_end_matches(' ')
                 };
-                return Some(EditOp {
-                    range: range.start..h_end,
-                    replacement,
-                    selection: Selection {
-                        anchor: adjust(selection.anchor),
-                        cursor: adjust(selection.cursor),
-                        drag_reveal: None,
-                    },
-                    deltas: None,
-                });
+                (0, c)
+            } else {
+                let lead_ws = if start_in_code {
+                    0
+                } else {
+                    raw_slice.len() - raw_slice.trim_start_matches([' ', '\t']).len()
+                };
+                let slice = &raw_slice[lead_ws..];
+                let c = if end_in_code {
+                    slice
+                } else if idx < last_idx {
+                    slice.trim_end_matches(' ')
+                } else {
+                    slice.trim_end_matches([' ', '\t'])
+                };
+                (lead_ws, c)
+            };
+            if idx < last_idx
+                && !end_in_code
+                && content.ends_with('\\')
+                && hard_break_bs.contains(&(seg_start + lead_skip + content.len() - 1))
+            {
+                content = &content[..content.len() - 1];
             }
-            _ => {}
+            if !content.is_empty() || end_in_code {
+                if !parts.is_empty() {
+                    replacement.push(' ');
+                }
+                let dst_start = replacement.len();
+                replacement.push_str(content);
+                let src_start = seg_start + lead_skip;
+                parts.push((src_start..src_start + content.len(), dst_start));
+            }
         }
+    } else {
+        let dst_start = replacement.len();
+        replacement.push_str(body);
+        parts.push((h_start..prev_nl_start, dst_start));
     }
-    None
-}
-
-fn setext_heading_inlines(
-    source: &str,
-    body_start: usize,
-    heading_range: &Range<usize>,
-) -> (Vec<Range<usize>>, Vec<usize>) {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-
-    let mut code_spans = Vec::new();
-    let mut hard_break_nls = Vec::new();
-    for (event, raw_range) in
-        Parser::new_ext(&source[body_start..], markdown::options()).into_offset_iter()
+    let escaped_at = atx_closing_hash_offset(level, &replacement[prefix.len()..]).map(|rel| {
+        let pos = prefix.len() + rel;
+        replacement.insert(pos, '\\');
+        pos
+    });
+    let edit_range = h_start..h_end;
+    if would_create_frontmatter(source, body_start, &edit_range, &replacement)
+        || (is_multiline
+            && !setext_conversion_preserves_content(source, body_start, &edit_range, &replacement))
     {
-        let r = raw_range.start + body_start..raw_range.end + body_start;
-        if r.start > heading_range.end {
-            break;
-        }
-        if r.end < heading_range.start {
-            continue;
-        }
-        match event {
-            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => code_spans.push(r),
-            Event::HardBreak if r.end > 0 && source.as_bytes().get(r.end - 1) == Some(&b'\n') => {
-                hard_break_nls.push(r.end - 1);
-            }
-            _ => {}
-        }
+        let cursor = selection.cursor.min(source.len());
+        return Some(EditOp::single(cursor..cursor, String::new(), selection));
     }
-    (code_spans, hard_break_nls)
+    let repl_len = replacement.len();
+    let adjust = |offset: usize| {
+        if offset < h_start {
+            return offset;
+        }
+        if offset > h_end {
+            return offset - (h_end - h_start) + repl_len;
+        }
+        if offset > prev_nl_start {
+            return h_start + repl_len;
+        }
+        let mut mapped_rel = prefix.len();
+        for (src, dst) in &parts {
+            if offset < src.start {
+                mapped_rel = *dst;
+                break;
+            }
+            if offset <= src.end {
+                mapped_rel = dst + (offset - src.start);
+                break;
+            }
+            mapped_rel = dst + src.len();
+        }
+        if let Some(esc) = escaped_at
+            && mapped_rel > esc
+        {
+            mapped_rel += 1;
+        }
+        h_start + mapped_rel
+    };
+    Some(EditOp {
+        range: edit_range,
+        replacement,
+        selection: Selection {
+            anchor: adjust(selection.anchor),
+            cursor: adjust(selection.cursor),
+            drag_reveal: None,
+        },
+        deltas: None,
+    })
 }
 
 fn setext_inline_signature(markdown_src: &str) -> (usize, [usize; 10], String) {
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-
+    let tree = md_syntax::parse(markdown_src, markdown::md_syntax_options_no_frontmatter());
     let mut headings = 0usize;
     let mut blocks = [0usize; 10];
     let mut content = String::with_capacity(markdown_src.len());
-    for event in Parser::new_ext(markdown_src, markdown::options()) {
-        match event {
-            Event::Start(Tag::Heading { .. }) => headings += 1,
-            Event::Start(Tag::List(_)) => blocks[0] += 1,
-            Event::Start(Tag::Item) => blocks[1] += 1,
-            Event::Start(Tag::BlockQuote(_)) => blocks[2] += 1,
-            Event::Start(Tag::CodeBlock(_)) => blocks[3] += 1,
-            Event::Start(Tag::HtmlBlock) => blocks[4] += 1,
-            Event::Start(Tag::Table(_)) => blocks[5] += 1,
-            Event::Start(Tag::FootnoteDefinition(_)) => blocks[6] += 1,
-            Event::Rule => blocks[7] += 1,
-            Event::Start(Tag::Link { .. }) => blocks[8] += 1,
-            Event::Start(Tag::Image { .. }) => blocks[9] += 1,
-            Event::Text(t) => content.push_str(&t),
-            Event::SoftBreak | Event::HardBreak => content.push(' '),
-            Event::Code(c) => {
+    let record_inlines = |src: &str,
+                          inlines: &[md_syntax::Inline],
+                          blocks: &mut [usize; 10],
+                          content: &mut String| {
+        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+            InlineKind::Link { .. } => blocks[8] += 1,
+            InlineKind::Image { .. } => blocks[9] += 1,
+            InlineKind::Text => content.push_str(inl.range.slice(src)),
+            InlineKind::Escape { ch } => content.push(*ch),
+            InlineKind::Entity { decoded } => content.push_str(decoded),
+            InlineKind::SoftBreak | InlineKind::HardBreak { .. } => content.push(' '),
+            InlineKind::CodeSpan { value, .. } => {
                 content.push('\0');
                 content.push('C');
-                content.push_str(&c);
+                content.push_str(value);
                 content.push('\0');
             }
-            Event::InlineHtml(h) => {
+            InlineKind::InlineHtml => {
                 content.push('\0');
                 content.push('H');
-                content.push_str(&h);
+                content.push_str(inl.range.slice(src));
                 content.push('\0');
             }
-            Event::InlineMath(m) => {
+            InlineKind::InlineMath { latex } => {
                 content.push('\0');
                 content.push('M');
-                content.push_str(&m);
+                content.push_str(latex);
                 content.push('\0');
             }
-            Event::DisplayMath(m) => {
+            InlineKind::DisplayMath { latex } => {
                 content.push('\0');
                 content.push('D');
-                content.push_str(&m);
+                content.push_str(latex);
                 content.push('\0');
             }
             _ => {}
+        });
+    };
+    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
+        BlockKind::Heading {
+            content: heading_content,
+            inlines,
+            attributes,
+            ..
+        } => {
+            headings += 1;
+            record_inlines(markdown_src, inlines, &mut blocks, &mut content);
+            if let Some(attrs) = attributes {
+                let closing = block.atx_closing_range();
+                let gap_start = if heading_content.is_empty() {
+                    attrs.range.start()
+                } else {
+                    match closing {
+                        Some(c) if c.end() <= attrs.range.start() => c.end(),
+                        _ => heading_content.end(),
+                    }
+                };
+                if attrs.range.start() >= gap_start {
+                    let probe = format!("x{}", &markdown_src[gap_start..attrs.range.end()]);
+                    let attr_tree =
+                        md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
+                    let before_len = content.len();
+                    md_syntax::walk_blocks(&attr_tree.blocks, |ab| {
+                        if let BlockKind::Paragraph { inlines: ai, .. } = &ab.kind {
+                            record_inlines(&probe, ai, &mut blocks, &mut content);
+                        }
+                    });
+                    if content.as_bytes().get(before_len) == Some(&b'x') {
+                        content.remove(before_len);
+                    }
+                }
+            }
         }
-    }
+        BlockKind::Paragraph { inlines, .. } => {
+            record_inlines(markdown_src, inlines, &mut blocks, &mut content);
+        }
+        BlockKind::List { items, .. } => {
+            blocks[0] += 1;
+            blocks[1] += items.len();
+        }
+        BlockKind::BlockQuote { .. } => blocks[2] += 1,
+        BlockKind::CodeBlock { .. } => blocks[3] += 1,
+        BlockKind::HtmlBlock { .. } => blocks[4] += 1,
+        BlockKind::Table { header, rows, .. } => {
+            blocks[5] += 1;
+            for row in std::iter::once(header).chain(rows.iter()) {
+                for cell in &row.cells {
+                    record_inlines(markdown_src, &cell.inlines, &mut blocks, &mut content);
+                }
+            }
+        }
+        BlockKind::FootnoteDefinition { .. } => blocks[6] += 1,
+        BlockKind::ThematicBreak { .. } => blocks[7] += 1,
+        BlockKind::Frontmatter { .. } | BlockKind::LinkDefinition(_) => {}
+    });
     (headings, blocks, content)
 }
 
@@ -751,413 +921,178 @@ fn setext_conversion_preserves_content(
     setext_inline_signature(&source[body_start..]) == setext_inline_signature(&after)
 }
 
-fn escape_trailing_atx_hashes(
-    replacement: &mut String,
-    content_start: usize,
+fn atx_closing_hash_offset(
+    level: usize,
+    body: &str,
 ) -> Option<usize> {
-    let closing = atx_closing_len(&replacement[content_start..]);
-    if closing == 0 {
+    let prefix = format!("{} ", "#".repeat(level));
+    let probe = format!("{prefix}{body}");
+    let tree = md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
+    let BlockKind::Heading {
+        style: HeadingStyle::Atx,
+        closing_marker: Some(closing),
+        ..
+    } = &tree.blocks.first()?.kind
+    else {
         return None;
-    }
-    let tail_start = replacement.len() - closing;
-    let ws = replacement[tail_start..]
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    let hash_pos = tail_start + ws;
-    replacement.insert(hash_pos, '\\');
-    Some(hash_pos)
-}
-
-#[derive(Clone, Copy)]
-enum ContainerKind {
-    Quote,
-    Indent(usize),
-}
-
-#[derive(Clone, Copy)]
-struct ActiveContainer {
-    kind: ContainerKind,
-    open_line_start: usize,
-    open_end_byte: usize,
-    open_end_col: usize,
-}
-
-fn active_item_container(
-    source: &str,
-    body_start: usize,
-    range_start: usize,
-    containers: &[ActiveContainer],
-) -> ActiveContainer {
-    let line_start = source[body_start..range_start]
-        .rfind('\n')
-        .map_or(body_start, |i| body_start + i + 1);
-    let line_end = source[range_start..]
-        .find('\n')
-        .map_or(source.len(), |i| range_start + i);
-    let item_line = source[line_start..line_end].trim_end_matches('\r');
-    let (_, base_col) = apply_active_containers(item_line, line_start, containers);
-    let item_col = advance_columns(0, &source[line_start..range_start]);
-    let rest = source[range_start..line_end].trim_end_matches('\r');
-    let width = list_item_marker_width_at(item_col, rest).unwrap_or(2);
-    let marker_bytes = single_list_marker_len(rest);
-    let end_byte = range_start + marker_bytes;
-    let end_col = advance_columns(0, &source[line_start..end_byte]);
-    ActiveContainer {
-        kind: ContainerKind::Indent(item_col.saturating_sub(base_col) + width),
-        open_line_start: line_start,
-        open_end_byte: end_byte,
-        open_end_col: end_col,
-    }
-}
-
-fn active_quote_container(
-    source: &str,
-    body_start: usize,
-    range_start: usize,
-) -> ActiveContainer {
-    let line_start = source[body_start..range_start]
-        .rfind('\n')
-        .map_or(body_start, |i| body_start + i + 1);
-    let line_end = source[range_start..]
-        .find('\n')
-        .map_or(source.len(), |i| range_start + i);
-    let start_col = advance_columns(0, &source[line_start..range_start]);
-    let rest = source[range_start..line_end].trim_end_matches('\r');
-    let (consumed, end_col) = consume_quote_marker(rest, start_col).unwrap_or((0, start_col));
-    ActiveContainer {
-        kind: ContainerKind::Quote,
-        open_line_start: line_start,
-        open_end_byte: range_start + consumed,
-        open_end_col: end_col,
-    }
-}
-
-fn active_footnote_container(
-    source: &str,
-    body_start: usize,
-    range_start: usize,
-) -> ActiveContainer {
-    let line_start = source[body_start..range_start]
-        .rfind('\n')
-        .map_or(body_start, |i| body_start + i + 1);
-    let line_end = source[range_start..]
-        .find('\n')
-        .map_or(source.len(), |i| range_start + i);
-    let rest = source[range_start..line_end].trim_end_matches('\r');
-    let consumed = single_footnote_prefix_len(rest).unwrap_or(0);
-    let end_byte = range_start + consumed;
-    let end_col = advance_columns(0, &source[line_start..end_byte]);
-    ActiveContainer {
-        kind: ContainerKind::Indent(4),
-        open_line_start: line_start,
-        open_end_byte: end_byte,
-        open_end_col: end_col,
-    }
-}
-
-fn consume_quote_marker(
-    rest: &str,
-    start_col: usize,
-) -> Option<(usize, usize)> {
-    markdown::step_quote_marker(rest, 0, start_col, start_col)
-        .map(|step| (step.next_byte, step.next_col))
-}
-
-fn apply_active_containers(
-    line: &str,
-    line_start: usize,
-    containers: &[ActiveContainer],
-) -> (usize, usize) {
-    let bytes = line.as_bytes();
-    let mut pos = 0;
-    let mut col = 0;
-    for &container in containers {
-        if container.open_line_start == line_start {
-            pos = container
-                .open_end_byte
-                .saturating_sub(line_start)
-                .min(line.len());
-            col = container.open_end_col;
-            continue;
-        }
-        match container.kind {
-            ContainerKind::Quote => {
-                let Some((consumed, next_col)) = consume_quote_marker(&line[pos..], col) else {
-                    break;
-                };
-                pos += consumed;
-                col = next_col;
-            }
-            ContainerKind::Indent(required) => {
-                let target_col = col + required;
-                while pos < bytes.len() && col < target_col {
-                    match bytes[pos] {
-                        b' ' => {
-                            pos += 1;
-                            col += 1;
-                        }
-                        b'\t' => {
-                            let next_col = (col / 4 + 1) * 4;
-                            if next_col > target_col {
-                                break;
-                            }
-                            pos += 1;
-                            col = next_col;
-                        }
-                        _ => break,
-                    }
-                }
-                if col < target_col {
-                    break;
-                }
-            }
-        }
-    }
-    (pos, col)
-}
-
-fn single_list_marker_len(rest: &str) -> usize {
-    let lead_spaces = rest.bytes().take_while(|&b| b == b' ').count();
-    if lead_spaces > 3 {
-        return 0;
-    }
-    let after_indent = &rest[lead_spaces..];
-    if let Some(&first) = after_indent.as_bytes().first()
-        && matches!(first, b'-' | b'+' | b'*')
-        && after_indent
-            .as_bytes()
-            .get(1)
-            .is_some_and(|&b| b == b' ' || b == b'\t')
-    {
-        if task_marker_len(&after_indent[2..]).is_some() {
-            return 0;
-        }
-        return lead_spaces + 2;
-    }
-    let digits = after_indent.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=9).contains(&digits)
-        && after_indent
-            .as_bytes()
-            .get(digits)
-            .is_some_and(|&b| b == b'.' || b == b')')
-        && after_indent
-            .as_bytes()
-            .get(digits + 1)
-            .is_some_and(|&b| b == b' ' || b == b'\t')
-    {
-        if task_marker_len(&after_indent[digits + 2..]).is_some() {
-            return 0;
-        }
-        return lead_spaces + digits + 2;
-    }
-    0
-}
-
-fn single_footnote_prefix_len(rest: &str) -> Option<usize> {
-    let lead_spaces = rest.bytes().take_while(|&b| b == b' ').count();
-    if lead_spaces > 3 {
-        return None;
-    }
-    let after = &rest[lead_spaces..];
-    if !after.starts_with("[^") {
-        return None;
-    }
-    let end = after.find("]:")?;
-    let mut len = lead_spaces + end + 2;
-    if matches!(rest.as_bytes().get(len), Some(b' ' | b'\t')) {
-        len += 1;
-    }
-    Some(len)
+    };
+    closing.start().checked_sub(prefix.len())
 }
 
 struct HeadingLineContext {
     origin: usize,
+    virtual_spaces: usize,
+    atx_closing: Option<Range<usize>>,
     prev_hard_break_bs: Option<usize>,
     curr_hard_break_bs: Option<usize>,
 }
 
 fn heading_content_origin(
     source: &str,
+    tree: &SyntaxTree,
     line_start: usize,
     line_text_end: usize,
+    line_end: usize,
 ) -> Option<HeadingLineContext> {
-    use pulldown_cmark::CodeBlockKind;
-    use pulldown_cmark::Event;
-    use pulldown_cmark::Parser;
-    use pulldown_cmark::Tag;
-    use pulldown_cmark::TagEnd;
-
-    let body_start = frontmatter_end(source);
-    let line = &source[line_start..line_text_end];
-    if line_start < body_start {
-        return None;
-    }
-    let opts = markdown::options();
-    let mut in_code_block = false;
-    let mut best_container: Option<usize> = None;
-    let mut containers: Vec<ActiveContainer> = Vec::new();
-    let mut active_containers: Option<Vec<ActiveContainer>> = None;
+    let mut blocked = false;
+    let mut atx_origin: Option<(usize, Option<Range<usize>>)> = None;
     let mut prev_hard_break_bs: Option<usize> = None;
     let mut curr_hard_break_bs: Option<usize> = None;
 
-    for (event, raw_range) in Parser::new_ext(&source[body_start..], opts).into_offset_iter() {
-        let range = raw_range.start + body_start..raw_range.end + body_start;
-        if range.start > line_text_end {
-            break;
-        }
-        match event {
-            Event::Start(Tag::CodeBlock(kind)) => {
-                if matches!(kind, CodeBlockKind::Fenced(_)) {
-                    let trimmed_end =
-                        range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
-                    if line_start <= trimmed_end && line_text_end >= range.start {
-                        return None;
+    let check_inlines = |inlines: &[md_syntax::Inline],
+                         blocked: &mut bool,
+                         prev_hb: &mut Option<usize>,
+                         curr_hb: &mut Option<usize>| {
+        md_syntax::walk_inlines(inlines, |inl| {
+            if *blocked {
+                return;
+            }
+            let r = inl.range;
+            match &inl.kind {
+                InlineKind::HardBreak { backslash: true } => {
+                    if r.end() == line_start {
+                        *prev_hb = Some(r.start());
+                    } else if r.start() >= line_start
+                        && r.start() < line_text_end
+                        && r.end() == line_end
+                    {
+                        *curr_hb = Some(r.start());
                     }
                 }
-                in_code_block = true;
+                InlineKind::Emphasis { .. }
+                | InlineKind::Strong { .. }
+                | InlineKind::Strikethrough { .. }
+                | InlineKind::Insert { .. }
+                | InlineKind::Highlight { .. }
+                | InlineKind::Superscript { .. }
+                | InlineKind::Subscript { .. }
+                | InlineKind::Link { .. }
+                | InlineKind::Image { .. }
+                | InlineKind::CodeSpan { .. }
+                | InlineKind::InlineHtml
+                | InlineKind::InlineMath { .. }
+                | InlineKind::DisplayMath { .. } => {
+                    let crosses_start = r.start() < line_start && r.end() > line_start;
+                    let crosses_end = r.start() < line_text_end && r.end() > line_text_end;
+                    if crosses_start || crosses_end {
+                        *blocked = true;
+                    }
+                }
+                _ => {}
             }
-            Event::End(TagEnd::CodeBlock) => in_code_block = false,
-            _ if in_code_block => {}
-            Event::Start(Tag::Heading { .. })
-                if range.start >= line_start && range.start <= line_text_end =>
-            {
-                if existing_heading_prefix(&source[range.start..line_text_end]).is_some() {
-                    return Some(HeadingLineContext {
-                        origin: range.start,
-                        prev_hard_break_bs: None,
-                        curr_hard_break_bs: None,
-                    });
-                }
-            }
-            Event::HardBreak => {
-                let is_bs = source.as_bytes().get(range.start) == Some(&b'\\');
-                if is_bs && range.end == line_start {
-                    prev_hard_break_bs = Some(range.start);
-                } else if is_bs && range.start >= line_start && range.start < line_text_end {
-                    curr_hard_break_bs = Some(range.start);
-                }
-                if range.start >= line_start
-                    && range.start <= line_text_end
-                    && active_containers.is_none()
-                {
-                    active_containers = Some(containers.clone());
-                }
-            }
-            Event::Start(Tag::Item) => {
-                let container = active_item_container(source, body_start, range.start, &containers);
-                if range.start >= line_start && range.start <= line_text_end {
-                    let after = container.open_end_byte.min(line_text_end);
-                    best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
-                }
-                containers.push(container);
-            }
-            Event::Start(Tag::BlockQuote(_)) => {
-                let container = active_quote_container(source, body_start, range.start);
-                if range.start >= line_start && range.start <= line_text_end {
-                    let after = container.open_end_byte.min(line_text_end);
-                    best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
-                }
-                containers.push(container);
-            }
-            Event::Start(Tag::FootnoteDefinition(_)) => {
-                let container = active_footnote_container(source, body_start, range.start);
-                if range.start >= line_start && range.start <= line_text_end {
-                    let after = container.open_end_byte.min(line_text_end);
-                    best_container = Some(best_container.map_or(after, |prev| prev.max(after)));
-                }
-                containers.push(container);
-            }
-            Event::End(TagEnd::Item | TagEnd::BlockQuote(_) | TagEnd::FootnoteDefinition) => {
-                if range.end > line_start && active_containers.is_none() {
-                    active_containers = Some(containers.clone());
-                }
-                containers.pop();
-            }
-            Event::Start(
-                Tag::Emphasis
-                | Tag::Strong
-                | Tag::Strikethrough
-                | Tag::Link { .. }
-                | Tag::Image { .. },
-            )
-            | Event::Code(_)
-            | Event::InlineHtml(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_) => {
-                let end = if let Event::Start(
-                    Tag::Link { link_type, .. } | Tag::Image { link_type, .. },
-                ) = &event
-                {
-                    markdown::collapsed_ref_end(source, range.end, *link_type)
-                } else {
-                    range.end
-                };
-                let crosses_start = range.start < line_start && end > line_start;
-                let crosses_end = range.start < line_text_end && end > line_text_end;
-                if crosses_start || crosses_end {
-                    return None;
-                }
-                if range.start >= line_start
-                    && range.start <= line_text_end
-                    && active_containers.is_none()
-                {
-                    active_containers = Some(containers.clone());
-                }
-            }
-            _ => {
-                if range.start >= line_start
-                    && range.start <= line_text_end
-                    && active_containers.is_none()
-                {
-                    active_containers = Some(containers.clone());
-                }
-            }
+        });
+    };
+
+    md_syntax::walk_blocks(&tree.blocks, |block| {
+        if blocked || atx_origin.is_some() {
+            return;
         }
+        match &block.kind {
+            BlockKind::CodeBlock {
+                kind: CodeBlockKind::Fenced { .. },
+                ..
+            } => {
+                let trimmed_end = block.range.start()
+                    + block
+                        .range
+                        .slice(source)
+                        .trim_end_matches(['\r', '\n'])
+                        .len();
+                if line_start <= trimmed_end && line_text_end >= block.range.start() {
+                    blocked = true;
+                }
+            }
+            BlockKind::Heading {
+                style: HeadingStyle::Atx,
+                ..
+            } if block.range.start() >= line_start && block.range.start() <= line_text_end => {
+                if existing_heading_prefix(&source[block.range.start()..line_text_end], 0).is_some()
+                {
+                    let closing = block.atx_closing_range().map(|r| r.start()..r.end());
+                    atx_origin = Some((block.range.start(), closing));
+                }
+            }
+            BlockKind::Paragraph { inlines, .. } => {
+                if block.range.start() <= line_text_end && block.range.end() >= line_start {
+                    check_inlines(
+                        inlines,
+                        &mut blocked,
+                        &mut prev_hard_break_bs,
+                        &mut curr_hard_break_bs,
+                    );
+                }
+            }
+            BlockKind::Table { header, rows, .. }
+                if block.range.start() <= line_text_end && block.range.end() >= line_start =>
+            {
+                for row in std::iter::once(header).chain(rows.iter()) {
+                    for cell in &row.cells {
+                        check_inlines(
+                            &cell.inlines,
+                            &mut blocked,
+                            &mut prev_hard_break_bs,
+                            &mut curr_hard_break_bs,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+
+    if blocked {
+        return None;
+    }
+    if let Some((origin, atx_closing)) = atx_origin {
+        return Some(HeadingLineContext {
+            origin,
+            virtual_spaces: 0,
+            atx_closing,
+            prev_hard_break_bs: None,
+            curr_hard_break_bs: None,
+        });
     }
 
-    let origin = if let Some(after) = best_container {
-        after
-    } else {
-        let active = active_containers.as_deref().unwrap_or(&containers);
-        let (consumed, _) = apply_active_containers(line, line_start, active);
-        line_start + consumed
-    };
+    let prefix = md_syntax::line_continuation_prefix(
+        source,
+        &tree.blocks,
+        TextRange::new(line_start, line_text_end),
+    );
     Some(HeadingLineContext {
-        origin,
+        origin: prefix.content_start.min(line_text_end),
+        virtual_spaces: prefix.virtual_spaces,
+        atx_closing: None,
         prev_hard_break_bs,
         curr_hard_break_bs,
     })
 }
 
-fn list_item_marker_width_at(
-    marker_start_col: usize,
-    rest: &str,
-) -> Option<usize> {
-    let bytes = rest.as_bytes();
-    if let Some(&b'-' | &b'*' | &b'+') = bytes.first()
-        && bytes.get(1).is_some_and(|&b| b == b' ' || b == b'\t')
-    {
-        let (_, width) = list_marker_width(marker_start_col, 1, &rest[1..]);
-        return Some(width);
-    }
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=9).contains(&digits)
-        && bytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
-        && bytes
-            .get(digits + 1)
-            .is_some_and(|&b| b == b' ' || b == b'\t')
-    {
-        let marker_len = digits + 1;
-        let (_, width) = list_marker_width(marker_start_col, marker_len, &rest[marker_len..]);
-        return Some(width);
-    }
-    None
-}
-
-fn existing_heading_prefix(line: &str) -> Option<(usize, usize, usize)> {
+fn existing_heading_prefix(
+    line: &str,
+    virtual_spaces: usize,
+) -> Option<(usize, usize, usize)> {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
+    if virtual_spaces + indent > 3 {
         return None;
     }
     let rest = &line[indent..];
@@ -1413,18 +1348,19 @@ mod tests {
         editor.tabs[0].selection = Selection::at(lazy.len());
         press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
         let after_lh = editor.tabs[0].document.source().to_owned();
+        let tree = md_syntax::parse(&after_lh, crate::markdown::md_syntax_options());
         let mut saw_heading = false;
-        for ev in pulldown_cmark::Parser::new(&after_lh) {
+        md_syntax::walk_blocks(&tree.blocks, |b| {
             if matches!(
-                ev,
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading {
-                    level: pulldown_cmark::HeadingLevel::H1,
+                b.kind,
+                md_syntax::BlockKind::Heading {
+                    level: md_syntax::HeadingLevel::H1,
                     ..
-                })
+                }
             ) {
                 saw_heading = true;
             }
-        }
+        });
         assert!(saw_heading, "expected H1 heading in {after_lh:?}");
     }
 
@@ -1467,21 +1403,13 @@ mod tests {
     fn footnote_prefixes_and_continuations_preserved_on_headings() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::HeadingLevel;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::HeadingLevel;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 1. Footnote definition prefixes and 4-space continuations are
         //    preserved when adding, changing, or toggling headings.
@@ -1518,15 +1446,14 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut saw_fn = false;
             let mut saw_heading = None;
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::FootnoteDefinition(name)) if &*name == "n" => saw_fn = true,
-                    MdEvent::Start(Tag::Heading { level, .. }) => saw_heading = Some(level),
-                    _ => {}
-                }
-            }
+            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
+                BlockKind::FootnoteDefinition { label, .. } if label == "n" => saw_fn = true,
+                BlockKind::Heading { level, .. } => saw_heading = Some(*level),
+                _ => {}
+            });
             assert!(saw_fn, "footnote definition broke in {src:?}");
             assert_eq!(saw_heading, expect_heading, "heading mismatch in {src:?}");
         }
@@ -1536,21 +1463,14 @@ mod tests {
     fn multiline_setext_headings_preserve_full_body_across_changes() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::HeadingLevel;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::HeadingLevel;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 2. Multiline Setext headings preserve their full body across level
         //    changes (keeping Setext syntax for H1/H2 and joining into
@@ -1621,20 +1541,19 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
-            let mut in_heading = false;
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut found_level = None;
             let mut heading_text = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::Heading { level, .. }) => {
-                        in_heading = true;
-                        found_level = Some(level);
-                    }
-                    MdEvent::End(pulldown_cmark::TagEnd::Heading(_)) => in_heading = false,
-                    MdEvent::Text(t) if in_heading => heading_text.push_str(&t),
-                    _ => {}
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let BlockKind::Heading { level, inlines, .. } = &b.kind {
+                    found_level = Some(*level);
+                    md_syntax::walk_inlines(inlines, |inl| {
+                        if matches!(inl.kind, InlineKind::Text) {
+                            heading_text.push_str(inl.range.slice(&src));
+                        }
+                    });
                 }
-            }
+            });
             assert_eq!(found_level, expect_level, "level mismatch in {src:?}");
             if expect_level.is_some() {
                 assert_eq!(heading_text, expect_text, "body mismatch in {src:?}");
@@ -1646,21 +1565,14 @@ mod tests {
     fn adding_heading_strips_only_parser_confirmed_container_prefixes() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::HeadingLevel;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::HeadingLevel;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 4. Adding a heading strips only parser-confirmed container prefixes,
         //    so non-list `2. text` after a paragraph becomes a real ATX
@@ -1689,19 +1601,22 @@ mod tests {
             press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?}");
-            let mut in_h1 = false;
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut text = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::Heading {
-                        level: HeadingLevel::H1,
-                        ..
-                    }) => in_h1 = true,
-                    MdEvent::End(pulldown_cmark::TagEnd::Heading(_)) => in_h1 = false,
-                    MdEvent::Text(t) if in_h1 => text.push_str(&t),
-                    _ => {}
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let BlockKind::Heading {
+                    level: HeadingLevel::H1,
+                    inlines,
+                    ..
+                } = &b.kind
+                {
+                    md_syntax::walk_inlines(inlines, |inl| {
+                        if matches!(inl.kind, InlineKind::Text) {
+                            text.push_str(inl.range.slice(&src));
+                        }
+                    });
                 }
-            }
+            });
             assert_eq!(text, expected_text, "expected H1 in {src:?}");
         }
     }
@@ -1757,11 +1672,9 @@ mod tests {
     fn trailing_literal_hashes_escaped_when_adding_headings() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::HeadingLevel;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
-        use pulldown_cmark::TagEnd;
+        use md_syntax::BlockKind;
+        use md_syntax::HeadingLevel;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1809,19 +1722,22 @@ mod tests {
                 Selection::at(expected_cursor),
                 "{initial:?} cursor={cursor}"
             );
-            let mut in_h2 = false;
+            let tree = md_syntax::parse(&after_add, crate::markdown::md_syntax_options());
             let mut text = String::new();
-            for ev in Parser::new(&after_add) {
-                match ev {
-                    MdEvent::Start(Tag::Heading {
-                        level: HeadingLevel::H2,
-                        ..
-                    }) => in_h2 = true,
-                    MdEvent::End(TagEnd::Heading(_)) => in_h2 = false,
-                    MdEvent::Text(t) if in_h2 => text.push_str(&t),
-                    _ => {}
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let BlockKind::Heading {
+                    level: HeadingLevel::H2,
+                    inlines,
+                    ..
+                } = &b.kind
+                {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Text => text.push_str(inl.range.slice(&after_add)),
+                        InlineKind::Escape { ch } => text.push(*ch),
+                        _ => {}
+                    });
                 }
-            }
+            });
             assert_eq!(
                 text, expected_text,
                 "rendered heading text in {after_add:?}"
@@ -1848,20 +1764,13 @@ mod tests {
     fn toggling_atx_heading_off_escapes_exposed_block_markers() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 2. Toggling an ATX heading off escapes newly exposed block markers so
         //    the line becomes plain paragraph text with the same visible
@@ -1891,19 +1800,22 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected_src, "{initial:?} Ctrl-{digit}");
-            let mut first_block = None;
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let first_is_para = tree
+                .blocks
+                .first()
+                .is_some_and(|b| matches!(b.kind, BlockKind::Paragraph { .. }));
             let mut rendered = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                if first_block.is_none()
-                    && let MdEvent::Start(tag) = &ev
-                {
-                    first_block = Some(matches!(tag, Tag::Paragraph));
+            md_syntax::walk_blocks(&tree.blocks, |b| {
+                if let BlockKind::Paragraph { inlines, .. } = &b.kind {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Text => rendered.push_str(inl.range.slice(&src)),
+                        InlineKind::Escape { ch } => rendered.push(*ch),
+                        _ => {}
+                    });
                 }
-                if let MdEvent::Text(t) = ev {
-                    rendered.push_str(&t);
-                }
-            }
-            assert_eq!(first_block, Some(true), "expected paragraph in {src:?}");
+            });
+            assert!(first_is_para, "expected paragraph in {src:?}");
             assert_eq!(rendered, expected_text, "text mismatch in {src:?}");
         }
     }
@@ -1912,20 +1824,13 @@ mod tests {
     fn toggling_heading_off_validates_against_surrounding_blocks() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 1. Toggling a heading off validates against surrounding blocks so
         //    `paragraph\n## ===` does not become a Setext H1 and `##
@@ -1977,19 +1882,24 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut headings = 0usize;
             let mut rules = 0usize;
             let mut tables = 0usize;
             let mut text = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::Heading { .. }) => headings += 1,
-                    MdEvent::Start(Tag::Table(_)) => tables += 1,
-                    MdEvent::Rule => rules += 1,
-                    MdEvent::Text(t) => text.push_str(&t),
-                    _ => {}
+            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
+                BlockKind::Heading { .. } => headings += 1,
+                BlockKind::Table { .. } => tables += 1,
+                BlockKind::ThematicBreak { .. } => rules += 1,
+                BlockKind::Paragraph { inlines, .. } => {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
+                        InlineKind::Escape { ch } => text.push(*ch),
+                        _ => {}
+                    });
                 }
-            }
+                _ => {}
+            });
             assert_eq!(headings, 0, "heading still present in {src:?}");
             assert_eq!(tables, 0, "unexpected table in {src:?}");
             assert_eq!(rules, expect_rules, "rule count mismatch in {src:?}");
@@ -2001,20 +1911,13 @@ mod tests {
     fn heading_removal_inside_loose_lists_and_footnotes_preserves_structure() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 1. Heading removal inside loose lists and footnotes preserves the
         //    enclosing container context and escapes exposed block markers.
@@ -2052,17 +1955,22 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?}");
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut headings = 0usize;
             let mut lists = 0usize;
             let mut text = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                match ev {
-                    MdEvent::Start(Tag::Heading { .. }) => headings += 1,
-                    MdEvent::Start(Tag::List(_)) => lists += 1,
-                    MdEvent::Text(t) => text.push_str(&t),
-                    _ => {}
+            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
+                BlockKind::Heading { .. } => headings += 1,
+                BlockKind::List { .. } => lists += 1,
+                BlockKind::Paragraph { inlines, .. } => {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
+                        InlineKind::Escape { ch } => text.push(*ch),
+                        _ => {}
+                    });
                 }
-            }
+                _ => {}
+            });
             assert_eq!(headings, 0, "heading remained in {src:?}");
             assert_eq!(lists, expect_lists, "list count mismatch in {src:?}");
             assert_eq!(text, expect_text, "text mismatch in {src:?}");
@@ -2107,10 +2015,9 @@ mod tests {
     fn converting_setext_heading_preserves_code_backslash_and_collapses_hard_break() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::HeadingLevel;
-        use pulldown_cmark::Parser;
-        use pulldown_cmark::Tag;
+        use md_syntax::BlockKind;
+        use md_syntax::HeadingLevel;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2130,18 +2037,24 @@ mod tests {
         press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
         let after = editor.tabs[0].document.source().to_owned();
         assert_eq!(after, "### `a\\ b`\n");
+        let tree = md_syntax::parse(&after, crate::markdown::md_syntax_options());
         let mut codes = Vec::new();
         let mut saw_h3 = false;
-        for ev in Parser::new(&after) {
-            match ev {
-                MdEvent::Start(Tag::Heading {
-                    level: HeadingLevel::H3,
-                    ..
-                }) => saw_h3 = true,
-                MdEvent::Code(c) => codes.push(c.into_string()),
-                _ => {}
+        md_syntax::walk_blocks(&tree.blocks, |b| {
+            if let BlockKind::Heading {
+                level: HeadingLevel::H3,
+                inlines,
+                ..
+            } = &b.kind
+            {
+                saw_h3 = true;
+                md_syntax::walk_inlines(inlines, |inl| {
+                    if let InlineKind::CodeSpan { value, .. } = &inl.kind {
+                        codes.push(value.clone());
+                    }
+                });
             }
-        }
+        });
         assert!(saw_h3);
         assert_eq!(codes, vec!["a\\ b"]);
 
@@ -2159,19 +2072,13 @@ mod tests {
     fn adding_heading_strips_orphaned_hard_break_backslash() {
         use crossterm::event::Event;
         use crossterm::event::KeyEvent;
-        use pulldown_cmark::Event as MdEvent;
-        use pulldown_cmark::Options;
-        use pulldown_cmark::Parser;
+        use md_syntax::BlockKind;
+        use md_syntax::InlineKind;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
-        let opts = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
 
         // 2. Adding a heading on either line of a backslash hard-break
         //    paragraph strips the orphaned hard-break backslash instead of
@@ -2207,13 +2114,189 @@ mod tests {
             press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} cursor={cursor}");
+            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
             let mut text = String::new();
-            for ev in Parser::new_ext(&src, opts) {
-                if let MdEvent::Text(t) = ev {
-                    text.push_str(&t);
+            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
+                BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
+                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
+                        InlineKind::Escape { ch } => text.push(*ch),
+                        _ => {}
+                    });
                 }
-            }
+                _ => {}
+            });
             assert_eq!(text, expect_text, "rendered text mismatch in {src:?}");
+        }
+    }
+
+    #[test]
+    fn setext_bare_cr_line_endings_and_atx_heading_attributes_toggle_cleanly() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Bare CR line endings and trailing whitespace around Setext
+        //    headings do not delete trailing paragraphs, leave orphan
+        //    underlines, or panic.
+        for (initial, cursor, digit, expected) in [
+            (
+                "Title\n---\rFollowing text",
+                2,
+                '3',
+                "### Title\rFollowing text",
+            ),
+            ("p\n\nTitle\r---", 5, '3', "p\n\n### Title"),
+            ("p\n\nTitle\r---", 5, '2', "p\n\nTitle"),
+            ("Title  \n---", 2, '3', "### Title  "),
+            ("Title  \n---", 9, '3', "### Title  "),
+            ("Title  \n---", 2, '2', "Title  "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("cr_sx.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected,
+                "{initial:?} Ctrl-{digit}"
+            );
+        }
+
+        // 2. Toggling off an ATX heading with `{#id}` attributes (with or
+        //    without closing hashes) preserves the attribute text and removes
+        //    closing hashes.
+        for (initial, expected) in [
+            ("# Title {#my-id}", "Title {#my-id}"),
+            ("# Title ### {#my-id}", "Title {#my-id}"),
+            (
+                "# Title {title=\"A &amp; B\"}",
+                "Title {title=\"A &amp; B\"}",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("attr_h.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(4);
+            press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+
+        // 3. Adding a heading on `Title ### {#id}` escapes the literal hashes
+        //    before the attributes so toggling off preserves them.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "attr_hash.md".into(),
+                Document::new("Title ### {#id}".into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "# Title \\### {#id}");
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "Title \\### {#id}");
+
+        // 4. Adding a heading on an empty list item without trailing space
+        //    inserts a separating space so both list and heading stay valid.
+        for (initial, cursor, expected) in
+            [("-", 1, "- # "), ("1.", 2, "1. # "), ("> -", 3, "> - # ")]
+        {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new(
+                    "empty_li.md".into(),
+                    Document::new(initial.into()),
+                )],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+
+        // 5. Bare CR line breaks do not let a later line's hard-break backslash
+        //    truncate the current line.
+        let bare_cr = "    code\rfoo\\\rbar";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("cr_hb.md".into(), Document::new(bare_cr.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(0);
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "#     code\rfoo\\\rbar");
+
+        // 6. Heading creation that strips a preceding hard-break backslash does
+        //    not accidentally activate TOML frontmatter.
+        let toml_hb = "+++\\\nHello\n+++\nBody";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("toml_hb.md".into(), Document::new(toml_hb.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(7);
+        press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        assert_eq!(
+            crate::markdown::frontmatter_end(editor.tabs[0].document.source()),
+            0
+        );
+
+        // 7. Converting a multiline Setext heading with trailing `{#id}`
+        //    attributes or trailing tabs before soft breaks succeeds.
+        let setext_attr = "title\ntwo {#id}\n---";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "sx_attr.md".into(),
+                Document::new(setext_attr.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "### title two {#id}");
+
+        let setext_tab = "foo\t\nbar\n===";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "sx_tab.md".into(),
+                Document::new(setext_tab.into()),
+            )],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(2);
+        press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
+        assert_eq!(editor.tabs[0].document.source(), "### foo\t bar");
+
+        // 8. Blank continuation lines inside list items and footnote
+        //    definitions preserve their container indentation on Ctrl-1.
+        for (initial, cursor, expected) in [
+            ("10. One\n    \n11. Two", 12, "10. One\n    # \n11. Two"),
+            ("[^1]: One\n    \n", 14, "[^1]: One\n    # \n"),
+            (
+                "> 10. One\n>     \n> 11. Two",
+                16,
+                "> 10. One\n>     # \n> 11. Two",
+            ),
+            ("- \n\n  ", 6, "- \n\n  # "),
+            ("- \n\n    ", 8, "- \n\n#     "),
+            ("- \n    ", 7, "- \n    # "),
+            ("- a\n\t  words", 7, "- a\n\t#   words"),
+            ("- a\n\t  ", 7, "- a\n\t#   "),
+            ("# ### {#id}", 2, "{#id}"),
+            ("# ###    {#id}", 2, "{#id}"),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("blk_cnt.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
         }
     }
 }

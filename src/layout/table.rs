@@ -89,8 +89,11 @@ fn parse_line<'a>(
     let mut escaped = false;
     for (i, raw) in source.grapheme_indices(true) {
         let offset = start + i;
+        // GFM section 4.10 treats any pipe immediately preceded by `\` as
+        // escaped during table cell splitting, even after an even backslash
+        // run (`\\|`).
         let pipe = raw == "|" && !escaped;
-        escaped = raw == "\\" && !escaped;
+        escaped = raw == "\\";
         if pipe {
             width += 1;
             cell.range.end = offset;
