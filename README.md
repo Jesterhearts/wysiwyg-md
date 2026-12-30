@@ -140,7 +140,9 @@ renders equation text to match.
 - **Mouse**: Click to place the cursor, Shift-click to select between the cursor and the clicked
   cell, drag to select (drag to the top or bottom edge of the screen to scroll), double-click to
   select a word (drag after double-clicking to extend by word), triple-click to select a paragraph
-  or list item, and use the scroll wheel to scroll.
+  or list item, right-click to open a context menu (Copy, Cut, Paste, and style toggles on a
+  selection; spelling suggestions on a misspelled word; or Paste, Save, Undo, and Redo anywhere else
+  in the document), and use the scroll wheel to scroll.
 - **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
   Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Press
   Alt-Left and Alt-Right to move back and forward through cursor and file navigation history. Hold

@@ -18,7 +18,9 @@ use crossterm::execute;
 use crate::cli::startup_path_key;
 use crate::clipboard;
 use crate::config;
+use crate::context_menu;
 use crate::document::Document;
+use crate::document::History;
 use crate::document::SaveOutcome;
 use crate::editing;
 use crate::find;
@@ -88,7 +90,7 @@ pub struct Editor {
     pub palette: palette::CommandPalette,
     pub(crate) absorb_left_release: bool,
     pub spell: spell::SpellChecker,
-    pub spell_menu: spell::SpellMenu,
+    pub context_menu: context_menu::ContextMenu,
     pub history: NavigationHistory,
     pub syntax: markdown::SyntaxCache,
     pub images: images::ImageStore,
@@ -210,7 +212,7 @@ impl Editor {
             palette: palette::CommandPalette::default(),
             absorb_left_release: false,
             spell,
-            spell_menu: spell::SpellMenu::default(),
+            context_menu: context_menu::ContextMenu::default(),
             history,
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
@@ -236,7 +238,7 @@ impl Editor {
     pub(crate) fn has_modal_overlay(&self) -> bool {
         self.help.is_open()
             || self.palette.is_open()
-            || self.spell_menu.is_open()
+            || self.context_menu.is_open()
             || self.find.is_open()
             || self.save_as.is_open()
     }
@@ -260,7 +262,7 @@ impl Editor {
         &mut self,
         spec: Option<String>,
     ) -> io::Result<()> {
-        self.spell_menu.close();
+        self.context_menu.close();
         let use_bg = self.color_theme.use_background();
         let loaded = match spec {
             Some(name) => theme::load_theme(&name, use_bg)?,
@@ -273,7 +275,7 @@ impl Editor {
     }
 
     pub(crate) fn toggle_theme_background(&mut self) {
-        self.spell_menu.close();
+        self.context_menu.close();
         let next = !self.color_theme.use_background();
         self.color_theme.set_background(next);
         self.message = if next {
@@ -293,7 +295,7 @@ impl Editor {
         screen_width: u16,
         screen_height: u16,
     ) {
-        self.spell_menu.close();
+        self.context_menu.close();
         if !palette::CommandPalette::can_display(screen_width, screen_height) {
             self.message = " Palette needs 24x5".into();
             return;
@@ -308,7 +310,7 @@ impl Editor {
         wrap_anchor: layout::Anchor,
         was_scrolled: bool,
     ) {
-        self.spell_menu.close();
+        self.context_menu.close();
         self.prose.line_wrap = width;
         for tab in &mut self.tabs {
             tab.preferred_caret = None;
@@ -327,7 +329,7 @@ impl Editor {
         &mut self,
         lang: Option<String>,
     ) -> io::Result<()> {
-        self.spell_menu.close();
+        self.context_menu.close();
         self.spell.set_lang(lang)?;
         self.message = if self.spell.is_enabled() {
             format!(" Spellcheck language: {}", self.spell.source_label())
@@ -369,7 +371,7 @@ impl Editor {
             self.pending_kitty_cleanup = true;
             self.images.mark_all_untransmitted();
         }
-        self.spell_menu.close();
+        self.context_menu.close();
         for tab in &mut self.tabs {
             tab.preferred_caret = None;
             tab.stable_image_preview = None;
@@ -389,7 +391,7 @@ impl Editor {
         wrap_anchor: layout::Anchor,
         was_scrolled: bool,
     ) {
-        self.spell_menu.close();
+        self.context_menu.close();
         for tab in &mut self.tabs {
             tab.preferred_caret = None;
         }
@@ -410,7 +412,7 @@ impl Editor {
     }
 
     pub(crate) fn toggle_format_on_save(&mut self) {
-        self.spell_menu.close();
+        self.context_menu.close();
         self.format.on_save = !self.format.on_save;
         self.message = if self.format.on_save {
             " Format on save on".into()
@@ -423,7 +425,7 @@ impl Editor {
         &mut self,
         width: NonZeroU16,
     ) {
-        self.spell_menu.close();
+        self.context_menu.close();
         self.format.width = width;
         self.message = format!(" Format width set to {width}");
     }
@@ -459,7 +461,7 @@ impl Editor {
         &mut self,
         width: NonZeroU16,
     ) -> bool {
-        self.spell_menu.close();
+        self.context_menu.close();
         let op = match self.format_tab_edit(self.active, width) {
             Ok(Some(op)) => op,
             Ok(None) => {
@@ -477,7 +479,7 @@ impl Editor {
     }
 
     pub(crate) fn toggle_spellcheck(&mut self) {
-        self.spell_menu.close();
+        self.context_menu.close();
         match self.spell.toggle() {
             Ok(true) => {
                 self.message = format!(" Spellcheck on ({})", self.spell.source_label());
@@ -502,20 +504,21 @@ impl Editor {
         }
         let word = tab.document.text.byte_slice(range.clone()).to_string();
         let suggestions = self.spell.suggest(&word, spell::MAX_SUGGESTIONS);
-        self.spell_menu.open(range, word, suggestions, anchor);
+        self.context_menu
+            .open_spell(range, word, suggestions, anchor);
     }
 
-    pub(crate) fn apply_spell_menu_action(
+    pub(crate) fn apply_context_menu_action(
         &mut self,
-        action: spell::SpellMenuAction,
+        action: context_menu::ContextMenuAction,
         was_scrolled: bool,
     ) {
-        match action {
-            spell::SpellMenuAction::Stay | spell::SpellMenuAction::Closed => {
-                self.follow = !was_scrolled;
-                self.scrolled = was_scrolled;
-            }
-            spell::SpellMenuAction::Replace { range, replacement } => {
+        let context_menu::ContextMenuAction::Run(command) = action else {
+            self.restore_scroll(was_scrolled);
+            return;
+        };
+        match command {
+            context_menu::ContextMenuCommand::SpellReplace { range, replacement } => {
                 if self.find.is_open() {
                     self.find.close();
                     self.history.pin_current();
@@ -531,11 +534,10 @@ impl Editor {
                         replacement,
                     );
                     self.apply_edit(op);
-                    self.follow = true;
-                    self.scrolled = false;
+                    self.snap_to_cursor();
                 }
             }
-            spell::SpellMenuAction::AddToDictionary { word } => {
+            context_menu::ContextMenuCommand::SpellAddToDictionary { word } => {
                 match self.spell.add_to_dictionary(&word) {
                     Ok(()) => {
                         self.message = format!(" Added \"{word}\" to dictionary");
@@ -544,16 +546,78 @@ impl Editor {
                         self.message = format!(" Added \"{word}\" for session (save failed: {e})");
                     }
                 }
-                self.follow = !was_scrolled;
-                self.scrolled = was_scrolled;
+                self.restore_scroll(was_scrolled);
             }
-            spell::SpellMenuAction::IgnoreSession { word } => {
+            context_menu::ContextMenuCommand::SpellIgnoreSession { word } => {
                 self.spell.ignore_in_session(&word);
                 self.message = format!(" Ignored \"{word}\" for this session");
-                self.follow = !was_scrolled;
-                self.scrolled = was_scrolled;
+                self.restore_scroll(was_scrolled);
+            }
+            context_menu::ContextMenuCommand::Copy => {
+                self.copy_active();
+                self.restore_scroll(was_scrolled);
+            }
+            context_menu::ContextMenuCommand::Cut => {
+                if self.cut_active() {
+                    self.snap_to_cursor();
+                } else {
+                    self.restore_scroll(was_scrolled);
+                }
+            }
+            context_menu::ContextMenuCommand::Paste => {
+                if self.paste_from_clipboard() {
+                    self.snap_to_cursor();
+                } else {
+                    self.restore_scroll(was_scrolled);
+                }
+            }
+            context_menu::ContextMenuCommand::ToggleStyle(style) => {
+                self.toggle_inline_style(style);
+                self.snap_to_cursor();
+            }
+            context_menu::ContextMenuCommand::Save => {
+                self.save_active_or_prompt();
+                if !self.save_as.is_open() {
+                    self.restore_scroll(was_scrolled);
+                }
+            }
+            context_menu::ContextMenuCommand::Undo => {
+                self.undo_or_redo(History::Undo);
+                self.snap_to_cursor();
+            }
+            context_menu::ContextMenuCommand::Redo => {
+                self.undo_or_redo(History::Redo);
+                self.snap_to_cursor();
             }
         }
+    }
+
+    pub(crate) fn toggle_inline_style(
+        &mut self,
+        style: context_menu::InlineStyle,
+    ) {
+        let tab = &self.tabs[self.active];
+        let op = match style {
+            context_menu::InlineStyle::Bold => {
+                editing::toggle_inline(tab.document.source(), tab.selection, "**")
+            }
+            context_menu::InlineStyle::Italic => {
+                editing::toggle_inline(tab.document.source(), tab.selection, "*")
+            }
+            context_menu::InlineStyle::InlineCode => {
+                editing::toggle_code(tab.document.source(), tab.selection)
+            }
+            context_menu::InlineStyle::Strikethrough => {
+                editing::toggle_inline(tab.document.source(), tab.selection, "~~")
+            }
+            context_menu::InlineStyle::Underline => {
+                editing::toggle_inline(tab.document.source(), tab.selection, "++")
+            }
+            context_menu::InlineStyle::Highlight => {
+                editing::toggle_inline(tab.document.source(), tab.selection, "==")
+            }
+        };
+        self.apply_edit(op);
     }
 
     #[cfg(test)]
@@ -838,10 +902,22 @@ impl Editor {
         }
     }
 
-    pub(crate) fn cut_active(&mut self) {
+    pub(crate) fn copy_active(&mut self) {
+        let range = self.tabs[self.active].selection.range();
+        if !range.is_empty() {
+            let selected = self.tabs[self.active]
+                .document
+                .text
+                .byte_slice(range)
+                .to_string();
+            self.copy_text(&selected);
+        }
+    }
+
+    pub(crate) fn cut_active(&mut self) -> bool {
         let range = self.tabs[self.active].selection.range();
         if range.is_empty() {
-            return;
+            return false;
         }
         let selected = self.tabs[self.active]
             .document
@@ -849,7 +925,7 @@ impl Editor {
             .byte_slice(range.clone())
             .to_string();
         if !self.copy_text(&selected) {
-            return;
+            return false;
         }
         let tab = &mut self.tabs[self.active];
         let tab_id = tab.id;
@@ -867,6 +943,21 @@ impl Editor {
         self.history.adjust_after_edit(tab_id, &range, 0);
         self.record_edit();
         self.message = " Cut".into();
+        true
+    }
+
+    pub(crate) fn paste_from_clipboard(&mut self) -> bool {
+        match self.clipboard.paste() {
+            Ok(value) if !value.is_empty() => {
+                self.paste_into_active(&value);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.message = format!(" Paste failed: {e}");
+                false
+            }
+        }
     }
 
     pub(crate) fn paste_into_active(
@@ -1336,14 +1427,14 @@ pub fn edit(
                 let clear_kitty_graphics = std::mem::take(&mut editor.pending_kitty_cleanup);
                 let curly_underlines = editor.curly_underlines;
                 let footer_rows = editor.footer_height(size.height, bar.height());
-                let spell_menu = editor.spell_menu.view(size.width, size.height);
+                let context_menu = editor.context_menu.view(size.width, size.height);
                 let palette_view = editor.palette.view(size.width, size.height);
                 let color_theme = &editor.color_theme;
                 let draw_options = render::DrawOptions {
                     kitty_graphics,
                     clear_kitty_graphics,
                     curly_underlines,
-                    spell_menu: spell_menu.as_ref(),
+                    context_menu: context_menu.as_ref(),
                     palette: palette_view.as_ref(),
                     theme: color_theme,
                 };
@@ -2519,7 +2610,7 @@ mod tests {
             16,
             now,
         );
-        assert!(ed.spell_menu.is_open());
+        assert!(ed.context_menu.is_spell_menu());
         assert!(!ed.prose.centered);
 
         // Pressing F8 closes the menu and toggles centered prose mode on.
@@ -2529,7 +2620,7 @@ mod tests {
             16,
             now,
         );
-        assert!(!ed.spell_menu.is_open());
+        assert!(!ed.context_menu.is_open());
         assert!(ed.prose.centered);
         assert_eq!(ed.message, " Centered prose mode on (wrap: 40)");
     }

@@ -809,6 +809,9 @@ pub(super) struct ParsedDoc {
     pub(super) excluded_blocks: SpanIndex,
     pub(super) emphasis: SpanIndex,
     pub(super) strong: SpanIndex,
+    pub(super) strikethrough: SpanIndex,
+    pub(super) insert: SpanIndex,
+    pub(super) highlight: SpanIndex,
     pub(super) delimiters: DelimiterIndex,
     pub(super) code: SpanIndex,
     pub(super) links: SpanIndex,
@@ -862,6 +865,9 @@ impl ParsedDoc {
         let mut excluded_blocks: Vec<Range<usize>> = Vec::new();
         let mut emphasis: Vec<Range<usize>> = Vec::new();
         let mut strong: Vec<Range<usize>> = Vec::new();
+        let mut strikethrough: Vec<Range<usize>> = Vec::new();
+        let mut insert: Vec<Range<usize>> = Vec::new();
+        let mut highlight: Vec<Range<usize>> = Vec::new();
         let mut delimiters: Vec<(Range<usize>, Range<usize>)> = Vec::new();
         let mut code: Vec<Range<usize>> = Vec::new();
         let mut links: Vec<Range<usize>> = Vec::new();
@@ -938,6 +944,14 @@ impl ParsedDoc {
                         | InlineKind::Highlight { children }
                         | InlineKind::Superscript { children }
                         | InlineKind::Subscript { children } => {
+                            match &inl.kind {
+                                InlineKind::Strikethrough { marker_len: 2, .. } => {
+                                    strikethrough.push(range.clone());
+                                }
+                                InlineKind::Insert { .. } => insert.push(range.clone()),
+                                InlineKind::Highlight { .. } => highlight.push(range.clone()),
+                                _ => {}
+                            }
                             inlines.push(range.clone());
                             record_delims(inl, &mut delimiters);
                             extend_span(
@@ -1216,6 +1230,9 @@ impl ParsedDoc {
             excluded_blocks: SpanIndex::new(excluded_blocks),
             emphasis: SpanIndex::new(emphasis),
             strong: SpanIndex::new(strong),
+            strikethrough: SpanIndex::new(strikethrough),
+            insert: SpanIndex::new(insert),
+            highlight: SpanIndex::new(highlight),
             delimiters: DelimiterIndex::new(delimiters),
             code: SpanIndex::new(code),
             links: SpanIndex::new(links),
@@ -1246,6 +1263,9 @@ impl ParsedDoc {
         match marker {
             "*" => &self.emphasis,
             "**" => &self.strong,
+            "~~" => &self.strikethrough,
+            "++" => &self.insert,
+            "==" => &self.highlight,
             _ => &self.empty_spans,
         }
     }

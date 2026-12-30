@@ -9,6 +9,7 @@ use crossterm::queue;
 use crossterm::terminal::Clear;
 use crossterm::terminal::ClearType;
 
+use crate::context_menu::ContextMenuView;
 use crate::help::HelpView;
 use crate::images::ImageStore;
 use crate::images::write_delete_all;
@@ -19,7 +20,6 @@ use crate::layout::DetailsRow;
 use crate::layout::Glyph;
 use crate::layout::Page;
 use crate::palette::PaletteView;
-use crate::spell::SpellMenuView;
 use crate::style::CURLY_SPELL_EFFECTS;
 use crate::style::Effects;
 use crate::style::Reset;
@@ -32,11 +32,11 @@ use crate::theme::UNDERLINE_EFFECTS;
 use crate::theme::has_underline_effect;
 
 mod bars;
+mod context_menu;
 mod help;
 mod kitty;
 mod palette;
 mod screen;
-mod spell;
 
 pub(crate) use bars::FindBar;
 pub(crate) use bars::Footer;
@@ -65,7 +65,7 @@ pub struct DrawOptions<'a> {
     pub kitty_graphics: bool,
     pub clear_kitty_graphics: bool,
     pub curly_underlines: bool,
-    pub spell_menu: Option<&'a SpellMenuView>,
+    pub context_menu: Option<&'a ContextMenuView>,
     pub palette: Option<&'a PaletteView>,
     pub theme: &'a Theme,
 }
@@ -76,7 +76,7 @@ impl Default for DrawOptions<'_> {
             kitty_graphics: false,
             clear_kitty_graphics: false,
             curly_underlines: false,
-            spell_menu: None,
+            context_menu: None,
             palette: None,
             theme: &DEFAULT_THEME,
         }
@@ -250,8 +250,8 @@ pub(crate) fn draw_frame_with_options(
         options.curly_underlines,
         theme,
     );
-    if let Some(menu) = options.spell_menu {
-        spell::draw_spell_menu(screen, menu, theme);
+    if let Some(menu) = options.context_menu {
+        context_menu::draw_context_menu(screen, menu, theme);
     }
     let palette_cursor = options
         .palette
@@ -260,7 +260,7 @@ pub(crate) fn draw_frame_with_options(
     let excluded = options
         .palette
         .map(|p| p.rect)
-        .or_else(|| options.spell_menu.map(|m| m.rect));
+        .or_else(|| options.context_menu.map(|m| m.rect));
     let mut cursor = None;
     for (index, y, row) in page.visible(top, height) {
         let y = y + bar.height();
@@ -306,7 +306,7 @@ pub(crate) fn draw_frame_with_options(
         if let Some((x, y)) = palette_cursor {
             queue!(out, MoveTo(x, y), Show)?;
         }
-    } else if options.spell_menu.is_none()
+    } else if options.context_menu.is_none()
         && let Some((x, y)) = cursor
     {
         queue!(out, MoveTo(x, y), Show)?;

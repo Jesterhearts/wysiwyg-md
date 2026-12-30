@@ -1222,7 +1222,7 @@ mod tests {
             h1,
             0,
             true,
-            Some(crate::spell::MenuRect {
+            Some(crate::context_menu::MenuRect {
                 x: 7,
                 y: 0,
                 width: 4,
@@ -1254,7 +1254,7 @@ mod tests {
             5,
             60,
             true,
-            Some(crate::spell::MenuRect {
+            Some(crate::context_menu::MenuRect {
                 x: 2,
                 y: 5,
                 width: 5,
@@ -1272,7 +1272,7 @@ mod tests {
             5,
             60,
             true,
-            Some(crate::spell::MenuRect {
+            Some(crate::context_menu::MenuRect {
                 x: 3,
                 y: 5,
                 width: 5,
@@ -1315,7 +1315,7 @@ mod tests {
             0,
             60,
             true,
-            Some(crate::spell::MenuRect {
+            Some(crate::context_menu::MenuRect {
                 x: 1,
                 y: 0,
                 width: 1,

@@ -18,6 +18,7 @@ use super::find_ops::active_highlights;
 use super::find_ops::set_details_open;
 use super::nav_ops::location_at;
 use super::update_stable_preview;
+use crate::context_menu;
 use crate::document::History;
 use crate::editing;
 use crate::find;
@@ -35,7 +36,6 @@ use crate::selection::Clicks;
 use crate::selection::DragAction;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
-use crate::spell;
 
 pub fn is_selection_event(kind: MouseEventKind) -> bool {
     matches!(
@@ -157,7 +157,7 @@ impl Editor {
         let dirty = self.tabs[active].document.dirty();
         if !self.help.is_open()
             && !self.palette.is_open()
-            && !self.spell_menu.is_open()
+            && !self.context_menu.is_open()
             && let Event::Mouse(m) = input
             && m.row < bar.height()
         {
@@ -179,7 +179,7 @@ impl Editor {
         let palette_was_open = self.palette.is_open();
         if let Event::Resize(w, h) = input {
             self.first_visible = None;
-            self.spell_menu.close();
+            self.context_menu.close();
             if self.palette.is_open() && !palette::CommandPalette::can_display(w, h) {
                 self.palette.close();
                 self.message = " Palette needs 24x5".into();
@@ -233,18 +233,7 @@ impl Editor {
         if !matches!(input, Event::Mouse(m) if is_selection_event(m.kind)) {
             self.clicks = Clicks::default();
             if !matches!(input, Event::Mouse(_)) {
-                if let Some(drag_origin) = self.tabs[active].selection.drag_reveal.take() {
-                    let tab = &self.tabs[active];
-                    if tab
-                        .document
-                        .line_distance(drag_origin.cursor, tab.selection.cursor)
-                        > 0
-                    {
-                        let origin = location_at(tab, drag_origin.cursor);
-                        self.record_jump_from(origin);
-                    }
-                }
-                self.drag_scroll.reset();
+                self.finish_active_drag();
             }
         }
         if matches!(
@@ -257,7 +246,7 @@ impl Editor {
             return false;
         }
         let was_scrolled = self.scrolled;
-        if (self.absorb_left_release || self.spell_menu.is_absorbing_release())
+        if self.absorb_left_release
             && let Event::Mouse(m) = input
             && matches!(
                 m.kind,
@@ -266,11 +255,10 @@ impl Editor {
         {
             if m.kind == MouseEventKind::Up(MouseButton::Left) {
                 self.absorb_left_release = false;
-                if self.spell_menu.is_absorbing_release() {
-                    self.spell_menu.close();
-                }
             }
-            self.restore_scroll(was_scrolled);
+            if !self.save_as.is_open() {
+                self.restore_scroll(was_scrolled);
+            }
             return false;
         }
         let quitting = self.confirm.take();
@@ -296,21 +284,7 @@ impl Editor {
                 PaletteDispatch::PassThrough => {}
             }
         }
-        if self.spell_menu.is_absorbing_release() {
-            self.spell_menu.close();
-        }
-        if self.spell_menu.is_open()
-            && self.dispatch_spell_menu(
-                &input,
-                bar,
-                page,
-                top,
-                height,
-                view.width,
-                screen_height,
-                was_scrolled,
-            )
-        {
+        if self.context_menu.is_open() && self.dispatch_context_menu(&input, &ctx) {
             return false;
         }
         if matches!(
@@ -368,7 +342,7 @@ impl Editor {
         self.snap_to_cursor();
         match input {
             Event::Mouse(m) => {
-                self.dispatch_mouse(m, bar, page, top, height, now, was_scrolled);
+                self.dispatch_mouse(m, &ctx, now);
             }
             Event::Paste(value) => {
                 self.paste_into_active(&value);
@@ -443,7 +417,7 @@ impl Editor {
         false
     }
 
-    fn restore_scroll(
+    pub(super) fn restore_scroll(
         &mut self,
         was_scrolled: bool,
     ) {
@@ -451,7 +425,7 @@ impl Editor {
         self.scrolled = was_scrolled;
     }
 
-    fn snap_to_cursor(&mut self) {
+    pub(super) fn snap_to_cursor(&mut self) {
         self.follow = true;
         self.scrolled = false;
     }
@@ -728,14 +702,7 @@ impl Editor {
                 self.snap_to_cursor();
             }
             palette::EditorCommand::SpellingSuggestions => {
-                self.open_spell_menu_at_cursor(
-                    ctx.bar,
-                    ctx.view,
-                    ctx.page,
-                    ctx.top,
-                    ctx.view.height,
-                    ctx.was_scrolled,
-                );
+                self.open_spell_menu_at_cursor(ctx);
             }
             palette::EditorCommand::FormatDocument => {
                 if self.format_active_document(self.format.width) {
@@ -745,21 +712,15 @@ impl Editor {
                 }
             }
             palette::EditorCommand::Bold => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_inline(tab.document.source(), tab.selection, "**");
-                self.apply_edit(op);
+                self.toggle_inline_style(context_menu::InlineStyle::Bold);
                 self.snap_to_cursor();
             }
             palette::EditorCommand::Italic => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_inline(tab.document.source(), tab.selection, "*");
-                self.apply_edit(op);
+                self.toggle_inline_style(context_menu::InlineStyle::Italic);
                 self.snap_to_cursor();
             }
             palette::EditorCommand::InlineCode => {
-                let tab = &self.tabs[active];
-                let op = editing::toggle_code(tab.document.source(), tab.selection);
-                self.apply_edit(op);
+                self.toggle_inline_style(context_menu::InlineStyle::InlineCode);
                 self.snap_to_cursor();
             }
             palette::EditorCommand::InsertLink => {
@@ -789,110 +750,139 @@ impl Editor {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_spell_menu(
+    fn dispatch_context_menu(
         &mut self,
         input: &Event,
-        bar: &render::TabBar,
-        page: &layout::Page<'_>,
-        top: usize,
-        height: u16,
-        width: u16,
-        screen_height: u16,
-        was_scrolled: bool,
+        ctx: &DispatchContext<'_>,
     ) -> bool {
+        if !self.context_menu.fits(ctx.view.width, ctx.screen_height) {
+            self.context_menu.close();
+            return false;
+        }
         match input {
-            Event::Key(k) => match self.spell_menu.handle_key(*k, screen_height) {
-                spell::SpellMenuKey::Handled(action) => {
-                    self.apply_spell_menu_action(action, was_scrolled);
+            Event::Key(k) => match self.context_menu.handle_key(*k) {
+                context_menu::ContextMenuKey::Handled(action) => {
+                    self.apply_context_menu_action(action, ctx.was_scrolled);
                     true
                 }
-                spell::SpellMenuKey::PassThrough => false,
+                context_menu::ContextMenuKey::PassThrough => false,
             },
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let action = if let Some(view) = self.spell_menu.view(width, screen_height)
+                    let action = if let Some(view) =
+                        self.context_menu.view(ctx.view.width, ctx.screen_height)
                         && view.rect.contains(m.column, m.row)
                     {
                         if let Some(row_index) = view.item_at(m.column, m.row) {
-                            let action = self.spell_menu.activate_row(row_index);
-                            self.spell_menu.mark_awaiting_release();
+                            let action = self.context_menu.activate_row(row_index);
+                            self.absorb_left_release = true;
                             action
                         } else {
-                            spell::SpellMenuAction::Stay
+                            context_menu::ContextMenuAction::Stay
                         }
                     } else {
-                        self.spell_menu.mark_awaiting_release();
-                        spell::SpellMenuAction::Closed
+                        self.context_menu.close();
+                        self.absorb_left_release = true;
+                        context_menu::ContextMenuAction::Closed
                     };
-                    self.apply_spell_menu_action(action, was_scrolled);
+                    self.apply_context_menu_action(action, ctx.was_scrolled);
                     true
                 }
                 MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
-                    self.follow = !was_scrolled;
-                    self.scrolled = was_scrolled;
+                    self.restore_scroll(ctx.was_scrolled);
                     true
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
-                    self.spell_menu.close();
-                    self.try_open_spell_menu_at_mouse(*m, bar, page, top, height);
-                    self.follow = !was_scrolled;
-                    self.scrolled = was_scrolled;
+                    self.context_menu.close();
+                    self.open_context_menu_at_mouse(*m, ctx);
+                    self.restore_scroll(ctx.was_scrolled);
                     true
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let inside = self
-                        .spell_menu
-                        .view(width, screen_height)
-                        .is_some_and(|view| view.rect.contains(m.column, m.row));
-                    let delta = if m.kind == MouseEventKind::ScrollUp {
-                        -1
-                    } else {
-                        1
-                    };
-                    if inside && self.spell_menu.scroll_by(delta, screen_height) {
-                        self.follow = !was_scrolled;
-                        self.scrolled = was_scrolled;
-                        true
-                    } else {
-                        self.spell_menu.close();
-                        false
-                    }
+                    self.context_menu.close();
+                    false
                 }
                 _ => true,
             },
-            Event::Paste(_) => {
-                self.spell_menu.close();
-                self.follow = !was_scrolled;
-                self.scrolled = was_scrolled;
+            Event::Paste(value) => {
+                let accepts_paste = self.context_menu.has_enabled_paste();
+                self.context_menu.close();
+                if accepts_paste && !value.is_empty() {
+                    self.paste_into_active(value);
+                    self.snap_to_cursor();
+                } else {
+                    self.restore_scroll(ctx.was_scrolled);
+                }
                 true
             }
             _ => true,
         }
     }
 
-    fn try_open_spell_menu_at_mouse(
+    fn finish_active_drag(&mut self) {
+        let active = self.active;
+        if let Some(drag_origin) = self.tabs[active].selection.drag_reveal.take() {
+            let tab = &self.tabs[active];
+            if tab
+                .document
+                .line_distance(drag_origin.cursor, tab.selection.cursor)
+                > 0
+            {
+                let origin = location_at(tab, drag_origin.cursor);
+                self.record_jump_from(origin);
+            }
+        }
+        self.drag_scroll.reset();
+    }
+
+    fn open_context_menu_at_mouse(
         &mut self,
         m: MouseEvent,
-        bar: &render::TabBar,
-        page: &layout::Page<'_>,
-        top: usize,
-        height: u16,
+        ctx: &DispatchContext<'_>,
     ) {
-        if !self.spell.is_enabled() {
-            return;
-        }
-        let Some(body_row) = m.row.checked_sub(bar.height()) else {
+        let Some(body_row) = m.row.checked_sub(ctx.bar.height()) else {
             return;
         };
-        let on_row = page.hit_row(body_row, top, height);
-        let hit = page
-            .hit(m.column, body_row, top, height)
-            .filter(|(r, _)| on_row == Some(*r));
-        if let Some(h) = hit
-            && let Some(range) = page.misspelling_at(m.column, h).cloned()
+        if body_row >= ctx.view.height {
+            return;
+        }
+        self.finish_active_drag();
+        let active = self.active;
+        let has_selection = !self.tabs[active].selection.range().is_empty();
+        if has_selection
+            && ctx
+                .page
+                .is_selected_at(m.column, body_row, ctx.top, ctx.view.height)
         {
-            self.open_spell_menu_for_word(range, (m.column, m.row));
+            self.context_menu.open_selection((m.column, m.row));
+        } else if self.spell.is_enabled() {
+            let on_row = ctx.page.hit_row(body_row, ctx.top, ctx.view.height);
+            let hit = ctx
+                .page
+                .hit(m.column, body_row, ctx.top, ctx.view.height)
+                .filter(|(r, _)| on_row == Some(*r));
+            if let Some(h) = hit
+                && let Some(range) = ctx.page.misspelling_at(m.column, h).cloned()
+            {
+                self.open_spell_menu_for_word(range, (m.column, m.row));
+            } else {
+                let tab = &self.tabs[active];
+                self.context_menu.open_general(
+                    tab.document.can_undo(),
+                    tab.document.can_redo(),
+                    (m.column, m.row),
+                );
+            }
+        } else {
+            let tab = &self.tabs[active];
+            self.context_menu.open_general(
+                tab.document.can_undo(),
+                tab.document.can_redo(),
+                (m.column, m.row),
+            );
+        }
+        if !self.context_menu.fits(ctx.view.width, ctx.screen_height) {
+            self.context_menu.close();
         }
     }
 
@@ -1091,6 +1081,12 @@ impl Editor {
                 return true;
             }
             Event::Mouse(m)
+                if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Right) =>
+            {
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
                 if (is_selection_event(m.kind)
                     || m.kind == MouseEventKind::Down(MouseButton::Right))
                     && (m.row >= bar.height() + height
@@ -1120,23 +1116,25 @@ impl Editor {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_mouse(
         &mut self,
         m: MouseEvent,
-        bar: &render::TabBar,
-        page: &layout::Page<'_>,
-        top: usize,
-        height: u16,
+        ctx: &DispatchContext<'_>,
         now: Instant,
-        was_scrolled: bool,
     ) {
+        let bar = ctx.bar;
+        let page = ctx.page;
+        let top = ctx.top;
+        let height = ctx.view.height;
+        let was_scrolled = ctx.was_scrolled;
         let active = self.active;
         match m.kind {
             MouseEventKind::Down(MouseButton::Right) => {
-                self.try_open_spell_menu_at_mouse(m, bar, page, top, height);
-                self.follow = !was_scrolled;
-                self.scrolled = was_scrolled;
+                self.open_context_menu_at_mouse(m, ctx);
+                self.restore_scroll(was_scrolled);
+            }
+            MouseEventKind::Up(MouseButton::Right) | MouseEventKind::Drag(MouseButton::Right) => {
+                self.restore_scroll(was_scrolled);
             }
             kind if is_selection_event(kind) => {
                 if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1579,7 +1577,7 @@ impl Editor {
         self.record_jump_from(origin);
     }
 
-    fn undo_or_redo(
+    pub(super) fn undo_or_redo(
         &mut self,
         direction: History,
     ) {
@@ -1630,7 +1628,7 @@ impl Editor {
         self.follow = false;
     }
 
-    fn save_active_or_prompt(&mut self) {
+    pub(super) fn save_active_or_prompt(&mut self) {
         if let Some(path) = self.tabs[self.active].path.clone() {
             self.save_active_to(path, None);
         } else {
@@ -1641,13 +1639,14 @@ impl Editor {
 
     fn open_spell_menu_at_cursor(
         &mut self,
-        bar: &render::TabBar,
-        view: layout::View,
-        page: &layout::Page<'_>,
-        top: usize,
-        height: u16,
-        was_scrolled: bool,
+        ctx: &DispatchContext<'_>,
     ) {
+        let bar = ctx.bar;
+        let view = ctx.view;
+        let page = ctx.page;
+        let top = ctx.top;
+        let height = ctx.view.height;
+        let was_scrolled = ctx.was_scrolled;
         if !self.spell.is_enabled() {
             self.message = " Spellcheck is off (press F7 to enable)".into();
             self.follow = !was_scrolled;
@@ -1671,6 +1670,10 @@ impl Editor {
                     self.follow = true;
                     self.scrolled = false;
                 }
+                if !self.context_menu.fits(view.width, ctx.screen_height) {
+                    self.context_menu.close();
+                    self.restore_scroll(was_scrolled);
+                }
             } else {
                 self.message = " No misspelled word at cursor".into();
                 self.follow = !was_scrolled;
@@ -1686,8 +1689,13 @@ impl Editor {
                 .misspelling_anchor(&range, caret_top, height, bar.height())
                 .unwrap_or((caret_page.caret.1, bar.height()));
             self.open_spell_menu_for_word(range, anchor);
-            self.follow = true;
-            self.scrolled = false;
+            if self.context_menu.fits(view.width, ctx.screen_height) {
+                self.follow = true;
+                self.scrolled = false;
+            } else {
+                self.context_menu.close();
+                self.restore_scroll(was_scrolled);
+            }
         } else {
             self.message = " No misspelled word at cursor".into();
             self.follow = !was_scrolled;
@@ -1702,30 +1710,19 @@ impl Editor {
         pending: Option<Conflict>,
         ctx: &DispatchContext<'_>,
     ) -> bool {
-        let active = self.active;
         match k.code {
             KeyCode::Char('q' | 'Q') => {
                 return self.quit_editor(quitting);
             }
             KeyCode::Char('c' | 'C') => {
-                let range = self.tabs[active].selection.range();
-                if !range.is_empty() {
-                    let selected = self.tabs[active]
-                        .document
-                        .text
-                        .byte_slice(range)
-                        .to_string();
-                    self.copy_text(&selected);
-                }
+                self.copy_active();
             }
             KeyCode::Char('x' | 'X') => {
-                self.cut_active();
+                let _ = self.cut_active();
             }
-            KeyCode::Char('v' | 'V') => match self.clipboard.paste() {
-                Ok(value) if !value.is_empty() => self.paste_into_active(&value),
-                Ok(_) => {}
-                Err(e) => self.message = format!(" Paste failed: {e}"),
-            },
+            KeyCode::Char('v' | 'V') => {
+                let _ = self.paste_from_clipboard();
+            }
             KeyCode::Char('n') | KeyCode::Tab | KeyCode::PageDown => {
                 let _ = self.run_command(palette::EditorCommand::NextTab, ctx);
             }

@@ -826,7 +826,7 @@ mod tests {
                 kitty_graphics: true,
                 clear_kitty_graphics: false,
                 curly_underlines: true,
-                spell_menu: None,
+                context_menu: None,
                 palette: Some(&palette_view),
                 ..DrawOptions::default()
             },
@@ -855,7 +855,7 @@ mod tests {
                 kitty_graphics: false,
                 clear_kitty_graphics: true,
                 curly_underlines: false,
-                spell_menu: None,
+                context_menu: None,
                 palette: None,
                 ..DrawOptions::default()
             },

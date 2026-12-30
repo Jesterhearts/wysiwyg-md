@@ -1424,7 +1424,7 @@ mod tests {
             now,
         );
         assert!(!editor.palette.is_open());
-        assert!(editor.spell_menu.is_open());
+        assert!(editor.context_menu.is_spell_menu());
         assert!(editor.follow);
         assert!(!editor.scrolled);
         editor.send(

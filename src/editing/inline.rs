@@ -30,6 +30,14 @@ use crate::markdown;
 use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
+fn is_emphasis_marker(marker: &str) -> bool {
+    matches!(marker, "*" | "**")
+}
+
+fn is_styled_marker(marker: &str) -> bool {
+    matches!(marker, "*" | "**" | "~~" | "++" | "==")
+}
+
 pub fn toggle_inline(
     source: &str,
     selection: Selection,
@@ -107,7 +115,7 @@ pub fn toggle_inline(
         || parsed
             .atomic_inlines
             .any_overlapping(&cursor_probe, true, |a| a.start < cursor && cursor < a.end)
-        || ((marker == "*" || marker == "**")
+        || (is_styled_marker(marker)
             && parsed
                 .code
                 .any_overlapping(&cursor_probe, true, |c| c.start < cursor && cursor < c.end))
@@ -173,9 +181,9 @@ fn toggle_inline_single_inner(
     {
         return noop_edit(range);
     }
-    if marker == "*" || marker == "**" {
-        // Avoid treating literal markers inside a code span as emphasis
-        // delimiters or injecting `*`/`**` inside backticks. If the selection
+    if is_styled_marker(marker) {
+        // Avoid treating literal markers inside a code span as style
+        // delimiters or injecting markers inside backticks. If the selection
         // matches a code span's full inner content, expand to wrap/unwrap the
         // entire code span instead.
         if let Some((code_outer, _)) = surrounding_code_span(source, trimmed, &parsed.code) {
@@ -201,7 +209,7 @@ fn toggle_inline_single_inner(
     if let Some(outer) = has_surrounding_marker(source, trimmed, parsed, marker) {
         return unwrap_emphasis(ctx, range, &outer, trimmed, parsed, marker);
     }
-    if marker == "*" || marker == "**" {
+    if is_styled_marker(marker) {
         if let Some(enclosing) = enclosing_emphasis_span(source, trimmed, parsed, marker) {
             return split_enclosing_emphasis(ctx, range, trimmed, &enclosing, parsed, marker);
         }
@@ -240,7 +248,7 @@ fn unwrap_emphasis(
 ) -> EditOp {
     let source = ctx.source;
     let inner = &source[inner_range.clone()];
-    if marker != "*" && marker != "**" {
+    if !is_styled_marker(marker) {
         return EditOp {
             range: outer.clone(),
             replacement: inner.to_owned(),
@@ -267,8 +275,9 @@ fn unwrap_emphasis(
         };
     }
 
-    if let Some(op) =
-        unwrap_converting_adjacent_underscores(ctx, outer, inner_range, parsed, marker)
+    if is_emphasis_marker(marker)
+        && let Some(op) =
+            unwrap_converting_adjacent_underscores(ctx, outer, inner_range, parsed, marker)
     {
         return op;
     }
@@ -503,6 +512,9 @@ fn delim_str(
         (b'*', 2) => Some("**"),
         (b'_', 1) => Some("_"),
         (b'_', 2) => Some("__"),
+        (b'~', 2) => Some("~~"),
+        (b'+', 2) => Some("++"),
+        (b'=', 2) => Some("=="),
         _ => None,
     }
 }
@@ -522,23 +534,25 @@ fn enclosing_emphasis_span(
         return None;
     }
     let delim = delim_str(delim_byte, m)?;
-    let other_marker = if marker == "*" { "**" } else { "*" };
-    let other_m = other_marker.len();
-    let companion_target = ev.start + m..ev.end - m;
-    let companion = parsed
-        .spans_for(other_marker)
-        .exact_match(&companion_target)
-        .filter(|o| o.len() >= 2 * other_m);
-    if let Some(other) = companion
-        && bytes[other.start] == bytes[other.end - 1]
-        && let Some(keep) = delim_str(bytes[other.start], other_m)
-    {
-        return Some(EnclosingEmphasis {
-            outer: ev.clone(),
-            inner: other.start + other_m..other.end - other_m,
-            delim,
-            keep_outer: Some(keep),
-        });
+    if is_emphasis_marker(marker) {
+        let other_marker = if marker == "*" { "**" } else { "*" };
+        let other_m = other_marker.len();
+        let companion_target = ev.start + m..ev.end - m;
+        let companion = parsed
+            .spans_for(other_marker)
+            .exact_match(&companion_target)
+            .filter(|o| o.len() >= 2 * other_m);
+        if let Some(other) = companion
+            && bytes[other.start] == bytes[other.end - 1]
+            && let Some(keep) = delim_str(bytes[other.start], other_m)
+        {
+            return Some(EnclosingEmphasis {
+                outer: ev.clone(),
+                inner: other.start + other_m..other.end - other_m,
+                delim,
+                keep_outer: Some(keep),
+            });
+        }
     }
     Some(EnclosingEmphasis {
         outer: ev.clone(),
@@ -971,7 +985,11 @@ fn edit_valid_in_context(
             }
             let matches_kind = matches!(
                 (&inl.kind, marker),
-                (InlineKind::Emphasis { .. }, "*") | (InlineKind::Strong { .. }, "**")
+                (InlineKind::Emphasis { .. }, "*")
+                    | (InlineKind::Strong { .. }, "**")
+                    | (InlineKind::Strikethrough { marker_len: 2, .. }, "~~")
+                    | (InlineKind::Insert { .. }, "++")
+                    | (InlineKind::Highlight { .. }, "==")
             );
             if matches_kind
                 && inl.range.start() <= local_check.start
@@ -1028,7 +1046,7 @@ fn wrap_emphasis_text(
         sel.end.min(base_body.len())
     };
     let primary = format!("{lead}{marker}{base_body}{marker}");
-    if marker != "*" && marker != "**" {
+    if !is_styled_marker(marker) {
         return Some((primary, lead_bs + m, base_sel));
     }
 
@@ -1055,10 +1073,11 @@ fn wrap_emphasis_text(
         }
     }
 
-    // Fall back to escaping literal asterisks that are outside parsed
-    // emphasis/code spans in `inner`, remapping selection offsets cleanly
+    // Fall back to escaping literal delimiter characters that are outside
+    // parsed inline spans in `inner`, remapping selection offsets cleanly
     // through any inserted escape backslashes.
-    let (escaped, escaped_sel) = escape_literal_asterisks_mapped(&base_body, base_sel);
+    let target_ch = marker.chars().next().unwrap_or('*');
+    let (escaped, escaped_sel) = escape_literal_delimiters_mapped(&base_body, base_sel, target_ch);
     let replacement = format!("{lead}{marker}{escaped}{marker}");
     if valid(&replacement) {
         return Some((replacement, lead_bs + m, escaped_sel));
@@ -1075,9 +1094,10 @@ fn escape_trailing_backslash(inner: &str) -> String {
     }
 }
 
-fn escape_literal_asterisks_mapped(
+fn escape_literal_delimiters_mapped(
     inner: &str,
     sel: Range<usize>,
+    target_ch: char,
 ) -> (String, Range<usize>) {
     let tree = md_syntax::parse(inner, markdown::md_syntax_options_no_frontmatter());
     let mut protected = vec![false; inner.len()];
@@ -1088,13 +1108,29 @@ fn escape_literal_asterisks_mapped(
                 InlineKind::CodeSpan { .. }
                     | InlineKind::InlineMath { .. }
                     | InlineKind::DisplayMath { .. }
-                    | InlineKind::Emphasis { .. }
-                    | InlineKind::Strong { .. }
             ) {
                 let s = inl.range.start().min(inner.len());
                 let e = inl.range.end().min(inner.len());
                 for flag in &mut protected[s..e] {
                     *flag = true;
+                }
+            } else if matches!(
+                inl.kind,
+                InlineKind::Emphasis { .. }
+                    | InlineKind::Strong { .. }
+                    | InlineKind::Strikethrough { .. }
+                    | InlineKind::Insert { .. }
+                    | InlineKind::Highlight { .. }
+                    | InlineKind::Superscript { .. }
+                    | InlineKind::Subscript { .. }
+            ) && let Some((open, close)) = inl.delimiter_ranges()
+            {
+                for r in [open, close] {
+                    let s = r.start().min(inner.len());
+                    let e = r.end().min(inner.len());
+                    for flag in &mut protected[s..e] {
+                        *flag = true;
+                    }
                 }
             }
         });
@@ -1122,7 +1158,7 @@ fn escape_literal_asterisks_mapped(
         if new_end.is_none() && i >= sel.end {
             new_end = Some(out.len());
         }
-        if ch == '*' && !protected[i] && !is_escaped_at(inner, i) {
+        if ch == target_ch && !protected[i] && !is_escaped_at(inner, i) {
             out.push('\\');
         }
         out.push(ch);
@@ -1144,7 +1180,7 @@ fn toggle_inline_blocks(
     let all_formatted = blocks.iter().all(|b| {
         has_enclosed_marker(source, b, parsed, marker)
             || has_surrounding_marker(source, b, parsed, marker).is_some()
-            || ((marker == "*" || marker == "**")
+            || (is_styled_marker(marker)
                 && enclosing_emphasis_span(source, b, parsed, marker).is_some())
     });
 
@@ -1161,12 +1197,12 @@ fn toggle_inline_blocks(
         if all_formatted {
             let op = toggle_inline_single(ctx, b, b, parsed, marker);
             edits.push((op.range, op.replacement));
-        } else if (marker == "*" || marker == "**")
+        } else if is_styled_marker(marker)
             && enclosing_emphasis_span(source, b, parsed, marker).is_some()
         {
             // Already formatted inside an enclosing span of the same kind.
             edits.push((b.clone(), source[b.clone()].to_owned()));
-        } else if (marker == "*" || marker == "**")
+        } else if is_styled_marker(marker)
             && let Some(op) = merge_adjacent_emphasis(ctx, b, parsed, marker)
         {
             let op = preserve_ref_link(source, op, &parsed.ref_links);
@@ -1287,7 +1323,7 @@ fn has_enclosed_marker(
     let Some(delim) = matching_emphasis_delim(selected, marker) else {
         return false;
     };
-    if marker == "*" || marker == "**" {
+    if is_styled_marker(marker) {
         if overlaps_code_interior(range, &parsed.code) || is_escaped_at(source, range.start) {
             return false;
         }
@@ -1300,18 +1336,22 @@ fn has_enclosed_marker(
             return false;
         }
         // Expand across any shared contiguous delimiter run on both sides
-        // (for example `***hello***` or `___hello___`) and validate in O(log N)
-        // against the pre-parsed emphasis/strong spans.
-        let extra_left = source[..range.start]
-            .bytes()
-            .rev()
-            .take_while(|&b| b == delim)
-            .count();
-        let extra_right = source[range.end..]
-            .bytes()
-            .take_while(|&b| b == delim)
-            .count();
-        let extra = extra_left.min(extra_right);
+        // (for example `***hello***` or `___hello___`) for emphasis markers and
+        // validate in O(log N) against the pre-parsed style spans.
+        let extra = if is_emphasis_marker(marker) {
+            let extra_left = source[..range.start]
+                .bytes()
+                .rev()
+                .take_while(|&b| b == delim)
+                .count();
+            let extra_right = source[range.end..]
+                .bytes()
+                .take_while(|&b| b == delim)
+                .count();
+            extra_left.min(extra_right)
+        } else {
+            0
+        };
         let full_start = range.start - extra;
         let full_end = range.end + extra;
         let inner_start = range.start + m;
@@ -1337,7 +1377,7 @@ fn has_surrounding_marker(
     parsed: &ParsedDoc,
     marker: &str,
 ) -> Option<Range<usize>> {
-    if (marker == "*" || marker == "**")
+    if is_styled_marker(marker)
         && parsed
             .code
             .any_overlapping(range, true, |c| c.start < range.start && range.end < c.end)
@@ -2714,6 +2754,134 @@ mod tests {
                 strike,
                 "Ctrl-{key} split strikethrough delimiters"
             );
+        }
+    }
+
+    #[test]
+    fn toggle_inline_supports_strikethrough_underline_and_highlight() {
+        for (marker, literal) in [("~~", "a~~b"), ("++", "a++b"), ("==", "a==b")] {
+            // Wrap and unwrap a simple selection.
+            let src = "hello world";
+            let sel = Selection {
+                anchor: 0,
+                cursor: 5,
+                drag_reveal: None,
+            };
+            let wrapped = super::toggle_inline(src, sel, marker);
+            let mut after = src.to_owned();
+            after.replace_range(wrapped.range.clone(), &wrapped.replacement);
+            assert_eq!(after, format!("{marker}hello{marker} world"));
+            assert_eq!(wrapped.selection.range(), 2..7);
+
+            let unwrapped = super::toggle_inline(&after, wrapped.selection, marker);
+            let mut back = after.clone();
+            back.replace_range(unwrapped.range.clone(), &unwrapped.replacement);
+            assert_eq!(back, src);
+            assert_eq!(unwrapped.selection.range(), 0..5);
+
+            // Split an enclosing styled span when selecting an interior word.
+            let enclosed = format!("{marker}one two three{marker}");
+            let two_start = enclosed.find("two").unwrap();
+            let split = super::toggle_inline(
+                &enclosed,
+                Selection {
+                    anchor: two_start,
+                    cursor: two_start + 3,
+                    drag_reveal: None,
+                },
+                marker,
+            );
+            let mut split_text = enclosed.clone();
+            split_text.replace_range(split.range.clone(), &split.replacement);
+            assert_eq!(
+                split_text,
+                format!("{marker}one{marker} two {marker}three{marker}")
+            );
+
+            // Merge an adjacent styled span with trailing plain text.
+            let adjacent = format!("{marker}one{marker} two");
+            let merge = super::toggle_inline(
+                &adjacent,
+                Selection {
+                    anchor: 2,
+                    cursor: adjacent.len(),
+                    drag_reveal: None,
+                },
+                marker,
+            );
+            let mut merged = adjacent.clone();
+            merged.replace_range(merge.range.clone(), &merge.replacement);
+            assert_eq!(merged, format!("{marker}one two{marker}"));
+
+            // Multi-paragraph wrap and unwrap.
+            let multi = "first\n\nsecond";
+            let multi_sel = Selection {
+                anchor: 0,
+                cursor: multi.len(),
+                drag_reveal: None,
+            };
+            let multi_wrapped = super::toggle_inline(multi, multi_sel, marker);
+            let mut multi_after = multi.to_owned();
+            multi_after.replace_range(multi_wrapped.range.clone(), &multi_wrapped.replacement);
+            assert_eq!(
+                multi_after,
+                format!("{marker}first{marker}\n\n{marker}second{marker}")
+            );
+            let multi_unwrapped =
+                super::toggle_inline(&multi_after, multi_wrapped.selection, marker);
+            let mut multi_back = multi_after.clone();
+            multi_back.replace_range(multi_unwrapped.range.clone(), &multi_unwrapped.replacement);
+            assert_eq!(multi_back, multi);
+
+            // Literal delimiter characters inside the selection are escaped so
+            // the wrapped span parses cleanly without losing visible text.
+            let lit_op = super::toggle_inline(
+                literal,
+                Selection {
+                    anchor: 0,
+                    cursor: literal.len(),
+                    drag_reveal: None,
+                },
+                marker,
+            );
+            let mut lit_after = literal.to_owned();
+            lit_after.replace_range(lit_op.range.clone(), &lit_op.replacement);
+            assert!(lit_after.starts_with(marker) && lit_after.ends_with(marker));
+            assert!(lit_after.contains('\\'));
+
+            // Wrapping inside a code span interior is rejected as a no-op.
+            let code = "`hello world`";
+            let code_op = super::toggle_inline(
+                code,
+                Selection {
+                    anchor: 1,
+                    cursor: 6,
+                    drag_reveal: None,
+                },
+                marker,
+            );
+            assert!(code_op.range.is_empty() && code_op.replacement.is_empty());
+        }
+
+        // Literal delimiter characters nested inside another styled span are
+        // escaped while keeping the nested span's own delimiters intact.
+        for (src, marker, expected) in [
+            ("**a==b**", "==", "==**a\\=\\=b**=="),
+            ("==a* b_ c==", "*", "*==a\\* b_ c==*"),
+            ("**a++b**", "++", "++**a\\+\\+b**++"),
+        ] {
+            let op = super::toggle_inline(
+                src,
+                Selection {
+                    anchor: 0,
+                    cursor: src.len(),
+                    drag_reveal: None,
+                },
+                marker,
+            );
+            let mut out = src.to_owned();
+            out.replace_range(op.range.clone(), &op.replacement);
+            assert_eq!(out, expected);
         }
     }
 }

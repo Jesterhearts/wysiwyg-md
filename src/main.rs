@@ -8,6 +8,7 @@
 mod cli;
 mod clipboard;
 mod config;
+mod context_menu;
 mod document;
 mod editing;
 mod editor;
@@ -154,8 +155,9 @@ fn main() -> io::Result<()> {
              Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I \
              italicizes. Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. \
              Ctrl-Y redoes. Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits.\nF7 toggles \
-             spellcheck. Right-click or Alt-. opens spelling suggestions.\nF8 toggles centered \
-             prose mode. F1 opens the keyboard shortcuts help pane."
+             spellcheck. Right-click opens context menus (selection, spelling, or \
+             general).\nAlt-. opens spelling suggestions. F8 toggles centered prose mode.\nF1 \
+             opens the keyboard shortcuts help pane."
         );
         return Ok(());
     };

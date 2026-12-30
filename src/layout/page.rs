@@ -3,6 +3,7 @@ use std::ops::Range;
 use super::Anchor;
 use super::AnchorKind;
 use super::BlockImageRow;
+use super::BreakHighlight;
 use super::CaretHint;
 use super::ColumnLayout;
 use super::DetailsRow;
@@ -633,6 +634,67 @@ impl Page<'_> {
         self.tasks
             .iter()
             .find(|task| !task.revealed && task.range.start == cursor)
+    }
+
+    /// Returns `true` when the cell at `(column, line)` falls on visually
+    /// highlighted selection content.
+    pub fn is_selected_at(
+        &self,
+        column: u16,
+        line: u16,
+        top: usize,
+        height: u16,
+    ) -> bool {
+        if line >= height {
+            return false;
+        }
+        let Some((_, row_y, row)) = self
+            .visible(top, height)
+            .find(|(_, y, row)| line < y + row.scale)
+        else {
+            return false;
+        };
+        if line == row_y
+            && matches!(row.break_highlight, Some((x, BreakHighlight::Selected)) if column == x)
+        {
+            return true;
+        }
+        if let Some(block) = &row.block_image {
+            return match block {
+                BlockImageRow::Slice {
+                    image_id,
+                    cols,
+                    selected: true,
+                    ..
+                } => {
+                    let end = row.x.saturating_add(*cols);
+                    if image_id.is_some() {
+                        column >= row.x && column <= end
+                    } else {
+                        column >= row.x && column < end
+                    }
+                }
+                BlockImageRow::Label { selected: true, .. } => row.contains_column(column),
+                _ => false,
+            };
+        }
+        if let Some(details) = &row.details_row {
+            return match details {
+                DetailsRow::Header { selected: true, .. }
+                | DetailsRow::Footer { selected: true, .. } => row.contains_column(column),
+                _ => false,
+            };
+        }
+        if row
+            .inline_images
+            .iter()
+            .any(|img| img.selected && (img.x..img.x + img.cols).contains(&column))
+        {
+            return true;
+        }
+        row.glyphs.iter().any(|g| {
+            !g.text.is_empty() && g.selected && (g.x..g.x + g.width.max(1)).contains(&column)
+        })
     }
 
     pub fn misspelling_at(
@@ -1628,5 +1690,82 @@ mod tests {
         assert_eq!(*kind, super::ImageLabelKind::Plain);
         assert_eq!(text, &expected_math_text);
         assert_eq!(math_label_row.x, (100 - math_label_row.width) / 2);
+    }
+
+    #[test]
+    fn is_selected_at_matches_only_visually_highlighted_cells() {
+        use std::num::NonZeroU16;
+
+        let text = "hello world\n\nsecond";
+        let sel = Selection {
+            anchor: 0,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        let page = selected_layout(text, sel, 40, 10, false);
+        assert!(page.is_selected_at(0, 0, 0, 10));
+        assert!(page.is_selected_at(4, 0, 0, 10));
+        assert!(!page.is_selected_at(5, 0, 0, 10));
+        assert!(!page.is_selected_at(20, 0, 0, 10));
+        assert!(!page.is_selected_at(0, 5, 0, 10));
+
+        // Multi-line selection highlights the empty line break marker.
+        let multi_sel = Selection {
+            anchor: 0,
+            cursor: text.len(),
+            drag_reveal: None,
+        };
+        let multi_page = selected_layout(text, multi_sel, 40, 10, false);
+        assert!(multi_page.is_selected_at(0, 1, 0, 10));
+        assert!(!multi_page.is_selected_at(5, 1, 0, 10));
+
+        // Centered prose mode excludes left/right margins.
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let rope = crop::Rope::from(text);
+        let centered_view = crate::layout::View {
+            width: 40,
+            height: 10,
+            kitty: false,
+            explicit_width: false,
+            prose: crate::layout::ProseMode::Centered {
+                wrap_width: NonZeroU16::new(20).unwrap(),
+            },
+        };
+        let window = centered_view.window(&rope, &preview, 0);
+        let centered_page = centered_view.page(&window, &preview, sel, Default::default());
+        let left = centered_page.rows[0].x;
+        assert!(left > 0);
+        assert!(!centered_page.is_selected_at(left - 1, 0, 0, 10));
+        assert!(centered_page.is_selected_at(left, 0, 0, 10));
+        assert!(centered_page.is_selected_at(left + 4, 0, 0, 10));
+        assert!(!centered_page.is_selected_at(left + 5, 0, 0, 10));
+
+        // Scaled Kitty heading spans multiple rows and scaled columns.
+        // Cursor is on the heading line so `# ` occupies columns 0..6 and
+        // selected `Hello` starts at column 6.
+        let heading = "# Hello\nbody";
+        let h_sel = Selection {
+            anchor: 2,
+            cursor: 7,
+            drag_reveal: None,
+        };
+        let h_page = selected_layout(heading, h_sel, 40, 10, true);
+        assert!(!h_page.is_selected_at(3, 1, 0, 10));
+        assert!(h_page.is_selected_at(6, 1, 0, 10));
+        assert!(!h_page.is_selected_at(6, 3, 0, 10));
+
+        // Selected newline break marker after a scaled heading is only painted
+        // on the heading's first screen row (line 0), not lines 1 or 2.
+        let h_nl_sel = Selection {
+            anchor: 2,
+            cursor: 8,
+            drag_reveal: None,
+        };
+        let h_nl_page = selected_layout(heading, h_nl_sel, 40, 10, true);
+        let (break_x, _) = h_nl_page.rows[0].break_highlight.expect("selected break");
+        assert!(h_nl_page.is_selected_at(break_x, 0, 0, 10));
+        assert!(!h_nl_page.is_selected_at(break_x, 1, 0, 10));
+        assert!(!h_nl_page.is_selected_at(break_x, 2, 0, 10));
     }
 }

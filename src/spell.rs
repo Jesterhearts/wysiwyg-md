@@ -1,5 +1,4 @@
 mod backend;
-mod menu;
 mod scan;
 
 use std::ops::Range;
@@ -10,13 +9,6 @@ pub use backend::SpellConfig;
 use md_syntax::BlockKind;
 use md_syntax::InlineKind;
 use md_syntax::LinkKind;
-#[cfg(test)]
-pub use menu::MenuRect;
-pub use menu::SpellMenu;
-pub use menu::SpellMenuAction;
-pub use menu::SpellMenuKey;
-pub use menu::SpellMenuRow;
-pub use menu::SpellMenuView;
 pub use scan::scan_window;
 
 use crate::editing::EditOp;
@@ -284,14 +276,16 @@ mod tests {
         let mut editor = test_editor("Helo world", &["hello", "world"], None, false);
         let now = Instant::now();
 
-        // Right-click on "world" (valid word) does not open the menu.
+        // Right-click on "world" (valid word) opens the general menu, not the
+        // spelling menu.
         editor.send(right_click(6, 0), 40, 10, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_spell_menu());
+        assert!(editor.context_menu.is_general_menu());
 
         // Right-click on "Helo" (column 1, row 0) opens the menu with "Hello".
         editor.send(right_click(1, 0), 40, 10, now);
-        assert!(editor.spell_menu.is_open());
-        let menu_view = editor.spell_menu.view(40, 10).unwrap();
+        assert!(editor.context_menu.is_spell_menu());
+        let menu_view = editor.context_menu.view(40, 10).unwrap();
         assert_eq!(menu_view.rect.x, 1);
         assert_eq!(menu_view.rect.y, 1);
 
@@ -302,7 +296,7 @@ mod tests {
             10,
             now,
         );
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_open());
         assert_eq!(editor.tabs[0].document.source(), "Hello world");
         assert_eq!(editor.tabs[0].selection, Selection::at(5));
 
@@ -325,26 +319,29 @@ mod tests {
 
         // Open menu via keyboard Alt-. at cursor on "ratatui".
         editor.send(key(KeyCode::Char('.'), KeyModifiers::ALT), 60, 12, now);
-        assert!(editor.spell_menu.is_open());
+        assert!(editor.context_menu.is_spell_menu());
         // No suggestions -> first selectable item is "Add to dictionary".
         editor.send(key(KeyCode::Enter, KeyModifiers::NONE), 60, 12, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_open());
         assert!(editor.status().contains("Added \"ratatui\""));
         assert_eq!(std::fs::read_to_string(&dict_path).unwrap(), "ratatui\n");
-        // Right-clicking "ratatui" now does not open menu because it is valid.
+        // Right-clicking "ratatui" now opens the general menu because it is
+        // valid.
         editor.send(right_click(2, 0), 60, 12, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_spell_menu());
+        assert!(editor.context_menu.is_general_menu());
 
         // Right-click "tempword" (column 10) and select "Ignore in session".
         editor.send(right_click(10, 0), 60, 12, now);
-        assert!(editor.spell_menu.is_open());
+        assert!(editor.context_menu.is_spell_menu());
         editor.send(key(KeyCode::Down, KeyModifiers::NONE), 60, 12, now);
         editor.send(key(KeyCode::Enter, KeyModifiers::NONE), 60, 12, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_open());
         assert!(editor.status().contains("Ignored \"tempword\""));
         assert_eq!(std::fs::read_to_string(&dict_path).unwrap(), "ratatui\n");
         editor.send(right_click(10, 0), 60, 12, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_spell_menu());
+        assert!(editor.context_menu.is_general_menu());
 
         // F7 toggles spellcheck off and back on.
         editor.send(key(KeyCode::F(7), KeyModifiers::NONE), 60, 12, now);
@@ -364,7 +361,7 @@ mod tests {
         let now = Instant::now();
         // Scaled H1 occupies rows 0..3 and columns 0..12 (4 chars * scale 3).
         heading_ed.send(right_click(4, 1), 60, 15, now);
-        assert!(heading_ed.spell_menu.is_open());
+        assert!(heading_ed.context_menu.is_spell_menu());
         heading_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 60, 15, now);
         assert_eq!(heading_ed.tabs[0].document.source(), "# Hello\nworld");
 
@@ -374,7 +371,7 @@ mod tests {
         table_ed.tabs[0].selection = Selection::at(0);
         // Row 2 is "| ok | wrld |" -> column 7 is inside "wrld".
         table_ed.send(right_click(7, 2), 60, 15, now);
-        assert!(table_ed.spell_menu.is_open());
+        assert!(table_ed.context_menu.is_spell_menu());
         table_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 60, 15, now);
         assert_eq!(
             table_ed.tabs[0].document.source(),
@@ -387,61 +384,47 @@ mod tests {
         let mut editor = test_editor("Helo world", &["hello", "world"], None, false);
         let now = Instant::now();
         editor.send(right_click(1, 0), 40, 10, now);
-        assert!(editor.spell_menu.is_open());
+        assert!(editor.context_menu.is_spell_menu());
 
         // Click outside the menu rect.
         editor.send(left_click(35, 0), 40, 10, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_open());
         assert_eq!(editor.tabs[0].document.source(), "Helo world");
 
         // Re-open and dismiss with Esc.
         editor.send(right_click(1, 0), 40, 10, now);
-        assert!(editor.spell_menu.is_open());
+        assert!(editor.context_menu.is_spell_menu());
         editor.send(key(KeyCode::Esc, KeyModifiers::NONE), 40, 10, now);
-        assert!(!editor.spell_menu.is_open());
+        assert!(!editor.context_menu.is_open());
         assert_eq!(editor.tabs[0].document.source(), "Helo world");
     }
 
     #[test]
-    fn replacing_decomposed_nfd_word_replaces_combining_mark_and_mouse_scroll_reaches_actions() {
+    fn replacing_decomposed_nfd_word_replaces_combining_mark_and_max_suggestions_fit() {
         // Decomposed NFD word `cafe\u{0301}x` -> replaced completely by `café`
         // without leaving an orphaned U+0301 combining mark.
         let mut nfd_ed = test_editor("cafe\u{0301}x", &["caf\u{00e9}"], None, false);
         let now = Instant::now();
-        nfd_ed.send(right_click(1, 0), 40, 10, now);
-        assert!(nfd_ed.spell_menu.is_open());
-        nfd_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 40, 10, now);
+        nfd_ed.send(right_click(1, 0), 80, 24, now);
+        assert!(nfd_ed.context_menu.is_spell_menu());
+        nfd_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 24, now);
         assert_eq!(nfd_ed.tabs[0].document.source(), "caf\u{00e9}");
 
-        // Short terminal with 8 suggestions: mouse wheel scrolls inside menu to
-        // reach and click "Add to dictionary".
+        // Maximum 8 suggestions + separator + 2 dictionary actions all fit in
+        // an 80x24 terminal and allow clicking "Add to dictionary" directly.
         let dir = tempfile::tempdir().unwrap();
         let dict_path = dir.path().join("dictionary.txt");
         let words = [
             "wrd1", "wrd2", "wrd3", "wrd4", "wrd5", "wrd6", "wrd7", "wrd8",
         ];
-        let mut short_ed = test_editor("wrdx", &words, Some(dict_path.clone()), false);
-        short_ed.send(right_click(1, 0), 40, 10, now);
-        assert!(short_ed.spell_menu.is_open());
-        for _ in 0..3 {
-            let v = short_ed.spell_menu.view(40, 10).unwrap();
-            short_ed.send(
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::ScrollDown,
-                    column: v.rect.x + 2,
-                    row: v.rect.y + 2,
-                    modifiers: KeyModifiers::NONE,
-                }),
-                40,
-                10,
-                now,
-            );
-        }
-        let scrolled = short_ed.spell_menu.view(40, 10).unwrap();
-        assert_eq!(scrolled.scroll, 3);
-        let add_y = scrolled.rect.y + 1 + 6;
-        short_ed.send(left_click(scrolled.rect.x + 2, add_y), 40, 10, now);
-        assert!(!short_ed.spell_menu.is_open());
+        let mut full_ed = test_editor("wrdx", &words, Some(dict_path.clone()), false);
+        full_ed.send(right_click(1, 0), 80, 24, now);
+        assert!(full_ed.context_menu.is_spell_menu());
+        let view = full_ed.context_menu.view(80, 24).unwrap();
+        assert_eq!(view.rows.len(), 11);
+        let add_y = view.rect.y + 1 + 9;
+        full_ed.send(left_click(view.rect.x + 2, add_y), 80, 24, now);
+        assert!(!full_ed.context_menu.is_open());
         assert_eq!(std::fs::read_to_string(&dict_path).unwrap(), "wrdx\n");
     }
 
@@ -464,11 +447,11 @@ mod tests {
         // Right-clicking the Find/Replace footer bar must NOT dismiss it.
         find_ed.send(right_click(4, 9), 40, 10, now);
         assert!(find_ed.find.is_open());
-        assert!(!find_ed.spell_menu.is_open());
+        assert!(!find_ed.context_menu.is_open());
         // Right-clicking the document body closes Find/Replace and opens menu.
         find_ed.send(right_click(1, 0), 40, 10, now);
         assert!(!find_ed.find.is_open());
-        assert!(find_ed.spell_menu.is_open());
+        assert!(find_ed.context_menu.is_spell_menu());
         find_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 40, 10, now);
         assert_eq!(find_ed.tabs[0].document.source(), "Hello world");
 
@@ -510,7 +493,7 @@ mod tests {
 
         // Right-click "Helo" on visible row 1 (line 10 with top at line 9).
         scroll_ed.send(right_click(1, 1), 40, 10, now);
-        assert!(scroll_ed.spell_menu.is_open());
+        assert!(scroll_ed.context_menu.is_spell_menu());
         // Click outside menu: Down followed by Up.
         scroll_ed.send(left_click(35, 0), 40, 10, now);
         scroll_ed.send(
@@ -524,7 +507,7 @@ mod tests {
             10,
             now,
         );
-        assert!(!scroll_ed.spell_menu.is_open());
+        assert!(!scroll_ed.context_menu.is_open());
         assert!(scroll_ed.scrolled);
         assert!(!scroll_ed.follow);
         assert_eq!(scroll_ed.tabs[0].top, top_before);
@@ -540,8 +523,8 @@ mod tests {
         // editing resumes cursor following so the corrected text stays visible.
         scroll_ed.send(key(KeyCode::F(7), KeyModifiers::NONE), 40, 10, now);
         scroll_ed.send(right_click(1, 1), 40, 10, now);
-        assert!(scroll_ed.spell_menu.is_open());
-        let menu_view = scroll_ed.spell_menu.view(40, 10).unwrap();
+        assert!(scroll_ed.context_menu.is_spell_menu());
+        let menu_view = scroll_ed.context_menu.view(40, 10).unwrap();
         scroll_ed.send(
             left_click(menu_view.rect.x + 2, menu_view.rect.y + 1),
             40,
@@ -592,7 +575,7 @@ mod tests {
         // Cursor at EOF so `[` and `]` are hidden; column 1 hits "Helo".
         ed.tabs[0].selection = Selection::at(shortcut.len());
         ed.send(right_click(1, 0), 50, 10, now);
-        assert!(ed.spell_menu.is_open());
+        assert!(ed.context_menu.is_spell_menu());
         ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 50, 10, now);
         assert_eq!(
             ed.tabs[0].document.source(),
@@ -617,7 +600,7 @@ mod tests {
         let mut col_ed = test_editor(collapsed, &["see", "hello"], None, false);
         col_ed.tabs[0].selection = Selection::at(collapsed.len());
         col_ed.send(right_click(5, 0), 50, 10, now);
-        assert!(col_ed.spell_menu.is_open());
+        assert!(col_ed.context_menu.is_spell_menu());
         col_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 50, 10, now);
         assert_eq!(
             col_ed.tabs[0].document.source(),
@@ -628,7 +611,7 @@ mod tests {
         let plain = "[Helo] world";
         let mut plain_ed = test_editor(plain, &["hello", "world"], None, false);
         plain_ed.send(right_click(2, 0), 50, 10, now);
-        assert!(plain_ed.spell_menu.is_open());
+        assert!(plain_ed.context_menu.is_spell_menu());
         plain_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 50, 10, now);
         assert_eq!(plain_ed.tabs[0].document.source(), "[Hello] world");
     }
@@ -641,7 +624,7 @@ mod tests {
 
         // Cursor on valid `isn&apos;t`: Alt-. finds no misspelling.
         ed.send(key(KeyCode::Char('.'), KeyModifiers::ALT), 80, 12, now);
-        assert!(!ed.spell_menu.is_open());
+        assert!(!ed.context_menu.is_open());
         assert_eq!(ed.tabs[0].document.source(), text);
 
         // Right-click misspelled `clich&eacute;x` replaces the entire token.
@@ -649,7 +632,7 @@ mod tests {
         // `clich&eacute;x`.
         let bad_col = "isn't clich\u{00e9} ".chars().count() as u16;
         ed.send(right_click(bad_col, 0), 80, 12, now);
-        assert!(ed.spell_menu.is_open());
+        assert!(ed.context_menu.is_spell_menu());
         ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 12, now);
         assert_eq!(
             ed.tabs[0].document.source(),
@@ -662,10 +645,11 @@ mod tests {
         let comb = "cafe&#x301; cafe&#x301;x";
         let mut comb_ed = test_editor(comb, &["caf\u{00e9}"], None, false);
         comb_ed.send(right_click(1, 0), 80, 12, now);
-        assert!(!comb_ed.spell_menu.is_open());
+        assert!(!comb_ed.context_menu.is_spell_menu());
+        assert!(comb_ed.context_menu.is_general_menu());
         let bad_comb = comb.find("cafe&#x301;x").unwrap() as u16;
         comb_ed.send(right_click(bad_comb, 0), 80, 12, now);
-        assert!(comb_ed.spell_menu.is_open());
+        assert!(comb_ed.context_menu.is_spell_menu());
         comb_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 12, now);
         assert_eq!(comb_ed.tabs[0].document.source(), "cafe&#x301; caf\u{00e9}");
 
@@ -745,7 +729,7 @@ mod tests {
         // token.
         ed.tabs[0].selection = Selection::at(escaped.find(r"isnn\'t").unwrap() + 1);
         ed.send(key(KeyCode::Char('.'), KeyModifiers::ALT), 80, 10, now);
-        assert!(ed.spell_menu.is_open());
+        assert!(ed.context_menu.is_spell_menu());
         ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 10, now);
         assert_eq!(
             ed.tabs[0].document.source(),
@@ -757,16 +741,16 @@ mod tests {
         let pos = ed.tabs[0].document.source().find("mispelled").unwrap() + 1;
         ed.tabs[0].selection = Selection::at(pos);
         ed.send(key(KeyCode::Char('.'), KeyModifiers::ALT), 80, 10, now);
-        assert!(ed.spell_menu.is_open());
+        assert!(ed.context_menu.is_spell_menu());
         // Pressing F1 while the spelling menu is open closes it and opens help.
         ed.send(key(KeyCode::F(1), KeyModifiers::NONE), 80, 10, now);
-        assert!(!ed.spell_menu.is_open());
+        assert!(!ed.context_menu.is_open());
         assert!(ed.help.is_open());
         ed.send(key(KeyCode::Esc, KeyModifiers::NONE), 80, 10, now);
         assert!(!ed.help.is_open());
 
         ed.send(key(KeyCode::Char('.'), KeyModifiers::ALT), 80, 10, now);
-        assert!(ed.spell_menu.is_open());
+        assert!(ed.context_menu.is_spell_menu());
         ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 10, now);
         assert_eq!(
             ed.tabs[0].document.source(),
@@ -807,7 +791,7 @@ mod tests {
         let inside_code = html_code.find("mispelled").unwrap() + 1;
         code_ed.tabs[0].selection = Selection::at(inside_code);
         code_ed.send(key(KeyCode::Char('.'), KeyModifiers::ALT), 80, 10, now);
-        assert!(!code_ed.spell_menu.is_open());
+        assert!(!code_ed.context_menu.is_open());
 
         // `<summary>` inside `<pre>`, `<script>`, or comments is suppressed,
         // while real `<details><summary>` prose is still checked (excluding
@@ -885,14 +869,14 @@ hiddenbody
             false,
         );
         fail_ed.send(right_click(1, 0), 60, 12, now);
-        assert!(fail_ed.spell_menu.is_open());
-        let menu_view = fail_ed.spell_menu.view(60, 12).unwrap();
+        assert!(fail_ed.context_menu.is_spell_menu());
+        let menu_view = fail_ed.context_menu.view(60, 12).unwrap();
         // No suggestions: row 0 is "(No suggestions)", row 1 is separator,
         // row 2 is "Add to dictionary".
         let add_x = menu_view.rect.x + 2;
         let add_y = menu_view.rect.y + 1 + 2;
         fail_ed.send(left_click(add_x, add_y), 60, 12, now);
-        assert!(!fail_ed.spell_menu.is_open());
+        assert!(!fail_ed.context_menu.is_open());
         assert!(
             fail_ed.message.contains("save failed"),
             "expected save failure warning, got: {:?}",

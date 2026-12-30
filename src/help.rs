@@ -245,7 +245,7 @@ pub const SECTIONS: &[Section] = &[
             },
             Shortcut {
                 keys: "Right-Click",
-                action: "Spelling suggestions menu",
+                action: "Context menu (selection, spelling, or general)",
             },
             Shortcut {
                 keys: "Shift-Click",
