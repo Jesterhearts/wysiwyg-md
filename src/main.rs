@@ -1,3 +1,10 @@
+//! Terminal WYSIWYG Markdown editor (`md-edit`).
+//!
+//! Architectural rule: all Markdown and embedded HTML parsing must be
+//! implemented in the `md-syntax` subcrate. The editor crate should be pure
+//! handling of `md-syntax`-produced ASTs, with no custom parsing logic of its
+//! own. See `ARCHITECTURE.md` for the high-level crate architecture.
+
 mod cli;
 mod clipboard;
 mod config;
