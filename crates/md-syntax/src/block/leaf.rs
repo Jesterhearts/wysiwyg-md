@@ -133,7 +133,7 @@ pub(crate) fn parse_atx_heading(
     })
 }
 
-fn parse_trailing_heading_attrs(
+pub(crate) fn parse_trailing_heading_attrs(
     rest: &str,
     base: usize,
     content_start: usize,

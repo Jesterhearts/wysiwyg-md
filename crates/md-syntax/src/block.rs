@@ -22,6 +22,7 @@ pub use container::line_continuation_prefix;
 use container::lists_compatible;
 pub use container::parse_list_marker;
 pub use container::parse_task_marker;
+pub use container::starts_footnote_def;
 use container::try_consume_blockquote;
 use container::try_consume_footnote_def;
 use container::try_consume_list_marker;
@@ -43,6 +44,7 @@ pub(crate) use leaf::parse_link_destination;
 pub(crate) use leaf::parse_link_title;
 use leaf::parse_setext_underline;
 use leaf::parse_thematic_break;
+use leaf::parse_trailing_heading_attrs;
 use table::count_row_cells;
 pub(crate) use table::parse_delimiter_row;
 use table::try_parse_table_row;
@@ -67,11 +69,94 @@ use crate::options::Options;
 use crate::span::TextRange;
 use crate::text::LabelKey;
 use crate::text::LineSpan;
+use crate::text::advance_columns;
 use crate::text::split_lines;
 
 /// Maximum container nesting depth (blockquotes, lists, footnotes) to prevent
 /// pathological nesting blowups.
 pub(crate) const MAX_CONTAINER_DEPTH: usize = 128;
+
+fn strip_leaf_line_indent(line: &str) -> Option<&str> {
+    let content = match line.bytes().position(|b| b == b'\n' || b == b'\r') {
+        Some(pos) => &line[..pos],
+        None => line,
+    };
+    let indent_bytes = content
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let indent_cols = advance_columns(0, &content[..indent_bytes]);
+    (indent_cols <= 3 && indent_bytes < content.len()).then_some(&content[indent_bytes..])
+}
+
+/// Returns true if `line` (with up to 3 columns of leading indentation) starts
+/// a CommonMark ATX heading (`#` .. `######` followed by space, tab, or EOL).
+pub fn starts_atx_heading(line: &str) -> bool {
+    let Some(rest) = strip_leaf_line_indent(line) else {
+        return false;
+    };
+    parse_atx_heading(rest, 0, Options::commonmark()).is_some()
+}
+
+/// Returns the marker character (`'-'`, `'*'`, or `'_'`) if `line` (with up to
+/// 3 columns of leading indentation) is a CommonMark thematic break.
+pub fn thematic_break_marker(line: &str) -> Option<char> {
+    let rest = strip_leaf_line_indent(line)?;
+    parse_thematic_break(rest, 0)?;
+    rest.chars().next()
+}
+
+/// Returns the heading level if `line` (with up to 3 columns of leading
+/// indentation) is a CommonMark Setext heading underline (`===` or `---`).
+pub fn setext_underline_level(line: &str) -> Option<HeadingLevel> {
+    let rest = strip_leaf_line_indent(line)?;
+    parse_setext_underline(rest, 0).map(|(level, _)| level)
+}
+
+/// Returns true if `line` (after leading indentation is stripped) starts a
+/// CommonMark HTML block (types 1 through 6) that can interrupt a paragraph.
+pub fn starts_interrupting_html_block(line: &str) -> bool {
+    detect_html_block_start(line, true).is_some()
+}
+
+/// Returns true if `line` (after leading indentation is stripped) starts any
+/// CommonMark HTML block (types 1 through 7, including standalone complete
+/// tags).
+pub fn starts_html_block(line: &str) -> bool {
+    detect_html_block_start(line, false).is_some()
+}
+
+/// Returns true if `content` ends with a valid trailing ATX heading attribute
+/// block (`{#id .class k=v}`).
+pub fn has_trailing_heading_attrs(content: &str) -> bool {
+    let trimmed = content.trim_end_matches([' ', '\t']);
+    parse_trailing_heading_attrs(trimmed, 0, 0, trimmed.len()).is_some()
+}
+
+/// Counts the total number of pipe-separated cells in a raw GFM table row
+/// line (without truncating to a column limit).
+pub fn count_table_row_cells(row: &str) -> usize {
+    count_row_cells(row)
+}
+
+/// Returns true if an HTML block has reached its closing condition (so a blank
+/// line followed by top-level Markdown blocks will not be absorbed into it).
+pub fn is_html_block_terminated(
+    kind: HtmlBlockKind,
+    lines: &[HtmlLine],
+    source: &str,
+) -> bool {
+    match kind {
+        HtmlBlockKind::BlockTag | HtmlBlockKind::CompleteTag => true,
+        HtmlBlockKind::RawTag
+        | HtmlBlockKind::Comment
+        | HtmlBlockKind::ProcessingInstruction
+        | HtmlBlockKind::Declaration
+        | HtmlBlockKind::Cdata => lines
+            .last()
+            .is_some_and(|l| html_block_ends_on_line(kind, l.range.slice(source))),
+    }
+}
 
 /// Output of Phase 1 block parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]

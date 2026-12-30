@@ -6,10 +6,14 @@ use std::sync::Arc;
 
 use crate::ast::Block;
 use crate::ast::BlockKind;
+use crate::ast::CodeBlockKind;
+use crate::ast::CodeLines;
+use crate::ast::HtmlLine;
 use crate::ast::Inline;
 use crate::ast::InlineKind;
 use crate::ast::LinkDef;
 use crate::ast::SyntaxTree;
+use crate::ast::TextLine;
 use crate::block::parse_blocks;
 use crate::inline::populate_block_inlines;
 use crate::inline::populate_block_inlines_with_fallback;
@@ -204,16 +208,122 @@ pub fn heading_anchor(
     heading_anchor_from_text(&plain_text(source, inlines))
 }
 
+/// Extracts `range` intersected with container-stripped `lines`, joining
+/// overlapping lines with `\n` and re-inserting `synthesized_spaces` from
+/// partially consumed tabs so enclosing blockquote/list prefixes are never
+/// included in multiline inline slices.
+pub fn slice_in_lines(
+    source: &str,
+    lines: &[TextLine],
+    range: TextRange,
+) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    let start_idx = lines.partition_point(|line| line.range.end() < range.start());
+    for line in &lines[start_idx..] {
+        if line.range.start() > range.end() {
+            break;
+        }
+        let start = line.range.start().max(range.start());
+        let end = line.range.end().min(range.end());
+        if !first {
+            out.push('\n');
+            if start == line.range.start() {
+                for _ in 0..line.synthesized_spaces {
+                    out.push(' ');
+                }
+            }
+        }
+        first = false;
+        out.push_str(&source[start..end]);
+    }
+    if first {
+        range.slice(source).to_owned()
+    } else {
+        out
+    }
+}
+
+/// Extracts normalized LF code-block content from `lines`, preserving
+/// `synthesized_spaces` from partially consumed tabs and trimming trailing
+/// blank lines on indented code blocks per CommonMark ASCII whitespace rules.
+pub fn code_block_content(
+    source: &str,
+    kind: &CodeBlockKind,
+    lines: &CodeLines,
+) -> String {
+    let mut content = String::new();
+    for line in lines {
+        for _ in 0..line.synthesized_spaces {
+            content.push(' ');
+        }
+        let stripped = strip_single_newline(line.range.slice(source));
+        content.push_str(stripped);
+        content.push('\n');
+    }
+    if matches!(kind, CodeBlockKind::Indented) {
+        while content.ends_with("\n\n") {
+            content.pop();
+        }
+        if content
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            content.clear();
+        }
+    }
+    content
+}
+
+/// Extracts normalized LF HTML-block content from `lines`, preserving leading
+/// indentation, `synthesized_spaces`, and any trailing blank lines inside the
+/// HTML block.
+pub fn html_block_content(
+    source: &str,
+    lines: &[HtmlLine],
+) -> String {
+    let mut content = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            content.push('\n');
+        }
+        for _ in 0..line.synthesized_spaces {
+            content.push(' ');
+        }
+        content.push_str(strip_single_newline(line.range.slice(source)));
+    }
+    if content.contains('\r') {
+        content.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        content
+    }
+}
+
+fn strip_single_newline(raw: &str) -> &str {
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .or_else(|| raw.strip_suffix('\r'))
+        .unwrap_or(raw)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::code_block_content;
     use super::heading_anchor;
+    use super::html_block_content;
     use super::parse;
     use super::parse_with_defs;
     use super::plain_text;
+    use super::slice_in_lines;
     use super::walk_blocks;
     use super::walk_inlines;
     use crate::ast::BlockKind;
+    use crate::ast::HeadingLevel;
     use crate::ast::InlineKind;
+    use crate::block::setext_underline_level;
+    use crate::block::starts_atx_heading;
+    use crate::block::starts_footnote_def;
+    use crate::block::thematic_break_marker;
     use crate::options::Options;
 
     #[test]
@@ -296,5 +406,52 @@ mod tests {
             ]
         );
         assert_eq!(footnotes, vec!["fn1".to_owned()]);
+    }
+
+    #[test]
+    fn block_detectors_and_content_extractors_match_ast_layout() {
+        assert!(starts_atx_heading("## Heading"));
+        assert!(starts_atx_heading("   #"));
+        assert!(!starts_atx_heading("    # indented"));
+        assert!(!starts_atx_heading("#nospace"));
+
+        assert_eq!(thematic_break_marker("---"), Some('-'));
+        assert_eq!(thematic_break_marker("  * * *  "), Some('*'));
+        assert_eq!(thematic_break_marker("___"), Some('_'));
+        assert_eq!(thematic_break_marker("--"), None);
+
+        assert_eq!(setext_underline_level("==="), Some(HeadingLevel::H1));
+        assert_eq!(setext_underline_level("-"), Some(HeadingLevel::H2));
+        assert_eq!(setext_underline_level("- -"), None);
+
+        assert!(starts_footnote_def("[^note]: body"));
+        assert!(starts_footnote_def(r"[^a\]b]: body"));
+        assert!(!starts_footnote_def("    [^note]: indented"));
+        assert!(!starts_footnote_def("[^a b]: spaces"));
+
+        let src = "> line one\n> `a\n> b`\n\n    indented\n\n\n<div>\r\n  hi\r\n</div>\r\n";
+        let tree = parse(src, Options::extended());
+        let BlockKind::BlockQuote { children, .. } = &tree.blocks[0].kind else {
+            panic!("expected blockquote");
+        };
+        let BlockKind::Paragraph { lines, inlines } = &children[0].kind else {
+            panic!("expected paragraph");
+        };
+        let code_range = inlines
+            .iter()
+            .find(|i| matches!(i.kind, InlineKind::CodeSpan { .. }))
+            .unwrap()
+            .range;
+        assert_eq!(slice_in_lines(src, lines, code_range), "`a\nb`");
+
+        let BlockKind::CodeBlock { kind, lines } = &tree.blocks[1].kind else {
+            panic!("expected indented code block");
+        };
+        assert_eq!(code_block_content(src, kind, lines), "indented\n");
+
+        let BlockKind::HtmlBlock { lines, .. } = &tree.blocks[2].kind else {
+            panic!("expected html block");
+        };
+        assert_eq!(html_block_content(src, lines), "<div>\n  hi\n</div>");
     }
 }

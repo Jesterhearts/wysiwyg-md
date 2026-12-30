@@ -352,13 +352,10 @@ pub(crate) struct FootnoteMatch {
     pub indent_cols: usize,
 }
 
-/// Attempts to consume a footnote definition marker (`[^label]:`) at `cursor`.
-pub(crate) fn try_consume_footnote_def(cursor: &mut LineCursor<'_>) -> Option<FootnoteMatch> {
-    let (non_ws, indent) = cursor.peek_indent();
-    if indent > 3 || non_ws >= cursor.content_end {
-        return None;
-    }
-    let rest = &cursor.source[non_ws..cursor.content_end];
+/// Scans a footnote definition marker (`[^label]:`) starting at byte 0 of
+/// `rest`, returning the byte index of the closing `]` (so the full marker
+/// spans `0..label_end + 2`).
+fn scan_footnote_def_marker(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
     if !bytes.starts_with(b"[^") {
         return None;
@@ -381,6 +378,32 @@ pub(crate) fn try_consume_footnote_def(cursor: &mut LineCursor<'_>) -> Option<Fo
     if i == 2 || bytes.get(i) != Some(&b']') || bytes.get(i + 1) != Some(&b':') {
         return None;
     }
+    Some(i)
+}
+
+/// Returns true if `line` (with up to 3 columns of leading indentation,
+/// stopping at `\r` or `\n`) starts a footnote definition (`[^label]:`).
+pub fn starts_footnote_def(line: &str) -> bool {
+    let content = strip_at_line_end(line);
+    let indent_bytes = content
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let indent_cols = advance_columns(0, &content[..indent_bytes]);
+    if indent_cols > 3 || indent_bytes >= content.len() {
+        return false;
+    }
+    scan_footnote_def_marker(&content[indent_bytes..]).is_some()
+}
+
+/// Attempts to consume a footnote definition marker (`[^label]:`) at `cursor`.
+pub(crate) fn try_consume_footnote_def(cursor: &mut LineCursor<'_>) -> Option<FootnoteMatch> {
+    let (non_ws, indent) = cursor.peek_indent();
+    if indent > 3 || non_ws >= cursor.content_end {
+        return None;
+    }
+    let rest = &cursor.source[non_ws..cursor.content_end];
+    let i = scan_footnote_def_marker(rest)?;
     let marker_len = i + 2;
     cursor.skip_ws();
     let label_range = TextRange::new(cursor.byte + 2, cursor.byte + i);

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use icu_properties::props::GeneralCategoryGroup;
@@ -290,8 +292,32 @@ pub fn replace_nul(input: &str) -> String {
     }
 }
 
+/// Removes GFM Section 4.10 table-cell pipe escapes (`\|` -> `|`).
+pub fn unescape_table_pipes(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("\\|") {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') {
+            out.push_str(&raw[seg_start..i]);
+            seg_start = i + 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&raw[seg_start..]);
+    Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::advance_columns;
     use super::consume_indent;
     use super::decode_entity;
@@ -300,6 +326,7 @@ mod tests {
     use super::normalize_label;
     use super::split_lines;
     use super::unescape_and_decode;
+    use super::unescape_table_pipes;
     use crate::span::TextRange;
 
     #[test]
@@ -364,6 +391,8 @@ mod tests {
             unescape_and_decode(r"foo\*bar &copy; \a"),
             "foo*bar \u{00A9} \\a"
         );
+        assert_eq!(unescape_table_pipes(r"a\|b\\|c\*d"), r"a|b\|c\*d");
+        assert!(matches!(unescape_table_pipes("plain"), Cow::Borrowed(_)));
     }
 
     #[test]
