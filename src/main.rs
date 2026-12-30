@@ -37,10 +37,44 @@ use editor::edit;
 use spell::SpellChecker;
 use spell::SpellConfig;
 use tabs::Tab;
+use terminal::ProbeOutcome;
 use terminal::TerminalCapabilities;
 use terminal::TerminalSession;
+use terminal::TerminalTheme;
 use terminal::detect_kitty_capabilities;
 use terminal::detect_theme_capabilities;
+
+fn resolve_startup_capabilities(
+    kitty: Option<bool>,
+    probe_theme: impl FnOnce() -> ProbeOutcome<TerminalTheme>,
+    probe_full: impl FnOnce() -> ProbeOutcome<TerminalCapabilities>,
+) -> io::Result<(TerminalCapabilities, Option<TerminalCapabilities>)> {
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "terminal probe interrupted");
+    match kitty {
+        Some(true) => {
+            let ProbeOutcome::Ready(theme) = probe_theme() else {
+                return Err(interrupted());
+            };
+            Ok((
+                TerminalCapabilities {
+                    sizing: true,
+                    explicit_width: true,
+                    graphics: true,
+                    curly_underlines: true,
+                    theme,
+                },
+                None,
+            ))
+        }
+        Some(false) => Ok((TerminalCapabilities::PLAIN, None)),
+        None => {
+            let ProbeOutcome::Ready(detected) = probe_full() else {
+                return Err(interrupted());
+            };
+            Ok((detected, Some(detected)))
+        }
+    }
+}
 
 fn run_editor(
     tabs: Vec<Tab>,
@@ -51,37 +85,9 @@ fn run_editor(
 ) -> io::Result<()> {
     let _session = TerminalSession::enter()?;
     let kitty_mode = KittyMode::from_override(kitty);
-    let (caps, late_probe_filter, auto_caps) = match kitty {
-        Some(true) => {
-            let (theme, filter) = detect_theme_capabilities();
-            (
-                TerminalCapabilities {
-                    sizing: true,
-                    explicit_width: true,
-                    graphics: true,
-                    curly_underlines: true,
-                    theme,
-                },
-                filter,
-                None,
-            )
-        }
-        Some(false) => (TerminalCapabilities::PLAIN, None, None),
-        None => {
-            let (detected, filter) = detect_kitty_capabilities();
-            (detected, filter, Some(detected))
-        }
-    };
-    edit(
-        tabs,
-        caps,
-        kitty_mode,
-        auto_caps,
-        late_probe_filter,
-        spell,
-        prose,
-        format,
-    )
+    let (caps, auto_caps) =
+        resolve_startup_capabilities(kitty, detect_theme_capabilities, detect_kitty_capabilities)?;
+    edit(tabs, caps, kitty_mode, auto_caps, spell, prose, format)
 }
 
 fn main() -> io::Result<()> {
@@ -115,4 +121,52 @@ fn main() -> io::Result<()> {
         config.prose_config(),
         config.format_config(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::resolve_startup_capabilities;
+    use crate::terminal::ProbeOutcome;
+    use crate::terminal::TerminalCapabilities;
+    use crate::terminal::TerminalTheme;
+
+    #[test]
+    fn interrupted_startup_probe_propagates_interrupted_error() {
+        let err_theme = resolve_startup_capabilities(
+            Some(true),
+            || ProbeOutcome::Interrupted,
+            || panic!("full probe must not run under --kitty"),
+        )
+        .unwrap_err();
+        assert_eq!(err_theme.kind(), io::ErrorKind::Interrupted);
+
+        let err_full = resolve_startup_capabilities(
+            None,
+            || panic!("theme-only probe must not run in auto mode"),
+            || ProbeOutcome::Interrupted,
+        )
+        .unwrap_err();
+        assert_eq!(err_full.kind(), io::ErrorKind::Interrupted);
+
+        let (plain_caps, auto_caps) = resolve_startup_capabilities(
+            Some(false),
+            || panic!("plain mode must not probe"),
+            || panic!("plain mode must not probe"),
+        )
+        .unwrap();
+        assert_eq!(plain_caps, TerminalCapabilities::PLAIN);
+        assert_eq!(auto_caps, None);
+
+        let (forced_caps, forced_auto) = resolve_startup_capabilities(
+            Some(true),
+            || ProbeOutcome::Ready(TerminalTheme::Light),
+            || panic!("full probe must not run under --kitty"),
+        )
+        .unwrap();
+        assert!(forced_caps.sizing && forced_caps.graphics && forced_caps.explicit_width);
+        assert_eq!(forced_caps.theme, TerminalTheme::Light);
+        assert_eq!(forced_auto, None);
+    }
 }

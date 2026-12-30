@@ -3334,7 +3334,6 @@ dependencies = [
  "resvg",
  "rustix",
  "serde",
- "signal-hook",
  "spellbook",
  "syntect",
  "tempfile",

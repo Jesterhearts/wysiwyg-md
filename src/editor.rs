@@ -39,7 +39,6 @@ use crate::tabs;
 use crate::tabs::Tab;
 use crate::terminal::Capture;
 use crate::terminal::EnableShiftClick;
-use crate::terminal::LateProbeFilter;
 use crate::terminal::LoopEvent;
 use crate::terminal::TerminalCapabilities;
 use crate::terminal::TerminalTheme;
@@ -518,24 +517,6 @@ impl Editor {
                 self.message = format!(" Ignored \"{word}\" for this session");
                 self.follow = !was_scrolled;
                 self.scrolled = was_scrolled;
-            }
-        }
-    }
-
-    pub(crate) fn set_theme(
-        &mut self,
-        theme: TerminalTheme,
-    ) {
-        if self.theme == theme {
-            return;
-        }
-        self.theme = theme;
-        for tab in &mut self.tabs {
-            if matches!(
-                tab.stable_image_preview.as_ref().map(|p| &p.source),
-                Some(layout::StablePreviewSource::Math(_))
-            ) {
-                tab.stable_image_preview = None;
             }
         }
     }
@@ -1109,48 +1090,21 @@ fn toggled_task_marker(state: markdown::TaskState) -> &'static str {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn step_editor<D, P, R, N>(
-    editor: &mut Editor,
-    size: Size,
-    draw_fn: D,
-    poll_fn: P,
-    read_fn: R,
-    now_fn: N,
-) -> io::Result<bool>
-where
-    D: FnMut(&mut Editor, &layout::Page<'_>, usize, u16, u16, &render::TabBar) -> io::Result<()>,
-    P: FnMut(Duration) -> io::Result<bool>,
-    R: FnMut() -> io::Result<Event>,
-    N: FnMut() -> Instant,
-{
-    step_editor_with_theme(editor, size, draw_fn, poll_fn, read_fn, || None, now_fn)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn step_editor_with_theme<D, P, R, T, N>(
     editor: &mut Editor,
     size: Size,
     mut draw_fn: D,
     mut poll_fn: P,
     read_fn: R,
-    mut theme_fn: T,
     mut now_fn: N,
 ) -> io::Result<bool>
 where
     D: FnMut(&mut Editor, &layout::Page<'_>, usize, u16, u16, &render::TabBar) -> io::Result<()>,
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
-    T: FnMut() -> Option<TerminalTheme>,
     N: FnMut() -> Instant,
 {
-    // Apply any already-buffered late theme reply before planning this frame
-    // so equations render in the detected ink color right away.
-    let mut queued = poll_fn(Duration::ZERO)?;
-    while let Some(theme) = theme_fn() {
-        editor.set_theme(theme);
-        queued = poll_fn(Duration::ZERO)?;
-    }
+    let queued = poll_fn(Duration::ZERO)?;
     // Preserve existing image geometry while a mouse drag is active or while
     // additional terminal input is already queued so filesystem changes cannot
     // shift click targets before queued input drains.
@@ -1158,7 +1112,7 @@ where
     editor.images.set_gesture_frozen(freeze_images);
     // Surface already-polled open errors without draining worker completions
     // here: decode completions wait until queued terminal input has been
-    // drained inside `poll_next_input_or_image`.
+    // drained inside `poll_next_event`.
     editor.apply_pending_open_error();
     let bar = render::TabBar::new(
         &editor.tabs,
@@ -1243,16 +1197,11 @@ where
         drag_scroll_at,
         poll_fn,
         read_fn,
-        theme_fn,
         &mut now_fn,
     )? {
         LoopEvent::ImageUpdate => Ok(false),
         LoopEvent::DragScrollTick => {
             editor.tick_drag_scroll(&page, top, height, now_fn());
-            Ok(false)
-        }
-        LoopEvent::ThemeUpdate(theme) => {
-            editor.set_theme(theme);
             Ok(false)
         }
         LoopEvent::Input(input) => {
@@ -1265,13 +1214,11 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn edit(
     tabs: Vec<Tab>,
     caps: TerminalCapabilities,
     kitty_mode: config::KittyMode,
     auto_caps: Option<TerminalCapabilities>,
-    late_probe_filter: Option<LateProbeFilter>,
     spell: spell::SpellChecker,
     prose: config::ProseConfig,
     format: config::FormatConfig,
@@ -1294,13 +1241,12 @@ pub fn edit(
     let mut editor =
         Editor::with_session_config(tabs, caps, kitty_mode, auto_caps, spell, prose, format);
     editor.cell = images::CellSize::detect();
-    let late_filter = std::cell::RefCell::new(late_probe_filter);
     let mut screen = render::Screen::new(0, 0);
     let mut last_title = None;
     loop {
         capture.kitty_graphics |= editor.kitty_graphics;
         let size = terminal_size()?;
-        let quit = step_editor_with_theme(
+        let quit = step_editor(
             &mut editor,
             size,
             |editor, page, top, width, height, bar| {
@@ -1376,20 +1322,14 @@ pub fn edit(
                     )
                 }
             },
-            |timeout| match late_filter.borrow_mut().as_mut() {
-                Some(filter) => filter.poll(timeout, event::poll),
-                None => event::poll(timeout),
-            },
-            || match late_filter.borrow_mut().as_mut() {
-                Some(filter) => filter.read(event::read),
-                None => event::read(),
-            },
-            || {
-                late_filter
-                    .borrow_mut()
-                    .as_mut()
-                    .and_then(LateProbeFilter::take_theme_update)
-            },
+            // Startup probing blocks until the terminal's DA1 sentinel arrives
+            // (see `terminal::probe`), so Crossterm owns all post-startup input
+            // directly. Relying on Crossterm's input decoder rather than
+            // keeping a custom raw TTY escape/keyboard/mouse/paste/SIGWINCH
+            // reader in front of it is intentional and matches the previous
+            // post-handoff behavior.
+            event::poll,
+            event::read,
             Instant::now,
         )?;
         if quit {

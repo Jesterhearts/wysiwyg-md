@@ -25,18 +25,10 @@ use crate::images;
 use crate::style::Size;
 
 mod probe;
-#[cfg(unix)]
-mod raw_input;
 
-#[cfg(test)]
-pub(crate) use probe::CapabilityProbeActor;
-pub use probe::LateProbeFilter;
-#[cfg(test)]
-pub(crate) use probe::ProbeMode;
+pub use probe::ProbeOutcome;
 pub use probe::detect_kitty_capabilities;
 pub use probe::detect_theme_capabilities;
-#[cfg(test)]
-pub(crate) use probe::is_kitty_graphics_probe_ok;
 
 pub const ENABLE_SHIFT_CLICK: &str = "\x1b[>1s";
 pub const DISABLE_SHIFT_CLICK: &str = "\x1b[>0s";
@@ -321,7 +313,6 @@ pub enum LoopEvent {
     Input(Event),
     ImageUpdate,
     DragScrollTick,
-    ThemeUpdate(TerminalTheme),
 }
 
 #[cfg(test)]
@@ -335,39 +326,26 @@ where
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
 {
-    match poll_next_event(
-        images,
-        defer_images,
-        None,
-        poll_fn,
-        read_fn,
-        || None,
-        Instant::now,
-    )? {
+    match poll_next_event(images, defer_images, None, poll_fn, read_fn, Instant::now)? {
         LoopEvent::Input(event) => Ok(Some(event)),
-        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick | LoopEvent::ThemeUpdate(_) => Ok(None),
+        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick => Ok(None),
     }
 }
 
-pub fn poll_next_event<P, R, T, N>(
+pub fn poll_next_event<P, R, N>(
     images: &mut images::ImageStore,
     defer_images: bool,
     drag_scroll_at: Option<Instant>,
     mut poll_fn: P,
     mut read_fn: R,
-    mut theme_fn: T,
     mut now_fn: N,
 ) -> io::Result<LoopEvent>
 where
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
-    T: FnMut() -> Option<TerminalTheme>,
     N: FnMut() -> Instant,
 {
     loop {
-        if let Some(theme) = theme_fn() {
-            return Ok(LoopEvent::ThemeUpdate(theme));
-        }
         // Always drain already-queued terminal input before applying completed
         // or failed background image updates or drag-scroll ticks so a mouse
         // release or move targets the rendered rows it was issued against and
@@ -405,9 +383,6 @@ where
                     continue;
                 }
             }
-        }
-        if let Some(theme) = theme_fn() {
-            return Ok(LoopEvent::ThemeUpdate(theme));
         }
         match read_fn()? {
             Event::Key(k) if k.kind == KeyEventKind::Release => continue,

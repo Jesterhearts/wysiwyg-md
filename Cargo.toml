@@ -41,5 +41,4 @@ unicode-width         = "0.2.3"
 vtparse               = "0.7.0"
 
 [target."cfg(unix)".dependencies]
-rustix      = { version = "1.1.7", default-features = false, features = ["event"] }
-signal-hook = "0.3.18"
+rustix = { version = "1.1.7", default-features = false, features = ["event", "fs", "termios"] }
