@@ -4,7 +4,6 @@ use std::sync::Arc;
 use md_syntax::AlertKind;
 use md_syntax::BlockKind;
 use md_syntax::InlineKind;
-use md_syntax::ListKind;
 
 use crate::style::AnsiColor;
 use crate::style::Color;
@@ -520,39 +519,6 @@ pub enum BlockContext {
     Normal,
     FencedCodeOpening,
     Suppressed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnclosingContainer {
-    /// Blockquote with its `>` marker byte position on the list item's marker
-    /// line, when present on that line.
-    BlockQuote { marker_on_line: Option<usize> },
-    /// Enclosing list item requiring `indent_cols` continuation columns.
-    ListItem { indent_cols: usize, same_line: bool },
-    /// Enclosing footnote definition requiring 4 continuation columns.
-    FootnoteDefinition { same_line: bool },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EnclosingListItem {
-    /// Byte range of the list item's marker token (e.g. `-`, `1.`, `10)`).
-    pub marker: Range<usize>,
-    /// Bullet or ordered list kind for this list.
-    pub kind: ListKind,
-    /// True when the item has a parsed GFM task checkbox.
-    pub is_task: bool,
-    /// Enclosing containers wrapping this list item, from outermost to
-    /// innermost.
-    pub ancestors: Vec<EnclosingContainer>,
-}
-
-impl EnclosingListItem {
-    pub fn enclosing_quote_depth(&self) -> usize {
-        self.ancestors
-            .iter()
-            .filter(|a| matches!(a, EnclosingContainer::BlockQuote { .. }))
-            .count()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

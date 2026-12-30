@@ -62,9 +62,11 @@ Yet another TUI Markdown editor. What makes this one any different?
   outside the marker. Task list checkboxes (`- [ ]`, `- [x]`, `- [~]` or `- [/]` for partial, and
   `- [-]` for canceled) render as colored checkboxes; click a checkbox or press Space on it to
   toggle its state (`[ ]` or partial to `[x]`, `[x]` or canceled to `[ ]`), or Shift-click or arrow
-  inside to edit the raw brackets. Pressing Enter continues lists and blockquotes (and clears an
-  empty prefix on a second Enter). Press Tab or Shift-Tab on list lines to indent or outdent them.
-  Saving keeps your original Markdown.
+  inside to edit the raw brackets. Pressing Enter continues lists and blockquotes. Pressing Enter on
+  an empty list item continues the previous list item with matching indentation, and pressing Enter
+  a third time restores the cursor to the beginning of the line (or enclosing blockquote prefix);
+  pressing Enter on an empty blockquote or first empty list item clears the prefix. Press Tab or
+  Shift-Tab on list lines to indent or outdent them. Saving keeps your original Markdown.
 - **Blockquotes, callouts, and rules**: Blockquotes render with vertical bars, and GitHub alerts
   (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) color their bars and
   bold header labels. Horizontal rules (`---`, `***`, `___`, or standalone `<hr>`) draw across the

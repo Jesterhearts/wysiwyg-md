@@ -1,20 +1,17 @@
 use std::ops::Range;
 
 use crop::Rope;
-use md_syntax::ListKind;
+use md_syntax::LineContainerChain;
+use md_syntax::LineContainerKind;
+use md_syntax::LineListItem;
 use md_syntax::text::advance_columns;
 use md_syntax::text::consume_indent;
 
 use super::EditDelta;
 use super::EditOp;
 use crate::markdown::BlockContext;
-use crate::markdown::EnclosingContainer;
-use crate::markdown::EnclosingListItem;
 use crate::markdown::Preview;
 use crate::selection::Selection;
-
-/// Maximum ordered list marker number accepted by CommonMark (9 digits).
-const MAX_ORDERED_LIST_NUMBER: u64 = 999_999_999;
 
 pub fn smart_enter(
     text: &Rope,
@@ -32,55 +29,274 @@ pub fn smart_enter(
     }
     let (line_start, line) = markdown_line_at(text, cursor);
     let line_content_end = line_start + line.len();
-    let has_list_item = preview.has_list_item_in(line_start..line_content_end);
-    let quote_cols = preview.quote_cols_in(line_start..line_content_end);
-    let prefix = parse_line_prefix(&line, &quote_cols);
+    let chain = preview.line_containers(line_start..line_content_end);
 
-    // If the current line does not start a parsed list item, check whether it
-    // is a non-blank continuation line of an enclosing list item from an
-    // earlier line.
-    let starts_parsed_list = has_list_item && prefix.as_ref().is_some_and(|p| p.is_list);
-    if !starts_parsed_list
-        && context != BlockContext::FencedCodeOpening
-        && let Some(continuation) = enclosing_list_continuation(
-            text,
-            preview,
-            cursor,
-            line_start,
-            &line,
-            prefix.as_ref().map_or(0, |p| p.quote_len),
-            &quote_cols,
-        )
-    {
-        return Some(insert_continuation(cursor, newline, &continuation));
+    if let Some(started) = chain.innermost_started_container() {
+        return match &started.kind {
+            LineContainerKind::ListItem(item) => enter_on_started_list_item(
+                &chain,
+                item,
+                started.prefix_end,
+                context,
+                cursor,
+                line_start,
+                &line,
+                newline,
+            ),
+            LineContainerKind::BlockQuote { .. } => enter_on_blockquote_line(
+                &chain,
+                started.prefix_end,
+                context,
+                cursor,
+                line_start,
+                &line,
+                newline,
+            ),
+            LineContainerKind::FootnoteDefinition { .. } => {
+                active_quote_enter(&chain, cursor, newline)
+            }
+        };
     }
 
-    let prefix = prefix?;
-    if prefix.is_list && !has_list_item {
-        // CommonMark does not parse lines such as `2. ` or empty `- ` directly
-        // after a paragraph as list items. Fall back to plain blockquote
-        // continuation if inside a quote, otherwise let normal Enter run.
-        return quote_continuation(&line, prefix.quote_len, line_start, cursor, newline);
+    if context == BlockContext::FencedCodeOpening {
+        return None;
     }
-    let prefix_end = line_start + prefix.len;
+    if let Some(op) = enclosing_list_continuation(&chain, cursor, line_start, &line, newline) {
+        return Some(op);
+    }
+    blank_list_continuation_clear(&chain, cursor, line_start, &line)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_on_started_list_item(
+    chain: &LineContainerChain,
+    item: &LineListItem,
+    prefix_end: usize,
+    context: BlockContext,
+    cursor: usize,
+    line_start: usize,
+    line: &str,
+    newline: &str,
+) -> Option<EditOp> {
     if cursor < prefix_end {
         return None;
     }
-    if line[prefix.len..].trim().is_empty() {
-        return Some(EditOp {
-            range: line_start..line_content_end,
-            replacement: prefix.empty_keep.clone(),
-            selection: Selection::at(line_start + prefix.empty_keep.len()),
-            deltas: None,
-        });
+    let after_prefix = &line[prefix_end.saturating_sub(line_start).min(line.len())..];
+    if after_prefix.trim().is_empty() {
+        // CommonMark requires horizontal whitespace between a list marker and
+        // any same-line task checkbox, so `!item.has_marker_ws` implies the
+        // opening line contains only the list marker (any `item.task` belongs
+        // to a subsequent line).
+        let is_marker_only = !item.has_marker_ws;
+        // A marker-only item that already owns content or a checkbox on
+        // subsequent lines (`- first\n-\n  second`, `- first\n-\n  [x] task`)
+        // is not empty; leave its marker intact so its content is not merged
+        // into the previous item.
+        if is_marker_only && item.has_content {
+            return active_quote_enter(chain, cursor, newline);
+        }
+        if let Some(continuation) = &chain.previous_sibling_continuation {
+            return Some(replace_line(line_start, line.len(), continuation.clone()));
+        }
+        // Leave standalone marker-only lines (`1.`, `-`) untouched when there
+        // is no previous sibling so marker-only opening lines (`1.\n   text`)
+        // remain easy to type, while preserving any enclosing blockquote.
+        if is_marker_only {
+            return active_quote_enter(chain, cursor, newline);
+        }
+        let keep = empty_keep_prefix(chain, line_start, line);
+        return Some(replace_line(line_start, line.len(), keep));
     }
     // On an actual parsed fenced-code opener inside a list (e.g. "- ~~~",
-    // "> - ~~~"), continue only an enclosing top-level blockquote prefix
-    // instead of repeating a list marker into the code block.
-    if context == BlockContext::FencedCodeOpening && prefix.innermost_is_list {
-        return quote_continuation(&line, prefix.quote_len, line_start, cursor, newline);
+    // "> - ~~~", "- > - ~~~"), continue the active blockquote chain instead of
+    // repeating a list marker into the code block, keeping nested blockquote
+    // fallbacks consistent across `- > -`, `- > ~~~`, and `- > - ~~~`.
+    if context == BlockContext::FencedCodeOpening {
+        return active_quote_enter(chain, cursor, newline);
     }
-    Some(insert_continuation(cursor, newline, &prefix.continuation))
+    let next_prefix = chain.next_list_item_prefix.as_deref()?;
+    Some(insert_continuation(cursor, newline, next_prefix))
+}
+
+fn active_quote_enter(
+    chain: &LineContainerChain,
+    cursor: usize,
+    newline: &str,
+) -> Option<EditOp> {
+    let last_quote_end = chain
+        .containers
+        .iter()
+        .rev()
+        .find(|c| matches!(c.kind, LineContainerKind::BlockQuote { .. }))?
+        .prefix_end;
+    chain
+        .quote_continuation
+        .as_deref()
+        .filter(|_| cursor >= last_quote_end)
+        .map(|quote| insert_continuation(cursor, newline, quote))
+}
+
+fn enter_on_blockquote_line(
+    chain: &LineContainerChain,
+    prefix_end: usize,
+    context: BlockContext,
+    cursor: usize,
+    line_start: usize,
+    line: &str,
+    newline: &str,
+) -> Option<EditOp> {
+    if cursor < prefix_end {
+        return None;
+    }
+    let after_prefix = &line[prefix_end.saturating_sub(line_start).min(line.len())..];
+    if after_prefix.trim().is_empty() {
+        if let Some(op) = blank_list_continuation_clear(chain, cursor, line_start, line) {
+            return Some(op);
+        }
+        let keep = empty_keep_prefix(chain, line_start, line);
+        return Some(replace_line(line_start, line.len(), keep));
+    }
+    if context != BlockContext::FencedCodeOpening
+        && let Some(op) = enclosing_list_continuation(chain, cursor, line_start, line, newline)
+    {
+        return Some(op);
+    }
+    chain
+        .quote_continuation
+        .as_deref()
+        .map(|quote| insert_continuation(cursor, newline, quote))
+}
+
+fn enclosing_list_continuation(
+    chain: &LineContainerChain,
+    cursor: usize,
+    line_start: usize,
+    line: &str,
+    newline: &str,
+) -> Option<EditOp> {
+    if !chain.owns_leaf_content {
+        return None;
+    }
+    let item = chain.innermost_list_item()?;
+    if item.started_on_line {
+        return None;
+    }
+    let quote_len = chain
+        .leading_quote_end
+        .saturating_sub(line_start)
+        .min(line.len());
+    let after_quote = &line[quote_len..];
+    let trimmed_start = after_quote.len() - after_quote.trim_start_matches([' ', '\t']).len();
+    let trimmed_end = after_quote.trim_end_matches([' ', '\t']).len();
+    if trimmed_start >= trimmed_end {
+        return None;
+    }
+    let quote_end = line_start + quote_len;
+    let content_start = quote_end + trimmed_start;
+    if cursor < content_start || cursor <= quote_end {
+        return None;
+    }
+    let next_prefix = chain.next_list_item_prefix.as_deref()?;
+    Some(insert_continuation(cursor, newline, next_prefix))
+}
+
+fn blank_list_continuation_clear(
+    chain: &LineContainerChain,
+    cursor: usize,
+    line_start: usize,
+    line: &str,
+) -> Option<EditOp> {
+    let line_content_end = line_start + line.len();
+    let quote_len = chain
+        .leading_quote_end
+        .saturating_sub(line_start)
+        .min(line.len());
+    // Require `quote_len < line.len()` so lines where a tab immediately after
+    // `>` supplies the virtual indent (such as `">\t"`) still exit the
+    // blockquote instead of replacing the line with itself.
+    if cursor != line_content_end || quote_len >= line.len() || !chain.is_blank_list_continuation {
+        return None;
+    }
+    Some(replace_line(
+        line_start,
+        line.len(),
+        line[..quote_len].to_owned(),
+    ))
+}
+
+fn empty_keep_prefix(
+    chain: &LineContainerChain,
+    line_start: usize,
+    line: &str,
+) -> String {
+    let Some(last_idx) = chain.containers.iter().rposition(|c| c.started_on_line()) else {
+        return String::new();
+    };
+    let last = &chain.containers[last_idx];
+    let keep_end = match &last.kind {
+        LineContainerKind::BlockQuote { .. } => {
+            let has_same_line_non_quote = chain.containers[..last_idx].iter().any(|c| {
+                matches!(
+                    &c.kind,
+                    LineContainerKind::ListItem(it) if it.started_on_line
+                ) || matches!(
+                    &c.kind,
+                    LineContainerKind::FootnoteDefinition {
+                        started_on_line: true,
+                        ..
+                    }
+                )
+            });
+            if has_same_line_non_quote {
+                last.line_start
+            } else {
+                line_start
+            }
+        }
+        LineContainerKind::ListItem(_) => match chain.containers[..last_idx]
+            .iter()
+            .rev()
+            .find(|c| c.started_on_line())
+        {
+            Some(prev) if matches!(prev.kind, LineContainerKind::BlockQuote { .. }) => {
+                prev.prefix_end
+            }
+            Some(_) => last.line_start,
+            None => line_start,
+        },
+        LineContainerKind::FootnoteDefinition { .. } => line_start,
+    };
+    let keep_len = keep_end.saturating_sub(line_start).min(line.len());
+    line[..keep_len].to_owned()
+}
+
+fn replace_line(
+    line_start: usize,
+    line_len: usize,
+    replacement: String,
+) -> EditOp {
+    let next_cursor = line_start + replacement.len();
+    EditOp {
+        range: line_start..line_start + line_len,
+        replacement,
+        selection: Selection::at(next_cursor),
+        deltas: None,
+    }
+}
+
+fn insert_continuation(
+    cursor: usize,
+    newline: &str,
+    continuation: &str,
+) -> EditOp {
+    let inserted = format!("{newline}{continuation}");
+    let next_cursor = cursor + inserted.len();
+    EditOp {
+        range: cursor..cursor,
+        replacement: inserted,
+        selection: Selection::at(next_cursor),
+        deltas: None,
+    }
 }
 
 fn markdown_line_at(
@@ -114,198 +330,34 @@ fn markdown_line_at(
     )
 }
 
-fn insert_continuation(
-    cursor: usize,
-    newline: &str,
-    continuation: &str,
-) -> EditOp {
-    let inserted = format!("{newline}{continuation}");
-    let next_cursor = cursor + inserted.len();
-    EditOp {
-        range: cursor..cursor,
-        replacement: inserted,
-        selection: Selection::at(next_cursor),
-        deltas: None,
-    }
-}
-
-fn quote_continuation(
-    line: &str,
-    quote_len: usize,
-    line_start: usize,
-    cursor: usize,
-    newline: &str,
-) -> Option<EditOp> {
-    if quote_len == 0 || cursor < line_start + quote_len {
-        return None;
-    }
-    let mut quote = line[..quote_len].to_owned();
-    if !quote.ends_with([' ', '\t']) {
-        quote.push(' ');
-    }
-    Some(insert_continuation(cursor, newline, &quote))
-}
-
-fn enclosing_list_continuation(
-    text: &Rope,
-    preview: &Preview,
-    cursor: usize,
-    line_start: usize,
-    line: &str,
-    quote_len: usize,
-    quote_cols: &[usize],
-) -> Option<String> {
-    let after_quote = &line[quote_len..];
-    let trimmed_start = after_quote.len() - after_quote.trim_start_matches([' ', '\t']).len();
-    let trimmed_end = after_quote.trim_end_matches([' ', '\t']).len();
-    if trimmed_start >= trimmed_end {
-        return None;
-    }
-    let quote_end = line_start + quote_len;
-    let content_start = quote_end + trimmed_start;
-    let content_end = quote_end + trimmed_end;
-    if cursor < content_start || cursor <= quote_end {
-        return None;
-    }
-    let probe = cursor.clamp(content_start, content_end);
-    let item = preview.enclosing_list_item_at(probe)?;
-    if item.marker.start >= line_start || quote_cols.len() != item.enclosing_quote_depth() {
-        return None;
-    }
-    continuation_for_list_item(text, &item)
-}
-
-fn continuation_for_list_item(
-    text: &Rope,
-    item: &EnclosingListItem,
-) -> Option<String> {
-    if item.marker.start >= item.marker.end || item.marker.end > text.byte_len() {
-        return None;
-    }
-    let (marker_line_start, marker_line) = markdown_line_at(text, item.marker.start);
-    let marker_rel = item.marker.start.checked_sub(marker_line_start)?;
-    let marker_end_rel = item.marker.end.checked_sub(marker_line_start)?;
-    if marker_end_rel > marker_line.len()
-        || !marker_line.is_char_boundary(marker_rel)
-        || !marker_line.is_char_boundary(marker_end_rel)
-    {
-        return None;
-    }
-
-    let has_same_line_non_quote = item.ancestors.iter().any(|a| {
-        matches!(
-            a,
-            EnclosingContainer::ListItem {
-                same_line: true,
-                ..
-            } | EnclosingContainer::FootnoteDefinition { same_line: true }
-        )
-    });
-
-    let mut continuation = String::with_capacity(marker_rel + 12);
-    if !has_same_line_non_quote {
-        // No outer list or footnote marker starts on the item's marker line, so
-        // everything before `item.marker` is already pure indentation and
-        // enclosing blockquote markers.
-        continuation.push_str(&marker_line[..marker_rel]);
-    } else {
-        push_ancestor_continuation_prefix(
-            &mut continuation,
-            &item.ancestors,
-            &marker_line,
-            marker_line_start,
-            marker_rel,
-        );
-    }
-
-    let next_marker = next_list_marker(
-        &marker_line,
-        marker_rel,
-        marker_end_rel,
-        item.kind,
-        item.is_task,
-    )?;
-    continuation.push_str(&next_marker);
-    Some(continuation)
-}
-
-fn push_ancestor_continuation_prefix(
-    out: &mut String,
-    ancestors: &[EnclosingContainer],
-    marker_line: &str,
-    marker_line_start: usize,
-    marker_rel: usize,
-) {
-    for (idx, ancestor) in ancestors.iter().enumerate() {
-        let is_last = idx + 1 == ancestors.len();
-        match *ancestor {
-            EnclosingContainer::BlockQuote { marker_on_line } => {
-                out.push('>');
-                if is_last {
-                    // Emit spaces matching the visual column width between this
-                    // final `>` and the list marker on `marker_line`. Using
-                    // spaces instead of copying raw tabs prevents tab-stop
-                    // expansion from changing width when an earlier ancestor
-                    // shifts `>` to a different column.
-                    if let Some(q_abs) = marker_on_line
-                        && let Some(q_rel) = q_abs.checked_sub(marker_line_start)
-                        && q_rel < marker_rel
-                        && marker_line.is_char_boundary(q_rel + 1)
-                    {
-                        let q_end_col = advance_columns(0, &marker_line[..q_rel + 1]);
-                        let marker_col =
-                            advance_columns(q_end_col, &marker_line[q_rel + 1..marker_rel]);
-                        for _ in 0..marker_col.saturating_sub(q_end_col) {
-                            out.push(' ');
-                        }
-                    } else {
-                        out.push(' ');
-                    }
-                } else {
-                    // Emit the optional space after `>` so a following
-                    // container's continuation spaces are not consumed as the
-                    // blockquote's own optional space.
-                    out.push(' ');
-                }
-            }
-            EnclosingContainer::ListItem { indent_cols, .. } => {
-                for _ in 0..indent_cols {
-                    out.push(' ');
-                }
-            }
-            EnclosingContainer::FootnoteDefinition { .. } => {
-                out.push_str("    ");
-            }
+fn split_markdown_lines(block: &str) -> Vec<(&str, &str)> {
+    let bytes = block.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            let end = i;
+            let sep_end = if bytes.get(i + 1) == Some(&b'\n') {
+                i + 2
+            } else {
+                i + 1
+            };
+            lines.push((&block[start..end], &block[end..sep_end]));
+            start = sep_end;
+            i = sep_end;
+        } else if bytes[i] == b'\n' {
+            lines.push((&block[start..i], &block[i..i + 1]));
+            start = i + 1;
+            i += 1;
+        } else {
+            i += 1;
         }
     }
-}
-
-fn next_list_marker(
-    marker_line: &str,
-    marker_rel: usize,
-    marker_end_rel: usize,
-    kind: ListKind,
-    is_task: bool,
-) -> Option<String> {
-    let ws_char = if marker_line.as_bytes().get(marker_end_rel) == Some(&b'\t') {
-        '\t'
-    } else {
-        ' '
-    };
-    let mut next = match kind {
-        ListKind::Bullet { marker } => format!("{}{ws_char}", marker as char),
-        ListKind::Ordered { delimiter, .. } => {
-            let marker_text = &marker_line[marker_rel..marker_end_rel];
-            let digits = marker_text.strip_suffix(delimiter as char)?;
-            let num: u64 = digits.parse().ok()?;
-            let next_num = num.saturating_add(1).min(MAX_ORDERED_LIST_NUMBER);
-            format!("{next_num}{}{ws_char}", delimiter as char)
-        }
-    };
-    if is_task {
-        next.push_str("[ ] ");
+    if start < bytes.len() || lines.is_empty() {
+        lines.push((&block[start..], ""));
     }
-    Some(next)
+    lines
 }
 
 pub fn indent_list(
@@ -321,52 +373,48 @@ pub fn indent_list(
     if preview.block_context_at(start) == BlockContext::Suppressed {
         return None;
     }
-    let first_line_idx = text.line_of_byte(start);
-    let first_line_start = text.byte_of_line(first_line_idx);
-    let effective_end = if end > start && text.byte(end - 1) == b'\n' {
-        end - 1
-    } else {
-        end
-    };
-    let last_line_idx = text.line_of_byte(effective_end);
-    let last_line_end = if last_line_idx < text.line_len() {
-        text.byte_of_line(last_line_idx) + text.line(last_line_idx).byte_len()
-    } else {
-        len
-    };
-    let has_parsed_list_item = preview.has_list_item_in(first_line_start..last_line_end);
+    let (first_line_start, _) = markdown_line_at(text, start);
+    let effective_end =
+        if end >= start + 2 && text.byte(end - 1) == b'\n' && text.byte(end - 2) == b'\r' {
+            end - 2
+        } else if end > start && matches!(text.byte(end - 1), b'\n' | b'\r') {
+            end - 1
+        } else {
+            end
+        };
+    let (last_line_start, last_line_text) = markdown_line_at(text, effective_end);
+    let last_line_end = last_line_start + last_line_text.len();
 
     let block = text.byte_slice(first_line_start..last_line_end).to_string();
-    let first_line = block
-        .split('\n')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('\r');
-    let quote_markers = preview.quote_markers_in(first_line_start..last_line_end);
-    let mut has_list_line = false;
-    let mut scan_offset = first_line_start;
-    for raw_line in block.split('\n') {
-        let line = raw_line.trim_end_matches('\r');
-        let quote_cols = line_quote_cols(scan_offset, line, &quote_markers);
-        if parse_line_prefix(line, &quote_cols).is_some_and(|p| p.is_list) {
-            has_list_line = true;
-            break;
+    let md_lines = split_markdown_lines(&block);
+
+    // Query line 0 once to compute the indent step, and on Tab verify that at
+    // least one selected line starts an indentable list item (streaming one
+    // line at a time so multi-line selections never retain chains for every
+    // line). Multi-line selections intentionally shift all selected lines
+    // uniformly -- matching paragraphs, headings, and tables -- instead of
+    // maintaining a per-line footnote skipping state machine; single-line Tab
+    // on a footnote-led line like `[^note]: 10. first` is still declined by
+    // `starts_indentable_list_item`.
+    let first_chain =
+        preview.line_containers(first_line_start..first_line_start + md_lines[0].0.len());
+    if !outdent && !starts_indentable_list_item(&first_chain) {
+        let mut has_list_line = false;
+        let mut scan_offset = first_line_start + md_lines[0].0.len() + md_lines[0].1.len();
+        for &(line, ending) in &md_lines[1..] {
+            let chain = preview.line_containers(scan_offset..scan_offset + line.len());
+            if starts_indentable_list_item(&chain) {
+                has_list_line = true;
+                break;
+            }
+            scan_offset += line.len() + ending.len();
         }
-        scan_offset += raw_line.len() + 1;
-    }
-    if !outdent && (!has_list_line || !has_parsed_list_item) {
-        return None;
+        if !has_list_line {
+            return None;
+        }
     }
 
-    let first_quote_cols = line_quote_cols(first_line_start, first_line, &quote_markers);
-    let step = list_indent_step(
-        text,
-        first_line_idx,
-        first_line,
-        &first_quote_cols,
-        outdent,
-        preview,
-    );
+    let step = list_indent_step(&first_chain, outdent);
     let spaces = " ".repeat(step);
 
     let mut out = String::with_capacity(block.len() + step * 2);
@@ -377,36 +425,50 @@ pub fn indent_list(
     let mut line_offset = first_line_start;
     let mut delta: isize = 0;
 
-    for (idx, raw_line) in block.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let line = raw_line.trim_end_matches('\r');
-        let quote_cols = line_quote_cols(line_offset, line, &quote_markers);
-        let quote_len = quote_prefix_len(line, &quote_cols);
+    for (idx, &(line, ending)) in md_lines.iter().enumerate() {
+        let chain_owned;
+        let chain = if idx == 0 {
+            &first_chain
+        } else {
+            chain_owned = preview.line_containers(line_offset..line_offset + line.len());
+            &chain_owned
+        };
+        let quote_len = chain
+            .leading_quote_end
+            .saturating_sub(line_offset)
+            .min(line.len());
         let insert_pos = line_offset + quote_len;
+
         if !outdent {
-            out.push_str(&raw_line[..quote_len]);
+            // CommonMark consumes one optional space immediately after `>`
+            // as part of the blockquote marker, so add that separator space
+            // before `spaces` on compact prefixes like `>1. child`.
+            let needs_quote_sep = line[..quote_len].ends_with('>');
+            let inserted_len = step + usize::from(needs_quote_sep);
+            out.push_str(&line[..quote_len]);
+            if needs_quote_sep {
+                out.push(' ');
+            }
             out.push_str(&spaces);
-            out.push_str(&raw_line[quote_len..]);
+            out.push_str(&line[quote_len..]);
             changed = true;
             deltas.push(EditDelta {
                 start: insert_pos,
                 removed_len: 0,
-                inserted_len: step,
+                inserted_len,
             });
             if selection.anchor >= insert_pos {
-                new_anchor = new_anchor.saturating_add(step);
+                new_anchor = new_anchor.saturating_add(inserted_len);
             }
             if selection.cursor >= insert_pos {
-                new_cursor = new_cursor.saturating_add(step);
+                new_cursor = new_cursor.saturating_add(inserted_len);
             }
-            delta += step as isize;
+            delta += inserted_len as isize;
         } else {
-            let after_quote = &raw_line[quote_len..];
-            let base_col = advance_columns(0, &raw_line[..quote_len]);
+            let after_quote = &line[quote_len..];
+            let base_col = advance_columns(0, &line[..quote_len]);
             let (remove, _, pad_spaces) = consume_indent(after_quote, base_col, step);
-            out.push_str(&raw_line[..quote_len]);
+            out.push_str(&line[..quote_len]);
             for _ in 0..pad_spaces {
                 out.push(' ');
             }
@@ -436,7 +498,8 @@ pub fn indent_list(
                 delta += pad_spaces as isize - remove as isize;
             }
         }
-        line_offset += raw_line.len() + 1;
+        out.push_str(ending);
+        line_offset += line.len() + ending.len();
     }
 
     if !changed {
@@ -454,124 +517,37 @@ pub fn indent_list(
     })
 }
 
-fn line_quote_cols(
-    line_offset: usize,
-    line: &str,
-    quote_markers: &[usize],
-) -> Vec<usize> {
-    if quote_markers.is_empty() {
-        return Vec::new();
-    }
-    let line_end = line_offset + line.len();
-    let first = quote_markers.partition_point(|&m| m < line_offset);
-    let mut cols = Vec::new();
-    for &pos in &quote_markers[first..] {
-        if pos > line_end {
-            break;
-        }
-        let rel = pos - line_offset;
-        if line.is_char_boundary(rel) {
-            cols.push(advance_columns(0, &line[..rel]));
-        }
-    }
-    cols
+/// Returns true when the outermost non-blockquote container starting on this
+/// line is a list item. This declines single-line Tab on footnote-led lines
+/// such as `[^note]: 10. first`, while still treating `- [^note]: body`,
+/// `> - [^note]: body`, and `    - child` inside a footnote as list lines.
+fn starts_indentable_list_item(chain: &LineContainerChain) -> bool {
+    chain
+        .containers
+        .iter()
+        .find(|c| c.started_on_line() && !matches!(c.kind, LineContainerKind::BlockQuote { .. }))
+        .is_some_and(|c| matches!(c.kind, LineContainerKind::ListItem(_)))
 }
 
 fn list_indent_step(
-    text: &Rope,
-    first_line_idx: usize,
-    first_line: &str,
-    first_quote_cols: &[usize],
+    chain: &LineContainerChain,
     outdent: bool,
-    preview: &Preview,
 ) -> usize {
-    let first_start = text.byte_of_line(first_line_idx);
-    let quote_len = quote_prefix_len(first_line, first_quote_cols);
-    let quote = &first_line[..quote_len];
-    let cur_indent = leading_indent_cols(first_line, quote_len);
-
-    // Look upward line-by-line for the enclosing list item at the same quote
-    // nesting, fetching quote markers in bounded, geometrically growing batches
-    // so short lists inside huge documents stay local while tall quoted lists
-    // stay linear.
-    let mut batch_start = first_start;
-    let mut batch_size = 4096usize;
-    let mut above_markers: Vec<usize> = Vec::new();
-    let mut min_nonlist_indent = usize::MAX;
-    for line_idx in (0..first_line_idx).rev() {
-        let raw = text.line(line_idx).to_string();
-        let prev = raw.trim_end_matches('\r');
-        if prev.trim().is_empty() {
-            continue;
-        }
-        let prev_start = text.byte_of_line(line_idx);
-        let prev_quote_cols = if !prev.contains('>') {
-            Vec::new()
-        } else {
-            if prev_start < batch_start {
-                let mut raw_start = prev_start.saturating_sub(batch_size);
-                while raw_start > 0 && !text.is_char_boundary(raw_start) {
-                    raw_start -= 1;
-                }
-                let new_start = text.byte_of_line(text.line_of_byte(raw_start));
-                let prev_end = prev_start + prev.len();
-                above_markers = preview.quote_markers_in(new_start..prev_end);
-                batch_start = new_start;
-                batch_size = batch_size.saturating_mul(2);
-            }
-            line_quote_cols(prev_start, prev, &above_markers)
-        };
-        let prev_quote_len = quote_prefix_len(prev, &prev_quote_cols);
-        if &prev[..prev_quote_len] != quote {
-            break;
-        }
-        let prev_indent = leading_indent_cols(prev, prev_quote_len);
-        let Some(prefix) = parse_line_prefix(prev, &prev_quote_cols) else {
-            // Skip indented continuation lines that could belong to an
-            // enclosing list item; record their minimum indent so unrelated
-            // less-indented paragraphs stop the scan.
-            if prev_indent > 0 {
-                min_nonlist_indent = min_nonlist_indent.min(prev_indent);
-                continue;
-            }
-            break;
-        };
-        if !prefix.is_list {
-            if prev_indent > 0 {
-                min_nonlist_indent = min_nonlist_indent.min(prev_indent);
-                continue;
-            }
-            break;
-        }
-        let content_col = prev_indent + prefix.marker_width;
-        if min_nonlist_indent < content_col {
-            break;
-        }
+    let cur_indent = chain.leading_indent_cols;
+    for guide in chain.indent_guides.iter().rev() {
         if !outdent {
-            if prev_indent <= cur_indent && content_col > cur_indent {
-                return (content_col - cur_indent).clamp(2, 16);
+            if guide.content_indent_cols > cur_indent {
+                return (guide.content_indent_cols - cur_indent).clamp(2, 16);
             }
-        } else if prev_indent < cur_indent {
-            return (cur_indent - prev_indent).clamp(1, 16);
+        } else if guide.item_indent_cols < cur_indent {
+            return (cur_indent - guide.item_indent_cols).clamp(1, 16);
         }
     }
-
-    if let Some(prefix) = parse_line_prefix(first_line, first_quote_cols)
-        && prefix.is_list
-    {
-        return prefix.marker_width.clamp(2, 16);
-    }
+    // Without a preceding list guide, use 2 columns for both indent and
+    // outdent so wide markers (`10.`, `10. foo`, `-   foo`) stay valid list
+    // items (<= 3 leading columns) on Tab and reversing Tab with Shift-Tab on
+    // selections like `1. first\n   - child` preserves nesting.
     2
-}
-
-fn leading_indent_cols(
-    line: &str,
-    quote_len: usize,
-) -> usize {
-    let base_col = advance_columns(0, &line[..quote_len]);
-    let rest = &line[quote_len..];
-    let ws_bytes = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    advance_columns(base_col, &rest[..ws_bytes]) - base_col
 }
 
 fn shift_after_replace(
@@ -591,284 +567,6 @@ fn shift_after_replace(
             .saturating_add_signed(prior_delta)
             .saturating_add(inserted)
     }
-}
-
-struct LinePrefix {
-    len: usize,
-    quote_len: usize,
-    marker_width: usize,
-    is_list: bool,
-    innermost_is_list: bool,
-    empty_keep: String,
-    continuation: String,
-}
-
-enum PrefixSegment<'a> {
-    Quote {
-        raw: &'a str,
-    },
-    List {
-        indent: &'a str,
-        outer_spaces: usize,
-        next_marker: String,
-    },
-}
-
-struct ListMarkerInfo {
-    indent_len: usize,
-    marker_bytes: usize,
-    full_marker_bytes: usize,
-    marker_width: usize,
-    next_marker: String,
-    is_task: bool,
-    is_code: bool,
-}
-
-fn parse_list_marker_at(
-    line: &str,
-    pos: usize,
-    allow_any_indent: bool,
-) -> Option<ListMarkerInfo> {
-    let start_col = advance_columns(0, &line[..pos]);
-    let max_indent = (!allow_any_indent).then_some(3);
-    let parsed = md_syntax::parse_list_marker(&line[pos..], start_col, max_indent)?;
-    if parsed.ws_bytes == 0 {
-        return None;
-    }
-    let marker_pos = pos + parsed.indent_bytes;
-    let ws_char = line.as_bytes()[marker_pos + parsed.marker_bytes] as char;
-    let base_next = match parsed.kind {
-        ListKind::Bullet { marker } => format!("{}{ws_char}", marker as char),
-        ListKind::Ordered { start, delimiter } => {
-            let next_num = start.saturating_add(1).min(MAX_ORDERED_LIST_NUMBER);
-            format!("{next_num}{}{ws_char}", delimiter as char)
-        }
-    };
-    let after_ws = &line[marker_pos + parsed.marker_bytes + parsed.ws_bytes..];
-    if let Some(task) = md_syntax::parse_task_marker(
-        after_ws,
-        crate::markdown::md_syntax_options().extended_task_lists,
-    ) {
-        let task_len = task.marker_bytes + task.trailing_ws_bytes.min(1);
-        return Some(ListMarkerInfo {
-            indent_len: parsed.indent_bytes,
-            marker_bytes: parsed.marker_bytes,
-            full_marker_bytes: parsed.marker_bytes + parsed.ws_bytes + task_len,
-            marker_width: parsed.marker_width,
-            next_marker: format!("{base_next}[ ] "),
-            is_task: true,
-            is_code: false,
-        });
-    }
-    Some(ListMarkerInfo {
-        indent_len: parsed.indent_bytes,
-        marker_bytes: parsed.marker_bytes,
-        full_marker_bytes: parsed.marker_bytes + parsed.ws_bytes,
-        marker_width: parsed.marker_width,
-        next_marker: base_next,
-        is_task: false,
-        is_code: parsed.pad_cols >= 5,
-    })
-}
-
-fn parse_line_prefix(
-    line: &str,
-    quote_cols: &[usize],
-) -> Option<LinePrefix> {
-    let quote_len = quote_prefix_len(line, quote_cols);
-    let mut segments: Vec<PrefixSegment<'_>> = Vec::new();
-    let mut pos = 0;
-    let mut first_list_marker_width = 0usize;
-    let mut has_list = false;
-    let mut last_seg_start = 0usize;
-
-    if quote_len > 0 {
-        segments.push(PrefixSegment::Quote {
-            raw: &line[..quote_len],
-        });
-        pos = quote_len;
-    }
-
-    loop {
-        if pos > quote_len {
-            let nested_quote = quote_prefix_len(&line[pos..], &[]);
-            if nested_quote > 0 {
-                last_seg_start = pos;
-                segments.push(PrefixSegment::Quote {
-                    raw: &line[pos..pos + nested_quote],
-                });
-                pos += nested_quote;
-                continue;
-            }
-        }
-        let allow_any_indent = !has_list;
-        if let Some(info) = parse_list_marker_at(line, pos, allow_any_indent) {
-            if !has_list {
-                first_list_marker_width = info.marker_width;
-                has_list = true;
-            }
-            last_seg_start = pos;
-            let indent = &line[pos..pos + info.indent_len];
-            let marker_pos = pos + info.indent_len;
-            let next_pos = marker_pos + info.full_marker_bytes;
-            let has_nested = !info.is_task
-                && !info.is_code
-                && (quote_prefix_len(&line[next_pos..], &[]) > 0
-                    || parse_list_marker_at(line, next_pos, false).is_some());
-            if has_nested {
-                let start_col = advance_columns(0, &line[..marker_pos]);
-                let end_col = advance_columns(start_col, &line[marker_pos..next_pos]);
-                segments.push(PrefixSegment::List {
-                    indent,
-                    outer_spaces: end_col - start_col,
-                    next_marker: info.next_marker,
-                });
-                pos = next_pos;
-                continue;
-            }
-            // For the innermost non-task list marker, consume just the marker
-            // plus its single separating whitespace byte (preserving existing
-            // cursor/empty-line semantics).
-            let consumed = if info.is_task {
-                info.full_marker_bytes
-            } else {
-                info.marker_bytes + 1
-            };
-            segments.push(PrefixSegment::List {
-                indent,
-                outer_spaces: info.marker_width,
-                next_marker: info.next_marker,
-            });
-            pos = marker_pos + consumed;
-            break;
-        }
-        break;
-    }
-
-    if segments.is_empty() {
-        return None;
-    }
-
-    let innermost_is_list = matches!(segments.last(), Some(PrefixSegment::List { .. }));
-    let empty_keep = if !has_list || segments.len() == 1 {
-        String::new()
-    } else if segments.len() == 2 && quote_len > 0 && innermost_is_list {
-        line[..quote_len].to_owned()
-    } else {
-        line[..last_seg_start].to_owned()
-    };
-
-    let mut continuation = String::with_capacity(pos + 4);
-    for (idx, seg) in segments.iter().enumerate() {
-        let is_last = idx + 1 == segments.len();
-        match seg {
-            PrefixSegment::Quote { raw } => {
-                continuation.push_str(raw);
-                if is_last && !continuation.ends_with([' ', '\t']) {
-                    continuation.push(' ');
-                }
-            }
-            PrefixSegment::List {
-                indent,
-                outer_spaces,
-                next_marker,
-            } => {
-                continuation.push_str(indent);
-                if is_last {
-                    continuation.push_str(next_marker);
-                } else {
-                    for _ in 0..*outer_spaces {
-                        continuation.push(' ');
-                    }
-                }
-            }
-        }
-    }
-
-    Some(LinePrefix {
-        len: pos,
-        quote_len,
-        marker_width: first_list_marker_width,
-        is_list: has_list,
-        innermost_is_list,
-        empty_keep,
-        continuation,
-    })
-}
-
-struct QuoteStep {
-    next_byte: usize,
-    next_col: usize,
-    next_base_col: usize,
-}
-
-fn step_quote_marker(
-    line: &str,
-    pos: usize,
-    col: usize,
-    allowed_base: usize,
-) -> Option<QuoteStep> {
-    let bytes = line.as_bytes();
-    let mut i = pos;
-    let mut c = col;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        if bytes[i] == b'\t' {
-            c = (c / 4 + 1) * 4;
-        } else {
-            c += 1;
-        }
-        i += 1;
-    }
-    if c > allowed_base + 3 || bytes.get(i) != Some(&b'>') {
-        return None;
-    }
-    i += 1;
-    c += 1;
-    let next_base_col = if bytes.get(i) == Some(&b' ') {
-        i += 1;
-        c += 1;
-        c
-    } else if bytes.get(i) == Some(&b'\t') {
-        let next_tab = (c / 4 + 1) * 4;
-        i += 1;
-        if next_tab - c == 1 {
-            c = next_tab;
-            c
-        } else {
-            let base = c + 1;
-            c = next_tab;
-            base
-        }
-    } else {
-        c
-    };
-    Some(QuoteStep {
-        next_byte: i,
-        next_col: c,
-        next_base_col,
-    })
-}
-
-fn quote_prefix_len(
-    line: &str,
-    quote_cols: &[usize],
-) -> usize {
-    let mut pos = 0;
-    let mut col = 0;
-    let mut base_col = 0;
-    let mut depth = 0;
-    while let Some(step) = step_quote_marker(
-        line,
-        pos,
-        col,
-        base_col.max(quote_cols.get(depth).copied().unwrap_or(0)),
-    ) {
-        pos = step.next_byte;
-        col = step.next_col;
-        base_col = step.next_base_col;
-        depth += 1;
-    }
-    pos
 }
 
 #[cfg(test)]
@@ -892,7 +590,9 @@ mod tests {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
 
-        // Unordered list continues on Enter and exits on a second Enter.
+        // Unordered list continues on Enter, indents to continue the previous
+        // item on a second Enter, and restores the cursor to column 0 on a
+        // third Enter.
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new("list.md".into(), Document::new("- first".into()))],
             false,
@@ -900,6 +600,9 @@ mod tests {
         editor.tabs[0].selection = Selection::at(7);
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "- first\n- ");
+        assert_eq!(editor.tabs[0].selection, Selection::at(10));
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n  ");
         assert_eq!(editor.tabs[0].selection, Selection::at(10));
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "- first\n");
@@ -1202,8 +905,9 @@ mod tests {
             editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
         };
 
-        // 4. Ordered task lists continue with an unchecked marker and exit when
-        //    empty.
+        // 4. Ordered task lists continue with an unchecked marker, indent to
+        //    continue the previous item on a second Enter, and restore column 0
+        //    on a third Enter.
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new(
                 "otask.md".into(),
@@ -1214,6 +918,8 @@ mod tests {
         editor.tabs[0].selection = Selection::at(11);
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n2. [ ] ");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n   ");
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n");
     }
@@ -1442,7 +1148,7 @@ mod tests {
             ("paragraph\n2. text", "paragraph\n2. text\n"),
             ("paragraph\n- ", "paragraph\n- \n"),
             ("> paragraph\n> 2. ", "> paragraph\n> 2. \n> "),
-            ("1. first\n2. ", "1. first\n"),
+            ("1. first\n2. ", "1. first\n   "),
         ] {
             let mut editor = crate::editor::Editor::new(
                 vec![Tab::new("np.md".into(), Document::new(initial.into()))],
@@ -1629,7 +1335,8 @@ mod tests {
         }
 
         // Pressing Enter a second time on the newly inserted empty list item
-        // exits the list cleanly.
+        // indents to continue the previous item, and a third Enter restores the
+        // cursor to the beginning of the line.
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new(
                 "exit.md".into(),
@@ -1642,6 +1349,11 @@ mod tests {
         assert_eq!(
             editor.tabs[0].document.source(),
             "1. first\n   continued\n2. "
+        );
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "1. first\n   continued\n   "
         );
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. first\n   continued\n");
@@ -1809,8 +1521,8 @@ mod tests {
         assert_eq!(items.len(), 2);
 
         // Verify tab-indented nested quote inside a footnote produces a sibling
-        // list item rather than a Setext heading and exits cleanly on a second
-        // Enter.
+        // list item rather than a Setext heading, indents on a second Enter,
+        // and restores the quote prefix on a third Enter.
         let tab_fn = "[^n]: >\t  - first\n    >     continued";
         let mut tab_fn_editor = crate::editor::Editor::new(
             vec![Tab::new("tfn.md".into(), Document::new(tab_fn.into()))],
@@ -1821,6 +1533,11 @@ mod tests {
         assert_eq!(
             tab_fn_editor.tabs[0].document.source(),
             "[^n]: >\t  - first\n    >     continued\n    >   - "
+        );
+        press(&mut tab_fn_editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            tab_fn_editor.tabs[0].document.source(),
+            "[^n]: >\t  - first\n    >     continued\n    >     "
         );
         press(&mut tab_fn_editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
@@ -1842,6 +1559,11 @@ mod tests {
         press(&mut max_editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             max_editor.tabs[0].document.source(),
+            "999999999. first\n           continued\n           "
+        );
+        press(&mut max_editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            max_editor.tabs[0].document.source(),
             "999999999. first\n           continued\n"
         );
     }
@@ -1857,24 +1579,36 @@ mod tests {
         };
 
         for (initial, cursor, expected) in [
-            // Blank and whitespace-only lines inside or after a list item.
-            ("1. first\n   ", None, "1. first\n   \n"),
+            // Blank lines inside or after a list item do not insert a new list
+            // marker; matching continuation indentation clears back to column 0
+            // (or the enclosing blockquote prefix).
+            ("1. first\n   ", None, "1. first\n"),
             ("1. first\n\n   second", Some(9), "1. first\n\n\n   second"),
             (
                 "1. first\n   \n   second",
                 Some(12),
-                "1. first\n   \n\n   second",
+                "1. first\n\n   second",
             ),
+            // Non-matching indentation on a blank line still inserts a newline.
+            ("1. first\n ", None, "1. first\n \n"),
+            ("1. first\n      ", None, "1. first\n      \n"),
+            ("paragraph\n  ", None, "paragraph\n  \n"),
+            // Cursor before end of continuation spaces still inserts a newline.
+            ("1. first\n   ", Some(9), "1. first\n\n   "),
+            ("1. first\n   ", Some(11), "1. first\n  \n "),
             // Cursor in leading indent or col 0 of unindented lazy line.
             ("1. first\n   second", Some(9), "1. first\n\n   second"),
             ("1. first\n   second", Some(11), "1. first\n  \n second"),
             ("1. first\nsecond", Some(9), "1. first\n\nsecond"),
-            // Empty quoted line inside a quoted list still exits the quote.
+            // Empty quoted line exits the quote; continuation-indented quoted
+            // line clears back to the quote prefix first.
             ("> 1. first\n> ", None, "> 1. first\n"),
-            ("> 1. first\n>    ", None, "> 1. first\n"),
+            ("> 1. first\n>  ", None, "> 1. first\n"),
+            ("> 1. first\n>    ", None, "> 1. first\n> "),
             // Dropping the enclosing quote marker does not re-insert a quoted
-            // list entry.
+            // list entry or clear list indentation.
             ("> 1. first\nsecond", None, "> 1. first\nsecond\n"),
+            ("> 1. first\n   ", None, "> 1. first\n   \n"),
             // Nested blockquote inside a list continues the quote, not the
             // list.
             (
@@ -1946,5 +1680,1213 @@ mod tests {
             editor.tabs[0].document.source(),
             format!("{after_table}\n2. ")
         );
+    }
+
+    #[test]
+    fn empty_list_item_enter_indents_previous_item_and_third_enter_resets_line() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // 1. Standard unordered, ordered, multi-digit ordered, task, nested,
+        //    padded, tab-indented, and footnoted lists: Enter 1 inserts the
+        //    next list marker; Enter 2 replaces the empty marker with
+        //    continuation indentation matching the previous item; Enter 3
+        //    restores the cursor to the beginning of the line; Enter 4 inserts
+        //    a normal blank line.
+        for (initial, after_1, after_2, after_3) in [
+            ("- first", "- first\n- ", "- first\n  ", "- first\n"),
+            ("* first", "* first\n* ", "* first\n  ", "* first\n"),
+            ("+ first", "+ first\n+ ", "+ first\n  ", "+ first\n"),
+            ("1. first", "1. first\n2. ", "1. first\n   ", "1. first\n"),
+            ("1) first", "1) first\n2) ", "1) first\n   ", "1) first\n"),
+            ("9. nine", "9. nine\n10. ", "9. nine\n   ", "9. nine\n"),
+            ("10. ten", "10. ten\n11. ", "10. ten\n    ", "10. ten\n"),
+            (
+                "100. hundred",
+                "100. hundred\n101. ",
+                "100. hundred\n     ",
+                "100. hundred\n",
+            ),
+            (
+                "- [x] done",
+                "- [x] done\n- [ ] ",
+                "- [x] done\n  ",
+                "- [x] done\n",
+            ),
+            (
+                "10. [x] done",
+                "10. [x] done\n11. [ ] ",
+                "10. [x] done\n    ",
+                "10. [x] done\n",
+            ),
+            (
+                "-   padded",
+                "-   padded\n- ",
+                "-   padded\n    ",
+                "-   padded\n",
+            ),
+            (
+                "1.\tfirst",
+                "1.\tfirst\n2.\t",
+                "1.\tfirst\n    ",
+                "1.\tfirst\n",
+            ),
+            (" - lead", " - lead\n - ", " - lead\n   ", " - lead\n"),
+            (
+                "- outer\n  - inner",
+                "- outer\n  - inner\n  - ",
+                "- outer\n  - inner\n    ",
+                "- outer\n  - inner\n",
+            ),
+            (
+                "1. outer\n   1. inner",
+                "1. outer\n   1. inner\n   2. ",
+                "1. outer\n   1. inner\n      ",
+                "1. outer\n   1. inner\n",
+            ),
+            (
+                "- - first",
+                "- - first\n  - ",
+                "- - first\n    ",
+                "- - first\n",
+            ),
+            (
+                "1. - first",
+                "1. - first\n   - ",
+                "1. - first\n     ",
+                "1. - first\n",
+            ),
+            (
+                "- outer\n\t- inner",
+                "- outer\n\t- inner\n\t- ",
+                "- outer\n\t- inner\n\t  ",
+                "- outer\n\t- inner\n",
+            ),
+            (
+                "[^note]: 1. first\n       continued",
+                "[^note]: 1. first\n       continued\n    2. ",
+                "[^note]: 1. first\n       continued\n       ",
+                "[^note]: 1. first\n       continued\n",
+            ),
+            (
+                "1. first\r\n   continued",
+                "1. first\r\n   continued\r\n2. ",
+                "1. first\r\n   continued\r\n   ",
+                "1. first\r\n   continued\r\n",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("list.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_1,
+                "press 1 for {initial:?}"
+            );
+            assert_eq!(editor.tabs[0].selection, Selection::at(after_1.len()));
+
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_2,
+                "press 2 for {initial:?}"
+            );
+            assert_eq!(editor.tabs[0].selection, Selection::at(after_2.len()));
+
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_3,
+                "press 3 for {initial:?}"
+            );
+            assert_eq!(editor.tabs[0].selection, Selection::at(after_3.len()));
+
+            let nl = if initial.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                format!("{after_3}{nl}"),
+                "press 4 for {initial:?}"
+            );
+        }
+
+        // 2. Typing manual continuation text after Enter 2 keeps the line
+        //    inside the previous list item so the next Enter starts item 2.
+        let mut manual = crate::editor::Editor::new(
+            vec![Tab::new("m.md".into(), Document::new("- first".into()))],
+            false,
+        );
+        manual.tabs[0].selection = Selection::at(7);
+        press(&mut manual, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut manual, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(manual.tabs[0].document.source(), "- first\n  ");
+        for ch in "wrapped".chars() {
+            press(&mut manual, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(manual.tabs[0].document.source(), "- first\n  wrapped");
+        press(&mut manual, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(manual.tabs[0].document.source(), "- first\n  wrapped\n- ");
+
+        // 3. Quoted lists keep the blockquote prefix on Enter 3 and exit the
+        //    blockquote on Enter 4.
+        for (initial, after_1, after_2, after_3, after_4) in [
+            (
+                "> - first",
+                "> - first\n> - ",
+                "> - first\n>   ",
+                "> - first\n> ",
+                "> - first\n",
+            ),
+            (
+                "> 1. first",
+                "> 1. first\n> 2. ",
+                "> 1. first\n>    ",
+                "> 1. first\n> ",
+                "> 1. first\n",
+            ),
+            (
+                ">1. first",
+                ">1. first\n>2. ",
+                ">1. first\n>    ",
+                ">1. first\n> ",
+                ">1. first\n",
+            ),
+            (
+                ">- first",
+                ">- first\n>- ",
+                ">- first\n>   ",
+                ">- first\n> ",
+                ">- first\n",
+            ),
+            (
+                ">>- first",
+                ">>- first\n>>- ",
+                ">>- first\n>>   ",
+                ">>- first\n>> ",
+                ">>- first\n",
+            ),
+            (
+                "> > - first",
+                "> > - first\n> > - ",
+                "> > - first\n> >   ",
+                "> > - first\n> > ",
+                "> > - first\n",
+            ),
+            (
+                "10. parent\n    > - item",
+                "10. parent\n    > - item\n    > - ",
+                "10. parent\n    > - item\n    >   ",
+                "10. parent\n    > - item\n    > ",
+                "10. parent\n    > - item\n",
+            ),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("q.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+
+            for (step, expected) in [(1, after_1), (2, after_2), (3, after_3), (4, after_4)] {
+                press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+                assert_eq!(
+                    editor.tabs[0].document.source(),
+                    expected,
+                    "step {step} for {initial:?}"
+                );
+                assert_eq!(editor.tabs[0].selection, Selection::at(expected.len()));
+            }
+        }
+
+        // Verify compact quote markers (`>- first`, `>1. first`) emit the
+        // blockquote's optional separator space so nested items typed after
+        // Enter 2 stay nested inside the previous list item rather than
+        // becoming siblings.
+        for initial in [">- first", ">1. first"] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("cq.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            for ch in "- child".chars() {
+                press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
+            }
+            let parsed = md_syntax::parse(
+                editor.tabs[0].document.source(),
+                crate::markdown::md_syntax_options(),
+            );
+            let md_syntax::BlockKind::BlockQuote { children, .. } = &parsed.blocks[0].kind else {
+                panic!("expected blockquote for {initial:?}");
+            };
+            let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
+                panic!("expected outer list for {initial:?}");
+            };
+            assert_eq!(
+                items.len(),
+                1,
+                "expected nested child, not sibling for {initial:?}"
+            );
+            assert!(
+                items[0]
+                    .children
+                    .iter()
+                    .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+                "expected nested list inside first item for {initial:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_list_item_continuation_handles_middle_edits_loose_lists_and_boundaries() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        // Editing in the middle of a list inserts continuation indent and
+        // resets cleanly without touching the following sibling item.
+        let mid = "- first\n- second";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("mid.md".into(), Document::new(mid.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(7);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n- \n- second");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n  \n- second");
+        assert_eq!(editor.tabs[0].selection, Selection::at(10));
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n\n- second");
+        assert_eq!(editor.tabs[0].selection, Selection::at(8));
+
+        // Editing line 1 of a multiline list item produces a continuation
+        // indent line before the existing continuation line, and Enter 3 clears
+        // it back to column 0.
+        let ml = "1. first\n   second";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("ml.md".into(), Document::new(ml.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(8);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n2. \n   second");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n   \n   second");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n\n   second");
+        assert_eq!(editor.tabs[0].selection, Selection::at(9));
+
+        // Loose list items (blank line between items) still find the previous
+        // sibling and clear back to column 0.
+        let loose = "- first\n\n- ";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("loose.md".into(), Document::new(loose.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(loose.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n\n  ");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- first\n\n");
+
+        // Outdenting a nested empty item to a sibling of the outer list matches
+        // the outer item's indentation instead of the inner sublist.
+        let after_sub = "- outer\n  - inner\n- ";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("sub.md".into(), Document::new(after_sub.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(after_sub.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- outer\n  - inner\n  ");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "- outer\n  - inner\n");
+
+        // Standalone CR line endings work through both Press 2 and Press 3.
+        let cr = "1. first\r2. ";
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("cr.md".into(), Document::new(cr.into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(cr.len());
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\r   ");
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\r");
+
+        // Marker-only empty list items without trailing whitespace (`1.
+        // first\n2.`, `- first\n-`, `> 1. first\n> 2.`) also indent to continue
+        // the previous item and clear on the next Enter.
+        for (initial, after_enter, after_next) in [
+            ("1. first\n2.", "1. first\n   ", "1. first\n"),
+            ("- first\n-", "- first\n  ", "- first\n"),
+            ("1. first\n\n2.", "1. first\n\n   ", "1. first\n\n"),
+            (
+                "- outer\n  - inner\n  -",
+                "- outer\n  - inner\n    ",
+                "- outer\n  - inner\n",
+            ),
+            ("> 1. first\n> 2.", "> 1. first\n>    ", "> 1. first\n> "),
+            (">1. first\n>2.", ">1. first\n>    ", ">1. first\n> "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("mo.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_enter,
+                "enter 1 for {initial:?}"
+            );
+            assert_eq!(editor.tabs[0].selection, Selection::at(after_enter.len()));
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                after_next,
+                "enter 2 for {initial:?}"
+            );
+            assert_eq!(editor.tabs[0].selection, Selection::at(after_next.len()));
+        }
+
+        // Cursor before the end of a marker-only item splits normally, and a
+        // standalone marker-only first item inserts a normal newline so
+        // marker-only opening lines (`1.\n   text`) remain possible.
+        let mut split_marker = crate::editor::Editor::new(
+            vec![Tab::new(
+                "sm.md".into(),
+                Document::new("1. first\n2.".into()),
+            )],
+            false,
+        );
+        split_marker.tabs[0].selection = Selection::at(10);
+        press(&mut split_marker, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(split_marker.tabs[0].document.source(), "1. first\n2\n.");
+
+        for standalone in ["1.", "-"] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("sa.md".into(), Document::new(standalone.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(standalone.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                format!("{standalone}\n"),
+                "{standalone:?}"
+            );
+        }
+
+        // Empty list items without a continuable previous sibling clear
+        // immediately using `empty_keep`.
+        for (initial, expected) in [
+            ("- ", ""),
+            ("1. ", ""),
+            ("> - ", "> "),
+            ("- - ", "- "),
+            ("- outer\n\n  - ", "- outer\n\n"),
+            // An empty marker immediately after a paragraph cannot interrupt it
+            // in CommonMark, so it stays a continuation line of `- outer`.
+            ("- outer\n  - ", "- outer\n  - \n- "),
+            ("- first\n* ", "- first\n"),
+            ("1. first\n2) ", "1. first\n"),
+            ("- first\n\nparagraph\n\n- ", "- first\n\nparagraph\n\n"),
+            // CommonMark 5.2: an empty list item cannot continue across a blank
+            // line.
+            ("- \n\n- ", "- \n\n"),
+            // Inner empty item on the same line as a sibling marker strips the
+            // inner marker first.
+            ("1. first\n2. - ", "1. first\n2. "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("nosib.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+
+        // Shift+Enter bypasses continuation indent and blank-line clearing.
+        let mut shift = crate::editor::Editor::new(
+            vec![Tab::new(
+                "shift.md".into(),
+                Document::new("- first\n- ".into()),
+            )],
+            false,
+        );
+        shift.tabs[0].selection = Selection::at(10);
+        press(&mut shift, KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(shift.tabs[0].document.source(), "- first\n- \n");
+
+        // Undo steps cleanly backward through Enter 3 -> Enter 2 -> Enter 1 ->
+        // initial text.
+        let mut undo = crate::editor::Editor::new(
+            vec![Tab::new("undo.md".into(), Document::new("1. one".into()))],
+            false,
+        );
+        undo.tabs[0].selection = Selection::at(6);
+        press(&mut undo, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut undo, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut undo, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(undo.tabs[0].document.source(), "1. one\n");
+        press(&mut undo, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(undo.tabs[0].document.source(), "1. one\n   ");
+        press(&mut undo, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(undo.tabs[0].document.source(), "1. one\n2. ");
+        press(&mut undo, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(undo.tabs[0].document.source(), "1. one");
+
+        // Marker-only opening items inside a blockquote continue the enclosing
+        // blockquote rather than dropping it.
+        for (quoted_marker, expected) in [("> 1.", "> 1.\n> "), ("> -", "> -\n> ")] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new(
+                    "qm.md".into(),
+                    Document::new(quoted_marker.into()),
+                )],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(quoted_marker.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected,
+                "{quoted_marker:?}"
+            );
+        }
+
+        // Clearing an empty blockquote or list inside a same-line footnote
+        // definition preserves the footnote marker.
+        for (initial, expected) in [
+            ("[^note]: > ", "[^note]: "),
+            ("> [^note]: > ", "> [^note]: "),
+            ("[^note]: - ", "[^note]: "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("fnq.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(initial.len());
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(editor.tabs[0].document.source(), expected, "{initial:?}");
+        }
+
+        // Nested quotes inside an indented child list item count the enclosing
+        // list indentation only once (6 spaces for `10. parent\n    - > text`).
+        let nested_quote = "10. parent\n    - > text";
+        let mut nq_editor = crate::editor::Editor::new(
+            vec![Tab::new("nq.md".into(), Document::new(nested_quote.into()))],
+            false,
+        );
+        nq_editor.tabs[0].selection = Selection::at(nested_quote.len());
+        press(&mut nq_editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            nq_editor.tabs[0].document.source(),
+            "10. parent\n    - > text\n      > "
+        );
+        for ch in "more".chars() {
+            press(&mut nq_editor, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        let nq_parsed = md_syntax::parse(
+            nq_editor.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        let mut has_code_block = false;
+        md_syntax::walk_blocks(&nq_parsed.blocks, |b| {
+            if matches!(b.kind, md_syntax::BlockKind::CodeBlock { .. }) {
+                has_code_block = true;
+            }
+        });
+        assert!(
+            !has_code_block,
+            "quoted continuation should stay a blockquote, not turn into code"
+        );
+
+        // Tab fallback on nested same-line list markers (`- 10. test`) uses
+        // the outermost marker width (2 spaces) so the line stays a list item.
+        let same_line_nested = "- 10. test";
+        let mut tab_editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "sln.md".into(),
+                Document::new(same_line_nested.into()),
+            )],
+            false,
+        );
+        tab_editor.tabs[0].selection = Selection::at(same_line_nested.len());
+        press(&mut tab_editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(tab_editor.tabs[0].document.source(), "  - 10. test");
+        let tab_parsed = md_syntax::parse(
+            tab_editor.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        assert!(matches!(
+            tab_parsed.blocks[0].kind,
+            md_syntax::BlockKind::List { .. }
+        ));
+
+        // Tab on a tab-separated quoted list (`>\t10. a\n>\t- b`) accounts for
+        // tab expansion and indents by 4 spaces to nest under `10. a`.
+        let tab_quote_list = ">\t10. a\n>\t- b";
+        let mut tq_editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "tq.md".into(),
+                Document::new(tab_quote_list.into()),
+            )],
+            false,
+        );
+        tq_editor.tabs[0].selection = Selection::at(tab_quote_list.len());
+        press(&mut tq_editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(tq_editor.tabs[0].document.source(), ">\t10. a\n>\t    - b");
+        let tq_parsed = md_syntax::parse(
+            tq_editor.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        let md_syntax::BlockKind::BlockQuote { children, .. } = &tq_parsed.blocks[0].kind else {
+            panic!("expected blockquote");
+        };
+        let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
+            panic!("expected outer ordered list");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0]
+                .children
+                .iter()
+                .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+            "expected `- b` nested inside `10. a`"
+        );
+
+        // Tab and Shift-Tab on standalone CR documents split lines on `\r`
+        // without touching preceding lines.
+        let cr_para = "para\r- first";
+        let mut cr_editor = crate::editor::Editor::new(
+            vec![Tab::new("crp.md".into(), Document::new(cr_para.into()))],
+            false,
+        );
+        cr_editor.tabs[0].selection = Selection::at(cr_para.len());
+        press(&mut cr_editor, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(cr_editor.tabs[0].document.source(), "para\r  - first");
+        press(&mut cr_editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(cr_editor.tabs[0].document.source(), "para\r- first");
+
+        // Compact blockquote + same-line list + inner blockquote (`>- > text`)
+        // emits the outer blockquote's separator space before the list's two
+        // continuation spaces (`>   > `) so the list item stays open.
+        let compact_nested_quote = ">- > text";
+        let mut cnq = crate::editor::Editor::new(
+            vec![Tab::new(
+                "cnq.md".into(),
+                Document::new(compact_nested_quote.into()),
+            )],
+            false,
+        );
+        cnq.tabs[0].selection = Selection::at(compact_nested_quote.len());
+        press(&mut cnq, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(cnq.tabs[0].document.source(), ">- > text\n>   > ");
+        for ch in "more".chars() {
+            press(&mut cnq, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        let cnq_parsed = md_syntax::parse(
+            cnq.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        let md_syntax::BlockKind::BlockQuote { children, .. } = &cnq_parsed.blocks[0].kind else {
+            panic!("expected outer blockquote");
+        };
+        assert_eq!(
+            children.len(),
+            1,
+            "inner quote continuation should remain inside the list item"
+        );
+
+        // Marker-only items that own content on subsequent lines (`- first\n-\n
+        // second`) are not empty and must keep their marker on Enter instead of
+        // merging into the previous item.
+        let non_empty_marker_only = "- first\n-\n  second";
+        let mut nemo = crate::editor::Editor::new(
+            vec![Tab::new(
+                "nemo.md".into(),
+                Document::new(non_empty_marker_only.into()),
+            )],
+            false,
+        );
+        nemo.tabs[0].selection = Selection::at(9);
+        press(&mut nemo, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(nemo.tabs[0].document.source(), "- first\n-\n\n  second");
+
+        // Footnote definitions inside blockquotes preserve the enclosing
+        // blockquote prefix on Enter.
+        let quoted_fn = "> [^note]: body";
+        let mut qfn = crate::editor::Editor::new(
+            vec![Tab::new("qfn.md".into(), Document::new(quoted_fn.into()))],
+            false,
+        );
+        qfn.tabs[0].selection = Selection::at(quoted_fn.len());
+        press(&mut qfn, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(qfn.tabs[0].document.source(), "> [^note]: body\n> ");
+
+        // Tab on a same-line footnote list (`[^note]: 10. first`) declines
+        // smart list indentation instead of turning the footnote definition
+        // into an indented code block.
+        let fn_list = "[^note]: 10. first";
+        let mut fn_tab = crate::editor::Editor::new(
+            vec![Tab::new("fnl.md".into(), Document::new(fn_list.into()))],
+            false,
+        );
+        fn_tab.tabs[0].selection = Selection::at(fn_list.len());
+        press(&mut fn_tab, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(fn_tab.tabs[0].document.source(), "[^note]: 10. first\t");
+
+        // Shift-Tab on a blank continuation line (`10. first\n    `) uses the
+        // preceding item's indent guide and returns directly to column 0.
+        let blank_cont = "10. first\n    ";
+        let mut bc_editor = crate::editor::Editor::new(
+            vec![Tab::new("bc.md".into(), Document::new(blank_cont.into()))],
+            false,
+        );
+        bc_editor.tabs[0].selection = Selection::at(blank_cont.len());
+        press(&mut bc_editor, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(bc_editor.tabs[0].document.source(), "10. first\n");
+
+        // Lists starting on the same line as a footnote definition use the
+        // footnote's 4-column continuation indent for Tab/Shift-Tab guides, so
+        // Tab on a nested child adds 2 spaces (keeping it a valid list item)
+        // and Shift-Tab returns it to the footnote's 4-column list indent.
+        let fn_child = "[^abc]: 10. first\n        - child";
+        let mut fnc = crate::editor::Editor::new(
+            vec![Tab::new("fnc.md".into(), Document::new(fn_child.into()))],
+            false,
+        );
+        fnc.tabs[0].selection = Selection::at(fn_child.len());
+        press(&mut fnc, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            fnc.tabs[0].document.source(),
+            "[^abc]: 10. first\n          - child"
+        );
+        let fnc_parsed = md_syntax::parse(
+            fnc.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        let md_syntax::BlockKind::FootnoteDefinition { children, .. } = &fnc_parsed.blocks[0].kind
+        else {
+            panic!("expected footnote definition");
+        };
+        let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
+            panic!("expected outer ordered list inside footnote");
+        };
+        assert!(
+            items[0]
+                .children
+                .iter()
+                .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+            "expected `- child` to remain a nested list item after Tab"
+        );
+
+        let mut fnc_out = crate::editor::Editor::new(
+            vec![Tab::new(
+                "fnc_out.md".into(),
+                Document::new(fn_child.into()),
+            )],
+            false,
+        );
+        fnc_out.tabs[0].selection = Selection::at(fn_child.len());
+        press(&mut fnc_out, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(
+            fnc_out.tabs[0].document.source(),
+            "[^abc]: 10. first\n    - child"
+        );
+        press(&mut fnc_out, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            fnc_out.tabs[0].document.source(),
+            "[^abc]: 10. first\n        - child"
+        );
+
+        let quoted_fn_child = "> [^abc]: 10. first\n>         - child";
+        let mut qfnc = crate::editor::Editor::new(
+            vec![Tab::new(
+                "qfnc.md".into(),
+                Document::new(quoted_fn_child.into()),
+            )],
+            false,
+        );
+        qfnc.tabs[0].selection = Selection::at(quoted_fn_child.len());
+        press(&mut qfnc, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(
+            qfnc.tabs[0].document.source(),
+            "> [^abc]: 10. first\n>     - child"
+        );
+        press(&mut qfnc, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            qfnc.tabs[0].document.source(),
+            "> [^abc]: 10. first\n>         - child"
+        );
+
+        // Marker-only items whose task checkbox appears on a subsequent line
+        // (`- first\n-\n  [x] content`, `- first\n-\n  [ ]`, `-\n  [ ] task`)
+        // keep their marker intact on Enter instead of merging into the
+        // preceding item or deleting the marker.
+        for (doc, cursor_pos, expected) in [
+            (
+                "- first\n-\n  [x] content",
+                9,
+                "- first\n-\n\n  [x] content",
+            ),
+            ("- first\n-\n  [ ]", 9, "- first\n-\n\n  [ ]"),
+            ("-\n  [ ] task", 1, "-\n\n  [ ] task"),
+        ] {
+            let mut mtask = crate::editor::Editor::new(
+                vec![Tab::new("mtask.md".into(), Document::new(doc.into()))],
+                false,
+            );
+            mtask.tabs[0].selection = Selection::at(cursor_pos);
+            press(&mut mtask, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(mtask.tabs[0].document.source(), expected, "{doc:?}");
+        }
+
+        // Tab on standalone wide markers (`10.`, `10. foo`, `-   foo`) indents
+        // by 2 spaces so they stay valid list items instead of turning into
+        // indented code blocks.
+        for (src, expected) in [
+            ("10.", "  10."),
+            ("10. foo", "  10. foo"),
+            ("-   foo", "  -   foo"),
+        ] {
+            let mut wide_ed = crate::editor::Editor::new(
+                vec![Tab::new("wide_sa.md".into(), Document::new(src.into()))],
+                false,
+            );
+            wide_ed.tabs[0].selection = Selection::at(src.len());
+            press(&mut wide_ed, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(wide_ed.tabs[0].document.source(), expected, "{src:?}");
+            let parsed = md_syntax::parse(
+                wide_ed.tabs[0].document.source(),
+                crate::markdown::md_syntax_options(),
+            );
+            assert!(
+                matches!(parsed.blocks[0].kind, md_syntax::BlockKind::List { .. }),
+                "expected {expected:?} to remain a list item"
+            );
+        }
+
+        // Tab-separated blockquote with a same-line nested list
+        // (`>\t- 10. a\n>\t  - b`) aligns `leading_indent_cols` with the
+        // parser's 1-column blockquote separator so Tab nests `- b` under
+        // `10. a` and Shift-Tab aligns it back with `-`.
+        let tab_nested = ">\t- 10. a\n>\t  - b";
+        let mut tned = crate::editor::Editor::new(
+            vec![Tab::new("tned.md".into(), Document::new(tab_nested.into()))],
+            false,
+        );
+        tned.tabs[0].selection = Selection::at(tab_nested.len());
+        press(&mut tned, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(tned.tabs[0].document.source(), ">\t- 10. a\n>\t      - b");
+        press(&mut tned, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(tned.tabs[0].document.source(), ">\t- 10. a\n>\t  - b");
+        press(&mut tned, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(tned.tabs[0].document.source(), ">\t- 10. a\n>\t- b");
+
+        // Indented footnote + same-line blockquote (`  [^abc]: > text`) uses
+        // the footnote's 4-column continuation indent (`    > `).
+        let indented_fn_q = "  [^abc]: > text";
+        let mut ifnq = crate::editor::Editor::new(
+            vec![Tab::new(
+                "ifnq.md".into(),
+                Document::new(indented_fn_q.into()),
+            )],
+            false,
+        );
+        ifnq.tabs[0].selection = Selection::at(indented_fn_q.len());
+        press(&mut ifnq, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(ifnq.tabs[0].document.source(), "  [^abc]: > text\n    > ");
+
+        // Selecting across list items and footnote definitions indents all
+        // selected lines uniformly (matching paragraphs, headings, and tables)
+        // and preserves the selection, while single-line Tab on a footnote-led
+        // line (`[^note]: 10. first`) declines list indentation.
+        for (src, expected) in [
+            ("- first\n\n[^note]: body", "  - first\n  \n  [^note]: body"),
+            ("[^note]: body\n- first", "  [^note]: body\n  - first"),
+            (
+                "[^note]: 10. first\n    - sibling",
+                "  [^note]: 10. first\n      - sibling",
+            ),
+            ("- [^note]: body", "  - [^note]: body"),
+            ("> - [^note]: body", ">   - [^note]: body"),
+        ] {
+            let mut mixed = crate::editor::Editor::new(
+                vec![Tab::new("mixed_fn.md".into(), Document::new(src.into()))],
+                false,
+            );
+            mixed.tabs[0].selection = Selection {
+                anchor: 0,
+                cursor: src.len(),
+                drag_reveal: None,
+            };
+            press(&mut mixed, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(mixed.tabs[0].document.source(), expected, "{src:?}");
+            assert_eq!(
+                mixed.tabs[0].selection.cursor,
+                expected.len(),
+                "selection end should stay at end of {expected:?}"
+            );
+        }
+
+        // Tab on a column-0 item beneath an indented parent (` - parent\n1.
+        // child`, `  - parent\n- child`) uses the parent's content column so
+        // the child nests under the parent on a single Tab press.
+        for (src, expected) in [
+            (" - parent\n1. child", " - parent\n   1. child"),
+            ("  - parent\n- child", "  - parent\n    - child"),
+        ] {
+            let mut ind_p = crate::editor::Editor::new(
+                vec![Tab::new("ind_p.md".into(), Document::new(src.into()))],
+                false,
+            );
+            ind_p.tabs[0].selection = Selection::at(src.len());
+            press(&mut ind_p, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(ind_p.tabs[0].document.source(), expected, "{src:?}");
+            let parsed = md_syntax::parse(
+                ind_p.tabs[0].document.source(),
+                crate::markdown::md_syntax_options(),
+            );
+            let md_syntax::BlockKind::List { items, .. } = &parsed.blocks[0].kind else {
+                panic!("expected outer list for {expected:?}");
+            };
+            assert_eq!(items.len(), 1);
+            assert!(
+                items[0]
+                    .children
+                    .iter()
+                    .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+                "expected child to nest under indented parent in {expected:?}"
+            );
+        }
+
+        // Empty list item separated by a blank line (`10.\n\n- child`) cannot
+        // accept a child under CommonMark 5.2, so Tab uses the 2-space
+        // standalone fallback instead of turning `- child` into indented code.
+        let empty_gap_tab = "10.\n\n- child";
+        let mut egt = crate::editor::Editor::new(
+            vec![Tab::new(
+                "egt.md".into(),
+                Document::new(empty_gap_tab.into()),
+            )],
+            false,
+        );
+        egt.tabs[0].selection = Selection::at(empty_gap_tab.len());
+        press(&mut egt, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(egt.tabs[0].document.source(), "10.\n\n  - child");
+        let egt_parsed = md_syntax::parse(
+            egt.tabs[0].document.source(),
+            crate::markdown::md_syntax_options(),
+        );
+        assert!(
+            matches!(
+                egt_parsed.blocks.last().map(|b| &b.kind),
+                Some(md_syntax::BlockKind::List { .. })
+            ),
+            "expected `- child` to stay a list item instead of becoming indented code"
+        );
+
+        // Pressing Enter at the end of a table header indented inside a list
+        // item inserts a plain newline instead of a list marker (`2. `).
+        let list_table = "1. intro\n   | a | b |\n   | - | - |";
+        let mut lt_ed = crate::editor::Editor::new(
+            vec![Tab::new("lt.md".into(), Document::new(list_table.into()))],
+            false,
+        );
+        let hdr_end = list_table.find("\n   | - | - |").unwrap();
+        lt_ed.tabs[0].selection = Selection::at(hdr_end);
+        press(&mut lt_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            lt_ed.tabs[0].document.source(),
+            "1. intro\n   | a | b |\n\n   | - | - |"
+        );
+
+        // A table header starting with `2.` after an open paragraph
+        // (`a\n2. a | b\n| - | - |`) stays a table header rather than
+        // triggering ordered list continuation on Enter.
+        let para_tbl = "a\n2. a | b\n| - | - |";
+        let mut pt_ed = crate::editor::Editor::new(
+            vec![Tab::new("pt.md".into(), Document::new(para_tbl.into()))],
+            false,
+        );
+        let pt_hdr_end = para_tbl.find("\n| - | - |").unwrap();
+        pt_ed.tabs[0].selection = Selection::at(pt_hdr_end);
+        press(&mut pt_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(pt_ed.tabs[0].document.source(), "a\n2. a | b\n\n| - | - |");
+
+        // Selecting a list item together with a nested footnote definition
+        // (`- parent\n  [^note]: body`, `10. parent\n    [^note]: body`)
+        // indents the nested footnote alongside its parent so it stays inside
+        // the list item.
+        for (src, expected) in [
+            ("- parent\n  [^note]: body", "  - parent\n    [^note]: body"),
+            (
+                "10. parent\n    [^note]: body",
+                "  10. parent\n      [^note]: body",
+            ),
+        ] {
+            let mut nested_fn = crate::editor::Editor::new(
+                vec![Tab::new("nfn.md".into(), Document::new(src.into()))],
+                false,
+            );
+            nested_fn.tabs[0].selection = Selection {
+                anchor: 0,
+                cursor: src.len(),
+                drag_reveal: None,
+            };
+            press(&mut nested_fn, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(nested_fn.tabs[0].document.source(), expected, "{src:?}");
+            assert_eq!(nested_fn.tabs[0].selection.cursor, expected.len());
+            let parsed = md_syntax::parse(
+                nested_fn.tabs[0].document.source(),
+                crate::markdown::md_syntax_options(),
+            );
+            let md_syntax::BlockKind::List { items, .. } = &parsed.blocks[0].kind else {
+                panic!("expected outer list for {expected:?}");
+            };
+            assert!(
+                items[0]
+                    .children
+                    .iter()
+                    .any(|b| matches!(b.kind, md_syntax::BlockKind::FootnoteDefinition { .. })),
+                "expected footnote definition to stay nested inside list item in {expected:?}"
+            );
+        }
+
+        // Pressing Tab on a compact blockquote list item (`> - parent\n>1.
+        // child`, `>- parent\n>- child`, `>> - parent\n>>1. child`) inserts
+        // the blockquote's optional separator space plus the required list
+        // indentation so the item nests inside the parent list.
+        for (src, expected) in [
+            ("> - parent\n>1. child", "> - parent\n>   1. child"),
+            (">- parent\n>- child", ">- parent\n>   - child"),
+            (">> - parent\n>>1. child", ">> - parent\n>>   1. child"),
+        ] {
+            let mut cq_tab = crate::editor::Editor::new(
+                vec![Tab::new("cqt.md".into(), Document::new(src.into()))],
+                false,
+            );
+            cq_tab.tabs[0].selection = Selection::at(src.len());
+            press(&mut cq_tab, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(cq_tab.tabs[0].document.source(), expected, "{src:?}");
+            assert_eq!(cq_tab.tabs[0].selection.cursor, expected.len());
+            let parsed = md_syntax::parse(
+                cq_tab.tabs[0].document.source(),
+                crate::markdown::md_syntax_options(),
+            );
+            let mut list_count = 0usize;
+            md_syntax::walk_blocks(&parsed.blocks, |b| {
+                if matches!(b.kind, md_syntax::BlockKind::List { .. }) {
+                    list_count += 1;
+                }
+            });
+            assert_eq!(
+                list_count, 2,
+                "expected compact quoted child to nest inside parent in {expected:?}"
+            );
+        }
+
+        // Pressing Enter on an empty sibling after an indented code block
+        // inside a list item (`- first\n\n      code\n- `) continues with
+        // matching indentation on Enter 1 and restores column 0 on Enter 2.
+        // Trailing continuation blanks after indented code or tables (including
+        // inside blockquotes) also clear cleanly.
+        let code_list = "- first\n\n      code\n- ";
+        let mut cl_ed = crate::editor::Editor::new(
+            vec![Tab::new("cl.md".into(), Document::new(code_list.into()))],
+            false,
+        );
+        cl_ed.tabs[0].selection = Selection::at(code_list.len());
+        press(&mut cl_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(cl_ed.tabs[0].document.source(), "- first\n\n      code\n  ");
+        press(&mut cl_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(cl_ed.tabs[0].document.source(), "- first\n\n      code\n");
+
+        for (src, expected) in [
+            ("> -     code\n>   ", "> -     code\n> "),
+            ("- | a | b |\n  | - | - |\n  ", "- | a | b |\n  | - | - |\n"),
+        ] {
+            let mut tb_ed = crate::editor::Editor::new(
+                vec![Tab::new("tb.md".into(), Document::new(src.into()))],
+                false,
+            );
+            tb_ed.tabs[0].selection = Selection::at(src.len());
+            press(&mut tb_ed, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(tb_ed.tabs[0].document.source(), expected, "{src:?}");
+        }
+
+        // A multi-line Setext heading inside a list item (`- [x] title\n
+        // more\n  ===`) is not a task item, so Enter on line 0 continues with
+        // `- ` instead of `- [ ] `.
+        let setext_item = "- [x] title\n  more\n  ===";
+        let mut sx_ed = crate::editor::Editor::new(
+            vec![Tab::new("sx.md".into(), Document::new(setext_item.into()))],
+            false,
+        );
+        sx_ed.tabs[0].selection = Selection::at(11);
+        press(&mut sx_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            sx_ed.tabs[0].document.source(),
+            "- [x] title\n- \n  more\n  ==="
+        );
+
+        // Nested blockquotes after a started list item (`- > -`,
+        // `- > -\n  >   second`, `- > [^note]: body`, `> - > [^note]: body`,
+        // `- > - ~~~`) preserve their active blockquote continuation when
+        // Enter leaves a marker intact or opens a fenced code block.
+        for (src, cursor_at, expected) in [
+            ("- > -", 5, "- > -\n  > "),
+            ("- > -\n  >   second", 5, "- > -\n  > \n  >   second"),
+            ("- > [^note]: body", 17, "- > [^note]: body\n  > "),
+            ("- > [^note]: body", 1, "-\n > [^note]: body"),
+            ("> - > [^note]: body", 19, "> - > [^note]: body\n>   > "),
+            ("> - ~~~", 7, "> - ~~~\n> "),
+            ("- > ~~~", 7, "- > ~~~\n  > "),
+            ("- > - ~~~", 9, "- > - ~~~\n  > "),
+        ] {
+            let mut nq_ed = crate::editor::Editor::new(
+                vec![Tab::new("nq.md".into(), Document::new(src.into()))],
+                false,
+            );
+            nq_ed.tabs[0].selection = Selection::at(cursor_at);
+            press(&mut nq_ed, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(nq_ed.tabs[0].document.source(), expected, "{src:?}");
+        }
+
+        // Uniform Tab/Shift-Tab round-trips cleanly across mixed list/footnote
+        // selections, moves nested footnotes with their selected parent list
+        // item, and indents list items inside an enclosing footnote directly.
+        let roundtrip_fn = "- item\n\n[^note]: body\n\n    more";
+        let mut rtf_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "rtf.md".into(),
+                Document::new(roundtrip_fn.into()),
+            )],
+            false,
+        );
+        rtf_ed.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: roundtrip_fn.len(),
+            drag_reveal: None,
+        };
+        press(&mut rtf_ed, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            rtf_ed.tabs[0].document.source(),
+            "  - item\n  \n  [^note]: body\n  \n      more"
+        );
+        press(&mut rtf_ed, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(rtf_ed.tabs[0].document.source(), roundtrip_fn);
+
+        let nested_fn_body = "- outer\n- parent\n  [^note]: body\n\n      more";
+        let mut nfb_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "nfb.md".into(),
+                Document::new(nested_fn_body.into()),
+            )],
+            false,
+        );
+        nfb_ed.tabs[0].selection = Selection {
+            anchor: "- outer\n".len(),
+            cursor: nested_fn_body.len(),
+            drag_reveal: None,
+        };
+        press(&mut nfb_ed, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            nfb_ed.tabs[0].document.source(),
+            "- outer\n  - parent\n    [^note]: body\n  \n        more"
+        );
+        press(&mut nfb_ed, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(nfb_ed.tabs[0].document.source(), nested_fn_body);
+
+        let list_in_fn = "[^note]:\n    - parent\n    - child";
+        let mut lif_ed = crate::editor::Editor::new(
+            vec![Tab::new("lif.md".into(), Document::new(list_in_fn.into()))],
+            false,
+        );
+        lif_ed.tabs[0].selection = Selection::at(list_in_fn.len());
+        press(&mut lif_ed, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            lif_ed.tabs[0].document.source(),
+            "[^note]:\n    - parent\n      - child"
+        );
+
+        let fn_list_child = "[^note]: 10. first\n    - sibling\n      # heading";
+        let mut flc_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "flc.md".into(),
+                Document::new(fn_list_child.into()),
+            )],
+            false,
+        );
+        flc_ed.tabs[0].selection = Selection {
+            anchor: "[^note]: 10. first\n".len(),
+            cursor: fn_list_child.len(),
+            drag_reveal: None,
+        };
+        press(&mut flc_ed, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            flc_ed.tabs[0].document.source(),
+            "[^note]: 10. first\n        - sibling\n          # heading"
+        );
+        press(&mut flc_ed, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(flc_ed.tabs[0].document.source(), fn_list_child);
+
+        // Column-based blank continuation clear also clears equivalent-column
+        // whitespace such as a single tab (4 cols) after `10. first`.
+        let tab_blank = "10. first\n\t";
+        let mut tb_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "tab_blank.md".into(),
+                Document::new(tab_blank.into()),
+            )],
+            false,
+        );
+        tb_ed.tabs[0].selection = Selection::at(tab_blank.len());
+        press(&mut tb_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(tb_ed.tabs[0].document.source(), "10. first\n");
+
+        // Tab followed by Shift-Tab on an ordered parent + nested child with
+        // no preceding indent guide uses matching fallback steps (2 columns)
+        // so reversing the indentation preserves the original hierarchy.
+        for (src, indented) in [
+            ("1. first\n   - child", "  1. first\n     - child"),
+            ("10. first\n    - child", "  10. first\n      - child"),
+        ] {
+            let mut ord_rt = crate::editor::Editor::new(
+                vec![Tab::new("ord_rt.md".into(), Document::new(src.into()))],
+                false,
+            );
+            ord_rt.tabs[0].selection = Selection {
+                anchor: 0,
+                cursor: src.len(),
+                drag_reveal: None,
+            };
+            press(&mut ord_rt, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(ord_rt.tabs[0].document.source(), indented, "{src:?}");
+            press(&mut ord_rt, KeyCode::BackTab, KeyModifiers::SHIFT);
+            assert_eq!(ord_rt.tabs[0].document.source(), src, "{src:?}");
+        }
     }
 }
