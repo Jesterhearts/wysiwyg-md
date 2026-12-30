@@ -19,12 +19,11 @@ use crate::layout::ImageLabelKind;
 use crate::layout::Page;
 use crate::layout::Row;
 use crate::markdown::Script;
-use crate::style::AnsiColor;
-use crate::style::MATCH_STYLE;
 use crate::style::Rect;
 use crate::style::Reset;
-use crate::style::SELECTION_STYLE;
 use crate::style::Style;
+use crate::theme::Theme;
+use crate::theme::fg_style;
 
 pub(super) fn clear_screen_preserving_images(
     out: &mut impl Write,
@@ -201,19 +200,23 @@ pub(super) fn image_label_style(
     kind: ImageLabelKind,
     selected: bool,
     matched: bool,
+    theme: &Theme,
 ) -> Style {
     if selected {
-        return SELECTION_STYLE;
+        return theme.ui.selection.layer_over(theme.base_style());
     }
     if matched {
-        return MATCH_STYLE;
+        return theme.ui.search_match.layer_over(theme.base_style());
     }
+    let link_color = theme.markdown.link.or(theme.semantic.accent);
     match kind {
-        ImageLabelKind::Caption => Style::new().dimmed().italic(),
-        ImageLabelKind::Loading => Style::new().dimmed(),
-        ImageLabelKind::Plain => AnsiColor::Cyan.on_default(),
-        ImageLabelKind::Remote => AnsiColor::Cyan.on_default().underline(),
-        ImageLabelKind::Missing | ImageLabelKind::Error => AnsiColor::Red.on_default(),
+        ImageLabelKind::Caption => theme.on_canvas(theme.semantic.dim).italic(),
+        ImageLabelKind::Loading => theme.on_canvas(theme.semantic.dim),
+        ImageLabelKind::Plain => theme.on_canvas(fg_style(link_color)),
+        ImageLabelKind::Remote => theme.on_canvas(fg_style(link_color)).underline(),
+        ImageLabelKind::Missing | ImageLabelKind::Error => {
+            theme.on_canvas(fg_style(theme.semantic.error))
+        }
     }
 }
 
@@ -223,6 +226,7 @@ pub(super) fn draw_block_image_row(
     y: u16,
     x: u16,
     block: &BlockImageRow,
+    theme: &Theme,
 ) {
     let avail = width.saturating_sub(x);
     if avail == 0 {
@@ -240,9 +244,9 @@ pub(super) fn draw_block_image_row(
             let visible_cols = (*cols).min(avail);
             if image_id.is_none() {
                 let style = if *selected {
-                    SELECTION_STYLE
+                    theme.ui.selection.layer_over(theme.base_style())
                 } else {
-                    Style::new().dimmed()
+                    theme.on_canvas(theme.semantic.dim)
                 };
                 let line = placeholder_box_row(*slice_row, *total_rows, visible_cols);
                 screen.set_string(x, y, line, style);
@@ -254,7 +258,7 @@ pub(super) fn draw_block_image_row(
                     marker_x,
                     y,
                     " ",
-                    Style::new().bg_color(Some(AnsiColor::Blue.into())),
+                    Style::new().bg_color(Some(theme.ui.selection_marker_fg())),
                 );
             }
         }
@@ -265,7 +269,7 @@ pub(super) fn draw_block_image_row(
             matched,
             ..
         } => {
-            let style = image_label_style(*kind, *selected, *matched);
+            let style = image_label_style(*kind, *selected, *matched, theme);
             screen.set_stringn(x, y, text, usize::from(avail), style);
         }
         BlockImageRow::Blank => {}
@@ -300,7 +304,7 @@ pub(crate) fn scaled(
     row: &Row,
     y: u16,
 ) -> io::Result<()> {
-    scaled_excluding(out, row, y, true, None)
+    scaled_excluding(out, row, y, true, None, &Theme::default_ansi())
 }
 
 fn heading_fraction(
@@ -340,6 +344,7 @@ pub(crate) fn unscaled_osc66_excluding(
     area_width: u16,
     curly_underlines: bool,
     excluded: Option<Rect>,
+    theme: &Theme,
 ) -> io::Result<()> {
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
@@ -356,7 +361,7 @@ pub(crate) fn unscaled_osc66_excluding(
         if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, 1)) {
             continue;
         }
-        let style = glyph_style(glyph, curly_underlines, false, true);
+        let style = glyph_style(glyph, curly_underlines, false, theme);
         if current_style != Some(style) {
             write_style_transition(out, current_style.unwrap_or_default(), style)?;
             current_style = Some(style);
@@ -392,6 +397,7 @@ pub(crate) fn scaled_excluding(
     y: u16,
     curly_underlines: bool,
     excluded: Option<Rect>,
+    theme: &Theme,
 ) -> io::Result<()> {
     let mut current_style: Option<Style> = None;
     for glyph in &row.glyphs {
@@ -402,7 +408,7 @@ pub(crate) fn scaled_excluding(
         if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, row.scale)) {
             continue;
         }
-        let style = glyph_style(glyph, curly_underlines, true, false);
+        let style = glyph_style(glyph, curly_underlines, true, theme);
         if current_style != Some(style) {
             write_style_transition(out, current_style.unwrap_or_default(), style)?;
             current_style = Some(style);
@@ -909,6 +915,7 @@ mod tests {
             true,
             false,
             Some(&mut store),
+            &crate::theme::Theme::default_ansi(),
         )
         .unwrap();
         let help_frame = String::from_utf8(help_buf).unwrap();
@@ -1209,6 +1216,7 @@ mod tests {
         // Popup overlapping right half of scaled em-dash (cols 3..9) excludes
         // it, while popup starting at col 9 preserves it.
         let mut h1_excluded = Vec::new();
+        let default_theme = crate::theme::Theme::default_ansi();
         super::scaled_excluding(
             &mut h1_excluded,
             h1,
@@ -1220,6 +1228,7 @@ mod tests {
                 width: 4,
                 height: 3,
             }),
+            &default_theme,
         )
         .unwrap();
         let h1_ex_wire = String::from_utf8(h1_excluded).unwrap();
@@ -1251,6 +1260,7 @@ mod tests {
                 width: 5,
                 height: 3,
             }),
+            &default_theme,
         )
         .unwrap();
         assert!(body_excluded.is_empty());
@@ -1268,6 +1278,7 @@ mod tests {
                 width: 5,
                 height: 3,
             }),
+            &default_theme,
         )
         .unwrap();
         let body_wire = String::from_utf8(body_kept).unwrap();
@@ -1285,8 +1296,10 @@ mod tests {
         let body = &page.rows[0];
         let body_text: String = body.glyphs.iter().map(|g| g.text).collect();
         assert_eq!(body_text, "210 and H2O and xa\u{2600}b");
+        let default_theme = crate::theme::Theme::default_ansi();
         let mut wire_buf = Vec::new();
-        super::unscaled_osc66_excluding(&mut wire_buf, body, 0, 60, true, None).unwrap();
+        super::unscaled_osc66_excluding(&mut wire_buf, body, 0, 60, true, None, &default_theme)
+            .unwrap();
         let wire = String::from_utf8(wire_buf).unwrap();
         assert!(wire.contains("\x1b]66;n=1:d=2:v=0:h=2;1\x1b\\"));
         assert!(wire.contains("\x1b]66;n=1:d=2:v=0:h=2;0\x1b\\"));
@@ -1308,6 +1321,7 @@ mod tests {
                 width: 1,
                 height: 1,
             }),
+            &default_theme,
         )
         .unwrap();
         let pop_wire = String::from_utf8(pop_buf).unwrap();
@@ -1332,7 +1346,16 @@ mod tests {
 
         // Row 3: table header row also emits OSC 66 for script cells.
         let mut tbl_buf = Vec::new();
-        super::unscaled_osc66_excluding(&mut tbl_buf, &page.rows[3], 6, 60, true, None).unwrap();
+        super::unscaled_osc66_excluding(
+            &mut tbl_buf,
+            &page.rows[3],
+            6,
+            60,
+            true,
+            None,
+            &default_theme,
+        )
+        .unwrap();
         let tbl_wire = String::from_utf8(tbl_buf).unwrap();
         assert!(tbl_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;3\x1b\\"));
         assert!(tbl_wire.contains("\x1b]66;n=1:d=2:v=1:h=2;2\x1b\\"));
@@ -1483,8 +1506,16 @@ mod tests {
         let html_text: String = html_kitty.rows[0].glyphs.iter().map(|g| g.text).collect();
         assert_eq!(html_text, "210 and H2O");
         let mut html_buf = Vec::new();
-        super::unscaled_osc66_excluding(&mut html_buf, &html_kitty.rows[0], 0, 60, true, None)
-            .unwrap();
+        super::unscaled_osc66_excluding(
+            &mut html_buf,
+            &html_kitty.rows[0],
+            0,
+            60,
+            true,
+            None,
+            &default_theme,
+        )
+        .unwrap();
         let html_wire = String::from_utf8(html_buf).unwrap();
         assert!(html_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;1\x1b\\"));
         assert!(html_wire.contains("\x1b]66;n=1:d=2:v=0:h=2;0\x1b\\"));
@@ -1509,8 +1540,16 @@ mod tests {
             let plain_text: String = plain.rows[0].glyphs.iter().map(|g| g.text).collect();
             assert_eq!(plain_text, "2^10^ and H~2~O and x^a\u{2600}b^");
             let mut plain_buf = Vec::new();
-            super::unscaled_osc66_excluding(&mut plain_buf, &plain.rows[0], 0, 60, true, None)
-                .unwrap();
+            super::unscaled_osc66_excluding(
+                &mut plain_buf,
+                &plain.rows[0],
+                0,
+                60,
+                true,
+                None,
+                &default_theme,
+            )
+            .unwrap();
             let plain_wire = String::from_utf8(plain_buf).unwrap();
             assert!(!plain_wire.contains("n=1:d=2"));
         }

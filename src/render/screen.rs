@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::style::Ansi256Color;
 use crate::style::Color;
+use crate::style::Effects;
 use crate::style::RESET_UNDERLINE_COLOR;
 use crate::style::Reset;
 use crate::style::Style;
@@ -36,13 +37,6 @@ pub struct Span {
 }
 
 impl Span {
-    pub fn raw(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            style: Style::new(),
-        }
-    }
-
     pub fn styled(
         content: impl Into<String>,
         style: Style,
@@ -51,11 +45,6 @@ impl Span {
             content: content.into(),
             style,
         }
-    }
-
-    pub fn bold(mut self) -> Self {
-        self.style = self.style.bold();
-        self
     }
 
     pub fn width(&self) -> usize {
@@ -141,12 +130,18 @@ impl Cell {
     }
 
     pub fn is_blank_default(&self) -> bool {
-        self.symbol == CellSymbol::Space && self.style == Style::new()
+        self.symbol == CellSymbol::Space
+            && self.style.get_bg_color().is_none()
+            && self.style.get_effects() == Effects::new()
+            && self.style.get_underline_color().is_none()
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset_with_style(
+        &mut self,
+        style: Style,
+    ) {
         self.symbol = CellSymbol::Space;
-        self.style = Style::new();
+        self.style = style;
         self.width = 1;
         self.skip = false;
     }
@@ -155,6 +150,7 @@ impl Cell {
 pub struct Screen {
     width: u16,
     height: u16,
+    base_style: Style,
     cells: Vec<Cell>,
 }
 
@@ -167,10 +163,12 @@ impl Screen {
         Self {
             width,
             height,
+            base_style: Style::new(),
             cells: vec![Cell::default(); len],
         }
     }
 
+    #[cfg(test)]
     /// Reuses the cell backing store for a new frame of `(width, height)`,
     /// clearing all cells without reallocating when capacity suffices.
     pub fn resize_and_clear(
@@ -178,14 +176,32 @@ impl Screen {
         width: u16,
         height: u16,
     ) {
+        self.resize_and_clear_with_style(width, height, Style::new());
+    }
+
+    /// Reuses the cell backing store for a new frame of `(width, height)`,
+    /// filling every cell with `base_style`.
+    pub fn resize_and_clear_with_style(
+        &mut self,
+        width: u16,
+        height: u16,
+        base_style: Style,
+    ) {
         self.width = width;
         self.height = height;
+        self.base_style = base_style;
         let len = usize::from(width) * usize::from(height);
         self.cells.truncate(len);
         for cell in &mut self.cells {
-            cell.reset();
+            cell.reset_with_style(base_style);
         }
-        self.cells.resize(len, Cell::default());
+        self.cells.resize(
+            len,
+            Cell {
+                style: base_style,
+                ..Cell::default()
+            },
+        );
     }
 
     pub const fn width(&self) -> u16 {
@@ -213,6 +229,7 @@ impl Screen {
         if x >= self.width || y >= self.height {
             return;
         }
+        let base_style = self.base_style;
         // If overwriting a trailing cell of an earlier wide glyph, clear the
         // entire wide glyph so no half-character remains on screen.
         if self[(x, y)].skip {
@@ -223,7 +240,7 @@ impl Screen {
             let lead_w = u16::from(self[(lead, y)].width.max(1));
             let end = lead.saturating_add(lead_w).min(self.width);
             for cx in lead..end {
-                self[(cx, y)].reset();
+                self[(cx, y)].reset_with_style(base_style);
             }
             return;
         }
@@ -233,7 +250,7 @@ impl Screen {
         if prev_w > 1 {
             let end = x.saturating_add(prev_w).min(self.width);
             for cx in (x + 1)..end {
-                self[(cx, y)].reset();
+                self[(cx, y)].reset_with_style(base_style);
             }
         }
     }
@@ -303,7 +320,7 @@ impl Screen {
             cell.skip = false;
             for cx in (col + 1)..end_col {
                 let tail = &mut self[(cx, y)];
-                tail.reset();
+                tail.reset_with_style(style);
                 tail.skip = true;
             }
             col = end_col;
@@ -333,6 +350,7 @@ impl Screen {
         col
     }
 
+    #[cfg(test)]
     pub fn clear_rect(
         &mut self,
         rect_x: u16,
@@ -340,12 +358,23 @@ impl Screen {
         width: u16,
         height: u16,
     ) {
+        self.clear_rect_with_style(rect_x, rect_y, width, height, self.base_style);
+    }
+
+    pub fn clear_rect_with_style(
+        &mut self,
+        rect_x: u16,
+        rect_y: u16,
+        width: u16,
+        height: u16,
+        style: Style,
+    ) {
         let right = rect_x.saturating_add(width).min(self.width);
         let bottom = rect_y.saturating_add(height).min(self.height);
         for y in rect_y..bottom {
             for x in rect_x..right {
                 self.clear_overlapping_wide(x, y);
-                self[(x, y)].reset();
+                self[(x, y)].reset_with_style(style);
             }
         }
     }

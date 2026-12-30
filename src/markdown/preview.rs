@@ -1657,7 +1657,7 @@ mod tests {
             sub.span_count(),
             full.span_count()
         );
-        assert!(md.formats[start].foreground.is_some());
+        assert!(md.formats[start].foreground.explicit().is_some());
     }
 
     #[test]
@@ -1795,8 +1795,8 @@ mod tests {
             usize::MAX,
             None,
         );
-        assert!(m1.formats[8].foreground.is_some());
-        assert!(m2.formats[second_start + 8].foreground.is_some());
+        assert!(m1.formats[8].foreground.explicit().is_some());
+        assert!(m2.formats[second_start + 8].foreground.explicit().is_some());
         // Edit the paragraph in between; the first fence stays in place and the
         // second fence shifts by +4 bytes while preserving syntax colors.
         let before = Rope::from(src);
@@ -1812,7 +1812,12 @@ mod tests {
             usize::MAX,
             None,
         );
-        assert!(m2_after.formats[shifted + 8].foreground.is_some());
+        assert!(
+            m2_after.formats[shifted + 8]
+                .foreground
+                .explicit()
+                .is_some()
+        );
 
         // 2. Editing a self-contained `<em>this</em>` paragraph in a large doc
         //    stays incremental without re-parsing all blocks for HTML state.

@@ -14,7 +14,6 @@ use super::decode::DecodeError;
 use super::decode::MAX_BLOCK_ROWS;
 use super::svg::render_svg_bytes_to_canvas;
 use super::types::MathDecodeSource;
-use crate::terminal::TerminalTheme;
 
 const MAX_MATH_BYTES: usize = 16 * 1024;
 const MAX_MATH_EM: f64 = 1000.0;
@@ -39,11 +38,12 @@ pub(super) struct MathLayout {
     pub(super) y_offset: u32,
 }
 
-pub(super) fn math_ink_color(theme: TerminalTheme) -> Color {
-    match theme {
-        TerminalTheme::Dark => Color::rgb(0.90, 0.90, 0.90),
-        TerminalTheme::Light => Color::rgb(0.10, 0.10, 0.10),
-    }
+pub(super) fn math_ink_color(ink: [u8; 3]) -> Color {
+    Color::rgb(
+        f32::from(ink[0]) / 255.0,
+        f32::from(ink[1]) / 255.0,
+        f32::from(ink[2]) / 255.0,
+    )
 }
 
 fn sanitize_math_error(raw: &str) -> String {
@@ -219,11 +219,11 @@ pub(super) fn compute_math_layout(
 pub(super) fn render_math_svg(
     latex: &str,
     display: bool,
-    theme: TerminalTheme,
+    ink: [u8; 3],
     font_size: f64,
     padding: f64,
 ) -> Result<String, String> {
-    let list = layout_math_display_list(latex, display, math_ink_color(theme))?;
+    let list = layout_math_display_list(latex, display, math_ink_color(ink))?;
     let opts = SvgOptions {
         font_size,
         padding,
@@ -248,7 +248,7 @@ pub(super) fn render_math_canvas(
     let svg = render_math_svg(
         &source.latex,
         source.display,
-        source.theme,
+        source.ink,
         font_size,
         padding,
     )
@@ -315,7 +315,14 @@ mod tests {
 
         // 1. Inline math produces a standalone path SVG and bright ink on dark
         //    theme, dark ink on light theme.
-        let svg_dark = render_math_svg("E = mc^2", false, TerminalTheme::Dark, 14.4, 1.0).unwrap();
+        let svg_dark = render_math_svg(
+            "E = mc^2",
+            false,
+            crate::theme::default_math_ink(TerminalTheme::Dark),
+            14.4,
+            1.0,
+        )
+        .unwrap();
         assert!(svg_dark.starts_with("<svg "));
         assert!(svg_dark.contains("<path"));
         assert!(!svg_dark.contains("<text"));

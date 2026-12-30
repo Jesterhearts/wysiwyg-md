@@ -36,7 +36,6 @@ use super::Target;
 use super::md_syntax_options;
 use super::syntax;
 use super::syntax::FenceRunsCache;
-use crate::style::AnsiColor;
 use crate::style::Effects;
 
 pub(crate) fn frontmatter_end(text: &str) -> usize {
@@ -295,6 +294,7 @@ pub(super) fn build_index_from_blocks_with_html(
                                         clean.first_line_start..clean.underline_end,
                                         Style::SetextHeading {
                                             level: level.as_usize(),
+                                            content_start: clean.content_start,
                                             content_end: clean.content_end,
                                             underline_start: clean.underline_start,
                                             underline_full_end: clean.underline_full_end,
@@ -339,11 +339,10 @@ pub(super) fn build_index_from_blocks_with_html(
                         children,
                     } => {
                         let callout = alert.map(|a| Callout::from_alert(a.kind));
-                        let color = callout.map_or(AnsiColor::BrightBlack.into(), Callout::color);
                         for m in marker_ranges {
                             let mr = m.start()..m.end();
                             if clip_overlaps(clip_window.as_ref(), &mr) {
-                                result.push(mr, Style::QuoteBar(color));
+                                result.push(mr, Style::QuoteBar(callout));
                             }
                         }
                         if let (Some(a), Some(c)) = (alert, callout) {
@@ -663,10 +662,9 @@ fn visit_inlines(
                             }
                             result.push(
                                 r,
-                                Style::Inline {
+                                Style::InlineCode {
                                     open: *ticks,
                                     close: *ticks,
-                                    effects: Effects::INVERT,
                                 },
                             );
                         }
@@ -1190,6 +1188,7 @@ pub(super) fn line_start_source(
 
 pub(super) struct CleanSetext {
     pub first_line_start: usize,
+    pub content_start: usize,
     pub content_end: usize,
     pub underline_start: usize,
     pub underline_end: usize,
@@ -1220,6 +1219,7 @@ pub(super) fn clean_setext_heading(
     }
     Some(CleanSetext {
         first_line_start,
+        content_start: content.start(),
         content_end: content.end(),
         underline_start,
         underline_end,
@@ -1419,7 +1419,10 @@ mod tests {
                 None,
             );
             let pos = fm_src.find(needle).unwrap();
-            assert!(md.formats[pos].foreground.is_some(), "{fm_src:?}");
+            assert!(
+                md.formats[pos].foreground.explicit().is_some(),
+                "{fm_src:?}"
+            );
         }
 
         // Mid-document horizontal rules are never misparsed as frontmatter even
@@ -1504,7 +1507,7 @@ mod tests {
         assert!(md.formats[inline_range.start].is_hidden());
         assert!(md.formats[inline_range.end - 1].is_hidden());
         assert_eq!(
-            md.formats[inline_range.start + 1].foreground,
+            md.formats[inline_range.start + 1].foreground.explicit(),
             Some(AnsiColor::Cyan.into())
         );
 
@@ -1512,7 +1515,7 @@ mod tests {
         assert!(!revealed.formats[inline_range.start].is_hidden());
         assert!(!revealed.formats[inline_range.end - 1].is_hidden());
         assert_eq!(
-            revealed.formats[inline_range.start].foreground,
+            revealed.formats[inline_range.start].foreground.explicit(),
             Some(AnsiColor::Cyan.into())
         );
 

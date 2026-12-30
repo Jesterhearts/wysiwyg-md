@@ -20,6 +20,8 @@ pub struct ConfigSnapshot {
     pub has_auto_kitty: bool,
     pub format_on_save: bool,
     pub format_width: NonZeroU16,
+    pub theme_name: String,
+    pub theme_background: bool,
 }
 
 /// Directly executable editor action surfaced in the command palette.
@@ -30,6 +32,7 @@ pub enum EditorCommand {
     ToggleSpellcheck,
     SetKittyMode(KittyMode),
     ToggleFormatOnSave,
+    ToggleThemeBackground,
     // Files and tabs
     OpenFile,
     Save,
@@ -68,6 +71,7 @@ pub enum ValuePromptKind {
     FormatWidth,
     FormatToWidth,
     SpellLang,
+    Theme,
 }
 
 impl ValuePromptKind {
@@ -77,6 +81,7 @@ impl ValuePromptKind {
             Self::FormatWidth => "Set Default Format Width",
             Self::FormatToWidth => "Format Document to Width",
             Self::SpellLang => "Set Spellcheck Language",
+            Self::Theme => "Set Helix Theme",
         }
     }
 
@@ -84,6 +89,7 @@ impl ValuePromptKind {
         match self {
             Self::LineWrap | Self::FormatWidth | Self::FormatToWidth => "Cols: ",
             Self::SpellLang => "Lang: ",
+            Self::Theme => "Theme: ",
         }
     }
 
@@ -93,6 +99,7 @@ impl ValuePromptKind {
             Self::FormatWidth => "Whole number from 1 to 65535 (default: 100)",
             Self::FormatToWidth => "Whole number from 1 to 65535 (formats once)",
             Self::SpellLang => "Language code such as en_US, or leave blank for auto",
+            Self::Theme => "Helix theme name, or leave blank for default",
         }
     }
 
@@ -104,6 +111,16 @@ impl ValuePromptKind {
             Self::LineWrap => config.line_wrap.get().to_string(),
             Self::FormatWidth | Self::FormatToWidth => config.format_width.get().to_string(),
             Self::SpellLang => config.spell_lang.clone().unwrap_or_default(),
+            Self::Theme => {
+                if config
+                    .theme_name
+                    .eq_ignore_ascii_case(crate::theme::DEFAULT_THEME_NAME)
+                {
+                    String::new()
+                } else {
+                    config.theme_name.clone()
+                }
+            }
         }
     }
 }
@@ -180,6 +197,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Config: Kitty Mode: Off (Plain)",
         shortcut: "",
         keywords: "setting option disable plain graphics sizing images terminal",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Prompt(ValuePromptKind::Theme),
+        title: "Config: Theme",
+        shortcut: "",
+        keywords: "setting option color scheme helix palette appearance dark light",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::ToggleThemeBackground),
+        title: "Config: Theme Background",
+        shortcut: "",
+        keywords: "setting option theme_background transparent canvas bg toggle",
     },
     // Files and tabs
     CommandSpec {
@@ -425,6 +454,10 @@ pub(crate) fn command_badge(
         ),
         PaletteEntry::Command(EditorCommand::SetKittyMode(mode)) => {
             (config.kitty_mode == mode).then(|| "current".into())
+        }
+        PaletteEntry::Prompt(ValuePromptKind::Theme) => Some(config.theme_name.clone()),
+        PaletteEntry::Command(EditorCommand::ToggleThemeBackground) => {
+            Some(if config.theme_background { "on" } else { "off" }.into())
         }
         _ => None,
     }

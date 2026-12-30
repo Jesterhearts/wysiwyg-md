@@ -12,9 +12,11 @@ use crate::find::FindView;
 use crate::layout::printable;
 use crate::save_as::PromptMode;
 use crate::save_as::SavePromptView;
-use crate::style::SELECTION_STYLE;
 use crate::style::Style;
 use crate::tabs::Tab;
+#[cfg(test)]
+use crate::theme::DEFAULT_THEME;
+use crate::theme::Theme;
 
 #[derive(Default)]
 pub(crate) struct TabBar {
@@ -25,6 +27,7 @@ pub(crate) struct TabBar {
 }
 
 impl TabBar {
+    #[cfg(test)]
     pub fn new(
         tabs: &[Tab],
         active: usize,
@@ -32,9 +35,23 @@ impl TabBar {
         width: u16,
         height: u16,
     ) -> Self {
+        Self::new_with_theme(tabs, active, first_visible, width, height, &DEFAULT_THEME)
+    }
+
+    pub fn new_with_theme(
+        tabs: &[Tab],
+        active: usize,
+        first_visible: Option<usize>,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+    ) -> Self {
         if tabs.len() < 2 || height < 3 || width == 0 {
             return Self::default();
         }
+        let bar_style = theme.tab_bar_style();
+        let inactive_style = theme.tab_inactive_style();
+        let active_style = theme.ui.tab_active.layer_over(inactive_style);
         // Manual scrolling pins the first label. Otherwise keep the active file
         // visible.
         let anchor = first_visible.unwrap_or(active);
@@ -47,12 +64,12 @@ impl TabBar {
         } else {
             (width / 2).min(32)
         };
-        let current = tab_label(&tabs[anchor], limit);
+        let current = tab_label(&tabs[anchor], limit, inactive_style);
         let mut remaining = width - current.width();
         let mut labels = vec![current];
         let mut first = anchor;
         for index in (first_visible.unwrap_or(0)..anchor).rev() {
-            let label = tab_label(&tabs[index], limit);
+            let label = tab_label(&tabs[index], limit, inactive_style);
             let reserve = right + if index > 0 { arrow } else { 0 };
             if label.width() + reserve > remaining {
                 break;
@@ -63,13 +80,13 @@ impl TabBar {
         }
         let left_arrow = first > 0 && arrow != 0;
         if left_arrow {
-            labels.push(Span::raw("<").bold());
+            labels.push(Span::styled("<", bar_style.bold()));
             remaining -= 1;
         }
         labels.reverse();
         let mut right_arrow = None;
         for (index, tab) in tabs.iter().enumerate().skip(anchor + 1) {
-            let label = tab_label(tab, limit);
+            let label = tab_label(tab, limit, inactive_style);
             let reserve = if index + 1 < tabs.len() { arrow } else { 0 };
             if label.width() + reserve > remaining {
                 right_arrow = (arrow != 0).then_some((width - 1) as u16);
@@ -81,7 +98,7 @@ impl TabBar {
         if active >= first
             && let Some(label) = labels.get_mut(active - first + usize::from(left_arrow))
         {
-            label.style = label.style.bold().invert();
+            label.style = active_style;
         }
         Self {
             first,
@@ -124,6 +141,7 @@ impl TabBar {
 fn tab_label(
     tab: &Tab,
     limit: usize,
+    style: Style,
 ) -> Span {
     let name = tab.label();
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
@@ -152,7 +170,7 @@ fn tab_label(
     if padding > 0 {
         label.push(' ');
     }
-    Span::raw(label)
+    Span::styled(label, style)
 }
 
 pub(crate) struct FindBar {
@@ -163,10 +181,20 @@ pub(crate) struct FindBar {
 }
 
 impl FindBar {
+    #[cfg(test)]
     pub fn new(
         view: &FindView<'_>,
         width: u16,
         max_rows: u16,
+    ) -> Self {
+        Self::new_with_theme(view, width, max_rows, &DEFAULT_THEME)
+    }
+
+    pub fn new_with_theme(
+        view: &FindView<'_>,
+        width: u16,
+        max_rows: u16,
+        theme: &Theme,
     ) -> Self {
         let total_width = usize::from(width);
         let full_prefix = if view.case_sensitive {
@@ -223,6 +251,7 @@ impl FindBar {
             },
             hints,
             width,
+            theme,
         );
         let replace_parts = view.replace.as_ref().map(|rep| {
             let rep_prefix = if total_width >= 15 {
@@ -247,6 +276,7 @@ impl FindBar {
                 |_, _| String::new(),
                 "  |  Enter Replace  ^L All  Tab Find  Esc Close",
                 width,
+                theme,
             )
         });
         if max_rows < 2 {
@@ -297,9 +327,18 @@ pub(crate) struct SaveBar {
 }
 
 impl SaveBar {
+    #[cfg(test)]
     pub fn new(
         view: &SavePromptView<'_>,
         width: u16,
+    ) -> Self {
+        Self::new_with_theme(view, width, &DEFAULT_THEME)
+    }
+
+    pub fn new_with_theme(
+        view: &SavePromptView<'_>,
+        width: u16,
+        theme: &Theme,
     ) -> Self {
         let total_width = usize::from(width);
         let (full_prefix, short_prefix, hints) = match view.mode {
@@ -331,6 +370,7 @@ impl SaveBar {
             |_, _| String::new(),
             hints,
             width,
+            theme,
         );
         Self { line, cursor_x }
     }
@@ -442,6 +482,7 @@ impl<'a> InputGlyphs<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_input_bar(
     prefix: &str,
     input: &str,
@@ -450,13 +491,16 @@ fn build_input_bar(
     suffix_fn: impl FnOnce(usize, usize) -> String,
     hints: &str,
     width: u16,
+    theme: &Theme,
 ) -> (Line, Option<u16>) {
     let total_width = usize::from(width);
     if total_width == 0 {
         return (Line::default(), None);
     }
-    let base = Style::new().invert();
-    let selected_style = SELECTION_STYLE;
+    let base = theme.status_bar_style();
+    // Apply authored selection directly over the prompt's status bar style per
+    // the trust-as-authored theme policy.
+    let selected_style = theme.ui.selection.layer_over(base);
 
     let measured = InputGlyphs::measure(input, cursor, &selected);
     let avail = total_width.saturating_sub(prefix.width());
@@ -778,6 +822,37 @@ mod tests {
         let (text, _, cursor_x) = render_bar(&scrolled, 12);
         let x = cursor_x.unwrap() as usize;
         assert_eq!(&text[x..x + 1], "i");
+
+        // A background-only selection in FindBar inherits the status bar's
+        // foreground rather than the document canvas foreground.
+        let status_theme = crate::theme::parse_helix_theme(
+            "status_sel",
+            r##"
+            "ui.text" = "#111111"
+            "ui.statusline" = { fg = "#eeeeee", bg = "#222233" }
+            "ui.selection" = { bg = "#445566" }
+            "##,
+        )
+        .unwrap();
+        let themed_bar = crate::render::FindBar::new_with_theme(&rev.view(), 25, 2, &status_theme);
+        let sel_span = themed_bar
+            .line
+            .spans
+            .iter()
+            .find(|s| s.content == "cd")
+            .unwrap();
+        assert_eq!(
+            sel_span.style.get_fg_color(),
+            Some(crate::style::Color::Rgb(crate::style::RgbColor(
+                0xee, 0xee, 0xee
+            )))
+        );
+        assert_eq!(
+            sel_span.style.get_bg_color(),
+            Some(crate::style::Color::Rgb(crate::style::RgbColor(
+                0x44, 0x55, 0x66
+            )))
+        );
     }
 
     #[test]

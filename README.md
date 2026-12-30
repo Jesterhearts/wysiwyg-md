@@ -182,9 +182,18 @@ renders equation text to match.
   `--format-width COLS`, or **Config: Format Width**. Formatting is undoable with Ctrl-Z.
 - **Command palette**: Press Ctrl-P to open a searchable command palette. Type to fuzzy-filter
   editor actions (files, tabs, search, formatting, navigation, and help) and session configuration
-  options (`centered`, `line_wrap`, `format_on_save`, `format_width`, `spellcheck`, `lang`, and
-  `kitty` mode). Use Up/Down, Tab, Page Up/Page Down, or the mouse wheel to move through matches,
-  Enter or click to run an item, and Esc or Ctrl-P to close.
+  options (`centered`, `line_wrap`, `format_on_save`, `format_width`, `spellcheck`, `lang`, `kitty`
+  mode, `theme`, and `theme_background`). Use Up/Down, Tab, Page Up/Page Down, or the mouse wheel to
+  move through matches, Enter or click to run an item, and Esc or Ctrl-P to close.
+- **Themes**: Import Helix `.toml` color themes (including `[palette]` definitions, nested scope
+  tables, and `inherits`). Place theme files in `md-edit/themes/` inside your platform configuration
+  directory; `md-edit` also falls back to `helix/themes/` in the same configuration directory. Set
+  `theme` for a fixed theme, or set `theme_dark` and `theme_light` to select a theme automatically
+  from the terminal's startup dark or light mode probe. Set `theme_background = false` (or
+  `--no-theme-background`) to keep your terminal's background and transparency instead of painting
+  the theme's canvas background. Use `--theme NAME` on the command line or **Config: Theme** and
+  **Config: Theme Background** in the Ctrl-P command palette to change themes for the current
+  session.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 - **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
   arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to
@@ -224,6 +233,17 @@ spellcheck = true
 
 # Override Kitty terminal features: true = --kitty, false = --plain (omit to auto-detect)
 # kitty = true
+
+# Helix theme name (resolved from md-edit/themes/ then helix/themes/)
+# theme = "catppuccin_mocha"
+
+# Optional dark/light themes chosen from the terminal's startup dark/light mode probe
+# (override `theme` when set; use "default" for the built-in ANSI colors)
+# theme_dark = "catppuccin_mocha"
+# theme_light = "catppuccin_latte"
+
+# Paint the theme's canvas and popup background colors (default: true; set false for terminal background)
+# theme_background = true
 ```
 
 </details>

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::layout::ProseMode;
+use crate::theme::ThemeConfig;
 
 /// Application subdirectory name inside the platform configuration directory.
 pub const APP_DIR_NAME: &str = "md-edit";
@@ -31,6 +32,10 @@ pub struct Config {
     pub kitty: Option<bool>,
     pub format_on_save: bool,
     pub format_width: NonZeroU16,
+    pub theme: Option<String>,
+    pub theme_dark: Option<String>,
+    pub theme_light: Option<String>,
+    pub theme_background: bool,
 }
 
 impl Default for Config {
@@ -43,6 +48,10 @@ impl Default for Config {
             kitty: None,
             format_on_save: false,
             format_width: DEFAULT_FORMAT_WIDTH,
+            theme: None,
+            theme_dark: None,
+            theme_light: None,
+            theme_background: true,
         }
     }
 }
@@ -129,6 +138,8 @@ pub struct CliOverrides {
     pub lang: Option<String>,
     pub format_on_save: Option<bool>,
     pub format_width: Option<NonZeroU16>,
+    pub theme: Option<String>,
+    pub theme_background: Option<bool>,
 }
 
 impl Config {
@@ -138,6 +149,10 @@ impl Config {
         self,
         overrides: CliOverrides,
     ) -> Self {
+        let (theme, theme_dark, theme_light) = match overrides.theme {
+            Some(explicit) => (Some(explicit), None, None),
+            None => (self.theme, self.theme_dark, self.theme_light),
+        };
         Self {
             centered: overrides.centered.unwrap_or(self.centered),
             line_wrap: overrides.line_wrap.unwrap_or(self.line_wrap),
@@ -146,6 +161,10 @@ impl Config {
             kitty: overrides.kitty.or(self.kitty),
             format_on_save: overrides.format_on_save.unwrap_or(self.format_on_save),
             format_width: overrides.format_width.unwrap_or(self.format_width),
+            theme,
+            theme_dark,
+            theme_light,
+            theme_background: overrides.theme_background.unwrap_or(self.theme_background),
         }
     }
 
@@ -162,6 +181,15 @@ impl Config {
             width: self.format_width,
         }
     }
+
+    pub fn theme_config(&self) -> ThemeConfig {
+        ThemeConfig {
+            theme: self.theme.clone(),
+            theme_dark: self.theme_dark.clone(),
+            theme_light: self.theme_light.clone(),
+            theme_background: self.theme_background,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +202,10 @@ struct RawConfig {
     kitty: Option<bool>,
     format_on_save: Option<bool>,
     format_width: Option<u16>,
+    theme: Option<String>,
+    theme_dark: Option<String>,
+    theme_light: Option<String>,
+    theme_background: Option<bool>,
 }
 
 /// Returns the platform-appropriate configuration directory for `md-edit`
@@ -206,19 +238,10 @@ pub fn parse_str(input: &str) -> io::Result<Config> {
         })?,
         None => defaults.line_wrap,
     };
-    let lang = match raw.lang {
-        Some(value) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "lang must not be empty",
-                ));
-            }
-            Some(trimmed.to_owned())
-        }
-        None => defaults.lang,
-    };
+    let lang = parse_optional_non_empty("lang", raw.lang)?;
+    let theme = parse_optional_non_empty("theme", raw.theme)?;
+    let theme_dark = parse_optional_non_empty("theme_dark", raw.theme_dark)?;
+    let theme_light = parse_optional_non_empty("theme_light", raw.theme_light)?;
     let format_width = match raw.format_width {
         Some(width) => NonZeroU16::new(width).ok_or_else(|| {
             io::Error::new(
@@ -236,7 +259,30 @@ pub fn parse_str(input: &str) -> io::Result<Config> {
         kitty: raw.kitty.or(defaults.kitty),
         format_on_save: raw.format_on_save.unwrap_or(defaults.format_on_save),
         format_width,
+        theme,
+        theme_dark,
+        theme_light,
+        theme_background: raw.theme_background.unwrap_or(defaults.theme_background),
     })
+}
+
+fn parse_optional_non_empty(
+    field: &str,
+    value: Option<String>,
+) -> io::Result<Option<String>> {
+    match value {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{field} must not be empty"),
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Loads configuration from `path`. Returns [`Config::default`] if the file
@@ -314,6 +360,10 @@ mod tests {
             kitty = false
             format_on_save = true
             format_width = 88
+            theme = " gruvbox "
+            theme_dark = "catppuccin_mocha"
+            theme_light = "catppuccin_latte"
+            theme_background = false
             "#,
         )
         .unwrap();
@@ -327,6 +377,10 @@ mod tests {
                 kitty: Some(false),
                 format_on_save: true,
                 format_width: NonZeroU16::new(88).unwrap(),
+                theme: Some("gruvbox".into()),
+                theme_dark: Some("catppuccin_mocha".into()),
+                theme_light: Some("catppuccin_latte".into()),
+                theme_background: false,
             }
         );
         assert_eq!(
@@ -363,6 +417,18 @@ mod tests {
 
         let format_overflow = parse_str("format_width = 70000").unwrap_err();
         assert_eq!(format_overflow.kind(), ErrorKind::InvalidData);
+
+        let empty_theme = parse_str("theme = \"  \"").unwrap_err();
+        assert_eq!(empty_theme.kind(), ErrorKind::InvalidData);
+        assert!(empty_theme.to_string().contains("theme"));
+
+        let empty_dark = parse_str("theme_dark = \"\"").unwrap_err();
+        assert_eq!(empty_dark.kind(), ErrorKind::InvalidData);
+        assert!(empty_dark.to_string().contains("theme_dark"));
+
+        let empty_light = parse_str("theme_light = \"\t\"").unwrap_err();
+        assert_eq!(empty_light.kind(), ErrorKind::InvalidData);
+        assert!(empty_light.to_string().contains("theme_light"));
     }
 
     #[test]
@@ -394,6 +460,10 @@ mod tests {
             kitty: Some(true),
             format_on_save: false,
             format_width: NonZeroU16::new(100).unwrap(),
+            theme: Some("nord".into()),
+            theme_dark: Some("catppuccin_mocha".into()),
+            theme_light: Some("catppuccin_latte".into()),
+            theme_background: true,
         };
         let merged = base.clone().with_overrides(CliOverrides {
             kitty: Some(false),
@@ -403,6 +473,8 @@ mod tests {
             lang: Some("en_US".into()),
             format_on_save: Some(true),
             format_width: Some(NonZeroU16::new(80).unwrap()),
+            theme: Some("tokyonight".into()),
+            theme_background: Some(false),
         });
         assert_eq!(
             merged,
@@ -414,6 +486,10 @@ mod tests {
                 kitty: Some(false),
                 format_on_save: true,
                 format_width: NonZeroU16::new(80).unwrap(),
+                theme: Some("tokyonight".into()),
+                theme_dark: None,
+                theme_light: None,
+                theme_background: false,
             }
         );
 

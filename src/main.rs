@@ -27,6 +27,7 @@ mod spell;
 mod style;
 mod tabs;
 mod terminal;
+mod theme;
 
 use std::env;
 use std::io;
@@ -50,9 +51,12 @@ use terminal::TerminalSession;
 use terminal::TerminalTheme;
 use terminal::detect_kitty_capabilities;
 use terminal::detect_theme_capabilities;
+use theme::Theme;
+use theme::ThemeConfig;
 
 fn resolve_startup_capabilities(
     kitty: Option<bool>,
+    needs_theme_probe: bool,
     probe_theme: impl FnOnce() -> ProbeOutcome<TerminalTheme>,
     probe_full: impl FnOnce() -> ProbeOutcome<TerminalCapabilities>,
 ) -> io::Result<(TerminalCapabilities, Option<TerminalCapabilities>)> {
@@ -73,7 +77,23 @@ fn resolve_startup_capabilities(
                 None,
             ))
         }
-        Some(false) => Ok((TerminalCapabilities::PLAIN, None)),
+        Some(false) => {
+            let theme = if needs_theme_probe {
+                let ProbeOutcome::Ready(theme) = probe_theme() else {
+                    return Err(interrupted());
+                };
+                theme
+            } else {
+                TerminalTheme::Dark
+            };
+            Ok((
+                TerminalCapabilities {
+                    theme,
+                    ..TerminalCapabilities::PLAIN
+                },
+                None,
+            ))
+        }
         None => {
             let ProbeOutcome::Ready(detected) = probe_full() else {
                 return Err(interrupted());
@@ -83,18 +103,43 @@ fn resolve_startup_capabilities(
     }
 }
 
+fn load_startup_theme(
+    theme_config: &ThemeConfig,
+    terminal_theme: TerminalTheme,
+) -> io::Result<Theme> {
+    match theme_config.resolve_name(terminal_theme) {
+        Some(name) => theme::load_theme(name, theme_config.theme_background),
+        None => Ok(Theme::default_ansi().with_background(theme_config.theme_background)),
+    }
+}
+
 fn run_editor(
     tabs: Vec<Tab>,
     kitty: Option<bool>,
     spell: SpellChecker,
     prose: ProseConfig,
     format: FormatConfig,
+    theme_config: ThemeConfig,
 ) -> io::Result<()> {
     let _session = TerminalSession::enter()?;
     let kitty_mode = KittyMode::from_override(kitty);
-    let (caps, auto_caps) =
-        resolve_startup_capabilities(kitty, detect_theme_capabilities, detect_kitty_capabilities)?;
-    edit(tabs, caps, kitty_mode, auto_caps, spell, prose, format)
+    let (caps, auto_caps) = resolve_startup_capabilities(
+        kitty,
+        theme_config.needs_terminal_theme_probe(),
+        detect_theme_capabilities,
+        detect_kitty_capabilities,
+    )?;
+    let color_theme = load_startup_theme(&theme_config, caps.theme)?;
+    edit(
+        tabs,
+        caps,
+        kitty_mode,
+        auto_caps,
+        spell,
+        prose,
+        format,
+        color_theme,
+    )
 }
 
 fn main() -> io::Result<()> {
@@ -127,6 +172,7 @@ fn main() -> io::Result<()> {
         spell,
         config.prose_config(),
         config.format_config(),
+        config.theme_config(),
     )
 }
 
@@ -143,6 +189,7 @@ mod tests {
     fn interrupted_startup_probe_propagates_interrupted_error() {
         let err_theme = resolve_startup_capabilities(
             Some(true),
+            false,
             || ProbeOutcome::Interrupted,
             || panic!("full probe must not run under --kitty"),
         )
@@ -151,6 +198,7 @@ mod tests {
 
         let err_full = resolve_startup_capabilities(
             None,
+            false,
             || panic!("theme-only probe must not run in auto mode"),
             || ProbeOutcome::Interrupted,
         )
@@ -159,15 +207,28 @@ mod tests {
 
         let (plain_caps, auto_caps) = resolve_startup_capabilities(
             Some(false),
-            || panic!("plain mode must not probe"),
+            false,
+            || panic!("plain mode without dark/light themes must not probe"),
             || panic!("plain mode must not probe"),
         )
         .unwrap();
         assert_eq!(plain_caps, TerminalCapabilities::PLAIN);
         assert_eq!(auto_caps, None);
 
+        let (plain_themed_caps, plain_themed_auto) = resolve_startup_capabilities(
+            Some(false),
+            true,
+            || ProbeOutcome::Ready(TerminalTheme::Light),
+            || panic!("plain mode must not run full probe"),
+        )
+        .unwrap();
+        assert!(!plain_themed_caps.sizing && !plain_themed_caps.graphics);
+        assert_eq!(plain_themed_caps.theme, TerminalTheme::Light);
+        assert_eq!(plain_themed_auto, None);
+
         let (forced_caps, forced_auto) = resolve_startup_capabilities(
             Some(true),
+            false,
             || ProbeOutcome::Ready(TerminalTheme::Light),
             || panic!("full probe must not run under --kitty"),
         )

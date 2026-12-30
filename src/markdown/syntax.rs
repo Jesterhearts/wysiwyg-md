@@ -17,8 +17,7 @@ use syntect::parsing::SyntaxSet;
 
 use super::Index;
 use super::Style;
-use crate::style::AnsiColor;
-use crate::style::Color;
+use crate::theme::SyntaxToken;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
@@ -36,7 +35,7 @@ const MAX_CACHE_ENTRIES: usize = 4096;
 /// Estimated fixed per-entry memory overhead (map slot + heap/Arc headers) for
 /// [`SyntaxCache`].
 const SYNTAX_ENTRY_OVERHEAD: usize =
-    std::mem::size_of::<((&'static str, String), Arc<[ColorRun]>)>() + 64;
+    std::mem::size_of::<((&'static str, String), Arc<[TokenRun]>)>() + 64;
 
 /// Maximum memory retained across per-document source-mapped fence caches.
 const MAX_FENCE_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -46,39 +45,39 @@ const MAX_FENCE_CACHE_ENTRIES: usize = 4096;
 
 /// Estimated fixed per-entry memory overhead (tree slot + Arc header) for
 /// [`FenceRunsCache`].
-const FENCE_ENTRY_OVERHEAD: usize = std::mem::size_of::<((usize, usize), Arc<[ColorRun]>)>() + 64;
+const FENCE_ENTRY_OVERHEAD: usize = std::mem::size_of::<((usize, usize), Arc<[TokenRun]>)>() + 64;
 
 #[derive(Clone, Copy)]
-struct ColorRun {
+struct TokenRun {
     start: usize,
     end: usize,
-    color: Color,
+    token: SyntaxToken,
 }
 
 #[derive(Default)]
 struct FenceRunsInner {
-    /// Source-mapped color runs keyed by `(block_range.start, block_range.end)`
-    /// with offsets relative to `block_range.start`, sorted and
-    /// non-overlapping.
-    entries: BTreeMap<(usize, usize), Arc<[ColorRun]>>,
+    /// Source-mapped syntax token runs keyed by `(block_range.start,
+    /// block_range.end)` with offsets relative to `block_range.start`, sorted
+    /// and non-overlapping.
+    entries: BTreeMap<(usize, usize), Arc<[TokenRun]>>,
     bytes: usize,
 }
 
-/// Per-document cache of source-mapped syntax color runs keyed by exact block
+/// Per-document cache of source-mapped syntax token runs keyed by exact block
 /// range so scrolling through large (16-256 KiB) recognized code fences slices
 /// only the visible viewport without rebuilding normalized code or line maps.
 #[derive(Default)]
 pub(super) struct FenceRunsCache(Mutex<FenceRunsInner>);
 
 impl FenceRunsCache {
-    fn entry_bytes(rel_runs: &[ColorRun]) -> usize {
+    fn entry_bytes(rel_runs: &[TokenRun]) -> usize {
         FENCE_ENTRY_OVERHEAD + std::mem::size_of_val(rel_runs)
     }
 
     fn get(
         &self,
         range: &Range<usize>,
-    ) -> Option<Arc<[ColorRun]>> {
+    ) -> Option<Arc<[TokenRun]>> {
         let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
         guard.entries.get(&(range.start, range.end)).map(Arc::clone)
     }
@@ -86,7 +85,7 @@ impl FenceRunsCache {
     fn insert(
         &self,
         range: Range<usize>,
-        rel_runs: Arc<[ColorRun]>,
+        rel_runs: Arc<[TokenRun]>,
     ) {
         let entry_bytes = Self::entry_bytes(&rel_runs);
         if entry_bytes > MAX_FENCE_CACHE_BYTES {
@@ -152,11 +151,11 @@ impl FenceRunsCache {
 
 #[derive(Default)]
 struct SyntaxCacheInner {
-    entries: HashMap<(&'static str, String), Arc<[ColorRun]>>,
+    entries: HashMap<(&'static str, String), Arc<[TokenRun]>>,
     bytes: usize,
 }
 
-/// Shared bounded cache of syntax-highlighted color runs keyed by
+/// Shared bounded cache of theme-independent syntax token runs keyed by
 /// `(syntax_name, normalized_code)`.
 #[derive(Clone, Default)]
 pub struct SyntaxCache(Arc<Mutex<SyntaxCacheInner>>);
@@ -166,7 +165,7 @@ impl SyntaxCache {
         &self,
         syntax: &'static SyntaxReference,
         mut code: String,
-    ) -> Arc<[ColorRun]> {
+    ) -> Arc<[TokenRun]> {
         code.shrink_to_fit();
         let key = (syntax.name.as_str(), code);
         {
@@ -175,7 +174,7 @@ impl SyntaxCache {
                 return Arc::clone(runs);
             }
         }
-        let runs: Arc<[ColorRun]> = parse_runs(syntax, &key.1).into();
+        let runs: Arc<[TokenRun]> = parse_runs(syntax, &key.1).into();
         let entry_bytes = SYNTAX_ENTRY_OVERHEAD + key.1.capacity() + std::mem::size_of_val(&*runs);
         if entry_bytes <= MAX_CACHE_BYTES {
             let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -194,32 +193,70 @@ impl SyntaxCache {
     }
 }
 
-static COLORS: LazyLock<Vec<(Scope, Color)>> = LazyLock::new(|| {
+static PRIMARY_SCOPES: LazyLock<Vec<(Scope, SyntaxToken)>> = LazyLock::new(|| {
     [
-        ("comment", AnsiColor::BrightBlack),
-        ("string", AnsiColor::Green),
-        ("constant", AnsiColor::Yellow),
-        ("keyword", AnsiColor::Magenta),
-        ("storage", AnsiColor::Magenta),
-        ("entity.name", AnsiColor::Cyan),
-        ("support", AnsiColor::Cyan),
-        ("variable.language", AnsiColor::Red),
+        ("comment", SyntaxToken::Comment),
+        ("string", SyntaxToken::String),
+        ("constant.character.escape", SyntaxToken::ConstantEscape),
+        ("constant.numeric", SyntaxToken::ConstantNumeric),
+        ("constant.language.boolean", SyntaxToken::ConstantBoolean),
+        ("constant", SyntaxToken::Constant),
+        ("keyword.operator", SyntaxToken::KeywordOperator),
+        ("keyword.control", SyntaxToken::KeywordControl),
+        ("keyword", SyntaxToken::Keyword),
+        ("storage.type", SyntaxToken::StorageType),
+        ("storage.modifier", SyntaxToken::StorageModifier),
+        ("storage", SyntaxToken::Storage),
+        ("entity.name.function", SyntaxToken::Function),
+        ("support.function", SyntaxToken::Function),
+        ("entity.name.type", SyntaxToken::Type),
+        ("entity.name.struct", SyntaxToken::Type),
+        ("entity.name.enum", SyntaxToken::Type),
+        ("entity.name.trait", SyntaxToken::Type),
+        ("entity.name.class", SyntaxToken::Type),
+        ("entity.name.interface", SyntaxToken::Type),
+        ("support.type", SyntaxToken::Type),
+        ("support.class", SyntaxToken::Type),
+        ("entity.name.tag", SyntaxToken::Tag),
+        ("entity.name.namespace", SyntaxToken::Namespace),
+        ("entity.name.module", SyntaxToken::Namespace),
+        ("entity.name", SyntaxToken::EntityName),
+        ("support", SyntaxToken::EntityName),
+        ("variable.language", SyntaxToken::VariableBuiltin),
     ]
     .into_iter()
-    .map(|(name, color)| {
-        (
-            Scope::new(name).expect("valid built-in scope"),
-            Color::from(color),
-        )
-    })
+    .map(|(name, token)| (Scope::new(name).expect("valid built-in scope"), token))
     .collect()
 });
 
-fn foreground(stack: &ScopeStack) -> Option<Color> {
+static SECONDARY_SCOPES: LazyLock<Vec<(Scope, SyntaxToken)>> = LazyLock::new(|| {
+    [
+        ("entity.other.attribute-name", SyntaxToken::Attribute),
+        ("meta.annotation", SyntaxToken::Attribute),
+        ("variable.parameter", SyntaxToken::VariableParameter),
+        ("variable.other.member", SyntaxToken::VariableMember),
+        ("variable.other.property", SyntaxToken::VariableMember),
+        ("punctuation.bracket", SyntaxToken::PunctuationBracket),
+        ("punctuation.section", SyntaxToken::PunctuationBracket),
+        ("punctuation.delimiter", SyntaxToken::PunctuationDelimiter),
+    ]
+    .into_iter()
+    .map(|(name, token)| (Scope::new(name).expect("valid built-in scope"), token))
+    .collect()
+});
+
+fn classify_stack(stack: &ScopeStack) -> Option<SyntaxToken> {
     for &scope in stack.as_slice().iter().rev() {
-        for &(prefix, color) in COLORS.iter() {
+        for &(prefix, token) in PRIMARY_SCOPES.iter() {
             if prefix.is_prefix_of(scope) {
-                return Some(color);
+                return Some(token);
+            }
+        }
+    }
+    for &scope in stack.as_slice().iter().rev() {
+        for &(prefix, token) in SECONDARY_SCOPES.iter() {
+            if prefix.is_prefix_of(scope) {
+                return Some(token);
             }
         }
     }
@@ -264,11 +301,11 @@ fn append_normalized_line(
 }
 
 fn map_runs_to_relative_source(
-    runs: &[ColorRun],
+    runs: &[TokenRun],
     maps: &[LineMap],
     base: usize,
-) -> Vec<ColorRun> {
-    let mut mapped: Vec<ColorRun> = Vec::with_capacity(runs.len());
+) -> Vec<TokenRun> {
+    let mut mapped: Vec<TokenRun> = Vec::with_capacity(runs.len());
     let mut map_idx = 0usize;
     for run in runs {
         while map_idx < maps.len() && maps[map_idx].code_start + maps[map_idx].code_len <= run.start
@@ -285,15 +322,15 @@ fn map_runs_to_relative_source(
                 let rel_end = (m.src_start + (seg_end - m.code_start)).saturating_sub(base);
                 if rel_start < rel_end {
                     if let Some(last) = mapped.last_mut()
-                        && last.color == run.color
+                        && last.token == run.token
                         && last.end == rel_start
                     {
                         last.end = rel_end;
                     } else {
-                        mapped.push(ColorRun {
+                        mapped.push(TokenRun {
                             start: rel_start,
                             end: rel_end,
-                            color: run.color,
+                            token: run.token,
                         });
                     }
                 }
@@ -309,7 +346,7 @@ fn map_runs_to_relative_source(
 }
 
 fn emit_relative_runs(
-    rel_runs: &[ColorRun],
+    rel_runs: &[TokenRun],
     base: usize,
     clip: Option<&Range<usize>>,
     formats: &mut Index,
@@ -338,13 +375,13 @@ fn emit_relative_runs(
         };
         if !range.is_empty() {
             if let Some(last) = formats.spans.last_mut()
-                && matches!(last.style, Style::Color(prev) if prev == run.color)
+                && matches!(last.style, Style::Syntax(prev) if prev == run.token)
                 && last.range.end == range.start
             {
                 last.range.end = range.end;
                 last.furthest_end = last.furthest_end.max(last.range.end);
             } else {
-                formats.push(range, Style::Color(run.color));
+                formats.push(range, Style::Syntax(run.token));
             }
         }
     }
@@ -403,7 +440,7 @@ pub(super) fn highlight_code_lines(
         return;
     }
     let runs = cache.get_or_parse(syntax, code);
-    let rel_runs: Arc<[ColorRun]> =
+    let rel_runs: Arc<[TokenRun]> =
         map_runs_to_relative_source(&runs, &maps, block_range.start).into();
     emit_relative_runs(&rel_runs, block_range.start, clip, formats);
     if let Some(fc) = fence_cache {
@@ -471,7 +508,7 @@ pub(super) fn highlight_raw_slice(
         return;
     }
     let runs = cache.get_or_parse(syntax, code);
-    let rel_runs: Arc<[ColorRun]> = map_runs_to_relative_source(&runs, &maps, body.start).into();
+    let rel_runs: Arc<[TokenRun]> = map_runs_to_relative_source(&runs, &maps, body.start).into();
     emit_relative_runs(&rel_runs, body.start, clip, formats);
     if let Some(fc) = fence_cache {
         fc.insert(body, rel_runs);
@@ -481,8 +518,8 @@ pub(super) fn highlight_raw_slice(
 fn parse_runs(
     syntax: &SyntaxReference,
     code: &str,
-) -> Vec<ColorRun> {
-    let mut runs: Vec<ColorRun> = Vec::new();
+) -> Vec<TokenRun> {
+    let mut runs: Vec<TokenRun> = Vec::new();
     let mut parser = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut start = 0usize;
@@ -498,21 +535,21 @@ fn parse_runs(
             if span.is_empty() {
                 continue;
             }
-            let Some(color) = foreground(&stack) else {
+            let Some(token) = classify_stack(&stack) else {
                 continue;
             };
             let run_start = start + span.start;
             let run_end = start + span.end;
             if let Some(last) = runs.last_mut()
-                && last.color == color
+                && last.token == token
                 && last.end == run_start
             {
                 last.end = run_end;
             } else {
-                runs.push(ColorRun {
+                runs.push(TokenRun {
                     start: run_start,
                     end: run_end,
-                    color,
+                    token,
                 });
             }
         }
@@ -547,9 +584,13 @@ mod tests {
             let markdown =
                 crate::markdown::parse(text, &mut cache).formats(text, 0..text.len(), 0, None);
             let start = text.find("42").unwrap();
-            assert_eq!(markdown.formats[start].foreground, expected, "{text}");
+            assert_eq!(
+                markdown.formats[start].foreground.explicit(),
+                expected,
+                "{text}"
+            );
             for (i, _) in text.match_indices('\t') {
-                assert_eq!(markdown.formats[i].foreground, None);
+                assert_eq!(markdown.formats[i].foreground.explicit(), None);
             }
             for (i, _) in text.match_indices('>') {
                 let expected_bar = if i == 0 {
@@ -557,7 +598,7 @@ mod tests {
                 } else {
                     Some(AnsiColor::BrightBlack.into())
                 };
-                assert_eq!(markdown.formats[i].foreground, expected_bar);
+                assert_eq!(markdown.formats[i].foreground.explicit(), expected_bar);
             }
         }
     }
@@ -569,18 +610,18 @@ mod tests {
         let page = layout(text, cursor, 9, 12, false);
         assert_eq!(page.rows[2].glyphs[0].text, "\u{2502}");
         assert_eq!(
-            page.rows[2].glyphs[0].foreground,
+            page.rows[2].glyphs[0].foreground.explicit(),
             Some(AnsiColor::BrightBlack.into())
         );
         assert_eq!(
-            page.rows[2].glyphs[2].foreground,
+            page.rows[2].glyphs[2].foreground.explicit(),
             Some(AnsiColor::BrightBlack.into())
         );
         let (row, x) = page.caret;
         assert_eq!((row, x), (3, 0));
         assert_eq!(page.rows[row].hit(x), cursor);
         assert_eq!(
-            page.rows[row].glyphs[0].foreground,
+            page.rows[row].glyphs[0].foreground.explicit(),
             Some(AnsiColor::Magenta.into())
         );
     }
@@ -592,7 +633,7 @@ mod tests {
         let code = text.rfind("42").unwrap();
         for glyph in page.rows.iter().flat_map(|row| &row.glyphs) {
             assert_eq!(
-                glyph.foreground,
+                glyph.foreground.explicit(),
                 if glyph.offset >= code {
                     Some(AnsiColor::Yellow.into())
                 } else {
@@ -611,7 +652,7 @@ mod tests {
         let index = crate::markdown::parse(&doc, &mut cache);
         let md = index.formats(&doc, 0..128, usize::MAX, None);
         let pos = doc.find("let").unwrap();
-        assert_eq!(md.formats[pos].foreground, None);
+        assert_eq!(md.formats[pos].foreground.explicit(), None);
         assert!(md.formats[pos].no_image);
     }
 
@@ -635,7 +676,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            top_md.formats[top_start].foreground,
+            top_md.formats[top_start].foreground.explicit(),
             Some(AnsiColor::Magenta.into())
         );
 
@@ -649,7 +690,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            deep_md.formats[deep_start].foreground,
+            deep_md.formats[deep_start].foreground.explicit(),
             Some(AnsiColor::Magenta.into())
         );
 
@@ -668,7 +709,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            shifted_md.formats[shifted_deep].foreground,
+            shifted_md.formats[shifted_deep].foreground.explicit(),
             Some(AnsiColor::Magenta.into())
         );
 
@@ -691,7 +732,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            commented_md.formats[comment_edit + 3].foreground,
+            commented_md.formats[comment_edit + 3].foreground.explicit(),
             Some(AnsiColor::BrightBlack.into())
         );
     }

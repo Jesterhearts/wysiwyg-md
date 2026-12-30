@@ -4,12 +4,12 @@ use unicode_width::UnicodeWidthStr;
 use super::Screen;
 use crate::spell::SpellMenuRow;
 use crate::spell::SpellMenuView;
-use crate::style::AnsiColor;
-use crate::style::Style;
+use crate::theme::Theme;
 
 pub(crate) fn draw_spell_menu(
     screen: &mut Screen,
     menu: &SpellMenuView,
+    theme: &Theme,
 ) {
     let area_width = screen.width();
     let area_height = screen.height();
@@ -25,12 +25,12 @@ pub(crate) fn draw_spell_menu(
 
     let inner_width = usize::from(width - 2);
     let label_budget = inner_width.saturating_sub(2);
-    let border_style = AnsiColor::Cyan.on_default();
-    let base_style = Style::new();
-    let selected_style = Style::new().invert().bold();
-    let empty_style = Style::new().dimmed().italic();
+    let base_style = theme.popup_base_style();
+    let border_style = theme.on_popup(theme.ui.popup_border);
+    let selected_style = theme.ui.popup_selected.layer_over(base_style).bold();
+    let empty_style = theme.on_popup(theme.semantic.dim).italic();
 
-    screen.clear_rect(rect.x, rect.y, width, height);
+    screen.clear_rect_with_style(rect.x, rect.y, width, height, base_style);
     let top_border = if menu.scroll > 0 && inner_width >= 2 {
         format!("┌{}▲┐", "─".repeat(inner_width - 1))
     } else {
@@ -168,7 +168,11 @@ mod tests {
         // Verify popup menu renders cleanly into the screen buffer.
         let mut menu_buf = Screen::new(50, 13);
         crate::render::body(&mut menu_buf, &page, 0, 12, &Footer::Status(""), &bar);
-        super::draw_spell_menu(&mut menu_buf, &menu_view);
+        super::draw_spell_menu(
+            &mut menu_buf,
+            &menu_view,
+            &crate::theme::Theme::default_ansi(),
+        );
         let menu_row_text = |y: u16| -> String {
             (menu_view.rect.x..menu_view.rect.x + menu_view.rect.width)
                 .map(|x| menu_buf[(x, y)].symbol())
@@ -276,6 +280,7 @@ mod tests {
             width: 4,
             height: 3,
         };
+        let default_theme = crate::theme::Theme::default_ansi();
         let mut out = Vec::new();
         crate::render::kitty::scaled_excluding(
             &mut out,
@@ -283,6 +288,7 @@ mod tests {
             0,
             true,
             Some(right_half_overlap),
+            &default_theme,
         )
         .unwrap();
         let escaped = String::from_utf8(out).unwrap();
@@ -305,6 +311,7 @@ mod tests {
             0,
             true,
             Some(strictly_after),
+            &default_theme,
         )
         .unwrap();
         let escaped_after = String::from_utf8(out_after).unwrap();
@@ -344,7 +351,7 @@ mod tests {
         let bar = TabBar::default();
         let mut buf = Screen::new(40, 11);
         crate::render::body(&mut buf, &page, 0, 10, &Footer::Status(""), &bar);
-        super::draw_spell_menu(&mut buf, &menu_view);
+        super::draw_spell_menu(&mut buf, &menu_view, &crate::theme::Theme::default_ansi());
         for y in menu_view.rect.y..menu_view.rect.y + menu_view.rect.height {
             for x in menu_view.rect.x..menu_view.rect.x + menu_view.rect.width {
                 let cell = &buf[(x, y)];
@@ -399,7 +406,7 @@ mod tests {
         let bar = TabBar::default();
         let mut buf = Screen::new(30, 9);
         crate::render::body(&mut buf, &page, 0, 8, &Footer::Status(""), &bar);
-        super::draw_spell_menu(&mut buf, &menu_view);
+        super::draw_spell_menu(&mut buf, &menu_view, &crate::theme::Theme::default_ansi());
         assert_eq!(buf[(0, 1)].symbol(), " ");
         assert_eq!(buf[(1, 1)].symbol(), "┌");
     }

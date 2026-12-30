@@ -5,9 +5,10 @@ use md_syntax::AlertKind;
 use md_syntax::BlockKind;
 use md_syntax::InlineKind;
 
-use crate::style::AnsiColor;
-use crate::style::Color;
 use crate::style::Effects;
+use crate::theme::SemanticColors;
+use crate::theme::SyntaxToken;
+use crate::theme::ThemeColor;
 
 mod common;
 mod details;
@@ -386,7 +387,9 @@ pub struct Format {
     pub heading: Option<usize>,
     pub modifiers: Effects,
     pub script: Option<Script>,
-    pub foreground: Option<Color>,
+    pub foreground: ThemeColor,
+    pub background: ThemeColor,
+    pub underline_color: ThemeColor,
     pub no_image: bool,
 }
 
@@ -443,13 +446,16 @@ impl Callout {
         }
     }
 
-    fn color(self) -> Color {
+    fn color(
+        self,
+        colors: &SemanticColors,
+    ) -> ThemeColor {
         match self {
-            Self::Note => AnsiColor::Blue.into(),
-            Self::Tip => AnsiColor::Green.into(),
-            Self::Important => AnsiColor::Magenta.into(),
-            Self::Warning => AnsiColor::Yellow.into(),
-            Self::Caution => AnsiColor::Red.into(),
+            Self::Note => colors.info,
+            Self::Tip => colors.success,
+            Self::Important => colors.important,
+            Self::Warning => colors.warning,
+            Self::Caution => colors.error,
         }
     }
 }
@@ -470,7 +476,7 @@ enum Style {
     },
     Task(TaskState),
     Bullet(u8),
-    QuoteBar(Color),
+    QuoteBar(Option<Callout>),
     AlertTag(Callout),
     Rule,
     Heading {
@@ -480,6 +486,7 @@ enum Style {
     },
     SetextHeading {
         level: usize,
+        content_start: usize,
         content_end: usize,
         underline_start: usize,
         underline_full_end: usize,
@@ -493,6 +500,11 @@ enum Style {
         close: usize,
         effects: Effects,
     },
+    InlineCode {
+        open: usize,
+        close: usize,
+    },
+    InlineCodeRun,
     /// Applies text effects without hiding delimiters, used for merged HTML
     /// formatting runs (and container-clipped multiline HTML formatting) so
     /// deeply nested HTML tags stay O(N) and skip blockquote prefixes.
@@ -504,7 +516,7 @@ enum Style {
         kind: Option<Script>,
     },
     ScriptRun(Script),
-    Color(Color),
+    Syntax(SyntaxToken),
 }
 
 struct Span {

@@ -4,7 +4,6 @@ use image::metadata::Orientation;
 
 use super::probe::DecoderWorkBuffers;
 use super::source::FileStamp;
-use crate::terminal::TerminalTheme;
 
 pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub(super) const MAX_IMAGE_DIM: u32 = 16_384;
@@ -153,7 +152,7 @@ pub(crate) struct FileDecodeSource {
 pub(crate) struct MathDecodeSource {
     pub(super) latex: String,
     pub(super) display: bool,
-    pub(super) theme: TerminalTheme,
+    pub(super) ink: [u8; 3],
     pub(super) font_size_milli: u32,
     pub(super) padding_milli: u32,
     pub(super) y_offset: u32,

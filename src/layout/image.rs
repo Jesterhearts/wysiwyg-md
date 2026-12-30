@@ -114,7 +114,7 @@ pub struct StableBlockPreview {
     pub cell: CellSize,
     pub kitty_graphics: bool,
     pub base_dir: Option<PathBuf>,
-    pub theme: TerminalTheme,
+    pub math_ink: [u8; 3],
 }
 
 impl StableBlockPreview {
@@ -124,14 +124,14 @@ impl StableBlockPreview {
         cell: CellSize,
         base_dir: Option<&Path>,
         kitty_graphics: bool,
-        theme: TerminalTheme,
+        math_ink: [u8; 3],
     ) -> bool {
         let env_matches = self.viewport == (view.width, view.height)
             && self.cell == cell
             && self.kitty_graphics == kitty_graphics;
         match &self.source {
             StablePreviewSource::File(_) => env_matches && self.base_dir.as_deref() == base_dir,
-            StablePreviewSource::Math(_) => env_matches && self.theme == theme,
+            StablePreviewSource::Math(_) => env_matches && self.math_ink == math_ink,
         }
     }
 }
@@ -186,6 +186,7 @@ pub(super) fn plan_images<'a>(
     prose_view: View,
     limit: u16,
     mut ctx: Option<&mut ImageContext<'_>>,
+    math_ink: [u8; 3],
 ) -> PlannedImages<'a> {
     if let Some(ctx) = ctx.as_deref_mut() {
         ctx.store.begin_frame();
@@ -204,7 +205,6 @@ pub(super) fn plan_images<'a>(
     let ctx_cell_init = ctx.as_deref().map_or(CellSize::default(), |c| c.cell);
     let ctx_base_dir_init = ctx.as_deref().and_then(|c| c.base_dir);
     let ctx_kitty_init = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
-    let ctx_theme_init = ctx.as_deref().map_or(TerminalTheme::Dark, |c| c.theme);
     // When editing a standalone `$$...$$` block, deleting one trailing `$`
     // turns `$$expr$` into a literal `$` followed by an accidental inline
     // `$expr$` starting at the second `$`. Suppress only that exact accidental
@@ -218,7 +218,7 @@ pub(super) fn plan_images<'a>(
                     ctx_cell_init,
                     ctx_base_dir_init,
                     ctx_kitty_init,
-                    ctx_theme_init,
+                    math_ink,
                 )
                 || s.line_start < window.start
                 || s.line_end > window.end
@@ -273,7 +273,8 @@ pub(super) fn plan_images<'a>(
         if let Some(line_range) = block_range {
             let revealed = (line_range.start..=line_range.end).contains(&reveal_cursor)
                 || overlaps_active(active_match, line_range.start, line_range.end);
-            let display = plan_image_display(image, ImageMode::Block, view, ctx.as_deref_mut());
+            let display =
+                plan_image_display(image, ImageMode::Block, view, ctx.as_deref_mut(), math_ink);
             let open_target = planned_open_target(&display);
             planned.hits.push(ImageHit {
                 range: image.range.clone(),
@@ -284,7 +285,6 @@ pub(super) fn plan_images<'a>(
             let mut rows = Vec::new();
             let ctx_cell = ctx.as_deref().map_or(CellSize::default(), |c| c.cell);
             let ctx_base_dir = ctx.as_deref().and_then(|c| c.base_dir);
-            let ctx_theme = ctx.as_deref().map_or(TerminalTheme::Dark, |c| c.theme);
             let current_source = stable_source_for(image);
             let stable_match = revealed
                 .then(|| {
@@ -298,7 +298,7 @@ pub(super) fn plan_images<'a>(
                                     ctx_cell,
                                     ctx_base_dir,
                                     ctx_kitty_graphics,
-                                    ctx_theme,
+                                    math_ink,
                                 )
                         })
                         .cloned()
@@ -324,7 +324,7 @@ pub(super) fn plan_images<'a>(
                             cell: ctx_cell,
                             kitty_graphics: ctx_kitty_graphics,
                             base_dir: ctx_base_dir.map(Path::to_path_buf),
-                            theme: ctx_theme,
+                            math_ink,
                         });
                     }
                     push_ready_block_rows(
@@ -400,7 +400,7 @@ pub(super) fn plan_images<'a>(
                                 cell: ctx_cell,
                                 kitty_graphics: ctx_kitty_graphics,
                                 base_dir: ctx_base_dir.map(Path::to_path_buf),
-                                theme: ctx_theme,
+                                math_ink,
                             });
                         }
                         let label_pair = loading_label.as_ref().map(|(text, cap)| {
@@ -521,8 +521,13 @@ pub(super) fn plan_images<'a>(
             // against `prose_view` rather than the full terminal width to
             // prevent Kitty from squashing wide inline math or images when
             // `build_inline_item` fits them into the prose column.
-            let display =
-                plan_image_display(image, ImageMode::Inline, prose_view, ctx.as_deref_mut());
+            let display = plan_image_display(
+                image,
+                ImageMode::Inline,
+                prose_view,
+                ctx.as_deref_mut(),
+                math_ink,
+            );
             let open_target = planned_open_target(&display);
             planned.hits.push(ImageHit {
                 range: image.range.start..consumed_end,
@@ -556,10 +561,9 @@ pub(super) fn plan_images<'a>(
     let ctx_cell = ctx.as_deref().map_or(CellSize::default(), |c| c.cell);
     let ctx_base_dir = ctx.as_deref().and_then(|c| c.base_dir);
     let ctx_kitty_graphics = ctx.as_deref().is_some_and(|c| c.kitty_graphics);
-    let ctx_theme = ctx.as_deref().map_or(TerminalTheme::Dark, |c| c.theme);
     if planned.active_block_preview.is_none()
         && let Some(stable) = ctx.as_deref().and_then(|c| c.stable_preview).cloned()
-        && stable.matches_display(view, ctx_cell, ctx_base_dir, ctx_kitty_graphics, ctx_theme)
+        && stable.matches_display(view, ctx_cell, ctx_base_dir, ctx_kitty_graphics, math_ink)
         && stable.line_start >= window.start
         && stable.line_end <= window.end
         && (stable.line_start..=stable.line_end).contains(&reveal_cursor)
@@ -725,6 +729,7 @@ fn plan_image_display(
     mode: ImageMode,
     view: View,
     ctx: Option<&mut ImageContext<'_>>,
+    math_ink: [u8; 3],
 ) -> PlannedDisplay {
     match &image.kind {
         ImageKind::Math { latex, display } => {
@@ -736,7 +741,7 @@ fn plan_image_display(
                     (view.width, view.height),
                     ctx.cell,
                     ctx.kitty_graphics,
-                    ctx.theme,
+                    math_ink,
                 );
             }
             PlannedDisplay::Fallback(crate::images::FallbackImage {
@@ -920,7 +925,9 @@ fn push_ready_block_rows<'a>(
             offset: image_start,
             modifiers: Effects::new(),
             script: None,
-            foreground: None,
+            foreground: Default::default(),
+            background: Default::default(),
+            underline_color: Default::default(),
             selected,
             matched,
             misspelled: false,
@@ -993,7 +1000,9 @@ fn push_loading_block_rows<'a>(
             offset: image_start,
             modifiers: Effects::new(),
             script: None,
-            foreground: None,
+            foreground: Default::default(),
+            background: Default::default(),
+            underline_color: Default::default(),
             selected,
             matched,
             misspelled: false,
@@ -1056,7 +1065,9 @@ fn build_label_row<'a>(
         offset: image_start,
         modifiers: Effects::new(),
         script: None,
-        foreground: None,
+        foreground: Default::default(),
+        background: Default::default(),
+        underline_color: Default::default(),
         selected,
         matched,
         misspelled: false,
@@ -1122,7 +1133,9 @@ pub(super) fn build_inline_item<'a>(
             offset: planned.range.start,
             modifiers: Effects::new(),
             script: None,
-            foreground: None,
+            foreground: Default::default(),
+            background: Default::default(),
+            underline_color: Default::default(),
             selected: planned.selected,
             matched: planned.matched,
             misspelled: false,

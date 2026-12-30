@@ -39,6 +39,10 @@ pub enum PaletteOutcome {
     /// the dictionary before either closing the palette or showing an inline
     /// error via [`CommandPalette::set_error`].
     SubmitSpellLang(Option<String>),
+    /// Submitted a Helix theme name or path. The editor validates and loads
+    /// the theme before either closing the palette or showing an inline error
+    /// via [`CommandPalette::set_error`].
+    SubmitTheme(Option<String>),
     Copy,
     Cut,
     Paste,
@@ -699,6 +703,10 @@ impl CommandPalette {
                 let lang = (!raw.is_empty()).then(|| raw.to_owned());
                 PaletteOutcome::SubmitSpellLang(lang)
             }
+            ValuePromptKind::Theme => {
+                let spec = (!raw.is_empty()).then(|| raw.to_owned());
+                PaletteOutcome::SubmitTheme(spec)
+            }
         }
     }
 }
@@ -781,6 +789,8 @@ mod tests {
             has_auto_kitty: true,
             format_on_save: false,
             format_width: NonZeroU16::new(100).unwrap(),
+            theme_name: "default".into(),
+            theme_background: true,
         }
     }
 
@@ -1000,6 +1010,7 @@ mod tests {
             spell,
             ProseConfig::default(),
             crate::config::FormatConfig::default(),
+            crate::theme::Theme::default_ansi(),
         );
         assert!(editor.status().contains("^P Commands"));
 

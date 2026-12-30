@@ -15,7 +15,7 @@ pub const USAGE: &str = concat!(
     env!("CARGO_PKG_NAME"),
     " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] \
      [--format-on-save|--no-format-on-save] [--format-width COLS] [--spell|--no-spell] [--lang \
-     LANG] [FILE|- ...]"
+     LANG] [--theme NAME] [--theme-background|--no-theme-background] [FILE|- ...]"
 );
 
 #[derive(Debug, PartialEq)]
@@ -114,6 +114,23 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
                 }
                 overrides.lang = Some(value.to_string());
             }
+            Some("--theme") => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
+                    .ok_or_else(|| io::Error::other(format!("Usage: {USAGE}")))?;
+                overrides.theme = Some(value.trim().to_string());
+            }
+            Some(s) if s.starts_with("--theme=") => {
+                let value = s["--theme=".len()..].trim();
+                if value.is_empty() {
+                    return Err(io::Error::other(format!("Usage: {USAGE}")));
+                }
+                overrides.theme = Some(value.to_string());
+            }
+            Some("--theme-background") => overrides.theme_background = Some(true),
+            Some("--no-theme-background") => overrides.theme_background = Some(false),
             Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(io::Error::other(format!("Usage: {USAGE}")));
@@ -290,6 +307,9 @@ mod tests {
                 "--no-spell",
                 "--lang",
                 "en_GB",
+                "--theme",
+                "catppuccin_mocha",
+                "--no-theme-background",
                 "notes.md"
             ])
             .unwrap(),
@@ -302,6 +322,8 @@ mod tests {
                     lang: Some("en_GB".into()),
                     format_on_save: Some(true),
                     format_width: Some(NonZeroU16::new(80).unwrap()),
+                    theme: Some("catppuccin_mocha".into()),
+                    theme_background: Some(false),
                 },
                 inputs: vec![Input::File(PathBuf::from("notes.md"))],
             }
@@ -313,7 +335,9 @@ mod tests {
                 "--no-format-on-save",
                 "--format-width=120",
                 "--spell",
-                "--lang=de_DE"
+                "--lang=de_DE",
+                "--theme=gruvbox",
+                "--theme-background"
             ])
             .unwrap(),
             CliAction::Open {
@@ -325,6 +349,8 @@ mod tests {
                     lang: Some("de_DE".into()),
                     format_on_save: Some(false),
                     format_width: Some(NonZeroU16::new(120).unwrap()),
+                    theme: Some("gruvbox".into()),
+                    theme_background: Some(true),
                 },
                 inputs: vec![],
             }
@@ -344,6 +370,8 @@ mod tests {
         );
         assert!(parse(&["--lang"]).is_err());
         assert!(parse(&["--lang="]).is_err());
+        assert!(parse(&["--theme"]).is_err());
+        assert!(parse(&["--theme="]).is_err());
         assert!(parse(&["--line-wrap"]).is_err());
         assert!(parse(&["--line-wrap="]).is_err());
         assert!(parse(&["--line-wrap", "0"]).is_err());

@@ -4,12 +4,13 @@ use super::Screen;
 use crate::help::HelpRow;
 use crate::help::HelpView;
 use crate::help::SpanKind;
-use crate::style::AnsiColor;
 use crate::style::Style;
+use crate::theme::Theme;
 
 pub(crate) fn draw_help_pane(
     screen: &mut Screen,
     view: &HelpView,
+    theme: &Theme,
 ) {
     let width = screen.width();
     let height = screen.height();
@@ -17,24 +18,25 @@ pub(crate) fn draw_help_pane(
         return;
     }
     if height == 1 {
-        draw_single_row_bar(screen, 0, width);
+        draw_single_row_bar(screen, 0, width, theme);
         return;
     }
 
-    draw_header(screen, 0, width, view);
+    draw_header(screen, 0, width, view, theme);
 
     let body_rows = height.saturating_sub(2);
     for (offset, row) in view.rows.iter().take(usize::from(body_rows)).enumerate() {
-        draw_help_row(screen, 1 + offset as u16, width, row);
+        draw_help_row(screen, 1 + offset as u16, width, row, theme);
     }
 
-    draw_footer(screen, height - 1, width);
+    draw_footer(screen, height - 1, width, theme);
 }
 
 fn draw_single_row_bar(
     screen: &mut Screen,
     y: u16,
     width: u16,
+    theme: &Theme,
 ) {
     let label = if width >= 36 {
         " Keyboard Shortcuts  |  F1/Esc Close"
@@ -43,7 +45,7 @@ fn draw_single_row_bar(
     } else {
         " F1"
     };
-    draw_reversed_bar(screen, y, width, label, None, true);
+    draw_reversed_bar(screen, y, width, label, None, true, theme);
 }
 
 fn draw_header(
@@ -51,6 +53,7 @@ fn draw_header(
     y: u16,
     width: u16,
     view: &HelpView,
+    theme: &Theme,
 ) {
     let title = if width >= 20 {
         " Keyboard Shortcuts"
@@ -60,13 +63,14 @@ fn draw_header(
         " ?"
     };
     let indicator = scroll_indicator(view);
-    draw_reversed_bar(screen, y, width, title, indicator.as_deref(), true);
+    draw_reversed_bar(screen, y, width, title, indicator.as_deref(), true, theme);
 }
 
 fn draw_footer(
     screen: &mut Screen,
     y: u16,
     width: u16,
+    theme: &Theme,
 ) {
     let hints = if width >= 64 {
         " Up/Down Scroll  PgUp/PgDn Page  Home/End Jump  F1/Esc/q Close"
@@ -77,7 +81,7 @@ fn draw_footer(
     } else {
         " F1"
     };
-    draw_reversed_bar(screen, y, width, hints, None, false);
+    draw_reversed_bar(screen, y, width, hints, None, false, theme);
 }
 
 fn scroll_indicator(view: &HelpView) -> Option<String> {
@@ -102,9 +106,10 @@ fn draw_reversed_bar(
     left: &str,
     right: Option<&str>,
     bold_left: bool,
+    theme: &Theme,
 ) {
     let width_usize = usize::from(width);
-    let base = Style::new().invert();
+    let base = theme.status_bar_style();
     let left_style = if bold_left { base.bold() } else { base };
     screen.fill_row(y, base);
     screen.set_stringn(0, y, left, width_usize, left_style);
@@ -124,6 +129,7 @@ fn draw_help_row(
     y: u16,
     max_width: u16,
     row: &HelpRow,
+    theme: &Theme,
 ) {
     let mut x = 0u16;
     for span in &row.spans {
@@ -131,17 +137,21 @@ fn draw_help_row(
             break;
         }
         let avail = usize::from(max_width - x);
-        let style = span_style(span.kind);
+        let style = span_style(span.kind, theme);
         x = screen.set_stringn(x, y, &span.text, avail, style);
     }
 }
 
-fn span_style(kind: SpanKind) -> Style {
+fn span_style(
+    kind: SpanKind,
+    theme: &Theme,
+) -> Style {
+    let base = theme.base_style();
     match kind {
-        SpanKind::Plain | SpanKind::Description => Style::new(),
-        SpanKind::Heading => AnsiColor::Cyan.on_default().bold(),
-        SpanKind::Rule | SpanKind::Separator => Style::new().dimmed(),
-        SpanKind::Key => Style::new().bold(),
+        SpanKind::Plain | SpanKind::Description => base,
+        SpanKind::Heading => theme.on_canvas(theme.ui.heading),
+        SpanKind::Rule | SpanKind::Separator => theme.on_canvas(theme.semantic.dim),
+        SpanKind::Key => base.bold(),
     }
 }
 
@@ -159,9 +169,10 @@ mod tests {
 
         // Standard 80x24 rendering: header, section headings, shortcut keys,
         // and footer render cleanly.
+        let theme = crate::theme::Theme::default_ansi();
         let view = pane.view(80, 24);
         let mut buf = Screen::new(80, 24);
-        super::draw_help_pane(&mut buf, &view);
+        super::draw_help_pane(&mut buf, &view, &theme);
         let header: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
         let footer: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
         assert!(header.starts_with(" Keyboard Shortcuts"));
@@ -182,7 +193,7 @@ mod tests {
         // indicator.
         let wide_view = pane.view(120, 48);
         let mut wide_buf = Screen::new(120, 48);
-        super::draw_help_pane(&mut wide_buf, &wide_view);
+        super::draw_help_pane(&mut wide_buf, &wide_view, &theme);
         let wide_header: String = (0..120).map(|x| wide_buf[(x, 0)].symbol()).collect();
         assert!(wide_header.contains("All"));
         let row1: String = (0..120).map(|x| wide_buf[(x, 1)].symbol()).collect();
@@ -194,7 +205,7 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (5, 1), (10, 2), (20, 3), (35, 8)] {
             let tiny_view = pane.view(w, h);
             let mut buf = Screen::new(w, h);
-            super::draw_help_pane(&mut buf, &tiny_view);
+            super::draw_help_pane(&mut buf, &tiny_view, &theme);
         }
     }
 }

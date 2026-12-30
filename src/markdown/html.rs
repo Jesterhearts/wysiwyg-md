@@ -41,17 +41,19 @@ pub(super) fn apply_html_elements(
     result: &mut Index,
 ) {
     let mut effect_runs: [Vec<Range<usize>>; 5] = std::array::from_fn(|_| Vec::new());
+    let mut code_runs: Vec<Range<usize>> = Vec::new();
 
     apply_html_inline_styles(
         source,
         html_doc,
         &mut effect_runs,
+        &mut code_runs,
         script_candidates,
         result,
     );
     apply_html_links(source, html_doc, content_lines, result);
     apply_html_headings(source, html_doc, &mut effect_runs, result);
-    emit_merged_effect_runs(source, content_lines, effect_runs, result);
+    emit_merged_effect_runs(source, content_lines, effect_runs, code_runs, result);
     apply_html_rules_and_entities(source, html_doc, result);
 }
 
@@ -59,6 +61,7 @@ fn apply_html_inline_styles(
     source: &dyn TextSource,
     html_doc: &HtmlDocument,
     effect_runs: &mut [Vec<Range<usize>>; 5],
+    code_runs: &mut Vec<Range<usize>>,
     script_candidates: &mut Vec<ScriptCandidate>,
     result: &mut Index,
 ) {
@@ -85,11 +88,12 @@ fn apply_html_inline_styles(
                 });
                 continue;
             }
-            HtmlInlineKind::Bold => 0,
-            HtmlInlineKind::Italic => 1,
-            HtmlInlineKind::Strikethrough => 2,
-            HtmlInlineKind::Underline => 3,
-            HtmlInlineKind::Highlight | HtmlInlineKind::Code => 4,
+            HtmlInlineKind::Bold => Some(0),
+            HtmlInlineKind::Italic => Some(1),
+            HtmlInlineKind::Strikethrough => Some(2),
+            HtmlInlineKind::Underline => Some(3),
+            HtmlInlineKind::Highlight => Some(4),
+            HtmlInlineKind::Code => None,
         };
         if has_line_break(source, style.open_tag)
             || has_line_break(source, style.close_tag)
@@ -99,7 +103,10 @@ fn apply_html_inline_styles(
             continue;
         }
         let range = style.range.start()..style.range.end();
-        effect_runs[effect_bucket].push(range.clone());
+        match effect_bucket {
+            Some(bucket) => effect_runs[bucket].push(range.clone()),
+            None => code_runs.push(range.clone()),
+        }
         result.push(
             range,
             Style::Inline {
@@ -257,6 +264,7 @@ fn emit_merged_effect_runs(
     source: &dyn TextSource,
     content_lines: &[TextRange],
     effect_runs: [Vec<Range<usize>>; 5],
+    mut code_runs: Vec<Range<usize>>,
     result: &mut Index,
 ) {
     for (bucket, mut ranges) in effect_runs.into_iter().enumerate() {
@@ -268,6 +276,14 @@ fn emit_merged_effect_runs(
         for range in ranges {
             for_each_content_segment(source, content_lines, range, |seg| {
                 result.push(seg, Style::Effect(effect));
+            });
+        }
+    }
+    if !code_runs.is_empty() {
+        merge_ranges(&mut code_runs);
+        for range in code_runs {
+            for_each_content_segment(source, content_lines, range, |seg| {
+                result.push(seg, Style::InlineCodeRun);
             });
         }
     }

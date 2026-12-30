@@ -31,6 +31,8 @@ use crate::markdown::Visibility;
 use crate::selection::Selection;
 use crate::spell::SpellChecker;
 use crate::spell::misspellings_in_window;
+use crate::terminal::TerminalTheme;
+use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum BreakKind {
@@ -679,6 +681,7 @@ pub(super) fn rows<'a>(
     images: Option<&mut ImageContext<'_>>,
     details: Option<&DetailsContext<'_>>,
     spell: Option<&mut SpellChecker>,
+    theme: &Theme,
 ) -> Page<'a> {
     let cursor = selection.cursor;
     let reveal_cursor = selection.drag_reveal.map_or(cursor, |r| r.cursor);
@@ -690,13 +693,14 @@ pub(super) fn rows<'a>(
     let rest = &highlights.matches[first..];
     let count = rest.partition_point(|r| r.start < window.end);
     let window_matches = &rest[..count];
-    let markdown = index.formats_for_selection(
+    let markdown = index.formats_for_selection_with_theme(
         text,
         window.clone(),
         reveal_cursor,
         reveal_anchor,
         highlights.active,
         view.kitty,
+        theme,
     );
     let formats = markdown.formats;
     let links = markdown.links;
@@ -734,6 +738,7 @@ pub(super) fn rows<'a>(
         _ => Vec::new(),
     };
     let revealed_details_headers = planned_details.revealed_headers;
+    let math_ink = theme.math_ink(images.as_deref().map_or(TerminalTheme::Dark, |c| c.theme));
     let planned = plan_images(
         text,
         &window,
@@ -749,6 +754,7 @@ pub(super) fn rows<'a>(
         prose_view,
         cols.full_limit,
         images,
+        math_ink,
     );
     let plain_display_math = planned.plain_display_math;
     let mut placement =
@@ -1021,6 +1027,8 @@ pub(super) fn rows<'a>(
                                 modifiers: format.modifiers,
                                 script: None,
                                 foreground: format.foreground,
+                                background: format.background,
+                                underline_color: format.underline_color,
                                 selected: selected.contains(&i),
                                 matched,
                                 misspelled: false,
@@ -1065,6 +1073,8 @@ pub(super) fn rows<'a>(
                                 modifiers: format.modifiers,
                                 script: None,
                                 foreground: format.foreground,
+                                background: format.background,
+                                underline_color: format.underline_color,
                                 selected: selected.contains(&i),
                                 matched,
                                 misspelled: false,
@@ -1159,6 +1169,8 @@ pub(super) fn rows<'a>(
                     modifiers: format.modifiers,
                     script: is_source_text.then_some(format.script).flatten(),
                     foreground: format.foreground,
+                    background: format.background,
+                    underline_color: format.underline_color,
                     selected: selected.start < consumed_end && glyph_offset < selected.end,
                     matched: has_match(window_matches, match_range),
                     misspelled: is_source_text

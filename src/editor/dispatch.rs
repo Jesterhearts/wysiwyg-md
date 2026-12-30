@@ -493,7 +493,7 @@ impl Editor {
             open: &tab.details_open,
             revealed: tab.revealed_details,
         };
-        let mut next = view.page_with_state(
+        let mut next = view.page_with_theme(
             window,
             index,
             tab.selection,
@@ -501,6 +501,7 @@ impl Editor {
             Some(&mut img_ctx),
             Some(&details_ctx),
             Some(&mut self.spell),
+            &self.color_theme,
         );
         next.prefer_hint(tab.preferred_caret, cursor);
         next
@@ -631,6 +632,10 @@ impl Editor {
                 Ok(()) => self.palette.close(),
                 Err(err) => self.palette.set_error(err.to_string()),
             },
+            palette::PaletteOutcome::SubmitTheme(spec) => match self.set_color_theme(spec) {
+                Ok(()) => self.palette.close(),
+                Err(err) => self.palette.set_error(err.to_string()),
+            },
             palette::PaletteOutcome::Run(_) => unreachable!(),
         }
         self.restore_scroll(ctx.was_scrolled);
@@ -658,6 +663,10 @@ impl Editor {
             }
             palette::EditorCommand::ToggleFormatOnSave => {
                 self.toggle_format_on_save();
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::ToggleThemeBackground => {
+                self.toggle_theme_background();
                 self.restore_scroll(ctx.was_scrolled);
             }
             palette::EditorCommand::OpenFile => {

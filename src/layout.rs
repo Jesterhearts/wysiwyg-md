@@ -15,8 +15,11 @@ use crate::markdown::Script;
 use crate::markdown::Task;
 use crate::selection::Selection;
 use crate::spell::SpellChecker;
-use crate::style::Color;
 use crate::style::Effects;
+#[cfg(test)]
+use crate::theme::DEFAULT_THEME;
+use crate::theme::Theme;
+use crate::theme::ThemeColor;
 
 mod details;
 mod image;
@@ -125,7 +128,9 @@ pub struct Glyph<'a> {
     pub offset: usize,
     pub modifiers: Effects,
     pub script: Option<Script>,
-    pub foreground: Option<Color>,
+    pub foreground: ThemeColor,
+    pub background: ThemeColor,
+    pub underline_color: ThemeColor,
     pub selected: bool,
     pub matched: bool,
     pub misspelled: bool,
@@ -620,6 +625,7 @@ impl View {
         self.page_with_state(window, index, selection, highlights, images, None, None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn page_with_state<'a>(
         self,
@@ -630,6 +636,30 @@ impl View {
         images: Option<&mut ImageContext<'_>>,
         details: Option<&DetailsContext<'_>>,
         spell: Option<&mut SpellChecker>,
+    ) -> Page<'a> {
+        self.page_with_theme(
+            window,
+            index,
+            selection,
+            highlights,
+            images,
+            details,
+            spell,
+            &DEFAULT_THEME,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn page_with_theme<'a>(
+        self,
+        window: &'a Window,
+        index: &Preview,
+        selection: Selection,
+        highlights: Highlights<'_>,
+        images: Option<&mut ImageContext<'_>>,
+        details: Option<&DetailsContext<'_>>,
+        spell: Option<&mut SpellChecker>,
+        theme: &Theme,
     ) -> Page<'a> {
         let range = window.start..window.start + window.text.len();
         rows(
@@ -643,6 +673,7 @@ impl View {
             images,
             details,
             spell,
+            theme,
         )
     }
 }
@@ -692,6 +723,7 @@ pub fn layout_with_images<'a>(
         images.as_deref_mut(),
         None,
         None,
+        &DEFAULT_THEME,
     );
     if let Some(ctx) = images {
         let top = page.follow(0, height);
@@ -776,6 +808,7 @@ pub(crate) fn test_layout_with_caps(
         None,
         None,
         None,
+        &DEFAULT_THEME,
     )
 }
 

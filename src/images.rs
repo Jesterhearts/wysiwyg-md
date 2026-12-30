@@ -11,7 +11,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::markdown::ImageSizeHint;
-use crate::terminal::TerminalTheme;
+#[cfg(test)]
+use crate::theme::default_math_ink;
 
 mod decode;
 mod kitty;
@@ -96,7 +97,7 @@ enum PlanSource {
     Math {
         latex: String,
         display: bool,
-        theme: TerminalTheme,
+        ink: [u8; 3],
     },
 }
 
@@ -1166,13 +1167,13 @@ impl ImageStore {
         viewport: (u16, u16),
         cell: CellSize,
         kitty: bool,
-        theme: TerminalTheme,
+        ink: [u8; 3],
     ) -> PlannedDisplay {
         let plan_key = PlanCacheKey {
             source: PlanSource::Math {
                 latex: latex.to_owned(),
                 display: display_style,
-                theme,
+                ink,
             },
             mode,
             viewport,
@@ -1188,15 +1189,7 @@ impl ImageStore {
             self.reapply_cached_plan_pins(&prev.pins);
             prev
         } else {
-            self.plan_math_geometry_uncached(
-                latex,
-                display_style,
-                mode,
-                viewport,
-                cell,
-                kitty,
-                theme,
-            )
+            self.plan_math_geometry_uncached(latex, display_style, mode, viewport, cell, kitty, ink)
         };
         let display = cached.display.clone();
         self.curr_frame_plans.insert(plan_key, cached);
@@ -1212,7 +1205,7 @@ impl ImageStore {
         viewport: (u16, u16),
         cell: CellSize,
         kitty: bool,
-        theme: TerminalTheme,
+        ink: [u8; 3],
     ) -> CachedPlan {
         let mut pins = PlanPins::default();
         if !kitty {
@@ -1252,7 +1245,7 @@ impl ImageStore {
             source: DecodeSource::Math(MathDecodeSource {
                 latex: latex.to_owned(),
                 display: display_style,
-                theme,
+                ink,
                 font_size_milli: layout.font_size_milli,
                 padding_milli: layout.padding_milli,
                 y_offset: layout.y_offset,
@@ -1473,9 +1466,17 @@ impl ImageStore {
         viewport: (u16, u16),
         cell: CellSize,
         kitty: bool,
-        theme: TerminalTheme,
+        theme: crate::terminal::TerminalTheme,
     ) -> ImageDisplay {
-        match self.plan_math_geometry(latex, display_style, mode, viewport, cell, kitty, theme) {
+        match self.plan_math_geometry(
+            latex,
+            display_style,
+            mode,
+            viewport,
+            cell,
+            kitty,
+            default_math_ink(theme),
+        ) {
             PlannedDisplay::Fallback(fb) => ImageDisplay::Fallback(fb),
             PlannedDisplay::Ready(ready, key) => match self.admit_and_request(&key) {
                 AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {

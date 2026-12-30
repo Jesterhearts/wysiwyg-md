@@ -8,15 +8,16 @@ use crate::palette::FilteredCommand;
 use crate::palette::PaletteBodyView;
 use crate::palette::PaletteInputView;
 use crate::palette::PaletteView;
-use crate::style::AnsiColor;
-use crate::style::SELECTION_STYLE;
 use crate::style::Style;
+use crate::theme::Theme;
+use crate::theme::fg_style;
 
 /// Draws the floating command palette onto `screen` and returns the terminal
 /// cursor position inside the input field, if one is active.
 pub(crate) fn draw_palette(
     screen: &mut Screen,
     view: &PaletteView,
+    theme: &Theme,
 ) -> Option<(u16, u16)> {
     let area_width = screen.width();
     let area_height = screen.height();
@@ -31,11 +32,13 @@ pub(crate) fn draw_palette(
     }
 
     let inner_width = usize::from(width - 2);
-    let border_style = AnsiColor::Cyan.on_default();
-    let title_style = AnsiColor::Cyan.on_default().bold();
-    let dim_style = Style::new().dimmed();
+    let popup_base = theme.popup_base_style();
+    let border_style = theme.on_popup(theme.ui.popup_border);
+    let title_style = theme.on_popup(theme.ui.popup_title);
+    let dim_style = theme.on_popup(theme.semantic.dim);
+    let error_style = theme.on_popup(fg_style(theme.semantic.error));
 
-    screen.clear_rect(rect.x, rect.y, width, height);
+    screen.clear_rect_with_style(rect.x, rect.y, width, height, popup_base);
 
     let (top_right, has_more_above, has_more_below) = match &view.body {
         PaletteBodyView::Commands {
@@ -68,6 +71,7 @@ pub(crate) fn draw_palette(
         has_more_above,
         border_style,
         title_style,
+        dim_style,
     );
 
     let cursor = match &view.body {
@@ -77,7 +81,15 @@ pub(crate) fn draw_palette(
             selected,
             ..
         } => {
-            let cursor = draw_input_row(screen, rect.x, rect.y + 1, width, input, border_style);
+            let cursor = draw_input_row(
+                screen,
+                rect.x,
+                rect.y + 1,
+                width,
+                input,
+                border_style,
+                theme,
+            );
             draw_separator(screen, rect.x, rect.y + 2, width, border_style);
             let list_rows = usize::from(height.saturating_sub(4));
             draw_command_rows(
@@ -89,16 +101,25 @@ pub(crate) fn draw_palette(
                 items,
                 *selected,
                 border_style,
+                theme,
             );
             cursor
         }
         PaletteBodyView::ValuePrompt { input, hint, error } => {
-            let cursor = draw_input_row(screen, rect.x, rect.y + 1, width, input, border_style);
+            let cursor = draw_input_row(
+                screen,
+                rect.x,
+                rect.y + 1,
+                width,
+                input,
+                border_style,
+                theme,
+            );
             draw_separator(screen, rect.x, rect.y + 2, width, border_style);
             let body_rows = usize::from(height.saturating_sub(4));
             if body_rows == 1 {
                 let (text, style) = match error.as_deref() {
-                    Some(err) => (err, AnsiColor::Red.on_default()),
+                    Some(err) => (err, error_style),
                     None => (*hint, dim_style),
                 };
                 draw_padded_row(screen, rect.x, rect.y + 3, width, text, style, border_style);
@@ -119,7 +140,7 @@ pub(crate) fn draw_palette(
                         rect.y + 4,
                         width,
                         err,
-                        AnsiColor::Red.on_default(),
+                        error_style,
                         border_style,
                     );
                 }
@@ -139,6 +160,7 @@ pub(crate) fn draw_palette(
         has_more_below,
         border_style,
         dim_style,
+        error_style,
     );
 
     cursor
@@ -155,6 +177,7 @@ fn draw_top_border(
     has_more_above: bool,
     border_style: Style,
     title_style: Style,
+    badge_style: Style,
 ) {
     let inner_width = usize::from(width - 2);
     let base_line = format!("┌{}┐", "─".repeat(inner_width));
@@ -176,7 +199,7 @@ fn draw_top_border(
         let right_offset = 1 + arrow_reserve + badge_width;
         if title_used + 2 + right_offset <= inner_width {
             let badge_x = x + width - 1 - (arrow_reserve as u16) - (badge_width as u16) - 1;
-            screen.set_stringn(badge_x, y, badge, badge_width, Style::new().dimmed());
+            screen.set_stringn(badge_x, y, badge, badge_width, badge_style);
         }
     }
 
@@ -197,6 +220,7 @@ fn draw_bottom_border(
     has_more_below: bool,
     border_style: Style,
     hint_style: Style,
+    error_style: Style,
 ) {
     let base_line = if has_more_below && inner_width >= 2 {
         format!("└{}▼┘", "─".repeat(inner_width - 1))
@@ -215,7 +239,7 @@ fn draw_bottom_border(
                 .collect();
             let label = format!(" {} ", clip_to_width(&safe, budget - 2));
             let label_width = label.width();
-            screen.set_stringn(x + 2, y, &label, label_width, AnsiColor::Red.on_default());
+            screen.set_stringn(x + 2, y, &label, label_width, error_style);
         }
         return;
     }
@@ -264,6 +288,7 @@ fn draw_input_row(
     width: u16,
     input: &PaletteInputView,
     border_style: Style,
+    theme: &Theme,
 ) -> Option<(u16, u16)> {
     let inner_width = usize::from(width - 2);
     screen.set_string(x, y, "│", border_style);
@@ -276,8 +301,9 @@ fn draw_input_row(
         return None;
     }
 
+    let popup_base = theme.popup_base_style();
     let start_x = x + 1 + (left_pad as u16);
-    let prompt_style = AnsiColor::Cyan.on_default().bold();
+    let prompt_style = theme.on_popup(theme.ui.popup_title);
     let prompt_w = input.prompt.width();
     let (prefix_w, input_budget) = if prompt_w < avail {
         screen.set_stringn(start_x, y, input.prompt, prompt_w, prompt_style);
@@ -289,7 +315,16 @@ fn draw_input_row(
     let measured = InputGlyphs::measure(&input.text, input.cursor, &input.selected);
     let visible = measured.window(input_budget);
     let field_x = start_x + (prefix_w as u16);
-    draw_input_glyphs(screen, field_x, y, visible.glyphs, Style::new());
+    // Apply authored selection directly per the trust-as-authored theme policy.
+    let selected_style = theme.ui.selection.layer_over(popup_base);
+    draw_input_glyphs(
+        screen,
+        field_x,
+        y,
+        visible.glyphs,
+        popup_base,
+        selected_style,
+    );
 
     let cursor_x = (field_x + (visible.cursor_offset as u16)).min(x + width - 2);
     Some((cursor_x, y))
@@ -301,11 +336,12 @@ fn draw_input_glyphs(
     y: u16,
     glyphs: &[InputGlyph<'_>],
     base_style: Style,
+    selected_style: Style,
 ) {
     let mut col = start_x;
     for glyph in glyphs {
         let style = if glyph.selected {
-            SELECTION_STYLE
+            selected_style
         } else {
             base_style
         };
@@ -324,7 +360,9 @@ fn draw_command_rows(
     items: &[FilteredCommand],
     selected: usize,
     border_style: Style,
+    theme: &Theme,
 ) {
+    let popup_base = theme.popup_base_style();
     let inner_width = usize::from(width - 2);
     let content_budget = inner_width.saturating_sub(2);
     if items.is_empty() {
@@ -335,7 +373,7 @@ fn draw_command_rows(
                 start_y,
                 width,
                 "(No matching commands)",
-                Style::new().dimmed().italic(),
+                theme.on_popup(theme.semantic.dim).italic(),
                 border_style,
             );
         }
@@ -347,6 +385,9 @@ fn draw_command_rows(
         return;
     }
 
+    let selected_row_style = theme.ui.popup_selected.layer_over(popup_base);
+    let match_unselected = theme.on_popup(theme.ui.popup_title);
+
     for row_idx in 0..visible_rows {
         let y = start_y + row_idx as u16;
         screen.set_string(x, y, "│", border_style);
@@ -356,9 +397,9 @@ fn draw_command_rows(
         };
         let is_selected = row_idx == selected;
         let row_style = if is_selected {
-            Style::new().invert()
+            selected_row_style
         } else {
-            Style::new()
+            popup_base
         };
         if is_selected {
             screen.set_stringn(x + 1, y, " ".repeat(inner_width), inner_width, row_style);
@@ -384,12 +425,12 @@ fn draw_command_rows(
         let title_style = if is_selected {
             row_style.bold()
         } else {
-            Style::new()
+            popup_base
         };
         let match_style = if is_selected {
             row_style.bold().underline()
         } else {
-            AnsiColor::Cyan.on_default().bold()
+            match_unselected
         };
         draw_highlighted_title(
             screen,
@@ -405,7 +446,16 @@ fn draw_command_rows(
 
         if meta_width > 0 {
             let meta_x = x + 2 + (content_budget - meta_width) as u16;
-            draw_command_meta(screen, meta_x, y, shown_badge, shown_shortcut, is_selected);
+            draw_command_meta(
+                screen,
+                meta_x,
+                y,
+                shown_badge,
+                shown_shortcut,
+                is_selected,
+                row_style,
+                theme,
+            );
         }
     }
 }
@@ -442,6 +492,7 @@ fn format_command_meta(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_command_meta(
     screen: &mut Screen,
     mut x: u16,
@@ -449,18 +500,20 @@ fn draw_command_meta(
     badge: Option<&str>,
     shortcut: &str,
     is_selected: bool,
+    selected_style: Style,
+    theme: &Theme,
 ) {
     if let Some(badge) = badge {
         let label = format!("[{badge}]");
         let w = label.width();
         let style = if is_selected {
-            Style::new().invert()
+            selected_style
         } else if badge == "on" || badge == "current" {
-            AnsiColor::Green.on_default()
+            theme.on_popup(fg_style(theme.semantic.success))
         } else if badge == "off" {
-            AnsiColor::Yellow.on_default()
+            theme.on_popup(fg_style(theme.semantic.warning))
         } else {
-            AnsiColor::Cyan.on_default()
+            theme.on_popup(fg_style(theme.semantic.accent))
         };
         screen.set_stringn(x, y, &label, w, style);
         x = x.saturating_add(w as u16);
@@ -471,9 +524,9 @@ fn draw_command_meta(
     if !shortcut.is_empty() {
         let w = shortcut.width();
         let style = if is_selected {
-            Style::new().invert()
+            selected_style
         } else {
-            Style::new().dimmed()
+            theme.on_popup(theme.semantic.dim)
         };
         screen.set_stringn(x, y, shortcut, w, style);
     }
@@ -570,6 +623,8 @@ mod tests {
             has_auto_kitty: true,
             format_on_save: false,
             format_width: NonZeroU16::new(100).unwrap(),
+            theme_name: "default".into(),
+            theme_background: true,
         }
     }
 
@@ -580,7 +635,8 @@ mod tests {
         palette.paste("wrap");
         let view = palette.view(80, 24).unwrap();
         let mut screen = Screen::new(80, 24);
-        let cursor = draw_palette(&mut screen, &view);
+        let default_theme = crate::theme::Theme::default_ansi();
+        let cursor = draw_palette(&mut screen, &view, &default_theme);
         assert!(cursor.is_some());
 
         let top_row: String = (view.rect.x..view.rect.x + view.rect.width)
@@ -612,7 +668,7 @@ mod tests {
         palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24);
         let err_view = palette.view(80, 24).unwrap();
         let mut err_screen = Screen::new(80, 24);
-        let err_cursor = draw_palette(&mut err_screen, &err_view);
+        let err_cursor = draw_palette(&mut err_screen, &err_view, &default_theme);
         assert!(err_cursor.is_some());
         let err_row: String = (err_view.rect.x..err_view.rect.x + err_view.rect.width)
             .map(|x| err_screen[(x, err_view.rect.y + 4)].symbol())
@@ -629,7 +685,7 @@ mod tests {
         // over the hint so the user still sees why input was rejected.
         let five_row_view = palette.view(40, 5).unwrap();
         let mut five_row_screen = Screen::new(40, 5);
-        let _ = draw_palette(&mut five_row_screen, &five_row_view);
+        let _ = draw_palette(&mut five_row_screen, &five_row_view, &default_theme);
         let five_row_body: String = (five_row_view.rect.x
             ..five_row_view.rect.x + five_row_view.rect.width)
             .map(|x| five_row_screen[(x, five_row_view.rect.y + 3)].symbol())
@@ -650,7 +706,7 @@ mod tests {
         narrow_palette.paste("kitty mode");
         let narrow_view = narrow_palette.view(24, 12).unwrap();
         let mut narrow_screen = Screen::new(24, 12);
-        let _ = draw_palette(&mut narrow_screen, &narrow_view);
+        let _ = draw_palette(&mut narrow_screen, &narrow_view, &default_theme);
         let kitty_rows: Vec<String> = (0..3)
             .map(|i| {
                 (narrow_view.rect.x + 2..narrow_view.rect.x + narrow_view.rect.width - 2)
@@ -681,7 +737,7 @@ mod tests {
         narrow_palette.set_error("Paste failed: no clipboard".into());
         let err_border_view = narrow_palette.view(24, 5).unwrap();
         let mut err_border_screen = Screen::new(24, 5);
-        let _ = draw_palette(&mut err_border_screen, &err_border_view);
+        let _ = draw_palette(&mut err_border_screen, &err_border_view, &default_theme);
         let bottom_y = err_border_view.rect.y + err_border_view.rect.height - 1;
         let bottom_row: String = (0..24)
             .map(|x| err_border_screen[(x, bottom_y)].symbol())
@@ -698,7 +754,7 @@ mod tests {
         for (w, h) in [(0, 0), (5, 3), (10, 5), (24, 5), (30, 10)] {
             if let Some(v) = palette.view(w, h) {
                 let mut tiny = Screen::new(w, h);
-                let _ = draw_palette(&mut tiny, &v);
+                let _ = draw_palette(&mut tiny, &v, &default_theme);
             }
         }
     }
@@ -772,6 +828,7 @@ mod tests {
                 curly_underlines: true,
                 spell_menu: None,
                 palette: Some(&palette_view),
+                ..DrawOptions::default()
             },
             Some(&mut store),
         )
@@ -800,6 +857,7 @@ mod tests {
                 curly_underlines: false,
                 spell_menu: None,
                 palette: None,
+                ..DrawOptions::default()
             },
             None,
         )

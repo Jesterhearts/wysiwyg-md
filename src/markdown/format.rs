@@ -17,8 +17,14 @@ use super::Style;
 use super::Task;
 use super::TaskState;
 use super::Visibility;
-use crate::style::AnsiColor;
 use crate::style::Effects;
+use crate::theme::DEFAULT_THEME;
+use crate::theme::SemanticColors;
+use crate::theme::Theme;
+use crate::theme::ThemeColor;
+use crate::theme::ThemeStyle;
+use crate::theme::UNDERLINE_EFFECTS;
+use crate::theme::has_underline_effect;
 
 impl Index {
     #[cfg(test)]
@@ -53,6 +59,28 @@ impl Index {
         active_match: Option<&Range<usize>>,
         text_sizing: bool,
     ) -> Markdown {
+        self.formats_for_selection_with_theme(
+            text,
+            window,
+            cursor,
+            selection_anchor,
+            active_match,
+            text_sizing,
+            &DEFAULT_THEME,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn formats_for_selection_with_theme(
+        &self,
+        text: &str,
+        window: Range<usize>,
+        cursor: usize,
+        selection_anchor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
+        theme: &Theme,
+    ) -> Markdown {
         let base = window.start;
         let mut result = vec![Format::default(); window.len() + 1];
         let mut revealed = 0;
@@ -80,6 +108,9 @@ impl Index {
                     let link = &self.links[i];
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.modifiers |= Effects::UNDERLINE;
+                        if theme.markdown.link != ThemeColor::Inherit {
+                            format.foreground = theme.markdown.link;
+                        }
                     }
                     let revealed = match &link.syntax {
                         LinkSyntax::Inline { label } => hide_syntax_pair(
@@ -134,7 +165,7 @@ impl Index {
                         continue;
                     }
                     for format in &mut result[local(range.start)..local(range.end)] {
-                        format.foreground = Some(AnsiColor::Cyan.into());
+                        format.foreground = theme.markdown.math_text;
                     }
                     let (reveal_start, reveal_end) = if display {
                         math_line_bounds(text, base, range)
@@ -172,9 +203,9 @@ impl Index {
                             revealed: is_revealed,
                         });
                         if !is_revealed {
-                            let (glyph, color) = task_glyph_and_color(state);
+                            let (glyph, color) = task_glyph_and_color(state, theme);
                             result[start].text = FormatText::Static(glyph);
-                            result[start].foreground = Some(color.into());
+                            result[start].foreground = color;
                             hide(&mut result, start + 1..end, Visibility::HiddenClosing);
                         }
                     }
@@ -182,24 +213,42 @@ impl Index {
                 }
                 Style::Bullet(depth) => {
                     if range.start >= base && range.end <= window.end {
-                        bullet_item(range, base, depth, cursor, active_match, &mut result);
+                        bullet_item(
+                            range,
+                            base,
+                            depth,
+                            cursor,
+                            active_match,
+                            theme.markdown.bullet,
+                            &mut result,
+                        );
                     }
                     continue;
                 }
-                Style::QuoteBar(color) => {
+                Style::QuoteBar(callout) => {
                     if range.start >= base && range.end <= window.end {
                         let revealed = (range.start..=range.end).contains(&cursor)
                             || active_match.is_some_and(|m| overlaps(m, range.clone()));
                         if !revealed {
                             let local_bar = range.start - base;
+                            let color = callout
+                                .map_or(theme.markdown.quote_bar, |c| c.color(&theme.semantic));
                             result[local_bar].text = FormatText::Static("\u{2502}");
-                            result[local_bar].foreground = Some(color);
+                            result[local_bar].foreground = color;
                         }
                     }
                     continue;
                 }
                 Style::AlertTag(callout) => {
-                    alert_tag(range, base, callout, cursor, active_match, &mut result);
+                    alert_tag(
+                        range,
+                        base,
+                        callout,
+                        cursor,
+                        active_match,
+                        &theme.semantic,
+                        &mut result,
+                    );
                     continue;
                 }
                 Style::Rule => {
@@ -210,6 +259,7 @@ impl Index {
                             range.start..range.end.min(window.end),
                             cursor,
                             active_match,
+                            theme.markdown.rule,
                             &mut result,
                         );
                     }
@@ -230,6 +280,7 @@ impl Index {
                             close,
                             local_cursor,
                             active_match,
+                            theme.markdown.heading_color(level),
                             &mut result,
                         );
                     }
@@ -237,6 +288,7 @@ impl Index {
                 }
                 Style::SetextHeading {
                     level,
+                    content_start,
                     content_end,
                     underline_start,
                     underline_full_end,
@@ -245,10 +297,11 @@ impl Index {
                         base..window.end,
                         range,
                         level,
-                        content_end,
+                        content_start..content_end,
                         underline_start..underline_full_end,
                         cursor,
                         active_match,
+                        theme.markdown.heading_color(level),
                         &mut result,
                         &mut hidden_lines,
                     );
@@ -263,6 +316,7 @@ impl Index {
                             number,
                             local_cursor,
                             local_active.as_ref(),
+                            theme.markdown.number,
                         );
                     }
                     continue;
@@ -327,10 +381,48 @@ impl Index {
                     }
                     continue;
                 }
-                Style::Color(color) => {
-                    for format in &mut result[local(range.start)..local(range.end)] {
-                        format.foreground = Some(color);
+                Style::Syntax(token) => {
+                    apply_theme_style(
+                        &mut result[local(range.start)..local(range.end)],
+                        theme.syntax.style(token),
+                    );
+                    continue;
+                }
+                Style::InlineCode { open, close } => {
+                    if (open == 0 && close == 0) || range.len() <= open + close {
+                        continue;
                     }
+                    apply_theme_style(
+                        &mut result[local(range.start)..local(range.end)],
+                        theme.markdown.inline_code,
+                    );
+                    if range.start < revealed
+                        || (range.start < cursor && cursor < range.end)
+                        || active_match.is_some_and(|m| {
+                            overlaps(m, range.start..range.start + open)
+                                || overlaps(m, range.end - close..range.end)
+                        })
+                    {
+                        revealed = revealed.max(range.end);
+                        continue;
+                    }
+                    hide(
+                        &mut result,
+                        local(range.start)..local(range.start + open),
+                        Visibility::HiddenOpening,
+                    );
+                    hide(
+                        &mut result,
+                        local(range.end - close)..local(range.end),
+                        Visibility::HiddenClosing,
+                    );
+                    continue;
+                }
+                Style::InlineCodeRun => {
+                    apply_theme_style(
+                        &mut result[local(range.start)..local(range.end)],
+                        theme.markdown.inline_code,
+                    );
                     continue;
                 }
                 Style::Script {
@@ -513,11 +605,19 @@ fn number_item(
     number: u64,
     cursor: usize,
     active_match: Option<&Range<usize>>,
+    color: ThemeColor,
 ) {
     let end = start + digits.len();
+    if digits.is_empty() {
+        return;
+    }
+    if color != ThemeColor::Inherit {
+        for format in &mut formats[start..end] {
+            format.foreground = color;
+        }
+    }
     // Keep the original digits editable, even when the preview is shorter.
-    if digits.is_empty()
-        || (start..=end).contains(&cursor)
+    if (start..=end).contains(&cursor)
         || active_match.is_some_and(|m| m.start < end && start < m.end)
     {
         return;
@@ -530,12 +630,15 @@ fn number_item(
     hide(formats, start + 1..end, Visibility::HiddenClosing);
 }
 
-fn task_glyph_and_color(state: TaskState) -> (&'static str, AnsiColor) {
+fn task_glyph_and_color(
+    state: TaskState,
+    theme: &Theme,
+) -> (&'static str, ThemeColor) {
     match state {
-        TaskState::Unchecked => ("\u{2610}", AnsiColor::Cyan),
-        TaskState::Checked => ("\u{2611}", AnsiColor::Green),
-        TaskState::Partial => ("\u{25E9}", AnsiColor::Yellow),
-        TaskState::Canceled => ("\u{2612}", AnsiColor::Red),
+        TaskState::Unchecked => ("\u{2610}", theme.markdown.task_unchecked),
+        TaskState::Checked => ("\u{2611}", theme.markdown.task_checked),
+        TaskState::Partial => ("\u{25E9}", theme.semantic.warning),
+        TaskState::Canceled => ("\u{2612}", theme.semantic.error),
     }
 }
 
@@ -545,6 +648,7 @@ fn bullet_item(
     depth: u8,
     cursor: usize,
     active_match: Option<&Range<usize>>,
+    color: ThemeColor,
     formats: &mut [Format],
 ) {
     if (range.start..=range.end).contains(&cursor)
@@ -558,7 +662,29 @@ fn bullet_item(
         1 => "\u{25E6}",
         _ => "\u{25AA}",
     });
-    formats[local].foreground = Some(AnsiColor::Cyan.into());
+    formats[local].foreground = color;
+}
+
+fn apply_theme_style(
+    formats: &mut [Format],
+    style: ThemeStyle,
+) {
+    let replaces_underline = has_underline_effect(style.effects);
+    for format in formats {
+        if replaces_underline {
+            format.modifiers = format.modifiers.remove(UNDERLINE_EFFECTS);
+        }
+        format.modifiers |= style.effects;
+        if style.fg != ThemeColor::Inherit {
+            format.foreground = style.fg;
+        }
+        if style.bg != ThemeColor::Inherit {
+            format.background = style.bg;
+        }
+        if style.underline_color != ThemeColor::Inherit {
+            format.underline_color = style.underline_color;
+        }
+    }
 }
 
 fn alert_tag(
@@ -567,14 +693,15 @@ fn alert_tag(
     callout: Callout,
     cursor: usize,
     active_match: Option<&Range<usize>>,
+    colors: &SemanticColors,
     formats: &mut [Format],
 ) {
     let win_end = base + formats.len().saturating_sub(1);
     let local = |i: usize| i.clamp(base, win_end) - base;
-    let color = callout.color();
+    let color = callout.color(colors);
     for format in &mut formats[local(range.start)..local(range.end)] {
         format.modifiers |= Effects::BOLD;
-        format.foreground = Some(color);
+        format.foreground = color;
     }
     let revealed = (range.start..=range.end).contains(&cursor)
         || active_match.is_some_and(|m| overlaps(m, range.clone()));
@@ -598,6 +725,7 @@ fn horizontal_rule(
     range: Range<usize>,
     cursor: usize,
     active_match: Option<&Range<usize>>,
+    color: ThemeColor,
     formats: &mut [Format],
 ) {
     if range.is_empty() {
@@ -612,7 +740,7 @@ fn horizontal_rule(
         return;
     }
     formats[local_start].text = FormatText::Rule;
-    formats[local_start].foreground = Some(AnsiColor::BrightBlack.into());
+    formats[local_start].foreground = color;
     if local_start + 1 < local_end {
         hide(
             formats,
@@ -826,6 +954,7 @@ fn heading(
     close: Option<(usize, usize)>,
     cursor: usize,
     active_match: Option<&Range<usize>>,
+    color: ThemeColor,
     formats: &mut [Format],
 ) {
     let local_start = range.start - base;
@@ -834,6 +963,11 @@ fn heading(
     for format in &mut formats[first..=local_end] {
         format.heading = Some(level);
         format.modifiers |= Effects::BOLD;
+    }
+    if color != ThemeColor::Inherit {
+        for format in &mut formats[local_start..=local_end] {
+            format.foreground = color;
+        }
     }
     let syntax_matched = active_match.is_some_and(|m| {
         overlaps(m, range.start..open_end) || close.is_some_and(|(cs, ce)| overlaps(m, cs..ce))
@@ -860,19 +994,27 @@ fn setext_heading(
     window: Range<usize>,
     range: &Range<usize>,
     level: usize,
-    content_end: usize,
+    content: Range<usize>,
     underline: Range<usize>,
     cursor: usize,
     active_match: Option<&Range<usize>>,
+    color: ThemeColor,
     formats: &mut [Format],
     hidden_lines: &mut Vec<Range<usize>>,
 ) {
-    if content_end >= window.start && range.start <= window.end {
+    if content.end >= window.start && range.start <= window.end {
         let local_start = range.start.clamp(window.start, window.end) - window.start;
-        let local_end = content_end.clamp(window.start, window.end) - window.start;
+        let local_end = content.end.clamp(window.start, window.end) - window.start;
         for format in &mut formats[local_start..=local_end] {
             format.heading = Some(level);
             format.modifiers |= Effects::BOLD;
+        }
+    }
+    if color != ThemeColor::Inherit && content.end >= window.start && content.start <= window.end {
+        let local_start = content.start.clamp(window.start, window.end) - window.start;
+        let local_end = content.end.clamp(window.start, window.end) - window.start;
+        for format in &mut formats[local_start..=local_end] {
+            format.foreground = color;
         }
     }
     let cursor_inside = (range.start..=range.end).contains(&cursor);
@@ -1301,7 +1443,7 @@ mod tests {
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let page = view.page(&window, index, tab.selection, Default::default());
             let line: String = page.rows[row_idx].glyphs.iter().map(|g| g.text).collect();
-            let color = page.rows[row_idx].glyphs[2].foreground;
+            let color = page.rows[row_idx].glyphs[2].foreground.explicit();
             (line, color)
         };
 
@@ -1464,15 +1606,15 @@ mod tests {
             assert_eq!(row0, format!("\u{2502} {tag}"));
             assert_eq!(row1, "\u{2502} Body text");
             assert_eq!(
-                page.rows[0].glyphs[0].foreground,
+                page.rows[0].glyphs[0].foreground.explicit(),
                 Some(expected_color.into())
             );
             assert_eq!(
-                page.rows[1].glyphs[0].foreground,
+                page.rows[1].glyphs[0].foreground.explicit(),
                 Some(expected_color.into())
             );
             assert_eq!(
-                page.rows[0].glyphs[2].foreground,
+                page.rows[0].glyphs[2].foreground.explicit(),
                 Some(expected_color.into())
             );
             assert!(page.rows[0].glyphs[2].modifiers.contains(Effects::BOLD));
@@ -1491,7 +1633,7 @@ mod tests {
         let rule_row: String = page.rows[2].glyphs.iter().map(|g| g.text).collect();
         assert_eq!(rule_row, "\u{2500}".repeat(11));
         assert_eq!(
-            page.rows[2].glyphs[0].foreground,
+            page.rows[2].glyphs[0].foreground.explicit(),
             Some(AnsiColor::BrightBlack.into())
         );
         let on_rule = rule_doc.find("---").unwrap();
@@ -1549,11 +1691,11 @@ mod tests {
         assert_eq!(row0, "\u{2022} \u{2502} NOTE");
         assert_eq!(row1, "  \u{2502} body");
         assert_eq!(
-            page.rows[0].glyphs[2].foreground,
+            page.rows[0].glyphs[2].foreground.explicit(),
             Some(AnsiColor::Blue.into())
         );
         assert_eq!(
-            page.rows[1].glyphs[2].foreground,
+            page.rows[1].glyphs[2].foreground.explicit(),
             Some(AnsiColor::Blue.into())
         );
     }

@@ -46,6 +46,7 @@ use crate::terminal::mark_title_modified;
 use crate::terminal::poll_next_event;
 use crate::terminal::sync_window_title;
 use crate::terminal::terminal_size;
+use crate::theme;
 
 mod dispatch;
 mod drag;
@@ -101,6 +102,7 @@ pub struct Editor {
     pub auto_caps: Option<TerminalCapabilities>,
     pub pending_kitty_cleanup: bool,
     pub theme: TerminalTheme,
+    pub color_theme: theme::Theme,
     pub prose: config::ProseConfig,
     pub format: config::FormatConfig,
 }
@@ -171,9 +173,11 @@ impl Editor {
             spell,
             prose,
             config::FormatConfig::default(),
+            theme::Theme::default_ansi(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_session_config(
         tabs: Vec<Tab>,
         caps: TerminalCapabilities,
@@ -182,6 +186,7 @@ impl Editor {
         spell: spell::SpellChecker,
         prose: config::ProseConfig,
         format: config::FormatConfig,
+        color_theme: theme::Theme,
     ) -> Self {
         let history = tabs
             .first()
@@ -222,6 +227,7 @@ impl Editor {
             auto_caps,
             pending_kitty_cleanup: false,
             theme: caps.theme,
+            color_theme,
             prose,
             format,
         }
@@ -245,7 +251,36 @@ impl Editor {
             has_auto_kitty: self.auto_caps.is_some(),
             format_on_save: self.format.on_save,
             format_width: self.format.width,
+            theme_name: self.color_theme.name.to_string(),
+            theme_background: self.color_theme.use_background(),
         }
+    }
+
+    pub(crate) fn set_color_theme(
+        &mut self,
+        spec: Option<String>,
+    ) -> io::Result<()> {
+        self.spell_menu.close();
+        let use_bg = self.color_theme.use_background();
+        let loaded = match spec {
+            Some(name) => theme::load_theme(&name, use_bg)?,
+            None => theme::Theme::default_ansi().with_background(use_bg),
+        };
+        let label = loaded.name.clone();
+        self.color_theme = loaded;
+        self.message = format!(" Theme set to {label}");
+        Ok(())
+    }
+
+    pub(crate) fn toggle_theme_background(&mut self) {
+        self.spell_menu.close();
+        let next = !self.color_theme.use_background();
+        self.color_theme.set_background(next);
+        self.message = if next {
+            " Theme background on".into()
+        } else {
+            " Theme background off (transparent)".into()
+        };
     }
 
     /// Opens the command palette, or reports a status-bar message when the
@@ -1010,7 +1045,14 @@ impl Editor {
         if !dragging {
             self.images.poll_finished();
         }
-        let bar = render::TabBar::new(&self.tabs, self.active, self.first_visible, width, height);
+        let bar = render::TabBar::new_with_theme(
+            &self.tabs,
+            self.active,
+            self.first_visible,
+            width,
+            height,
+            &self.color_theme,
+        );
         let body_height =
             height.saturating_sub(self.footer_height(height, bar.height()) + bar.height());
         let view = layout::View {
@@ -1052,7 +1094,7 @@ impl Editor {
                 open: &tab.details_open,
                 revealed: tab.revealed_details,
             };
-            page = view.page_with_state(
+            page = view.page_with_theme(
                 &window,
                 index,
                 tab.selection,
@@ -1060,6 +1102,7 @@ impl Editor {
                 Some(&mut img_ctx),
                 Some(&details_ctx),
                 Some(&mut self.spell),
+                &self.color_theme,
             );
             page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
@@ -1114,12 +1157,13 @@ where
     // here: decode completions wait until queued terminal input has been
     // drained inside `poll_next_event`.
     editor.apply_pending_open_error();
-    let bar = render::TabBar::new(
+    let bar = render::TabBar::new_with_theme(
         &editor.tabs,
         editor.active,
         editor.first_visible,
         size.width,
         size.height,
+        &editor.color_theme,
     );
     let height = size
         .height
@@ -1163,7 +1207,7 @@ where
             open: &tab.details_open,
             revealed: tab.revealed_details,
         };
-        page = view.page_with_state(
+        page = view.page_with_theme(
             &window,
             index,
             tab.selection,
@@ -1171,6 +1215,7 @@ where
             Some(&mut img_ctx),
             Some(&details_ctx),
             Some(&mut editor.spell),
+            &editor.color_theme,
         );
         page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
         let mut resolved = page.resolve(tab.top);
@@ -1214,6 +1259,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn edit(
     tabs: Vec<Tab>,
     caps: TerminalCapabilities,
@@ -1222,6 +1268,7 @@ pub fn edit(
     spell: spell::SpellChecker,
     prose: config::ProseConfig,
     format: config::FormatConfig,
+    color_theme: theme::Theme,
 ) -> io::Result<()> {
     let keyboard_enhancement = execute!(
         io::stdout(),
@@ -1238,8 +1285,16 @@ pub fn edit(
         EnableShiftClick,
         EnableBracketedPaste
     )?;
-    let mut editor =
-        Editor::with_session_config(tabs, caps, kitty_mode, auto_caps, spell, prose, format);
+    let mut editor = Editor::with_session_config(
+        tabs,
+        caps,
+        kitty_mode,
+        auto_caps,
+        spell,
+        prose,
+        format,
+        color_theme,
+    );
     editor.cell = images::CellSize::detect();
     let mut screen = render::Screen::new(0, 0);
     let mut last_title = None;
@@ -1263,12 +1318,14 @@ pub fn edit(
                 let footer_rows = editor.footer_height(size.height, bar.height());
                 let spell_menu = editor.spell_menu.view(size.width, size.height);
                 let palette_view = editor.palette.view(size.width, size.height);
+                let color_theme = &editor.color_theme;
                 let draw_options = render::DrawOptions {
                     kitty_graphics,
                     clear_kitty_graphics,
                     curly_underlines,
                     spell_menu: spell_menu.as_ref(),
                     palette: palette_view.as_ref(),
+                    theme: color_theme,
                 };
                 if editor.help.is_open() {
                     let help_view = editor.help.view(size.width, size.height);
@@ -1279,9 +1336,11 @@ pub fn edit(
                         kitty_graphics,
                         clear_kitty_graphics,
                         kitty_graphics.then_some(&mut editor.images),
+                        color_theme,
                     )
                 } else if editor.save_as.is_open() {
-                    let save_bar = render::SaveBar::new(&editor.save_as.view(), width);
+                    let save_bar =
+                        render::SaveBar::new_with_theme(&editor.save_as.view(), width, color_theme);
                     render::draw_with_options(
                         &mut screen,
                         size,
@@ -1294,7 +1353,12 @@ pub fn edit(
                         kitty_graphics.then_some(&mut editor.images),
                     )
                 } else if editor.find.is_open() {
-                    let find_bar = render::FindBar::new(&editor.find.view(), width, footer_rows);
+                    let find_bar = render::FindBar::new_with_theme(
+                        &editor.find.view(),
+                        width,
+                        footer_rows,
+                        color_theme,
+                    );
                     render::draw_with_options(
                         &mut screen,
                         size,

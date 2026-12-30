@@ -3,6 +3,7 @@ pub use anstyle::AnsiColor;
 pub use anstyle::Color;
 pub use anstyle::Effects;
 pub use anstyle::Reset;
+pub use anstyle::RgbColor;
 pub use anstyle::Style;
 
 /// Selected text style: bright white foreground on blue background.
