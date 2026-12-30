@@ -511,7 +511,7 @@ mod tests {
         let after_prefix_edit = render_lines(&mut editor, 50, 14);
         assert_eq!(after_prefix_edit[1], "\u{25BE} Functionality");
 
-        // Shift-click on a collapsed details twisty expands and reveals raw
+        // Alt-click on a collapsed details twisty expands and reveals raw
         // tags for editing, and clicking the dim closing bar reveals
         // `</details>`.
         let simple = "<details>\n<summary>Info</summary>\nBody\n</details>\n";
@@ -528,7 +528,7 @@ mod tests {
                     kind,
                     column: 0,
                     row: 0,
-                    modifiers: KeyModifiers::SHIFT,
+                    modifiers: KeyModifiers::ALT,
                 }),
                 40,
                 10,

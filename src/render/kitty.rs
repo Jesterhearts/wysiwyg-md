@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(editor.tabs[0].document.source(), "- [ ] Todo\n- [x] Done\n");
         assert_eq!(editor.tabs[0].selection, Selection::at(space_offset));
 
-        // Shift-clicking column 3 (second half of checkbox) reveals "[ ]".
+        // Alt-clicking column 3 (second half of checkbox) reveals "[ ]".
         let t4 = t3 + Duration::from_secs(1);
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
@@ -1108,7 +1108,7 @@ mod tests {
                     kind,
                     column: 3,
                     row: 0,
-                    modifiers: KeyModifiers::SHIFT,
+                    modifiers: KeyModifiers::ALT,
                 }),
                 40,
                 7,

@@ -1392,7 +1392,7 @@ mod tests {
         );
         assert_eq!(editor.tabs[0].document.source(), "- [x] Todo\n- [x] Done\n");
 
-        // Shift-click on the checkbox reveals the raw syntax for editing.
+        // Alt-click on the checkbox reveals the raw syntax for editing.
         let later = now + Duration::from_secs(1);
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
@@ -1403,7 +1403,7 @@ mod tests {
                     kind,
                     column: 2,
                     row: 0,
-                    modifiers: KeyModifiers::SHIFT,
+                    modifiers: KeyModifiers::ALT,
                 }),
                 40,
                 7,
@@ -1547,7 +1547,7 @@ mod tests {
             )
         );
 
-        // Undo restores [-] and Shift-click reveals its raw brackets.
+        // Undo restores [-] and Alt-click reveals its raw brackets.
         editor.send(
             Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
             40,
@@ -1559,7 +1559,7 @@ mod tests {
             "- [x] Tilde\n- [x] Slash\n- [-] Dropped\n"
         );
         let t3 = t2 + Duration::from_secs(1);
-        click(&mut editor, 2, 2, KeyModifiers::SHIFT, t3);
+        click(&mut editor, 2, 2, KeyModifiers::ALT, t3);
         assert_eq!(row_snapshot(&mut editor, 2).0, "\u{2022} [-] Dropped");
     }
 

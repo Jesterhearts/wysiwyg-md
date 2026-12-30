@@ -1205,6 +1205,8 @@ impl Editor {
                     self.drag_scroll.reset();
                 }
                 let body_row = m.row.checked_sub(bar.height());
+                let is_shift_down = m.kind == MouseEventKind::Down(MouseButton::Left)
+                    && m.modifiers == KeyModifiers::SHIFT;
                 let is_drag_target = matches!(
                     m.kind,
                     MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
@@ -1214,10 +1216,15 @@ impl Editor {
                 let hit = body_row
                     .and_then(|row| page.hit(m.column, row, top, height))
                     .map(|(row_idx, offset)| {
-                        // Revealed preview rows sit below the editable source,
-                        // so drags across them target the trailing boundary
-                        // while clicks keep targeting the image start.
-                        if is_drag_target && page.rows[row_idx].preview_only {
+                        // Revealed image preview rows sit below the editable
+                        // source, so drags and Shift-clicks across them target
+                        // the trailing boundary while plain clicks keep
+                        // targeting the image start.
+                        let target_preview_end = page.rows[row_idx].preview_only
+                            && (is_drag_target
+                                || ((is_shift_down || self.clicks.is_extend_release(m))
+                                    && page.rows[row_idx].block_image.is_some()));
+                        if target_preview_end {
                             (row_idx, page.rows[row_idx].end())
                         } else {
                             (row_idx, offset)
@@ -1404,7 +1411,7 @@ impl Editor {
                 tab.revealed_details = None;
                 tab.selection = Selection::at(page.rows[hit.0].hit(0));
                 self.clicks.followed();
-            } else if modifiers == KeyModifiers::SHIFT {
+            } else if modifiers == KeyModifiers::ALT {
                 if !currently_open {
                     set_details_open(&mut tab.details_open, open_tag_start, default_open, true);
                 }
@@ -1418,7 +1425,7 @@ impl Editor {
             if modifiers.is_empty() {
                 self.toggle_task(&task);
                 self.clicks.followed();
-            } else if modifiers == KeyModifiers::SHIFT {
+            } else if modifiers == KeyModifiers::ALT {
                 tab.selection = Selection::at(task.range.start + 1);
                 tab.last_match = None;
                 tab.preferred_caret = None;
@@ -3404,7 +3411,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_click_escape_sequences_and_link_editing() {
+    fn shift_click_escape_sequences_and_alt_click_link_editing() {
         use crossterm::Command;
         use crossterm::event::Event;
         use crossterm::event::MouseButton;
@@ -3438,7 +3445,7 @@ mod tests {
                     kind,
                     column: 2,
                     row: 0,
-                    modifiers: KeyModifiers::SHIFT,
+                    modifiers: KeyModifiers::ALT,
                 }),
                 40,
                 10,
@@ -4429,10 +4436,10 @@ mod tests {
         );
         let mut now = Instant::now();
 
-        // 1. Shift-click `[docs](other.md)` to enter editing mode. In pretty
+        // 1. Alt-click `[docs](other.md)` to enter editing mode. In pretty
         //    display mode row 0 is `See docs and sec`, so col 5 hits `o`
         //    (offset 6).
-        click_at(&mut editor, 5, 0, KeyModifiers::SHIFT, now);
+        click_at(&mut editor, 5, 0, KeyModifiers::ALT, now);
         assert_eq!(editor.tabs.len(), 1);
         assert_eq!(editor.tabs[0].selection, Selection::at(6));
 
@@ -4490,12 +4497,12 @@ mod tests {
             Selection::at(text.find("# Heading").unwrap())
         );
 
-        // 4. Re-enter `[docs](other.md)` via Shift-click, then verify clicking
+        // 4. Re-enter `[docs](other.md)` via Alt-click, then verify clicking
         //    the second (still pretty) link `sec` opens `#heading`, and verify
         //    Ctrl-click inside the revealed `[docs](other.md)` opens `other.md`
         //    in a new tab.
         now += Duration::from_secs(1);
-        click_at(&mut editor, 5, 0, KeyModifiers::SHIFT, now);
+        click_at(&mut editor, 5, 0, KeyModifiers::ALT, now);
         assert_eq!(editor.tabs[0].selection, Selection::at(6));
 
         now += Duration::from_secs(1);
@@ -4514,7 +4521,7 @@ mod tests {
 
         // Enter `[docs](other.md)` again and Ctrl-click inside its URL.
         now += Duration::from_secs(1);
-        click_at(&mut editor, 5, 0, KeyModifiers::SHIFT, now);
+        click_at(&mut editor, 5, 0, KeyModifiers::ALT, now);
         assert_eq!(editor.tabs[0].selection, Selection::at(6));
 
         now += Duration::from_secs(1);
@@ -4613,7 +4620,7 @@ mod tests {
         // Pretty table row 0 is ` go `; col 1 is `g` (offset 3), col 2 is `o`
         // (offset 4).
         now += Duration::from_secs(1);
-        click_at(&mut table_ed, 1, 0, KeyModifiers::SHIFT, now);
+        click_at(&mut table_ed, 1, 0, KeyModifiers::ALT, now);
         assert_eq!(
             table_ed.tabs[0].selection,
             Selection::at(table_text.find("go").unwrap())
@@ -4687,10 +4694,10 @@ mod tests {
         click_at(&mut foot_ed, 2, 2, KeyModifiers::NONE, now);
         let ref_off = foot_text.find("[^note]").unwrap();
         assert_eq!(foot_ed.tabs[0].selection, Selection::at(ref_off));
-        // Move strictly inside `[^note]` via Shift-click, then plain click
+        // Move strictly inside `[^note]` via Alt-click, then plain click
         // inside moves cursor instead of jumping.
         now += Duration::from_secs(1);
-        click_at(&mut foot_ed, 6, 0, KeyModifiers::SHIFT, now);
+        click_at(&mut foot_ed, 6, 0, KeyModifiers::ALT, now);
         assert_eq!(foot_ed.tabs[0].selection, Selection::at(6));
         now += Duration::from_secs(1);
         click_at(&mut foot_ed, 8, 0, KeyModifiers::NONE, now);
@@ -4933,5 +4940,270 @@ mod tests {
             t1,
         );
         assert!(!block_ed.is_dragging());
+    }
+
+    #[test]
+    fn shift_click_selects_between_anchor_and_clicked_cell_across_markdown_and_scroll() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let click = |ed: &mut crate::editor::Editor,
+                     col: u16,
+                     row: u16,
+                     modifiers: KeyModifiers,
+                     w: u16,
+                     h: u16,
+                     at: Instant| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                ed.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: col,
+                        row,
+                        modifiers,
+                    }),
+                    w,
+                    h,
+                    at,
+                );
+            }
+        };
+
+        let mut now = Instant::now();
+
+        // 1. Plain prose, Markdown delimiters, repeated Shift-click,
+        //    Shift+Arrow continuation, past EOL, and below EOF.
+        let md = "Hello **world** today\nsecond line";
+        let mut ed = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(md.into()))],
+            false,
+        );
+        // Cursor starts at 0; pretty row 0 is "Hello world today".
+        // Shift-click 'o' in "today" (col 13 -> offset 17 in raw source).
+        click(&mut ed, 13, 0, KeyModifiers::SHIFT, 40, 10, now);
+        assert_eq!(
+            (ed.tabs[0].selection.anchor, ed.tabs[0].selection.cursor),
+            (0, 17)
+        );
+        assert_eq!(&md[ed.tabs[0].selection.range()], "Hello **world** t");
+
+        // Second Shift-click past EOL on row 0 keeps anchor 0 and extends to
+        // EOL.
+        now += Duration::from_millis(50);
+        click(&mut ed, 35, 0, KeyModifiers::SHIFT, 40, 10, now);
+        assert_eq!(&md[ed.tabs[0].selection.range()], "Hello **world** today");
+
+        // Shift-click below EOF selects to end of file, keeping anchor 0.
+        now += Duration::from_millis(50);
+        click(&mut ed, 2, 5, KeyModifiers::SHIFT, 40, 10, now);
+        assert_eq!(ed.tabs[0].selection.range(), 0..md.len());
+
+        // Plain click on 's' of "second" sets cursor at line 1 start, then
+        // Shift-click backward on 'w' of "world" selects backward, and
+        // Shift+Left continues extending from the moving cursor end.
+        now += Duration::from_secs(1);
+        click(&mut ed, 0, 1, KeyModifiers::NONE, 40, 10, now);
+        let line1 = md.find("second").unwrap();
+        assert_eq!(ed.tabs[0].selection, Selection::at(line1));
+        now += Duration::from_millis(100);
+        click(&mut ed, 6, 0, KeyModifiers::SHIFT, 40, 10, now);
+        let world = md.find("world").unwrap();
+        assert_eq!(
+            (ed.tabs[0].selection.anchor, ed.tabs[0].selection.cursor),
+            (line1, world)
+        );
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            40,
+            10,
+            now,
+        );
+        assert_eq!(
+            (ed.tabs[0].selection.anchor, ed.tabs[0].selection.cursor),
+            (line1, world - 1)
+        );
+
+        // 2. Shift-click onto links, checkboxes, and collapsed details selects
+        //    without activating them, while Alt-click still edits them.
+        let interactive = "See [go](#dest) now\n- [ ] \
+                           Todo\n<details>\n<summary>Info</summary>\nBody\n</details>\nafter\n\n# \
+                           Dest\n";
+        let mut ied = crate::editor::Editor::new(
+            vec![Tab::new("i.md".into(), Document::new(interactive.into()))],
+            false,
+        );
+        // Shift-click onto pretty link "go" (col 5 -> 'o') from offset 0
+        // selects without jumping to `# Dest`.
+        click(&mut ied, 5, 0, KeyModifiers::SHIFT, 50, 12, now);
+        let o_off = interactive.find("go").unwrap() + 1;
+        assert_eq!(
+            (ied.tabs[0].selection.anchor, ied.tabs[0].selection.cursor),
+            (0, o_off)
+        );
+
+        // Place cursor on "Todo" (row 1, col 4 -> offset of 'T'), then
+        // Shift-click onto the checkbox glyph (row 1, col 2): selects "[ ] "
+        // without toggling the checkbox.
+        now += Duration::from_secs(1);
+        click(&mut ied, 4, 1, KeyModifiers::NONE, 50, 12, now);
+        let todo_off = interactive.find("Todo").unwrap();
+        assert_eq!(ied.tabs[0].selection, Selection::at(todo_off));
+        now += Duration::from_millis(100);
+        click(&mut ied, 2, 1, KeyModifiers::SHIFT, 50, 12, now);
+        let box_off = interactive.find("[ ]").unwrap();
+        assert_eq!(
+            (ied.tabs[0].selection.anchor, ied.tabs[0].selection.cursor),
+            (todo_off, box_off)
+        );
+        assert!(ied.tabs[0].document.source().contains("- [ ] Todo"));
+
+        // Place cursor on "after" (row 3 in collapsed view: row 0 link, row 1
+        // task, row 2 collapsed details header, row 3 "after"), then
+        // Shift-click collapsed details header (row 2, col 2): selects the
+        // collapsed block without expanding or revealing it.
+        now += Duration::from_secs(1);
+        click(&mut ied, 0, 3, KeyModifiers::NONE, 50, 12, now);
+        let after_off = interactive.find("after").unwrap();
+        assert_eq!(ied.tabs[0].selection, Selection::at(after_off));
+        now += Duration::from_millis(100);
+        click(&mut ied, 2, 2, KeyModifiers::SHIFT, 50, 12, now);
+        let details_off = interactive.find("<details>").unwrap();
+        assert_eq!(
+            (ied.tabs[0].selection.anchor, ied.tabs[0].selection.cursor),
+            (after_off, details_off)
+        );
+        assert!(ied.tabs[0].details_open.is_empty());
+        assert_eq!(ied.tabs[0].revealed_details, None);
+
+        // 3. Shift-click while scrolled away from the cursor selects across the
+        //    scrolled distance and records jump history.
+        let long_text: String = (0..60).map(|i| format!("line {i:02} body\n")).collect();
+        let line_len = "line 00 body\n".len();
+        let mut long_ed = crate::editor::Editor::new(
+            vec![Tab::new("long.md".into(), Document::new(long_text))],
+            false,
+        );
+        long_ed.tabs[0].selection = Selection::at(line_len + 2); // line 1, col 2
+        for _ in 0..10 {
+            long_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                8,
+                now,
+            );
+        }
+        assert!(long_ed.scrolled);
+        let top_before = long_ed.tabs[0].top.offset;
+        assert_eq!(top_before, 30 * line_len);
+        // Shift-click on body row 2 (line 32), col 5.
+        click(&mut long_ed, 5, 2, KeyModifiers::SHIFT, 40, 8, now);
+        assert_eq!(
+            (
+                long_ed.tabs[0].selection.anchor,
+                long_ed.tabs[0].selection.cursor
+            ),
+            (line_len + 2, 32 * line_len + 5)
+        );
+        assert!(long_ed.follow);
+        assert!(!long_ed.scrolled);
+        // Alt+Left jumps back to the pre-Shift-click line.
+        long_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+            40,
+            8,
+            now,
+        );
+        assert_eq!(long_ed.tabs[0].selection, Selection::at(line_len + 2));
+
+        // 4. Shift-click onto a revealed block image preview row selects
+        //    through the end of the image source line.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        write_test_png(&sub.join("dot.png"), 10, 10, [10, 200, 30, 255]);
+        let img_src = "![alt](dir/dot.png)\nnext line";
+        let mut img_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("p.md"),
+                Document::new(img_src.into()),
+            )],
+            true,
+        );
+        img_ed.images = crate::images::ImageStore::synchronous();
+        img_ed.tabs[0].selection = Selection::at(0);
+        // Row 0 is source `![alt](dir/dot.png)`, row 1 is preview_only slice.
+        click(&mut img_ed, 1, 1, KeyModifiers::SHIFT, 60, 10, now);
+        assert_eq!(
+            &img_src[img_ed.tabs[0].selection.range()],
+            "![alt](dir/dot.png)"
+        );
+
+        // 5. Shift-Down + edge-drag scroll keeps the original anchor.
+        let scroll_text: String = (0..30).map(|i| format!("row {i:02} content\n")).collect();
+        let s_len = "row 00 content\n".len();
+        let mut sed = crate::editor::Editor::new(
+            vec![Tab::new("s.md".into(), Document::new(scroll_text))],
+            false,
+        );
+        sed.tabs[0].selection = Selection::at(s_len + 3); // row 1, col 3
+        sed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 3,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            40,
+            6,
+            now,
+        );
+        assert_eq!(
+            (sed.tabs[0].selection.anchor, sed.tabs[0].selection.cursor),
+            (s_len + 3, 3 * s_len + 2)
+        );
+        sed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 4,
+                row: 5, // status bar -> scrolls down 1 row
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            now,
+        );
+        assert_eq!(sed.tabs[0].top.offset, s_len);
+        assert_eq!(
+            (sed.tabs[0].selection.anchor, sed.tabs[0].selection.cursor),
+            (s_len + 3, 5 * s_len + 4)
+        );
+        sed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 4,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            now,
+        );
+        assert!(!sed.is_dragging());
+        assert_eq!(
+            (sed.tabs[0].selection.anchor, sed.tabs[0].selection.cursor),
+            (s_len + 3, 5 * s_len + 4)
+        );
     }
 }

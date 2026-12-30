@@ -61,7 +61,7 @@ Yet another TUI Markdown editor. What makes this one any different?
   type `1.` on each line. Unordered bullets render with nested bullet glyphs when the cursor is
   outside the marker. Task list checkboxes (`- [ ]`, `- [x]`, `- [~]` or `- [/]` for partial, and
   `- [-]` for canceled) render as colored checkboxes; click a checkbox or press Space on it to
-  toggle its state (`[ ]` or partial to `[x]`, `[x]` or canceled to `[ ]`), or Shift-click or arrow
+  toggle its state (`[ ]` or partial to `[x]`, `[x]` or canceled to `[ ]`), or Alt-click or arrow
   inside to edit the raw brackets. Pressing Enter continues lists and blockquotes. Pressing Enter on
   an empty list item continues the previous list item with matching indentation, and pressing Enter
   a third time restores the cursor to the beginning of the line (or enclosing blockquote prefix);
@@ -81,7 +81,7 @@ Yet another TUI Markdown editor. What makes this one any different?
 - **Collapsible sections**: HTML `<details>` blocks render with an arrow twisty next to their
   `<summary>` text (or `Details` if no summary is given). Blocks start collapsed unless marked
   `<details open>`. Click the summary row, or press Enter or Space on it, to hide or show the block
-  without modifying the file. Shift-click or press Right arrow to reveal and edit the raw tags.
+  without modifying the file. Alt-click or press Right arrow to reveal and edit the raw tags.
   Searching or jumping to a heading inside a collapsed block expands it automatically.
 
 ## Images
@@ -122,9 +122,9 @@ renders equation text to match.
   `<user@example.com>`), and HTML links (`<a href="...">text</a>`) hide their link syntax when the
   cursor is outside and reveal it when editing inside. Moving the cursor onto a link previews its
   target in the status bar. Bare URLs in plain text are not auto-detected as links.
-- Click an underlined link in display mode to follow it. To edit a link instead, Shift-click it,
-  drag to select, or move into it with the arrow keys. While editing inside a link, clicking moves
-  the cursor instead of following it; Ctrl-click still opens it in a new tab.
+- Click an underlined link in display mode to follow it. To edit a link instead, Alt-click it, drag
+  to select, or move into it with the arrow keys. While editing inside a link, clicking moves the
+  cursor instead of following it; Ctrl-click still opens it in a new tab.
 - Click a local file link to open it in the current tab, or Ctrl-click to open it in a new tab.
   Links also open in a new tab when the current file has unsaved edits. Use `#heading-name` to jump
   to a Markdown or HTML heading (by explicit `#id` or heading slug) in the current file or another
@@ -135,9 +135,10 @@ renders equation text to match.
 
 ## Editing, clipboard, and search
 
-- **Mouse**: Click to place the cursor, drag to select (drag to the top or bottom edge of the screen
-  to scroll), double-click to select a word (drag after double-clicking to extend by word),
-  triple-click to select a paragraph or list item, and use the scroll wheel to scroll.
+- **Mouse**: Click to place the cursor, Shift-click to select between the cursor and the clicked
+  cell, drag to select (drag to the top or bottom edge of the screen to scroll), double-click to
+  select a word (drag after double-clicking to extend by word), triple-click to select a paragraph
+  or list item, and use the scroll wheel to scroll.
 - **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
   Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Press
   Alt-Left and Alt-Right to move back and forward through cursor and file navigation history. Hold

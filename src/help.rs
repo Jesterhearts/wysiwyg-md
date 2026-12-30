@@ -249,6 +249,10 @@ pub const SECTIONS: &[Section] = &[
             },
             Shortcut {
                 keys: "Shift-Click",
+                action: "Select between cursor and clicked cell",
+            },
+            Shortcut {
+                keys: "Alt-Click",
                 action: "Edit link, checkbox, or section tags",
             },
             Shortcut {

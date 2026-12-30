@@ -112,7 +112,30 @@ struct Click {
 enum ClickKind {
     Single,
     Double,
+    Extend,
     Followed,
+}
+
+impl Click {
+    fn is_multi_click_continuation(
+        &self,
+        m: MouseEvent,
+        now: Instant,
+    ) -> bool {
+        if m.kind != MouseEventKind::Down(MouseButton::Left)
+            || self.cell != (m.column, m.row)
+            || now.duration_since(self.time) > MULTI_CLICK_WINDOW
+        {
+            return false;
+        }
+        match self.kind {
+            ClickKind::Followed => m.modifiers != KeyModifiers::SHIFT,
+            ClickKind::Single | ClickKind::Double => {
+                m.modifiers.is_empty() && self.modifiers.is_empty()
+            }
+            ClickKind::Extend => false,
+        }
+    }
 }
 
 impl Clicks {
@@ -130,7 +153,19 @@ impl Clicks {
             return false;
         };
         m.kind == MouseEventKind::Up(MouseButton::Left)
-            && click.kind == ClickKind::Single
+            && matches!(click.kind, ClickKind::Single | ClickKind::Extend)
+            && click.cell == (m.column, m.row)
+    }
+
+    pub fn is_extend_release(
+        &self,
+        m: MouseEvent,
+    ) -> bool {
+        let Some(click) = self.last.as_ref() else {
+            return false;
+        };
+        m.kind == MouseEventKind::Up(MouseButton::Left)
+            && click.kind == ClickKind::Extend
             && click.cell == (m.column, m.row)
     }
 
@@ -151,20 +186,16 @@ impl Clicks {
         m: MouseEvent,
         now: Instant,
     ) -> Option<DoubleClickContext> {
-        if m.kind != MouseEventKind::Down(MouseButton::Left) {
-            return None;
-        }
         let click = self.last.as_ref()?;
         (click.kind == ClickKind::Single
             && click.image_range.is_none()
-            && click.cell == (m.column, m.row)
-            && now.duration_since(click.time) <= MULTI_CLICK_WINDOW)
-            .then(|| DoubleClickContext {
-                offset: click.offset,
-                reveal: click.reveal,
-                active_match: click.active_match.clone(),
-                window_bounds: click.window_bounds.clone(),
-            })
+            && click.is_multi_click_continuation(m, now))
+        .then(|| DoubleClickContext {
+            offset: click.offset,
+            reveal: click.reveal,
+            active_match: click.active_match.clone(),
+            window_bounds: click.window_bounds.clone(),
+        })
     }
 
     pub fn triple_click_offset(
@@ -172,13 +203,8 @@ impl Clicks {
         m: MouseEvent,
         now: Instant,
     ) -> Option<usize> {
-        if m.kind != MouseEventKind::Down(MouseButton::Left) {
-            return None;
-        }
         let click = self.last.as_ref()?;
-        (click.kind == ClickKind::Double
-            && click.cell == (m.column, m.row)
-            && now.duration_since(click.time) <= MULTI_CLICK_WINDOW)
+        (click.kind == ClickKind::Double && click.is_multi_click_continuation(m, now))
             .then_some(click.offset)
     }
 
@@ -280,9 +306,7 @@ impl Selection {
         let cell = (m.column, m.row);
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             let last = clicks.last.take();
-            if let Some(mut click) =
-                last.filter(|c| c.cell == cell && now.duration_since(c.time) <= MULTI_CLICK_WINDOW)
-            {
+            if let Some(mut click) = last.filter(|c| c.is_multi_click_continuation(m, now)) {
                 // Revealing Markdown after the first click can shift the text
                 // or reflow rows so the original cell no longer has a fresh
                 // hit. Resolve same-cell multi-clicks before requiring `hit`.
@@ -323,24 +347,32 @@ impl Selection {
                             drag_reveal: Some(reveal),
                         };
                     }
+                    ClickKind::Extend => unreachable!("extend clicks do not chain multi-clicks"),
                 }
                 return hit.map(|(index, _)| index);
             }
             let (index, offset) = hit?;
+            let shift_extend = m.modifiers == KeyModifiers::SHIFT;
             let reveal = DragReveal::character(self.anchor, self.cursor);
             clicks.last = Some(Click {
                 modifiers: m.modifiers,
                 cell,
                 time: now,
                 offset,
-                image_range: targets.image_range,
+                image_range: (!shift_extend).then_some(targets.image_range).flatten(),
                 reveal,
                 active_match: targets.reveal_match,
                 window_bounds: targets.window_bounds,
-                kind: ClickKind::Single,
+                kind: if shift_extend {
+                    ClickKind::Extend
+                } else {
+                    ClickKind::Single
+                },
             });
             self.drag_reveal = Some(reveal);
-            self.anchor = offset;
+            if !shift_extend {
+                self.anchor = offset;
+            }
             self.cursor = offset;
             return Some(index);
         }
@@ -1161,5 +1193,167 @@ mod tests {
         );
         assert_eq!(selection.range(), 0..thai_end);
         assert_eq!(&unicode[selection.range()], "don't \u{0E01}\u{0E33}");
+    }
+
+    #[test]
+    fn shift_click_extends_from_anchor_supports_drag_and_blocks_multi_clicks() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind::*;
+
+        let text = "alpha beta gamma delta";
+        let page = layout(text, 0, 40, 3, false);
+        let mut selection = Selection::at(6); // start of "beta"
+        let mut clicks = Clicks::default();
+        let t0 = Instant::now();
+        let ev = |kind, column, modifiers| MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers,
+        };
+
+        // Forward Shift-click extends from anchor (6) to clicked offset (16).
+        for kind in [Down(Left), Up(Left)] {
+            let m = ev(kind, 16, KeyModifiers::SHIFT);
+            selection.mouse(m, page.hit(16, 0, 0, 3), text, &mut clicks, t0);
+            assert_eq!(clicks.released(m, 16), None);
+        }
+        assert_eq!((selection.anchor, selection.cursor), (6, 16));
+        assert_eq!(&text[selection.range()], "beta gamma");
+        assert!(selection.drag_reveal.is_none());
+
+        // Subsequent Shift-click keeps anchor (6) and moves cursor forward
+        // (22), then backward across anchor (0).
+        let t1 = t0 + Duration::from_millis(50);
+        for (col, expected_cursor, expected_text) in
+            [(22, 22, "beta gamma delta"), (0, 0, "alpha ")]
+        {
+            for kind in [Down(Left), Up(Left)] {
+                selection.mouse(
+                    ev(kind, col, KeyModifiers::SHIFT),
+                    page.hit(col, 0, 0, 3),
+                    text,
+                    &mut clicks,
+                    t1,
+                );
+            }
+            assert_eq!((selection.anchor, selection.cursor), (6, expected_cursor));
+            assert_eq!(&text[selection.range()], expected_text);
+        }
+
+        // Shift-click followed immediately by Shift-click or plain click at the
+        // same cell never triggers a double-click.
+        let t2 = t1 + Duration::from_millis(50);
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(
+                ev(kind, 10, KeyModifiers::SHIFT),
+                page.hit(10, 0, 0, 3),
+                text,
+                &mut clicks,
+                t2,
+            );
+        }
+        assert_eq!((selection.anchor, selection.cursor), (6, 10));
+        let t3 = t2 + Duration::from_millis(50);
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(
+                ev(kind, 10, KeyModifiers::SHIFT),
+                page.hit(10, 0, 0, 3),
+                text,
+                &mut clicks,
+                t3,
+            );
+        }
+        assert_eq!((selection.anchor, selection.cursor), (6, 10));
+        let t4 = t3 + Duration::from_millis(50);
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(
+                ev(kind, 10, KeyModifiers::NONE),
+                page.hit(10, 0, 0, 3),
+                text,
+                &mut clicks,
+                t4,
+            );
+        }
+        assert_eq!((selection.anchor, selection.cursor), (10, 10));
+
+        // Plain click then rapid Shift-click at the same cell does not
+        // double-click, and dragging after Shift-Down keeps the anchor even if
+        // Shift is released before Drag/Up.
+        let t5 = t4 + Duration::from_millis(50);
+        selection.mouse(
+            ev(Down(Left), 10, KeyModifiers::SHIFT),
+            page.hit(10, 0, 0, 3),
+            text,
+            &mut clicks,
+            t5,
+        );
+        assert_eq!((selection.anchor, selection.cursor), (10, 10));
+        selection.mouse(
+            ev(Drag(Left), 16, KeyModifiers::NONE),
+            page.hit(16, 0, 0, 3),
+            text,
+            &mut clicks,
+            t5 + Duration::from_millis(10),
+        );
+        selection.mouse(
+            ev(Up(Left), 16, KeyModifiers::NONE),
+            page.hit(16, 0, 0, 3),
+            text,
+            &mut clicks,
+            t5 + Duration::from_millis(20),
+        );
+        assert_eq!((selection.anchor, selection.cursor), (10, 16));
+        assert!(selection.drag_reveal.is_none());
+
+        // Double-click word selection followed by rapid Shift-click at the same
+        // cell does not triple-click and keeps the word's anchor.
+        let t6 = t5 + Duration::from_secs(1);
+        for (dt, kind) in [
+            (0, Down(Left)),
+            (10, Up(Left)),
+            (60, Down(Left)),
+            (70, Up(Left)),
+        ] {
+            selection.mouse(
+                ev(kind, 8, KeyModifiers::NONE),
+                page.hit(8, 0, 0, 3),
+                text,
+                &mut clicks,
+                t6 + Duration::from_millis(dt),
+            );
+        }
+        assert_eq!((selection.anchor, selection.cursor), (6, 10));
+        for kind in [Down(Left), Up(Left)] {
+            selection.mouse(
+                ev(kind, 8, KeyModifiers::SHIFT),
+                page.hit(8, 0, 0, 3),
+                text,
+                &mut clicks,
+                t6 + Duration::from_millis(120),
+            );
+        }
+        assert_eq!((selection.anchor, selection.cursor), (6, 8));
+
+        // Rapid Alt-clicks at the same cell do not double-click, and a
+        // subsequent plain click at the same cell does not double-click.
+        let t7 = t6 + Duration::from_secs(1);
+        for (dt, modifiers) in [
+            (0, KeyModifiers::ALT),
+            (60, KeyModifiers::ALT),
+            (120, KeyModifiers::NONE),
+        ] {
+            for kind in [Down(Left), Up(Left)] {
+                selection.mouse(
+                    ev(kind, 7, modifiers),
+                    page.hit(7, 0, 0, 3),
+                    text,
+                    &mut clicks,
+                    t7 + Duration::from_millis(dt),
+                );
+            }
+            assert_eq!((selection.anchor, selection.cursor), (7, 7));
+        }
     }
 }
