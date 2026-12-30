@@ -185,6 +185,16 @@ pub struct ListItem {
     /// Required indentation in columns (relative to the enclosing container)
     /// for continuation lines belonging to this list item.
     pub indent_cols: usize,
+    /// Visual column width of the marker token plus its CommonMark effective
+    /// separating padding (for example `2` for `- `, `3` for `1. `, `4` for
+    /// `10. ` or `-   `).
+    pub marker_width: usize,
+    /// True when at least one horizontal whitespace byte follows `marker` on
+    /// its opening line.
+    pub has_marker_ws: bool,
+    /// True when an enclosing list item or footnote definition started on the
+    /// same opening line as `marker`.
+    pub has_same_line_container: bool,
     /// Optional GFM task list checkbox at the start of the first paragraph.
     pub task: Option<TaskMarker>,
     pub children: Vec<Block>,
@@ -1067,6 +1077,9 @@ mod tests {
                             marker: TextRange::new(0, 1),
                             content_col: 2,
                             indent_cols: 2,
+                            marker_width: 2,
+                            has_marker_ws: true,
+                            has_same_line_container: false,
                             task: None,
                             children: vec![block],
                         }],

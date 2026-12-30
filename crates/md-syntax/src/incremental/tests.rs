@@ -3802,3 +3802,474 @@ fn code_lines_shift_rejects_underflow_eagerly() {
     }]);
     lines.shift(-3);
 }
+
+#[test]
+fn line_containers_resolves_chains_siblings_continuations_and_indent_guides() {
+    let options = Options::extended();
+
+    // 1. Loose list empty item resolves previous sibling across blank lines,
+    //    and `IncrementalParser::line_containers` matches
+    //    `line_container_chain`.
+    let loose = "1. first\n\n2. ";
+    let parser = IncrementalParser::new(loose, options);
+    let full = crate::parse(loose, options);
+    let line_start = loose.rfind("2. ").unwrap();
+    let line = TextRange::new(line_start, loose.len());
+    let inc = parser.line_containers(loose, line);
+    let batch = crate::line_container_chain(loose, &full.blocks, line);
+    assert_eq!(inc, batch);
+    let started = inc.started_list_item().expect("started item");
+    assert!(started.has_marker_ws);
+    assert_eq!(started.marker_width, 3);
+    let prev = inc.previous_sibling.expect("previous sibling");
+    assert_eq!(prev.marker_width, 3);
+    assert_eq!(inc.previous_sibling_continuation.as_deref(), Some("   "));
+    assert_eq!(inc.next_list_item_prefix.as_deref(), Some("3. "));
+    assert_eq!(
+        inc.indent_guides,
+        vec![crate::ListIndentGuide {
+            item_indent_cols: 0,
+            content_indent_cols: 3,
+        }]
+    );
+
+    // 2. Empty lines immediately after a newline-terminated list item match
+    //    between incremental and full-document resolution.
+    for empty_doc in ["- first\n", "- first\n\n- second"] {
+        let ep = IncrementalParser::new(empty_doc, options);
+        let ef = crate::parse(empty_doc, options);
+        let empty_pos = empty_doc.find('\n').unwrap() + 1;
+        let empty_range = TextRange::new(empty_pos, empty_pos);
+        let e_inc = ep.line_containers(empty_doc, empty_range);
+        let e_batch = crate::line_container_chain(empty_doc, &ef.blocks, empty_range);
+        assert_eq!(e_inc, e_batch, "empty-line parity for {empty_doc:?}");
+        assert!(e_inc.containers.is_empty());
+        assert!(!e_inc.owns_leaf_content);
+        assert!(!e_inc.is_blank_list_continuation);
+        assert_eq!(
+            e_inc.indent_guides,
+            vec![crate::ListIndentGuide {
+                item_indent_cols: 0,
+                content_indent_cols: 2,
+            }]
+        );
+    }
+
+    // 3. Compact blockquote (`>- first\n>- `) adds the blockquote's optional
+    //    space to `continuation_indent` and drops inactive lazy quotes.
+    let compact = ">- first\n>- ";
+    let c_parser = IncrementalParser::new(compact, options);
+    let c_start = compact.rfind(">- ").unwrap();
+    let c_chain = c_parser.line_containers(compact, TextRange::new(c_start, compact.len()));
+    assert_eq!(c_chain.leading_quote_end, c_start + 1);
+    assert!(c_chain.previous_sibling.is_some());
+    assert_eq!(
+        c_chain.previous_sibling_continuation.as_deref(),
+        Some(">   ")
+    );
+
+    let lazy = "> 1. first\nsecond";
+    let l_parser = IncrementalParser::new(lazy, options);
+    let l_start = lazy.rfind("second").unwrap();
+    let l_chain = l_parser.line_containers(lazy, TextRange::new(l_start, lazy.len()));
+    assert!(l_chain.containers.is_empty());
+    assert!(!l_chain.owns_leaf_content);
+
+    // 3. Adjacent different-family list items expose an indent guide without
+    //    claiming to be siblings in the same list.
+    let adj = "10. ten\n- child";
+    let a_parser = IncrementalParser::new(adj, options);
+    let a_full = crate::parse(adj, options);
+    let a_start = adj.rfind("- child").unwrap();
+    let a_range = TextRange::new(a_start, adj.len());
+    let a_inc = a_parser.line_containers(adj, a_range);
+    let a_batch = crate::line_container_chain(adj, &a_full.blocks, a_range);
+    assert_eq!(a_inc, a_batch);
+    assert!(a_inc.previous_sibling.is_none());
+    assert_eq!(
+        a_inc.indent_guides,
+        vec![crate::ListIndentGuide {
+            item_indent_cols: 0,
+            content_indent_cols: 4,
+        }]
+    );
+
+    // 4. CommonMark 5.2 empty-item rule prevents continuing an empty item
+    //    across a blank line.
+    let empty_gap = "- \n\n- ";
+    let eg_parser = IncrementalParser::new(empty_gap, options);
+    let eg_start = empty_gap.rfind("- ").unwrap();
+    let eg_chain = eg_parser.line_containers(empty_gap, TextRange::new(eg_start, empty_gap.len()));
+    assert!(eg_chain.previous_sibling.is_none());
+
+    // 5. Multi-line `line_containers` matches full-document
+    //    `line_container_chain` on a multi-line quoted list with blank lines,
+    //    and nested list quotes do not double-count outer list indentation.
+    let batch_doc = "10. parent\n    - > text\n\n> 1. a\n>\n> 2. b\n>    ";
+    let b_parser = IncrementalParser::new(batch_doc, options);
+    let b_full = crate::parse(batch_doc, options);
+    let mut line_ranges = Vec::new();
+    let mut offset = 0usize;
+    for raw in batch_doc.split('\n') {
+        line_ranges.push(TextRange::new(offset, offset + raw.len()));
+        offset += raw.len() + 1;
+    }
+    let per_line: Vec<_> = line_ranges
+        .iter()
+        .map(|&range| b_parser.line_containers(batch_doc, range))
+        .collect();
+    for (idx, (&range, chain)) in line_ranges.iter().zip(&per_line).enumerate() {
+        assert_eq!(
+            *chain,
+            crate::line_container_chain(batch_doc, &b_full.blocks, range),
+            "incremental vs full parse mismatch at line {idx}"
+        );
+    }
+    assert_eq!(per_line[1].quote_continuation.as_deref(), Some("      > "));
+
+    // 6. Lists starting on the same line as a footnote definition use the
+    //    footnote's 4-column continuation indent in `indent_guides` rather than
+    //    the literal footnote marker width.
+    for fn_doc in [
+        "[^abc]: 10. first\n        - child",
+        "[^n]: 10. first\n      - child",
+        "> [^abc]: 10. first\n>         - child",
+        "[^abc]: 10. first\n        ",
+    ] {
+        let fp = IncrementalParser::new(fn_doc, options);
+        let ff = crate::parse(fn_doc, options);
+        let line_start = fn_doc.rfind('\n').unwrap() + 1;
+        let line_range = TextRange::new(line_start, fn_doc.len());
+        let f_inc = fp.line_containers(fn_doc, line_range);
+        let f_batch = crate::line_container_chain(fn_doc, &ff.blocks, line_range);
+        assert_eq!(f_inc, f_batch, "footnote guide parity for {fn_doc:?}");
+        assert_eq!(
+            f_inc.indent_guides,
+            vec![crate::ListIndentGuide {
+                item_indent_cols: 4,
+                content_indent_cols: 8,
+            }],
+            "footnote guide mismatch for {fn_doc:?}"
+        );
+    }
+
+    // 7. Tab-separated blockquote + same-line nested list aligns
+    //    `leading_indent_cols` with parser-derived `indent_guides`, indented
+    //    footnotes emit 4-column quote continuations, and later-line
+    //    checkbox-only items report `has_content`.
+    let tab_nested = ">\t- 10. a\n>\t  - b";
+    let tn_parser = IncrementalParser::new(tab_nested, options);
+    let tn_start = tab_nested.rfind('\n').unwrap() + 1;
+    let tn_chain =
+        tn_parser.line_containers(tab_nested, TextRange::new(tn_start, tab_nested.len()));
+    assert_eq!(tn_chain.leading_indent_cols, 4);
+    assert_eq!(
+        tn_chain.indent_guides,
+        vec![
+            crate::ListIndentGuide {
+                item_indent_cols: 2,
+                content_indent_cols: 4,
+            },
+            crate::ListIndentGuide {
+                item_indent_cols: 4,
+                content_indent_cols: 8,
+            },
+        ]
+    );
+
+    let ind_fn_q = "  [^abc]: > text";
+    let ifq_parser = IncrementalParser::new(ind_fn_q, options);
+    let ifq_chain = ifq_parser.line_containers(ind_fn_q, TextRange::new(0, ind_fn_q.len()));
+    assert_eq!(ifq_chain.quote_continuation.as_deref(), Some("    > "));
+
+    let list_with_fn = "- [^abc]: body";
+    let lwf_parser = IncrementalParser::new(list_with_fn, options);
+    let lwf_chain = lwf_parser.line_containers(list_with_fn, TextRange::new(0, list_with_fn.len()));
+    assert!(lwf_chain.started_list_item().is_some());
+
+    let later_task = "- first\n-\n  [ ]";
+    let lt_parser = IncrementalParser::new(later_task, options);
+    let lt_chain = lt_parser.line_containers(later_task, TextRange::new(8, 9));
+    let lt_item = lt_chain.started_list_item().expect("marker-only item");
+    assert!(!lt_item.has_marker_ws);
+    assert!(lt_item.has_content);
+
+    // 8. Reconstructed continuation prefixes after a long footnote label (with
+    //    or without tabs after a nested blockquote or many spaces after `:`)
+    //    stay O(log N + depth) on single-line queries without rescanning the
+    //    long opening line or over-allocating capacity.
+    let mut long_fn = format!("[^{}]: - first\n", "a".repeat(20_000));
+    let mut long_ranges = Vec::new();
+    for _ in 0..8 {
+        let start = long_fn.len();
+        long_fn.push_str("      continued");
+        long_ranges.push(TextRange::new(start, long_fn.len()));
+        long_fn.push('\n');
+    }
+    let lf_parser = IncrementalParser::new(&long_fn, options);
+    let lf_counter = CountingSource::new(&long_fn);
+    let lf_single = lf_parser.line_containers(&lf_counter, long_ranges[7]);
+    assert!(
+        lf_counter.sliced() < 64,
+        "single-line query after long footnote label should not rescan opening line, read {} bytes",
+        lf_counter.sliced()
+    );
+    assert!(lf_single.innermost_list_item().is_some());
+    assert_eq!(lf_single.next_list_item_prefix.as_deref(), Some("    - "));
+    assert!(
+        lf_single
+            .next_list_item_prefix
+            .as_ref()
+            .is_some_and(|p| p.capacity() < 64),
+        "prefix capacity should not scale with footnote label length"
+    );
+
+    for (long_doc, expected_next) in [
+        (
+            format!("[^{}]: >\t- first\n    >   continued", "a".repeat(20_000)),
+            "    >  - ",
+        ),
+        (
+            format!("[^{}]: >\t- first\n    >   continued", "a".repeat(20_002)),
+            "    >    - ",
+        ),
+        (
+            format!("[^{}]: >- first\n    >   continued", "a".repeat(20_000)),
+            "    >- ",
+        ),
+        (
+            format!(
+                "[^{}]:{} - first\n      continued",
+                "a".repeat(20_000),
+                " ".repeat(20_000)
+            ),
+            "    - ",
+        ),
+    ] {
+        let p = IncrementalParser::new(&long_doc, options);
+        let f = crate::parse(&long_doc, options);
+        let first_line_end = long_doc.find('\n').unwrap();
+        let open_counter = CountingSource::new(&long_doc);
+        let open_chain = p.line_containers(&open_counter, TextRange::new(0, first_line_end));
+        assert!(
+            open_counter.sliced() < 64,
+            "querying the long footnote opening line itself should not scan label/separator \
+             whitespace, read {} bytes",
+            open_counter.sliced()
+        );
+        assert_eq!(
+            open_chain,
+            crate::line_container_chain(&long_doc, &f.blocks, TextRange::new(0, first_line_end))
+        );
+
+        let cont_start = first_line_end + 1;
+        let cont_range = TextRange::new(cont_start, long_doc.len());
+        let counter = CountingSource::new(&long_doc);
+        let inc_c = p.line_containers(&counter, cont_range);
+        assert!(
+            counter.sliced() < 64,
+            "single-line query should stay local on long footnote opening line, read {} bytes",
+            counter.sliced()
+        );
+        assert_eq!(
+            inc_c,
+            crate::line_container_chain(&long_doc, &f.blocks, cont_range)
+        );
+        assert!(inc_c.innermost_list_item().is_some());
+        assert_eq!(inc_c.next_list_item_prefix.as_deref(), Some(expected_next));
+    }
+
+    // Querying a long whitespace-only line scans its leading whitespace in a
+    // single pass rather than multiple passes.
+    let long_ws = format!("- item\n{}", " ".repeat(1_000));
+    let lws_parser = IncrementalParser::new(&long_ws, options);
+    let lws_start = long_ws.find('\n').unwrap() + 1;
+    let lws_counter = CountingSource::new(&long_ws);
+    let lws_chain =
+        lws_parser.line_containers(&lws_counter, TextRange::new(lws_start, long_ws.len()));
+    assert_eq!(lws_chain.leading_indent_cols, 1_000);
+    assert!(
+        lws_counter.sliced() <= 1_064,
+        "whitespace-only line should be scanned at most once, read {} bytes",
+        lws_counter.sliced()
+    );
+
+    // 9. Non-continuable empty list items across a blank line (`10.\n\n-
+    //    child`) do not emit indent guides, and finalized multi-line constructs
+    //    (Setext headings, later-line tables, link-def-prefixed tasks, closed
+    //    frontmatter, paragraph-interrupted tables) match full-document AST
+    //    resolution exactly.
+    let empty_gap_adj = "10.\n\n- child";
+    let ega_parser = IncrementalParser::new(empty_gap_adj, options);
+    let ega_full = crate::parse(empty_gap_adj, options);
+    let ega_start = empty_gap_adj.rfind("- child").unwrap();
+    let ega_range = TextRange::new(ega_start, empty_gap_adj.len());
+    let ega_inc = ega_parser.line_containers(empty_gap_adj, ega_range);
+    let ega_batch = crate::line_container_chain(empty_gap_adj, &ega_full.blocks, ega_range);
+    assert_eq!(ega_inc, ega_batch);
+    assert!(ega_inc.indent_guides.is_empty());
+
+    let setext_task = "- [x] title\n  more\n  ===";
+    let st_parser = IncrementalParser::new(setext_task, options);
+    let st_full = crate::parse(setext_task, options);
+    let st_range = TextRange::new(0, 11);
+    let st_inc = st_parser.line_containers(setext_task, st_range);
+    assert_eq!(
+        st_inc,
+        crate::line_container_chain(setext_task, &st_full.blocks, st_range)
+    );
+    let st_item = st_inc.started_list_item().expect("setext item");
+    assert!(st_item.task.is_none());
+    assert_eq!(st_inc.next_list_item_prefix.as_deref(), Some("- "));
+
+    let tbl_task = "-\n  [x] a | b\n  | - | - |";
+    let tt_parser = IncrementalParser::new(tbl_task, options);
+    let tt_full = crate::parse(tbl_task, options);
+    let tt_inc = tt_parser.line_containers(tbl_task, TextRange::new(0, 1));
+    assert_eq!(
+        tt_inc,
+        crate::line_container_chain(tbl_task, &tt_full.blocks, TextRange::new(0, 1))
+    );
+    assert!(tt_inc.started_list_item().unwrap().task.is_none());
+
+    let linkdef_task = "- [a]: /url\n  \"title\"\n  [x] task";
+    let ldt_parser = IncrementalParser::new(linkdef_task, options);
+    let ldt_full = crate::parse(linkdef_task, options);
+    let ldt_range = TextRange::new(0, 11);
+    let ldt_inc = ldt_parser.line_containers(linkdef_task, ldt_range);
+    assert_eq!(
+        ldt_inc,
+        crate::line_container_chain(linkdef_task, &ldt_full.blocks, ldt_range)
+    );
+    assert!(ldt_inc.started_list_item().unwrap().task.is_some());
+    assert_eq!(ldt_inc.next_list_item_prefix.as_deref(), Some("- [ ] "));
+
+    let fm_doc = "---\n- foo\n- bar\n- baz\n---\n- body";
+    let fm_parser = IncrementalParser::new(fm_doc, options);
+    let fm_full = crate::parse(fm_doc, options);
+    let fm_start = fm_doc.find("- foo").unwrap();
+    let fm_range = TextRange::new(fm_start, fm_start + "- foo".len());
+    let fm_inc = fm_parser.line_containers(fm_doc, fm_range);
+    assert_eq!(
+        fm_inc,
+        crate::line_container_chain(fm_doc, &fm_full.blocks, fm_range)
+    );
+    assert!(fm_inc.containers.is_empty());
+
+    let para_tbl = "a\n2. a | b\n| - | - |";
+    let pt_parser = IncrementalParser::new(para_tbl, options);
+    let pt_full = crate::parse(para_tbl, options);
+    let pt_start = para_tbl.find("2. a | b").unwrap();
+    let pt_range = TextRange::new(pt_start, pt_start + "2. a | b".len());
+    let pt_inc = pt_parser.line_containers(para_tbl, pt_range);
+    assert_eq!(
+        pt_inc,
+        crate::line_container_chain(para_tbl, &pt_full.blocks, pt_range)
+    );
+    assert!(pt_inc.containers.is_empty());
+
+    // 10. Trailing blank lines after indented code, tables, and HTML blocks
+    //     continue their enclosing list item, while interior blank lines inside
+    //     indented or fenced code blocks do not.
+    for doc in [
+        "-     code\n  ",
+        "> -     code\n>   ",
+        "- | a | b |\n  | - | - |\n  ",
+        "- <div>x</div>\n  ",
+        "10. first\n\t",
+    ] {
+        let p = IncrementalParser::new(doc, options);
+        let f = crate::parse(doc, options);
+        let start = doc.rfind('\n').unwrap() + 1;
+        let range = TextRange::new(start, doc.len());
+        let inc_c = p.line_containers(doc, range);
+        assert_eq!(
+            inc_c,
+            crate::line_container_chain(doc, &f.blocks, range),
+            "trailing blank parity for {doc:?}"
+        );
+        assert!(
+            inc_c.is_blank_list_continuation,
+            "expected blank continuation match for {doc:?}"
+        );
+    }
+
+    for interior_doc in ["-     code1\n  \n  \n      code2", "- ~~~\n  \n  ~~~"] {
+        let p = IncrementalParser::new(interior_doc, options);
+        let f = crate::parse(interior_doc, options);
+        let start = interior_doc.find("\n  \n").unwrap() + 1;
+        let range = TextRange::new(start, start + 2);
+        let inc_c = p.line_containers(interior_doc, range);
+        assert_eq!(
+            inc_c,
+            crate::line_container_chain(interior_doc, &f.blocks, range),
+            "interior blank parity for {interior_doc:?}"
+        );
+        assert!(
+            !inc_c.is_blank_list_continuation,
+            "interior code blank should not expose list continuations for {interior_doc:?}"
+        );
+    }
+
+    // 11. Queries remain O(log N) after large lists and across huge blank gaps
+    //     without reading unrelated list items or gaps.
+    let mut big_list = String::new();
+    for i in 1..=200 {
+        big_list.push_str(&format!("{i}. item {i}\n"));
+    }
+    big_list.push('\n');
+    let after_para_start = big_list.len();
+    big_list.push_str("trailing paragraph");
+    let bl_parser = IncrementalParser::new(&big_list, options);
+    let bl_counter = CountingSource::new(&big_list);
+    let after_chain = bl_parser.line_containers(
+        &bl_counter,
+        TextRange::new(after_para_start, big_list.len()),
+    );
+    assert!(after_chain.containers.is_empty());
+    assert!(
+        bl_counter.sliced() < 64,
+        "query after 200-item list should stay local, read {} bytes",
+        bl_counter.sliced()
+    );
+
+    let last_item_start = big_list.rfind("200. ").unwrap();
+    let last_item_end = big_list[last_item_start..].find('\n').unwrap() + last_item_start;
+    let item_counter = CountingSource::new(&big_list);
+    let last_item_chain = bl_parser.line_containers(
+        &item_counter,
+        TextRange::new(last_item_start, last_item_end),
+    );
+    assert!(
+        item_counter.sliced() < 64,
+        "deep ordered list query should stay local, read {} bytes",
+        item_counter.sliced()
+    );
+    assert_eq!(
+        last_item_chain.started_list_item().unwrap().kind,
+        crate::ListKind::Ordered {
+            start: 1,
+            delimiter: b'.',
+        }
+    );
+
+    let mut gap_item = String::from("1. prev\n");
+    gap_item.push_str(&"\n".repeat(5_000));
+    gap_item.push_str("2. first\n");
+    let cont_start = gap_item.len();
+    gap_item.push_str("   continued");
+    let gi_parser = IncrementalParser::new(&gap_item, options);
+    let gi_counter = CountingSource::new(&gap_item);
+    let gi_chain =
+        gi_parser.line_containers(&gi_counter, TextRange::new(cont_start, gap_item.len()));
+    assert!(gi_counter.sliced() < 64);
+    assert!(gi_chain.innermost_list_item().is_some());
+    assert_eq!(gi_chain.next_list_item_prefix.as_deref(), Some("3. "));
+
+    // Inline caches stay untouched by `line_containers` and batch queries.
+    assert!(parser.populated_caches.lock().unwrap().is_empty());
+    assert!(c_parser.populated_caches.lock().unwrap().is_empty());
+    assert!(a_parser.populated_caches.lock().unwrap().is_empty());
+    assert!(b_parser.populated_caches.lock().unwrap().is_empty());
+    assert!(bl_parser.populated_caches.lock().unwrap().is_empty());
+}

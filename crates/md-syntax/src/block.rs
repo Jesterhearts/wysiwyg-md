@@ -7,6 +7,7 @@
 mod container;
 mod frontmatter;
 mod leaf;
+pub(crate) mod line_chain;
 mod table;
 
 use std::collections::BTreeMap;
@@ -45,6 +46,12 @@ pub(crate) use leaf::parse_link_title;
 use leaf::parse_setext_underline;
 use leaf::parse_thematic_break;
 use leaf::parse_trailing_heading_attrs;
+pub use line_chain::LineContainer;
+pub use line_chain::LineContainerChain;
+pub use line_chain::LineContainerKind;
+pub use line_chain::LineListItem;
+pub use line_chain::ListIndentGuide;
+pub use line_chain::line_container_chain;
 use table::count_row_cells;
 pub(crate) use table::parse_delimiter_row;
 use table::try_parse_table_row;
@@ -373,6 +380,9 @@ enum OpenBlock {
         content_col: usize,
         /// Required indentation relative to the enclosing container.
         indent_cols: usize,
+        marker_width: usize,
+        has_marker_ws: bool,
+        has_same_line_container: bool,
         has_structural_child: bool,
         saw_blank_line: Option<usize>,
         ended_by_blank_on_empty: bool,
@@ -988,6 +998,13 @@ impl<'a> BlockParser<'a> {
                     }
                     *cursor = list_cursor;
                     self.ensure_compatible_list(lmatch.kind, lmatch.marker.start());
+                    let has_same_line_container = self.stack.iter().any(|b| match b {
+                        OpenBlock::ListItem { marker, .. } => marker.start() >= cursor.line_start,
+                        OpenBlock::FootnoteDef { marker_range, .. } => {
+                            marker_range.start() >= cursor.line_start
+                        }
+                        _ => false,
+                    });
                     self.stack.push(OpenBlock::ListItem {
                         start: lmatch.marker.start(),
                         last_end: cursor.content_end,
@@ -995,6 +1012,9 @@ impl<'a> BlockParser<'a> {
                         item_kind: lmatch.kind,
                         content_col: lmatch.content_col,
                         indent_cols: lmatch.indent_cols,
+                        marker_width: lmatch.marker_width,
+                        has_marker_ws: lmatch.has_marker_ws,
+                        has_same_line_container,
                         has_structural_child: false,
                         saw_blank_line: None,
                         ended_by_blank_on_empty: false,
@@ -1547,6 +1567,9 @@ impl<'a> BlockParser<'a> {
                 item_kind,
                 content_col,
                 indent_cols,
+                marker_width,
+                has_marker_ws,
+                has_same_line_container,
                 saw_blank_line,
                 saw_blank_between_children,
                 mut children,
@@ -1575,6 +1598,9 @@ impl<'a> BlockParser<'a> {
                     marker,
                     content_col,
                     indent_cols,
+                    marker_width,
+                    has_marker_ws,
+                    has_same_line_container,
                     task,
                     children,
                 };

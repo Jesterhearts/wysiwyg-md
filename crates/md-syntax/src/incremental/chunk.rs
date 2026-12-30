@@ -431,6 +431,15 @@ impl GreenListItem {
         }
         shifted
     }
+
+    /// Returns this list item's shifted header metadata in `O(1)` without
+    /// cloning or shifting its child blocks.
+    pub(super) fn materialize_head(
+        &self,
+        chunk_start: usize,
+    ) -> crate::block::line_chain::ListItemHead {
+        crate::block::line_chain::ListItemHead::from_shifted(&self.item, chunk_start)
+    }
 }
 
 impl GreenListItem {

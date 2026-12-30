@@ -980,6 +980,156 @@ impl IncrementalParser {
         blocks
     }
 
+    /// Resolves the active container chain, previous sibling list item,
+    /// continuation prefixes, and indentation guides for `line` without running
+    /// inline parsing or cloning AST subtrees.
+    ///
+    /// Chunk lookup is `O(log N + depth)` in document size `N`, plus a single
+    /// pass over the queried line's leading indentation (unrelated blocks and
+    /// long earlier opening lines are never rescanned).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line.end() > self.doc_len()`.
+    #[track_caller]
+    pub fn line_containers(
+        &self,
+        source: &(impl TextSource + ?Sized),
+        line: TextRange,
+    ) -> crate::block::LineContainerChain {
+        assert!(
+            line.end() <= self.doc_len,
+            "query range end ({}) exceeds document length ({})",
+            line.end(),
+            self.doc_len
+        );
+        let line_start = line.start();
+        let (chunk_idx, view) = self.chunk_view_at_line(line_start);
+        let top_level_preceding = match (chunk_idx, view) {
+            (
+                Some(idx),
+                crate::block::line_chain::BlockView::SingleListItem {
+                    item, base_offset, ..
+                },
+            ) => {
+                let marker_start = item.marker.start() + base_offset;
+                if line_start <= marker_start && marker_start <= line.end() {
+                    self.previous_top_level_list_item_info_at_chunk(idx)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        crate::block::line_chain::resolve_line_container_chain(
+            &source,
+            view,
+            line,
+            top_level_preceding.as_ref(),
+            || self.chunk_view_before_line(line_start),
+        )
+    }
+
+    fn chunk_to_block_view<'a>(
+        &'a self,
+        idx: usize,
+        chunk: &'a Chunk,
+        base_offset: usize,
+    ) -> crate::block::line_chain::BlockView<'a> {
+        match chunk {
+            Chunk::Block(block_chunk) => crate::block::line_chain::BlockView::Blocks {
+                blocks: &block_chunk.green.blocks,
+                base_offset,
+            },
+            Chunk::ListItem(item_chunk) => {
+                let kind = self
+                    .list_run_info(idx)
+                    .map_or(item_chunk.list_kind, |info| info.list_kind);
+                crate::block::line_chain::BlockView::SingleListItem {
+                    kind,
+                    item: &item_chunk.green.item,
+                    base_offset,
+                }
+            }
+            Chunk::Blank(_) => crate::block::line_chain::BlockView::Empty,
+        }
+    }
+
+    fn chunk_view_at_line(
+        &self,
+        line_start: usize,
+    ) -> (Option<usize>, crate::block::line_chain::BlockView<'_>) {
+        if self.chunks.is_empty() || line_start >= self.doc_len {
+            return (None, crate::block::line_chain::BlockView::Empty);
+        }
+        let (idx, prefix) = self.chunks.partition_point(|s| s.byte_len <= line_start);
+        let Some(chunk) = self.chunks.get(idx) else {
+            return (None, crate::block::line_chain::BlockView::Empty);
+        };
+        let view = self.chunk_to_block_view(idx, chunk, prefix.byte_len);
+        let chunk_idx =
+            (!matches!(view, crate::block::line_chain::BlockView::Empty)).then_some(idx);
+        (chunk_idx, view)
+    }
+
+    fn chunk_view_before_line(
+        &self,
+        line_start: usize,
+    ) -> crate::block::line_chain::BlockView<'_> {
+        if self.chunks.is_empty() || line_start == 0 {
+            return crate::block::line_chain::BlockView::Empty;
+        }
+        let (idx, prefix) = self.chunks.partition_point(|s| s.byte_len <= line_start);
+        if let Some(chunk) = self.chunks.get(idx)
+            && prefix.byte_len < line_start
+        {
+            let starts_before = match chunk {
+                Chunk::Block(block_chunk) => block_chunk
+                    .green
+                    .blocks
+                    .first()
+                    .is_some_and(|b| b.range.start() + prefix.byte_len < line_start),
+                Chunk::ListItem(item_chunk) => {
+                    item_chunk.green.item.range.start() + prefix.byte_len < line_start
+                }
+                Chunk::Blank(_) => false,
+            };
+            if starts_before {
+                return self.chunk_to_block_view(idx, chunk, prefix.byte_len);
+            }
+        }
+        let Some((prev_idx, prev_prefix, prev_chunk)) = self.chunks.find_last_before(
+            idx,
+            |s| s.non_list_block_count > 0 || s.list_item_count > 0,
+            |c| !matches!(c, Chunk::Blank(_)),
+        ) else {
+            return crate::block::line_chain::BlockView::Empty;
+        };
+        self.chunk_to_block_view(prev_idx, prev_chunk, prev_prefix.byte_len)
+    }
+
+    fn previous_top_level_list_item_info_at_chunk(
+        &self,
+        idx: usize,
+    ) -> Option<crate::block::line_chain::TopLevelPrecedingItem> {
+        let cur = self.chunks.get(idx)?.as_list_item()?;
+        let fam = cur.family();
+        let (prev_idx, prev_prefix, prev_chunk) = self.chunks.find_last_before(
+            idx,
+            |s| s.non_list_block_count > 0 || s.list_item_count > 0,
+            |c| !matches!(c, Chunk::Blank(_)),
+        )?;
+        let prev = prev_chunk.as_list_item()?;
+        let kind = self
+            .list_run_info(prev_idx)
+            .map_or(prev.list_kind, |info| info.list_kind);
+        Some(crate::block::line_chain::TopLevelPrecedingItem {
+            kind,
+            head: prev.green.materialize_head(prev_prefix.byte_len),
+            same_list: prev.family() == fam,
+        })
+    }
+
     fn query_chunks(
         &self,
         first: usize,

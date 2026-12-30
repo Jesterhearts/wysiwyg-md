@@ -5,6 +5,7 @@ use crate::ast::BlockKind;
 use crate::ast::ListKind;
 use crate::ast::TaskMarker;
 use crate::ast::TaskState;
+use crate::source::TextSource;
 use crate::span::TextRange;
 use crate::text::advance_columns;
 use crate::text::replace_nul;
@@ -284,6 +285,12 @@ pub(crate) struct ListMatch {
     /// Required indentation relative to the enclosing container for
     /// continuation lines of this list item.
     pub indent_cols: usize,
+    /// Visual column width of the marker token plus its CommonMark effective
+    /// separating padding.
+    pub marker_width: usize,
+    /// True when at least one horizontal whitespace byte follows `marker` on
+    /// its opening line.
+    pub has_marker_ws: bool,
 }
 
 /// Attempts to consume a bullet or ordered list item marker at `cursor`.
@@ -316,8 +323,9 @@ pub(crate) fn try_consume_list_marker(
     cursor.byte += token.marker_bytes;
     cursor.col = marker_start_col + token.marker_bytes;
 
+    let marker_width = token.marker_bytes + token.effective_pad;
     let content_col = cursor.col + token.effective_pad;
-    let indent_cols = indent + token.marker_bytes + token.effective_pad;
+    let indent_cols = indent + marker_width;
     if !token.is_empty_item {
         cursor.consume_columns(token.effective_pad);
     } else {
@@ -329,6 +337,8 @@ pub(crate) fn try_consume_list_marker(
         marker,
         content_col,
         indent_cols,
+        marker_width,
+        has_marker_ws: token.ws_bytes > 0,
     })
 }
 
@@ -610,25 +620,33 @@ pub fn line_continuation_prefix(
     resolve_line_container_prefix(source, blocks, line, true)
 }
 
+pub(crate) fn empty_list_item_allows_next_line_source(
+    source: &dyn TextSource,
+    item_range: TextRange,
+    line_start: usize,
+) -> bool {
+    let mut p = item_range.end();
+    let ended_with_nl =
+        p > item_range.start() && matches!(source.byte_at(p - 1), Some(b'\r' | b'\n'));
+    if !ended_with_nl {
+        while p < line_start && matches!(source.byte_at(p), Some(b' ' | b'\t')) {
+            p += 1;
+        }
+        if source.byte_at(p) == Some(b'\r') && source.byte_at(p + 1) == Some(b'\n') {
+            p += 2;
+        } else if p < line_start && matches!(source.byte_at(p), Some(b'\n' | b'\r')) {
+            p += 1;
+        }
+    }
+    p >= line_start
+}
+
 fn empty_list_item_allows_next_line(
     source: &str,
     item_range: TextRange,
     line_start: usize,
 ) -> bool {
-    let bytes = source.as_bytes();
-    let mut p = item_range.end();
-    let ended_with_nl = p > item_range.start() && matches!(bytes[p - 1], b'\r' | b'\n');
-    if !ended_with_nl {
-        while p < line_start && matches!(bytes[p], b' ' | b'\t') {
-            p += 1;
-        }
-        if bytes.get(p) == Some(&b'\r') && bytes.get(p + 1) == Some(&b'\n') {
-            p += 2;
-        } else if p < line_start && matches!(bytes[p], b'\n' | b'\r') {
-            p += 1;
-        }
-    }
-    p >= line_start
+    empty_list_item_allows_next_line_source(&source, item_range, line_start)
 }
 
 fn resolve_line_container_prefix(

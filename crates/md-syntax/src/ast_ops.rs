@@ -558,6 +558,9 @@ impl PartialEq for ListItem {
             || self.marker != other.marker
             || self.content_col != other.content_col
             || self.indent_cols != other.indent_cols
+            || self.marker_width != other.marker_width
+            || self.has_marker_ws != other.has_marker_ws
+            || self.has_same_line_container != other.has_same_line_container
             || self.task != other.task
             || self.children.len() != other.children.len()
         {
@@ -696,6 +699,9 @@ fn block_kind_eq_step<'a>(
                     || x.marker != y.marker
                     || x.content_col != y.content_col
                     || x.indent_cols != y.indent_cols
+                    || x.marker_width != y.marker_width
+                    || x.has_marker_ws != y.has_marker_ws
+                    || x.has_same_line_container != y.has_same_line_container
                     || x.task != y.task
                     || x.children.len() != y.children.len()
                 {
@@ -1092,6 +1098,9 @@ struct ListItemCloneState<'a> {
     marker: TextRange,
     content_col: usize,
     indent_cols: usize,
+    marker_width: usize,
+    has_marker_ws: bool,
+    has_same_line_container: bool,
     task: Option<TaskMarker>,
     remaining: slice::Iter<'a, Block>,
     built: Vec<Block>,
@@ -1147,6 +1156,9 @@ impl Clone for Block {
                             marker: done_item.marker,
                             content_col: done_item.content_col,
                             indent_cols: done_item.indent_cols,
+                            marker_width: done_item.marker_width,
+                            has_marker_ws: done_item.has_marker_ws,
+                            has_same_line_container: done_item.has_same_line_container,
                             task: done_item.task,
                             children: done_item.built,
                         });
@@ -1352,6 +1364,9 @@ fn advance_list_clone_items<'a>(
                 marker: item.marker,
                 content_col: item.content_col,
                 indent_cols: item.indent_cols,
+                marker_width: item.marker_width,
+                has_marker_ws: item.has_marker_ws,
+                has_same_line_container: item.has_same_line_container,
                 task: item.task,
                 remaining,
                 built: Vec::with_capacity(item.children.len()),
@@ -1363,6 +1378,9 @@ fn advance_list_clone_items<'a>(
             marker: item.marker,
             content_col: item.content_col,
             indent_cols: item.indent_cols,
+            marker_width: item.marker_width,
+            has_marker_ws: item.has_marker_ws,
+            has_same_line_container: item.has_same_line_container,
             task: item.task,
             children: Vec::new(),
         });
@@ -1667,8 +1685,16 @@ fn fmt_block_steps(
                 write!(
                     f,
                     "ListItem {{ range: {:?}, marker: {:?}, content_col: {:?}, indent_cols: {:?}, \
+                     marker_width: {:?}, has_marker_ws: {:?}, has_same_line_container: {:?}, \
                      task: {:?}, children: [",
-                    item.range, item.marker, item.content_col, item.indent_cols, item.task
+                    item.range,
+                    item.marker,
+                    item.content_col,
+                    item.indent_cols,
+                    item.marker_width,
+                    item.has_marker_ws,
+                    item.has_same_line_container,
+                    item.task
                 )?;
                 stack.push(BlockDebugStep::Text(" }"));
                 stack.push(BlockDebugStep::Blocks {
