@@ -17,6 +17,9 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Default prose line wrap width in terminal columns when centered mode is on.
 pub const DEFAULT_LINE_WRAP: NonZeroU16 = NonZeroU16::new(80).expect("80 is non-zero");
 
+/// Default Markdown formatting wrap width in characters.
+pub const DEFAULT_FORMAT_WIDTH: NonZeroU16 = NonZeroU16::new(100).expect("100 is non-zero");
+
 /// Editor startup configuration loaded from `config.toml` and merged with CLI
 /// flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub struct Config {
     pub spellcheck: bool,
     pub lang: Option<String>,
     pub kitty: Option<bool>,
+    pub format_on_save: bool,
+    pub format_width: NonZeroU16,
 }
 
 impl Default for Config {
@@ -36,6 +41,8 @@ impl Default for Config {
             spellcheck: true,
             lang: None,
             kitty: None,
+            format_on_save: false,
+            format_width: DEFAULT_FORMAT_WIDTH,
         }
     }
 }
@@ -45,6 +52,22 @@ impl Default for Config {
 pub struct ProseConfig {
     pub centered: bool,
     pub line_wrap: NonZeroU16,
+}
+
+/// Runtime Markdown formatting settings stored by the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatConfig {
+    pub on_save: bool,
+    pub width: NonZeroU16,
+}
+
+impl Default for FormatConfig {
+    fn default() -> Self {
+        Self {
+            on_save: false,
+            width: DEFAULT_FORMAT_WIDTH,
+        }
+    }
 }
 
 /// Session-level mode for Kitty terminal features.
@@ -104,6 +127,8 @@ pub struct CliOverrides {
     pub line_wrap: Option<NonZeroU16>,
     pub spellcheck: Option<bool>,
     pub lang: Option<String>,
+    pub format_on_save: Option<bool>,
+    pub format_width: Option<NonZeroU16>,
 }
 
 impl Config {
@@ -119,6 +144,8 @@ impl Config {
             spellcheck: overrides.spellcheck.unwrap_or(self.spellcheck),
             lang: overrides.lang.or(self.lang),
             kitty: overrides.kitty.or(self.kitty),
+            format_on_save: overrides.format_on_save.unwrap_or(self.format_on_save),
+            format_width: overrides.format_width.unwrap_or(self.format_width),
         }
     }
 
@@ -126,6 +153,13 @@ impl Config {
         ProseConfig {
             centered: self.centered,
             line_wrap: self.line_wrap,
+        }
+    }
+
+    pub fn format_config(&self) -> FormatConfig {
+        FormatConfig {
+            on_save: self.format_on_save,
+            width: self.format_width,
         }
     }
 }
@@ -138,6 +172,8 @@ struct RawConfig {
     spellcheck: Option<bool>,
     lang: Option<String>,
     kitty: Option<bool>,
+    format_on_save: Option<bool>,
+    format_width: Option<u16>,
 }
 
 /// Returns the platform-appropriate configuration directory for `md-edit`
@@ -183,12 +219,23 @@ pub fn parse_str(input: &str) -> io::Result<Config> {
         }
         None => defaults.lang,
     };
+    let format_width = match raw.format_width {
+        Some(width) => NonZeroU16::new(width).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "format_width must be at least 1",
+            )
+        })?,
+        None => defaults.format_width,
+    };
     Ok(Config {
         centered: raw.centered.unwrap_or(defaults.centered),
         line_wrap,
         spellcheck: raw.spellcheck.unwrap_or(defaults.spellcheck),
         lang,
         kitty: raw.kitty.or(defaults.kitty),
+        format_on_save: raw.format_on_save.unwrap_or(defaults.format_on_save),
+        format_width,
     })
 }
 
@@ -221,7 +268,9 @@ mod tests {
 
     use super::CliOverrides;
     use super::Config;
+    use super::DEFAULT_FORMAT_WIDTH;
     use super::DEFAULT_LINE_WRAP;
+    use super::FormatConfig;
     use super::ProseConfig;
     use super::app_config_dir_from;
     use super::config_path_from;
@@ -253,6 +302,8 @@ mod tests {
         assert!(partial.spellcheck);
         assert_eq!(partial.lang, None);
         assert_eq!(partial.kitty, None);
+        assert!(!partial.format_on_save);
+        assert_eq!(partial.format_width, DEFAULT_FORMAT_WIDTH);
 
         let full = parse_str(
             r#"
@@ -261,6 +312,8 @@ mod tests {
             spellcheck = false
             lang = " en_GB "
             kitty = false
+            format_on_save = true
+            format_width = 88
             "#,
         )
         .unwrap();
@@ -272,6 +325,15 @@ mod tests {
                 spellcheck: false,
                 lang: Some("en_GB".into()),
                 kitty: Some(false),
+                format_on_save: true,
+                format_width: NonZeroU16::new(88).unwrap(),
+            }
+        );
+        assert_eq!(
+            full.format_config(),
+            FormatConfig {
+                on_save: true,
+                width: NonZeroU16::new(88).unwrap(),
             }
         );
     }
@@ -292,8 +354,15 @@ mod tests {
         let bad_syntax = parse_str("centered = [").unwrap_err();
         assert_eq!(bad_syntax.kind(), ErrorKind::InvalidData);
 
+        let zero_format = parse_str("format_width = 0").unwrap_err();
+        assert_eq!(zero_format.kind(), ErrorKind::InvalidData);
+        assert!(zero_format.to_string().contains("format_width"));
+
         let overflow = parse_str("line_wrap = 70000").unwrap_err();
         assert_eq!(overflow.kind(), ErrorKind::InvalidData);
+
+        let format_overflow = parse_str("format_width = 70000").unwrap_err();
+        assert_eq!(format_overflow.kind(), ErrorKind::InvalidData);
     }
 
     #[test]
@@ -323,6 +392,8 @@ mod tests {
             spellcheck: false,
             lang: Some("de_DE".into()),
             kitty: Some(true),
+            format_on_save: false,
+            format_width: NonZeroU16::new(100).unwrap(),
         };
         let merged = base.clone().with_overrides(CliOverrides {
             kitty: Some(false),
@@ -330,6 +401,8 @@ mod tests {
             line_wrap: Some(NonZeroU16::new(96).unwrap()),
             spellcheck: Some(true),
             lang: Some("en_US".into()),
+            format_on_save: Some(true),
+            format_width: Some(NonZeroU16::new(80).unwrap()),
         });
         assert_eq!(
             merged,
@@ -339,6 +412,8 @@ mod tests {
                 spellcheck: true,
                 lang: Some("en_US".into()),
                 kitty: Some(false),
+                format_on_save: true,
+                format_width: NonZeroU16::new(80).unwrap(),
             }
         );
 

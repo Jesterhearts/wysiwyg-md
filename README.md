@@ -169,11 +169,20 @@ renders equation text to match.
     your config file).
   - Uses a system Hunspell dictionary matching your locale (or `--lang LANG`) when installed, and
     falls back to a built-in English dictionary.
+- **Document formatting**: Format the current Markdown buffer to match `mdformat` (preserving GFM
+  tables, task lists, strikethrough, `md-edit` extensions, block-level HTML blocks, and verbatim
+  HTML entities in prose; inline HTML tags inside paragraphs are formatted as normal Markdown prose,
+  matching `mdformat`) from the Ctrl-P command palette using **Format: Format Document** (uses the
+  configured default width, 100 characters if unspecified) or **Format: Format Document to Width**
+  (prompts for a one-time wrap width). Enable automatic formatting on save with
+  `format_on_save = true` in `config.toml`, `--format-on-save` (or `--no-format-on-save`), or
+  **Config: Format on Save** in the command palette, and set the default width with `format_width`,
+  `--format-width COLS`, or **Config: Format Width**. Formatting is undoable with Ctrl-Z.
 - **Command palette**: Press Ctrl-P to open a searchable command palette. Type to fuzzy-filter
   editor actions (files, tabs, search, formatting, navigation, and help) and session configuration
-  options (`centered`, `line_wrap`, `spellcheck`, `lang`, and `kitty` mode). Use Up/Down, Tab, Page
-  Up/Page Down, or the mouse wheel to move through matches, Enter or click to run an item, and Esc
-  or Ctrl-P to close.
+  options (`centered`, `line_wrap`, `format_on_save`, `format_width`, `spellcheck`, `lang`, and
+  `kitty` mode). Use Up/Down, Tab, Page Up/Page Down, or the mouse wheel to move through matches,
+  Enter or click to run an item, and Esc or Ctrl-P to close.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
 - **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
   arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to
@@ -198,6 +207,12 @@ centered = true
 
 # Prose wrap width in columns for centered mode (default: 80, minimum: 1)
 line_wrap = 80
+
+# Automatically format the document on save using mdformat rules (default: false)
+format_on_save = false
+
+# Default wrap width in characters for document formatting (default: 100, minimum: 1)
+format_width = 100
 
 # Enable spellchecking on startup (default: true)
 spellcheck = true

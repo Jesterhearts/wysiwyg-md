@@ -103,6 +103,7 @@ pub struct Editor {
     pub pending_kitty_cleanup: bool,
     pub theme: TerminalTheme,
     pub prose: config::ProseConfig,
+    pub format: config::FormatConfig,
 }
 
 impl Editor {
@@ -163,7 +164,15 @@ impl Editor {
         } else {
             config::KittyMode::Auto
         };
-        Self::with_session_config(tabs, caps, kitty_mode, Some(caps), spell, prose)
+        Self::with_session_config(
+            tabs,
+            caps,
+            kitty_mode,
+            Some(caps),
+            spell,
+            prose,
+            config::FormatConfig::default(),
+        )
     }
 
     pub fn with_session_config(
@@ -173,6 +182,7 @@ impl Editor {
         auto_caps: Option<TerminalCapabilities>,
         spell: spell::SpellChecker,
         prose: config::ProseConfig,
+        format: config::FormatConfig,
     ) -> Self {
         let history = tabs
             .first()
@@ -214,6 +224,7 @@ impl Editor {
             pending_kitty_cleanup: false,
             theme: caps.theme,
             prose,
+            format,
         }
     }
 
@@ -233,6 +244,8 @@ impl Editor {
             spell_lang: self.spell.requested_lang().map(str::to_owned),
             kitty_mode: self.kitty_mode,
             has_auto_kitty: self.auto_caps.is_some(),
+            format_on_save: self.format.on_save,
+            format_width: self.format.width,
         }
     }
 
@@ -360,6 +373,73 @@ impl Editor {
         if was_scrolled {
             self.tabs[self.active].top = wrap_anchor;
         }
+    }
+
+    pub(crate) fn toggle_format_on_save(&mut self) {
+        self.spell_menu.close();
+        self.format.on_save = !self.format.on_save;
+        self.message = if self.format.on_save {
+            " Format on save on".into()
+        } else {
+            " Format on save off".into()
+        };
+    }
+
+    pub(crate) fn set_format_width(
+        &mut self,
+        width: NonZeroU16,
+    ) {
+        self.spell_menu.close();
+        self.format.width = width;
+        self.message = format!(" Format width set to {width}");
+    }
+
+    /// Builds a single undoable format edit for `tab_idx`.
+    ///
+    /// Selection mapping follows the formatter's contract: Select All and
+    /// selections in unchanged regions stay intact, while selections
+    /// overlapping rewritten blocks collapse to the mapped caret.
+    fn format_tab_edit(
+        &self,
+        tab_idx: usize,
+        width: NonZeroU16,
+    ) -> Result<Option<editing::EditOp>, crate::format::FormatError> {
+        let tab = &self.tabs[tab_idx];
+        let old = tab.document.source();
+        let edited =
+            crate::format::format_markdown_for_edit(old, width, tab.newline, tab.selection)?;
+        if edited.text == old {
+            return Ok(None);
+        }
+        Ok(Some(editing::EditOp {
+            range: 0..old.len(),
+            replacement: edited.text,
+            selection: edited.selection,
+            deltas: Some(edited.deltas),
+        }))
+    }
+
+    /// Formats the active tab's buffer to `width` as a single undoable edit,
+    /// returning `true` if the buffer changed.
+    pub(crate) fn format_active_document(
+        &mut self,
+        width: NonZeroU16,
+    ) -> bool {
+        self.spell_menu.close();
+        let op = match self.format_tab_edit(self.active, width) {
+            Ok(Some(op)) => op,
+            Ok(None) => {
+                self.message = " Already formatted".into();
+                return false;
+            }
+            Err(err) => {
+                self.message = format!(" Format skipped: {err}");
+                return false;
+            }
+        };
+        self.apply_edit(op);
+        self.message = format!(" Formatted document (width: {width})");
+        true
     }
 
     pub(crate) fn toggle_spellcheck(&mut self) {
@@ -592,13 +672,40 @@ impl Editor {
                 return;
             }
         }
-        let outcome = if is_new_target {
+        let mut format_skipped = None;
+        let formatted_op = if self.format.on_save {
+            match self.format_tab_edit(active, self.format.width) {
+                Ok(op) => op,
+                Err(err) => {
+                    format_skipped = Some(err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = if let Some(ref op) = formatted_op {
+            let candidate_rope = crop::Rope::from(op.replacement.as_str());
+            self.tabs[active].document.save_candidate(
+                &path,
+                &candidate_rope,
+                !is_new_target,
+                confirmed,
+            )
+        } else if is_new_target {
             self.tabs[active].document.save_as(&path, confirmed)
         } else {
             self.tabs[active].document.save(&path, confirmed)
         };
         match outcome {
             Ok(SaveOutcome::Saved) => {
+                let formatted = if let Some(op) = formatted_op {
+                    self.apply_edit(op);
+                    self.tabs[active].document.mark_saved();
+                    true
+                } else {
+                    false
+                };
                 if is_new_target {
                     let tab_id = self.tabs[active].id;
                     self.tabs[active].path = Some(path.clone());
@@ -606,7 +713,13 @@ impl Editor {
                     self.history.update_tab_path(tab_id, &path);
                     self.save_as.reset();
                 }
-                self.message = format!(" Saved {}", path.display());
+                self.message = if formatted {
+                    format!(" Formatted and saved {}", path.display())
+                } else if let Some(err) = format_skipped {
+                    format!(" Saved {} (format skipped: {err})", path.display())
+                } else {
+                    format!(" Saved {}", path.display())
+                };
             }
             Ok(SaveOutcome::Conflict(disk)) => {
                 self.message = if confirmed.is_some() {
@@ -790,9 +903,7 @@ impl Editor {
                 None => editing::minimal_deltas(op.range.start, &old, &op.replacement),
             }
         };
-        for d in deltas.iter().rev() {
-            tab.adjust_details_after_edit(&(d.start..d.start + d.removed_len), d.inserted_len);
-        }
+        tab.adjust_details_after_deltas(&deltas);
         update_stable_preview(
             &mut tab.stable_image_preview,
             &op.range,
@@ -1154,6 +1265,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn edit(
     tabs: Vec<Tab>,
     caps: TerminalCapabilities,
@@ -1162,6 +1274,7 @@ pub fn edit(
     late_probe_filter: Option<LateProbeFilter>,
     spell: spell::SpellChecker,
     prose: config::ProseConfig,
+    format: config::FormatConfig,
 ) -> io::Result<()> {
     let keyboard_enhancement = execute!(
         io::stdout(),
@@ -1178,7 +1291,8 @@ pub fn edit(
         EnableShiftClick,
         EnableBracketedPaste
     )?;
-    let mut editor = Editor::with_session_config(tabs, caps, kitty_mode, auto_caps, spell, prose);
+    let mut editor =
+        Editor::with_session_config(tabs, caps, kitty_mode, auto_caps, spell, prose, format);
     editor.cell = images::CellSize::detect();
     let late_filter = std::cell::RefCell::new(late_probe_filter);
     let mut screen = render::Screen::new(0, 0);

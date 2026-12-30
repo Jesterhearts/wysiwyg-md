@@ -265,6 +265,29 @@ impl Document {
         self.save_with_baseline(path, false, confirmed)
     }
 
+    /// Writes `candidate` to `path` using this document's saved baseline for
+    /// conflict detection, without updating the buffer or clean/saved state.
+    /// Call [`Document::mark_saved`] after committing `candidate` to the
+    /// buffer when this returns [`SaveOutcome::Saved`].
+    pub fn save_candidate(
+        &mut self,
+        path: &Path,
+        candidate: &Rope,
+        use_saved: bool,
+        confirmed: Option<&str>,
+    ) -> io::Result<SaveOutcome> {
+        self.edit_burst = None;
+        let baseline = use_saved.then_some(self.saved.as_ref()).flatten();
+        save(path, candidate, baseline, confirmed)
+    }
+
+    /// Marks the current buffer text as saved and clean.
+    pub fn mark_saved(&mut self) {
+        self.edit_burst = None;
+        self.saved = Some(self.text.clone());
+        self.clean = self.text.clone();
+    }
+
     pub fn break_edit_group(&mut self) {
         self.edit_burst = None;
     }

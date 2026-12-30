@@ -568,6 +568,8 @@ mod tests {
             spell_lang: Some("en_US".into()),
             kitty_mode: KittyMode::On,
             has_auto_kitty: true,
+            format_on_save: false,
+            format_width: NonZeroU16::new(100).unwrap(),
         }
     }
 

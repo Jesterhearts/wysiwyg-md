@@ -33,6 +33,8 @@ pub enum PaletteOutcome {
     Closed,
     Run(EditorCommand),
     SetLineWrap(NonZeroU16),
+    SetFormatWidth(NonZeroU16),
+    FormatToWidth(NonZeroU16),
     /// Submitted a spellcheck language value. The editor validates and loads
     /// the dictionary before either closing the palette or showing an inline
     /// error via [`CommandPalette::set_error`].
@@ -667,6 +669,32 @@ impl CommandPalette {
                     PaletteOutcome::Stay
                 }
             },
+            ValuePromptKind::FormatWidth => match raw.parse::<NonZeroU16>() {
+                Ok(width) => {
+                    self.close();
+                    PaletteOutcome::SetFormatWidth(width)
+                }
+                Err(_) => {
+                    *error = Some(format!(
+                        "Invalid width '{raw}': enter an integer from 1 to {}",
+                        u16::MAX
+                    ));
+                    PaletteOutcome::Stay
+                }
+            },
+            ValuePromptKind::FormatToWidth => match raw.parse::<NonZeroU16>() {
+                Ok(width) => {
+                    self.close();
+                    PaletteOutcome::FormatToWidth(width)
+                }
+                Err(_) => {
+                    *error = Some(format!(
+                        "Invalid width '{raw}': enter an integer from 1 to {}",
+                        u16::MAX
+                    ));
+                    PaletteOutcome::Stay
+                }
+            },
             ValuePromptKind::SpellLang => {
                 let lang = (!raw.is_empty()).then(|| raw.to_owned());
                 PaletteOutcome::SubmitSpellLang(lang)
@@ -751,6 +779,8 @@ mod tests {
             spell_lang: None,
             kitty_mode: KittyMode::Auto,
             has_auto_kitty: true,
+            format_on_save: false,
+            format_width: NonZeroU16::new(100).unwrap(),
         }
     }
 
@@ -969,6 +999,7 @@ mod tests {
             Some(auto_caps),
             spell,
             ProseConfig::default(),
+            crate::config::FormatConfig::default(),
         );
         assert!(editor.status().contains("^P Commands"));
 
@@ -1593,5 +1624,409 @@ mod tests {
         };
         assert_eq!(input.text, "80");
         assert_eq!(error.as_deref(), Some("Copy failed: unavailable"));
+    }
+
+    #[test]
+    fn palette_format_commands_and_config_prompts_work_end_to_end() {
+        use std::time::Instant;
+
+        use crossterm::event::Event;
+
+        use crate::document::Document;
+        use crate::editor::Editor;
+        use crate::tabs::Tab;
+
+        let now = Instant::now();
+        let raw = "Title\n===\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+        let mut editor = Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(raw.into()))],
+            false,
+        );
+        // Place cursor on "epsilon".
+        let eps = raw.find("epsilon").unwrap();
+        editor.tabs[0].selection = crate::selection::Selection::at(eps);
+
+        // Default format width is 100 and format_on_save is false.
+        assert_eq!(editor.format.width.get(), 100);
+        assert!(!editor.format.on_save);
+
+        // Run "Format: Format Document to Width" with invalid then valid width
+        // (25).
+        editor.send(
+            Event::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("format document to width".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        let prompt_view = editor.palette.view(80, 24).unwrap();
+        assert_eq!(prompt_view.title, "Format Document to Width");
+        let PaletteBodyView::ValuePrompt { input, .. } = &prompt_view.body else {
+            panic!("expected value prompt");
+        };
+        assert_eq!(input.text, "100");
+        assert_eq!(input.selected, 0..3);
+
+        // Reject invalid width "0".
+        editor.send(
+            Event::Key(key(KeyCode::Char('0'), KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert!(editor.palette.is_open());
+
+        // Enter valid width "25" and run.
+        editor.send(
+            Event::Key(key(KeyCode::Backspace, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("25".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert!(!editor.palette.is_open());
+        // Configured default width must remain 100.
+        assert_eq!(editor.format.width.get(), 100);
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "# Title\n\nalpha beta gamma delta\nepsilon zeta eta theta\niota kappa\n"
+        );
+        assert!(editor.status().contains("Formatted document (width: 25)"));
+        // Cursor remains positioned on "epsilon".
+        let cur = editor.tabs[0].selection.cursor;
+        assert!(editor.tabs[0].document.source()[cur..].starts_with("epsilon"));
+
+        // Undo restores original source in a single step.
+        editor.send(
+            Event::Key(key(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), raw);
+
+        // Update configured default format width to 40 via palette.
+        editor.send(
+            Event::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("config format width".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("40".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(editor.format.width.get(), 40);
+        assert!(editor.status().contains("Format width set to 40"));
+
+        // Run "Format: Format Document" which now uses configured width 40.
+        editor.send(
+            Event::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("format document".into()), 80, 24, now);
+        let view = editor.palette.view(80, 24).unwrap();
+        let PaletteBodyView::Commands { items, .. } = &view.body else {
+            panic!("expected commands body");
+        };
+        assert_eq!(
+            items[0].entry,
+            PaletteEntry::Command(EditorCommand::FormatDocument)
+        );
+        assert_eq!(items[0].badge.as_deref(), Some("40 cols"));
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(
+            editor.tabs[0].document.source(),
+            "# Title\n\nalpha beta gamma delta epsilon zeta eta\ntheta iota kappa\n"
+        );
+
+        // Running Format Document again reports "Already formatted" without
+        // pushing a redundant undo entry.
+        editor.send(
+            Event::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("format document".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert!(editor.status().contains("Already formatted"));
+
+        // Toggle Config: Format on Save on and off via palette.
+        editor.send(
+            Event::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("format on save".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert!(editor.format.on_save);
+        assert!(editor.status().contains("Format on save on"));
+    }
+
+    #[test]
+    fn format_on_save_formats_transactionally_and_preserves_conflicts_and_undo() {
+        use std::fs;
+        use std::time::Instant;
+
+        use crossterm::event::Event;
+
+        use crate::document::Document;
+        use crate::editor::Editor;
+        use crate::tabs::Tab;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let initial = "Heading\n===\n\nhello    world\n";
+        fs::write(&path, initial).unwrap();
+
+        let now = Instant::now();
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new(initial.into()))],
+            false,
+        );
+        editor.format.on_save = true;
+        editor.format.width = NonZeroU16::new(80).unwrap();
+
+        // Save formats and writes cleanly.
+        editor.send(
+            Event::Key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        let expected = "# Heading\n\nhello world\n";
+        assert_eq!(editor.tabs[0].document.source(), expected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert!(!editor.tabs[0].document.dirty());
+        assert!(editor.status().contains("Formatted and saved"));
+
+        // Undo reverts the format edit and marks the tab dirty.
+        editor.send(
+            Event::Key(key(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(editor.tabs[0].document.source(), initial);
+        assert!(editor.tabs[0].document.dirty());
+
+        // External disk change causes Conflict without mutating the buffer.
+        fs::write(&path, "# External change\n").unwrap();
+        editor.send(
+            Event::Key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert!(editor.conflict.is_some());
+        assert_eq!(editor.tabs[0].document.source(), initial);
+
+        // Confirm overwrite with Ctrl-O formats and writes cleanly.
+        editor.send(
+            Event::Key(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert!(editor.conflict.is_none());
+        assert_eq!(editor.tabs[0].document.source(), expected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert!(!editor.tabs[0].document.dirty());
+
+        // Saving again when already formatted reports "Saved" (not "Formatted
+        // and saved").
+        editor.send(
+            Event::Key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert!(editor.status().starts_with(" Saved "));
+
+        // Save As on an unnamed tab formats and writes to the new file.
+        let new_path = dir.path().join("saved_as.md");
+        editor.tabs[0] = Tab::untitled(Document::from_stdin("Sub\n---\n\nfoo   bar\n".into()));
+        editor.send(
+            Event::Key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(
+            Event::Paste(new_path.to_string_lossy().into_owned()),
+            80,
+            24,
+            now,
+        );
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "## Sub\n\nfoo bar\n"
+        );
+        assert_eq!(editor.tabs[0].document.source(), "## Sub\n\nfoo bar\n");
+        assert!(!editor.tabs[0].document.dirty());
+    }
+
+    #[test]
+    fn format_preserves_navigation_anchors_and_open_details_across_reflow() {
+        use std::num::NonZeroU16;
+        use std::time::Instant;
+
+        use crossterm::event::Event;
+
+        use crate::document::Document;
+        use crate::editor::Editor;
+        use crate::navigation::Location;
+        use crate::selection::Selection;
+        use crate::tabs::Tab;
+
+        let initial = "First   very   long   paragraph   that   wraps   onto   multiple   \
+                       lines.\n\n<details>\n<summary>Info</summary>\n\nInterior anchor \
+                       word.\n\n</details>\n\nSecond   very   long   paragraph   that   also   \
+                       wraps   onto   multiple   lines.\n";
+        let mut editor = Editor::new(
+            vec![Tab::untitled(Document::from_stdin(initial.into()))],
+            false,
+        );
+        editor.format.width = NonZeroU16::new(30).unwrap();
+        let details_offset = initial.find("<details>").unwrap();
+        let anchor_offset = initial.find("anchor").unwrap();
+        editor.tabs[0].details_open.insert(details_offset, true);
+        let tab_id = editor.tabs[0].id;
+        editor.history.record_jump(
+            Location {
+                tab_id,
+                path: None,
+                offset: anchor_offset,
+            },
+            Location {
+                tab_id,
+                path: None,
+                offset: 0,
+            },
+            |_, _| 20,
+        );
+        editor.tabs[0].selection = Selection::at(0);
+
+        let now = Instant::now();
+        editor.send(
+            Event::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        editor.send(Event::Paste("Format: Format Document".into()), 80, 24, now);
+        editor.send(
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+
+        let formatted = editor.tabs[0].document.source().to_owned();
+        let new_details_offset = formatted.find("<details>").unwrap();
+        assert_eq!(
+            editor.tabs[0].details_open.get(&new_details_offset),
+            Some(&true),
+            "open <details> section must stay open at its shifted offset after reflow"
+        );
+
+        // Navigating back (Alt-Left) jumps to the shifted interior anchor word.
+        editor.send(
+            Event::Key(key(KeyCode::Left, KeyModifiers::ALT)),
+            80,
+            24,
+            now,
+        );
+        let cursor = editor.tabs[0].selection.cursor;
+        assert_eq!(&formatted[cursor..cursor + 6], "anchor");
+
+        // Active selections (including backward selections) survive both manual
+        // formatting and format-on-save.
+        let dir = tempfile::tempdir().unwrap();
+        let sel_path = dir.path().join("selection.md");
+        let sel_initial = "first   paragraph\n\nKeep this selected phrase.\n";
+        std::fs::write(&sel_path, sel_initial).unwrap();
+        let mut sel_editor = Editor::new(
+            vec![Tab::new(
+                sel_path.clone(),
+                Document::new(sel_initial.into()),
+            )],
+            false,
+        );
+        sel_editor.format.on_save = true;
+        let sel_start = sel_initial.find("selected phrase").unwrap();
+        let sel_end = sel_start + "selected phrase".len();
+        sel_editor.tabs[0].selection = Selection {
+            anchor: sel_end,
+            cursor: sel_start,
+            drag_reveal: None,
+        };
+        sel_editor.send(
+            Event::Key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        let saved = sel_editor.tabs[0].document.source();
+        assert_eq!(saved, "first paragraph\n\nKeep this selected phrase.\n");
+        let sel_after = sel_editor.tabs[0].selection;
+        assert!(sel_after.anchor > sel_after.cursor);
+        assert_eq!(
+            &saved[sel_after.cursor..sel_after.anchor],
+            "selected phrase"
+        );
     }
 }

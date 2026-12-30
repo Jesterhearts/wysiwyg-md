@@ -616,6 +616,17 @@ impl Editor {
             palette::PaletteOutcome::SetLineWrap(width) => {
                 self.set_line_wrap(width, ctx.wrap_anchor, ctx.was_scrolled);
             }
+            palette::PaletteOutcome::SetFormatWidth(width) => {
+                self.set_format_width(width);
+            }
+            palette::PaletteOutcome::FormatToWidth(width) => {
+                if self.format_active_document(width) {
+                    self.snap_to_cursor();
+                } else {
+                    self.restore_scroll(ctx.was_scrolled);
+                }
+                return false;
+            }
             palette::PaletteOutcome::SubmitSpellLang(lang) => match self.set_spell_lang(lang) {
                 Ok(()) => self.palette.close(),
                 Err(err) => self.palette.set_error(err.to_string()),
@@ -643,6 +654,10 @@ impl Editor {
             }
             palette::EditorCommand::SetKittyMode(mode) => {
                 self.set_kitty_mode(mode, ctx.wrap_anchor, ctx.was_scrolled);
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::ToggleFormatOnSave => {
+                self.toggle_format_on_save();
                 self.restore_scroll(ctx.was_scrolled);
             }
             palette::EditorCommand::OpenFile => {
@@ -712,6 +727,13 @@ impl Editor {
                     ctx.view.height,
                     ctx.was_scrolled,
                 );
+            }
+            palette::EditorCommand::FormatDocument => {
+                if self.format_active_document(self.format.width) {
+                    self.snap_to_cursor();
+                } else {
+                    self.restore_scroll(ctx.was_scrolled);
+                }
             }
             palette::EditorCommand::Bold => {
                 let tab = &self.tabs[active];
@@ -1549,9 +1571,10 @@ impl Editor {
         if let Some((restored, deltas)) = tab.document.restore_with_deltas(direction) {
             let tab_id = tab.id;
             let mut adjusted_origin = tab.selection.cursor;
+            let asc_deltas: Vec<_> = deltas.iter().rev().cloned().collect();
+            tab.adjust_details_after_deltas(&asc_deltas);
             for d in deltas {
                 let range = d.start..d.start + d.removed_len;
-                tab.adjust_details_after_edit(&range, d.inserted_len);
                 self.history
                     .adjust_after_edit(tab_id, &range, d.inserted_len);
                 adjusted_origin = adjust_offset(adjusted_origin, &range, d.inserted_len);

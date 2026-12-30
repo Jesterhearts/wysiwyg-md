@@ -18,6 +18,8 @@ pub struct ConfigSnapshot {
     pub spell_lang: Option<String>,
     pub kitty_mode: KittyMode,
     pub has_auto_kitty: bool,
+    pub format_on_save: bool,
+    pub format_width: NonZeroU16,
 }
 
 /// Directly executable editor action surfaced in the command palette.
@@ -27,6 +29,7 @@ pub enum EditorCommand {
     ToggleCentered,
     ToggleSpellcheck,
     SetKittyMode(KittyMode),
+    ToggleFormatOnSave,
     // Files and tabs
     OpenFile,
     Save,
@@ -45,6 +48,7 @@ pub enum EditorCommand {
     SelectAll,
     SpellingSuggestions,
     // Markdown formatting
+    FormatDocument,
     Bold,
     Italic,
     InlineCode,
@@ -56,10 +60,13 @@ pub enum EditorCommand {
     ShowHelp,
 }
 
-/// Configuration option that prompts for a typed text value.
+/// Configuration option or parameterized command that prompts for a typed text
+/// value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValuePromptKind {
     LineWrap,
+    FormatWidth,
+    FormatToWidth,
     SpellLang,
 }
 
@@ -67,13 +74,15 @@ impl ValuePromptKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::LineWrap => "Set Line Wrap Width",
+            Self::FormatWidth => "Set Default Format Width",
+            Self::FormatToWidth => "Format Document to Width",
             Self::SpellLang => "Set Spellcheck Language",
         }
     }
 
     pub fn prompt(self) -> &'static str {
         match self {
-            Self::LineWrap => "Cols: ",
+            Self::LineWrap | Self::FormatWidth | Self::FormatToWidth => "Cols: ",
             Self::SpellLang => "Lang: ",
         }
     }
@@ -81,6 +90,8 @@ impl ValuePromptKind {
     pub fn hint(self) -> &'static str {
         match self {
             Self::LineWrap => "Whole number from 1 to 65535 (used in centered mode)",
+            Self::FormatWidth => "Whole number from 1 to 65535 (default: 100)",
+            Self::FormatToWidth => "Whole number from 1 to 65535 (formats once)",
             Self::SpellLang => "Language code such as en_US, or leave blank for auto",
         }
     }
@@ -91,6 +102,7 @@ impl ValuePromptKind {
     ) -> String {
         match self {
             Self::LineWrap => config.line_wrap.get().to_string(),
+            Self::FormatWidth | Self::FormatToWidth => config.format_width.get().to_string(),
             Self::SpellLang => config.spell_lang.clone().unwrap_or_default(),
         }
     }
@@ -126,6 +138,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Config: Line Wrap Width",
         shortcut: "",
         keywords: "setting option line_wrap columns width centered prose",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::ToggleFormatOnSave),
+        title: "Config: Format on Save",
+        shortcut: "",
+        keywords: "setting option format_on_save mdformat auto save toggle",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Prompt(ValuePromptKind::FormatWidth),
+        title: "Config: Format Width",
+        shortcut: "",
+        keywords: "setting option format_width columns default mdformat wrap",
     },
     CommandSpec {
         entry: PaletteEntry::Command(EditorCommand::ToggleSpellcheck),
@@ -251,6 +275,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     // Markdown formatting
     CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::FormatDocument),
+        title: "Format: Format Document",
+        shortcut: "",
+        keywords: "mdformat prettify reflow wrap markdown buffer",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Prompt(ValuePromptKind::FormatToWidth),
+        title: "Format: Format Document to Width",
+        shortcut: "",
+        keywords: "mdformat prettify reflow wrap columns custom width",
+    },
+    CommandSpec {
         entry: PaletteEntry::Command(EditorCommand::Bold),
         title: "Format: Toggle Bold",
         shortcut: "Ctrl-B",
@@ -370,6 +406,13 @@ pub(crate) fn command_badge(
         }
         PaletteEntry::Prompt(ValuePromptKind::LineWrap) => {
             Some(format!("{} cols", config.line_wrap))
+        }
+        PaletteEntry::Command(EditorCommand::ToggleFormatOnSave) => {
+            Some(if config.format_on_save { "on" } else { "off" }.into())
+        }
+        PaletteEntry::Prompt(ValuePromptKind::FormatWidth)
+        | PaletteEntry::Command(EditorCommand::FormatDocument) => {
+            Some(format!("{} cols", config.format_width))
         }
         PaletteEntry::Command(EditorCommand::ToggleSpellcheck) => {
             Some(if config.spellcheck { "on" } else { "off" }.into())

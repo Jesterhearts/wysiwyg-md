@@ -153,6 +153,55 @@ impl Tab {
         }
     }
 
+    /// Applies a sorted, disjoint slice of ascending
+    /// [`crate::editing::EditDelta`]s to `details_open` and `revealed_details`
+    /// in a single `O(D + M log D)` rebuild instead of rebuilding the map once
+    /// per delta.
+    pub fn adjust_details_after_deltas(
+        &mut self,
+        deltas: &[crate::editing::EditDelta],
+    ) {
+        if deltas.is_empty() || (self.details_open.is_empty() && self.revealed_details.is_none()) {
+            return;
+        }
+        let sorted_disjoint = deltas
+            .windows(2)
+            .all(|w| w[0].start.saturating_add(w[0].removed_len) <= w[1].start);
+        if !sorted_disjoint {
+            for d in deltas.iter().rev() {
+                self.adjust_details_after_edit(&(d.start..d.start + d.removed_len), d.inserted_len);
+            }
+            return;
+        }
+
+        let mut prefix_shifts = Vec::with_capacity(deltas.len() + 1);
+        prefix_shifts.push(0isize);
+        let mut shift = 0isize;
+        for d in deltas {
+            shift += d.inserted_len as isize - d.removed_len as isize;
+            prefix_shifts.push(shift);
+        }
+
+        let shift_offset = |offset: usize| -> Option<usize> {
+            let idx = deltas.partition_point(|d| d.start + d.removed_len <= offset);
+            if let Some(d) = deltas.get(idx)
+                && d.start <= offset
+            {
+                return None;
+            }
+            offset.checked_add_signed(prefix_shifts[idx])
+        };
+
+        let mut updated = HashMap::with_capacity(self.details_open.len());
+        for (offset, open) in self.details_open.drain() {
+            if let Some(new_offset) = shift_offset(offset) {
+                updated.insert(new_offset, open);
+            }
+        }
+        self.details_open = updated;
+        self.revealed_details = self.revealed_details.and_then(shift_offset);
+    }
+
     pub fn expand_details_for(
         &mut self,
         blocks: &[markdown::DetailsBlock],
@@ -451,5 +500,49 @@ mod tests {
         assert_eq!(tabs.len(), 3);
         assert_eq!(active, 2);
         assert_eq!(tabs[0].path, None);
+    }
+
+    #[test]
+    fn adjust_details_after_deltas_matches_sequential_reverse_updates() {
+        use crate::editing::EditDelta;
+
+        let deltas = vec![
+            EditDelta {
+                start: 5,
+                removed_len: 0,
+                inserted_len: 4,
+            },
+            EditDelta {
+                start: 10,
+                removed_len: 6,
+                inserted_len: 2,
+            },
+            EditDelta {
+                start: 20,
+                removed_len: 3,
+                inserted_len: 7,
+            },
+        ];
+
+        for revealed in [None, Some(0), Some(5), Some(12), Some(16), Some(25)] {
+            let mut batched = Tab::untitled(Document::untitled());
+            let mut sequential = Tab::untitled(Document::untitled());
+            for offset in [0, 4, 5, 9, 10, 12, 16, 19, 20, 22, 23, 30] {
+                let open = offset % 2 == 0;
+                batched.details_open.insert(offset, open);
+                sequential.details_open.insert(offset, open);
+            }
+            batched.revealed_details = revealed;
+            sequential.revealed_details = revealed;
+
+            batched.adjust_details_after_deltas(&deltas);
+            for d in deltas.iter().rev() {
+                sequential
+                    .adjust_details_after_edit(&(d.start..d.start + d.removed_len), d.inserted_len);
+            }
+
+            assert_eq!(batched.details_open, sequential.details_open);
+            assert_eq!(batched.revealed_details, sequential.revealed_details);
+        }
     }
 }

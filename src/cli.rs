@@ -13,8 +13,9 @@ use crate::tabs::Tab;
 
 pub const USAGE: &str = concat!(
     env!("CARGO_PKG_NAME"),
-    " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] [--spell|--no-spell] \
-     [--lang LANG] [FILE|- ...]"
+    " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] \
+     [--format-on-save|--no-format-on-save] [--format-width COLS] [--spell|--no-spell] [--lang \
+     LANG] [FILE|- ...]"
 );
 
 #[derive(Debug, PartialEq)]
@@ -32,13 +33,15 @@ pub enum CliAction {
     },
 }
 
-fn parse_line_wrap(raw: &str) -> io::Result<NonZeroU16> {
+fn parse_width_flag(
+    flag: &str,
+    raw: &str,
+) -> io::Result<NonZeroU16> {
     raw.parse::<NonZeroU16>().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "Invalid --line-wrap value '{raw}': expected an integer from 1 to {}\nUsage: \
-                 {USAGE}",
+                "Invalid {flag} value '{raw}': expected an integer from 1 to {}\nUsage: {USAGE}",
                 u16::MAX
             ),
         )
@@ -68,14 +71,31 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
                     .and_then(|v| v.into_string().ok())
                     .filter(|v| !v.is_empty() && !v.starts_with('-'))
                     .ok_or_else(|| io::Error::other(format!("Usage: {USAGE}")))?;
-                overrides.line_wrap = Some(parse_line_wrap(&value)?);
+                overrides.line_wrap = Some(parse_width_flag("--line-wrap", &value)?);
             }
             Some(s) if s.starts_with("--line-wrap=") => {
                 let value = &s["--line-wrap=".len()..];
                 if value.is_empty() {
                     return Err(io::Error::other(format!("Usage: {USAGE}")));
                 }
-                overrides.line_wrap = Some(parse_line_wrap(value)?);
+                overrides.line_wrap = Some(parse_width_flag("--line-wrap", value)?);
+            }
+            Some("--format-on-save") => overrides.format_on_save = Some(true),
+            Some("--no-format-on-save") => overrides.format_on_save = Some(false),
+            Some("--format-width") => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or_else(|| io::Error::other(format!("Usage: {USAGE}")))?;
+                overrides.format_width = Some(parse_width_flag("--format-width", &value)?);
+            }
+            Some(s) if s.starts_with("--format-width=") => {
+                let value = &s["--format-width=".len()..];
+                if value.is_empty() {
+                    return Err(io::Error::other(format!("Usage: {USAGE}")));
+                }
+                overrides.format_width = Some(parse_width_flag("--format-width", value)?);
             }
             Some("--spell") => overrides.spellcheck = Some(true),
             Some("--no-spell") => overrides.spellcheck = Some(false),
@@ -264,6 +284,9 @@ mod tests {
                 "--centered",
                 "--line-wrap",
                 "72",
+                "--format-on-save",
+                "--format-width",
+                "80",
                 "--no-spell",
                 "--lang",
                 "en_GB",
@@ -277,12 +300,22 @@ mod tests {
                     line_wrap: Some(NonZeroU16::new(72).unwrap()),
                     spellcheck: Some(false),
                     lang: Some("en_GB".into()),
+                    format_on_save: Some(true),
+                    format_width: Some(NonZeroU16::new(80).unwrap()),
                 },
                 inputs: vec![Input::File(PathBuf::from("notes.md"))],
             }
         );
         assert_eq!(
-            parse(&["--no-centered", "--line-wrap=90", "--spell", "--lang=de_DE"]).unwrap(),
+            parse(&[
+                "--no-centered",
+                "--line-wrap=90",
+                "--no-format-on-save",
+                "--format-width=120",
+                "--spell",
+                "--lang=de_DE"
+            ])
+            .unwrap(),
             CliAction::Open {
                 overrides: CliOverrides {
                     kitty: None,
@@ -290,6 +323,8 @@ mod tests {
                     line_wrap: Some(NonZeroU16::new(90).unwrap()),
                     spellcheck: Some(true),
                     lang: Some("de_DE".into()),
+                    format_on_save: Some(false),
+                    format_width: Some(NonZeroU16::new(120).unwrap()),
                 },
                 inputs: vec![],
             }
@@ -315,6 +350,12 @@ mod tests {
         assert!(parse(&["--line-wrap=0"]).is_err());
         assert!(parse(&["--line-wrap=abc"]).is_err());
         assert!(parse(&["--line-wrap=70000"]).is_err());
+        assert!(parse(&["--format-width"]).is_err());
+        assert!(parse(&["--format-width="]).is_err());
+        assert!(parse(&["--format-width", "0"]).is_err());
+        assert!(parse(&["--format-width=0"]).is_err());
+        assert!(parse(&["--format-width=abc"]).is_err());
+        assert!(parse(&["--format-width=70000"]).is_err());
         assert!(parse(&["--unknown"]).is_err());
     }
 

@@ -5,6 +5,7 @@ mod document;
 mod editing;
 mod editor;
 mod find;
+mod format;
 mod help;
 mod images;
 mod layout;
@@ -29,6 +30,7 @@ use cli::USAGE;
 use cli::initial_tabs;
 use cli::parse_args;
 use cli::read_stdin;
+use config::FormatConfig;
 use config::KittyMode;
 use config::ProseConfig;
 use editor::edit;
@@ -45,6 +47,7 @@ fn run_editor(
     kitty: Option<bool>,
     spell: SpellChecker,
     prose: ProseConfig,
+    format: FormatConfig,
 ) -> io::Result<()> {
     let _session = TerminalSession::enter()?;
     let kitty_mode = KittyMode::from_override(kitty);
@@ -77,6 +80,7 @@ fn run_editor(
         late_probe_filter,
         spell,
         prose,
+        format,
     )
 }
 
@@ -104,5 +108,11 @@ fn main() -> io::Result<()> {
         personal_dict_path: spell::default_personal_dict_path(),
     })?;
     let tabs = initial_tabs(inputs, io::stdin().is_terminal(), read_stdin)?;
-    run_editor(tabs, config.kitty, spell, config.prose_config())
+    run_editor(
+        tabs,
+        config.kitty,
+        spell,
+        config.prose_config(),
+        config.format_config(),
+    )
 }
