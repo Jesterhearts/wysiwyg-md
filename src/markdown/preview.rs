@@ -29,6 +29,7 @@ use super::index::line_full_end_after;
 use super::index::strip_trailing_line_end;
 use super::is_details_open;
 use super::md_syntax_options;
+use super::selection;
 use super::syntax;
 use super::syntax::FenceRunsCache;
 
@@ -67,6 +68,7 @@ pub struct Preview {
     fence_runs: FenceRunsCache,
     window_cache: Mutex<Option<CachedWindow>>,
     image_cache: Mutex<Option<CachedImages>>,
+    selection_cache: Mutex<Option<CachedWindow>>,
     html: HtmlCache,
 }
 
@@ -92,6 +94,7 @@ impl Preview {
             fence_runs: FenceRunsCache::default(),
             window_cache: Mutex::new(None),
             image_cache: Mutex::new(None),
+            selection_cache: Mutex::new(None),
             html: HtmlCache::default(),
         };
         preview.refresh_html_cache();
@@ -149,6 +152,10 @@ impl Preview {
         self.fence_runs.apply_edit(&range, delta, &new_replaced);
         *self.window_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.image_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .selection_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         let new_has_lt = rope_slice_contains_lt(&self.rope, new_replaced.clone());
 
         if self.html.has_cross_block_html || (summary.defs_changed && rope_contains_lt(&self.rope))
@@ -717,6 +724,156 @@ impl Preview {
         Some(first.1.start..last.1.end)
     }
 
+    /// Resolves selection endpoints that land on collapsed Markdown delimiter
+    /// boundaries so selecting displayed text stays balanced with hidden
+    /// opening and closing syntax in both directions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_hidden_selection(
+        &self,
+        text: &str,
+        raw_anchor: usize,
+        raw_cursor: usize,
+        reveal_cursor: usize,
+        reveal_anchor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
+    ) -> (usize, usize) {
+        if raw_anchor == raw_cursor
+            || raw_anchor > text.len()
+            || raw_cursor > text.len()
+            || !text.is_char_boundary(raw_anchor)
+            || !text.is_char_boundary(raw_cursor)
+        {
+            return (raw_anchor, raw_cursor);
+        }
+        let lo = raw_anchor.min(raw_cursor);
+        let hi = raw_anchor.max(raw_cursor);
+        let lo_line = line_bounds_at(text, lo);
+        let hi_line = line_bounds_at(text, hi);
+        let mut spans = Vec::new();
+        self.collect_hidden_spans_for_line(
+            text,
+            lo_line.clone(),
+            reveal_cursor,
+            reveal_anchor,
+            active_match,
+            text_sizing,
+            &mut spans,
+        );
+        if hi_line != lo_line {
+            self.collect_hidden_spans_for_line(
+                text,
+                hi_line,
+                reveal_cursor,
+                reveal_anchor,
+                active_match,
+                text_sizing,
+                &mut spans,
+            );
+        }
+        if spans.is_empty() {
+            return (raw_anchor, raw_cursor);
+        }
+        selection::normalize_hidden_spans(text, &mut spans);
+        selection::resolve_hidden_selection(&spans, raw_anchor, raw_cursor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_hidden_spans_for_line(
+        &self,
+        text: &str,
+        line: Range<usize>,
+        reveal_cursor: usize,
+        reveal_anchor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
+        out: &mut Vec<selection::HiddenSyntaxSpan>,
+    ) {
+        if line.is_empty() {
+            return;
+        }
+        let len = self.rope.byte_len();
+        let start = line.start.min(len);
+        let end = line.end.min(len);
+        if start >= end {
+            return;
+        }
+        let clamped = start..end;
+        if let Some(full) = &self.html.full_index {
+            full.collect_hidden_spans(
+                text,
+                clamped,
+                reveal_cursor,
+                reveal_anchor,
+                active_match,
+                text_sizing,
+                out,
+            );
+            return;
+        }
+        {
+            let guard = self.window_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.covered.start <= clamped.start
+                && clamped.end <= cached.covered.end
+            {
+                cached.index.collect_hidden_spans(
+                    text,
+                    clamped,
+                    reveal_cursor,
+                    reveal_anchor,
+                    active_match,
+                    text_sizing,
+                    out,
+                );
+                return;
+            }
+        }
+        {
+            let guard = self
+                .selection_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.covered.start <= clamped.start
+                && clamped.end <= cached.covered.end
+            {
+                cached.index.collect_hidden_spans(
+                    text,
+                    clamped,
+                    reveal_cursor,
+                    reveal_anchor,
+                    active_match,
+                    text_sizing,
+                    out,
+                );
+                return;
+            }
+        }
+        let source = RopeSource(&self.rope);
+        let blocks = self
+            .parser
+            .blocks_in_range(&source, TextRange::new(start, end));
+        let covered = blocks_covered_range(&blocks, &clamped);
+        let idx = build_index_from_blocks(&source, &blocks, Some(covered.clone()), None, None);
+        idx.collect_hidden_spans(
+            text,
+            clamped,
+            reveal_cursor,
+            reveal_anchor,
+            active_match,
+            text_sizing,
+            out,
+        );
+        *self
+            .selection_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(CachedWindow {
+            covered,
+            index: Box::new(idx),
+        });
+    }
+
     pub fn table_at(
         &self,
         offset: usize,
@@ -1035,6 +1192,18 @@ fn measure_rope_line_width(
         width = width.saturating_add(cells);
     }
     width
+}
+
+fn line_bounds_at(
+    text: &str,
+    offset: usize,
+) -> Range<usize> {
+    let pos = offset.min(text.len());
+    let start = text[..pos].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let end = text[pos..]
+        .find(['\n', '\r'])
+        .map_or(text.len(), |i| pos + i);
+    start..end
 }
 
 fn markdown_line_start(

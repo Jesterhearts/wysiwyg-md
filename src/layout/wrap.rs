@@ -62,6 +62,7 @@ pub(super) struct LineGlyph<'a> {
     pub(super) end_offset: usize,
     pub(super) cells: u16,
     pub(super) is_caret: bool,
+    pub(super) is_replacement: bool,
     pub(super) break_kind: BreakKind,
     pub(super) inline_image: Option<PendingInlineImage>,
 }
@@ -187,11 +188,25 @@ impl<'a> LineWrapper<'a> {
                 // span while stopping before any hidden opening delimiter for
                 // the next row.
                 last.end_offset = end_offset;
+                if last.is_replacement {
+                    // Single-token replacements (checkbox `[ ]`, rule `---`,
+                    // list number `99`) hide their trailing source bytes as
+                    // HiddenClosing; record the final boundary on the last
+                    // glyph in O(1) and sync the run once when it ends.
+                    last.glyph.source_end = end_offset;
+                }
             } else if self.pending.is_empty() && self.wrap_start == Some(offset) {
                 // Keep closing delimiters that immediately follow a consumed
                 // wrap space outside the continuation row's Home target.
                 self.wrap_start = Some(end_offset);
             }
+        } else if visibility == Visibility::HiddenOpening
+            && self.pending.is_empty()
+            && self.wrap_start.is_none()
+        {
+            // Keep leading collapsed opening delimiters (such as `[` at the
+            // start of a line or wrapped row) inside Home/Shift+Home targets.
+            self.wrap_start = Some(offset);
         }
         if is_caret {
             self.hidden_caret = Some(HiddenCaret {
@@ -239,7 +254,39 @@ impl<'a> LineWrapper<'a> {
             });
             row.width += item.cells;
         }
+        if count > 0
+            && let Some(last) = self.pending.get(count - 1)
+            && last.is_replacement
+        {
+            let token_offset = last.glyph.offset;
+            let token_end = last.glyph.source_end;
+            for glyph in row.glyphs.iter_mut().rev() {
+                if glyph.offset == token_offset {
+                    glyph.source_end = token_end;
+                } else {
+                    break;
+                }
+            }
+        }
         row
+    }
+
+    fn sync_trailing_replacement_end(&mut self) {
+        let Some(last) = self.pending.last() else {
+            return;
+        };
+        if !last.is_replacement {
+            return;
+        }
+        let token_offset = last.glyph.offset;
+        let token_end = last.glyph.source_end;
+        for item in self.pending.iter_mut().rev() {
+            if item.is_replacement && item.glyph.offset == token_offset {
+                item.glyph.source_end = token_end;
+            } else {
+                break;
+            }
+        }
     }
 
     fn hard_wrap_end(
@@ -279,6 +326,13 @@ impl<'a> LineWrapper<'a> {
         active_match: Option<&Range<usize>>,
         active_match_rows: &mut Option<(usize, usize)>,
     ) {
+        if self
+            .pending
+            .last()
+            .is_some_and(|last| last.is_replacement && last.glyph.offset != item.glyph.offset)
+        {
+            self.sync_trailing_replacement_end();
+        }
         while item.cells > limit - self.used {
             let row_index = rows.len();
             match item.break_kind {
@@ -1024,6 +1078,7 @@ pub(super) fn rows<'a>(
                                 width: cells,
                                 explicit_width: None,
                                 offset: i,
+                                source_end: end_offset,
                                 modifiers: format.modifiers,
                                 script: None,
                                 foreground: format.foreground,
@@ -1036,6 +1091,7 @@ pub(super) fn rows<'a>(
                             end_offset,
                             cells,
                             is_caret: cursor == i && position == 0,
+                            is_replacement: true,
                             break_kind: BreakKind::None,
                             inline_image: None,
                         },
@@ -1070,6 +1126,7 @@ pub(super) fn rows<'a>(
                                 width: cells,
                                 explicit_width: None,
                                 offset: i,
+                                source_end: end_offset,
                                 modifiers: format.modifiers,
                                 script: None,
                                 foreground: format.foreground,
@@ -1082,6 +1139,7 @@ pub(super) fn rows<'a>(
                             end_offset,
                             cells,
                             is_caret: cursor == i && position == 0,
+                            is_replacement: true,
                             break_kind: BreakKind::None,
                             inline_image: None,
                         },
@@ -1166,6 +1224,7 @@ pub(super) fn rows<'a>(
                     width: cells,
                     explicit_width,
                     offset: glyph_offset,
+                    source_end: consumed_end,
                     modifiers: format.modifiers,
                     script: is_source_text.then_some(format.script).flatten(),
                     foreground: format.foreground,
@@ -1179,6 +1238,7 @@ pub(super) fn rows<'a>(
                 end_offset: consumed_end,
                 cells,
                 is_caret: cursor == glyph_offset,
+                is_replacement: matches!(format.text, FormatText::Static(_)),
                 break_kind,
                 inline_image: None,
             },

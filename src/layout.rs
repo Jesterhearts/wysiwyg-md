@@ -126,6 +126,9 @@ pub struct Glyph<'a> {
     /// allocate more cells than `unicode-width` reports.
     pub explicit_width: Option<u8>,
     pub offset: usize,
+    /// Exclusive raw source byte end of this glyph (not extended across hidden
+    /// closing delimiters or trailing hard breaks).
+    pub source_end: usize,
     pub modifiers: Effects,
     pub script: Option<Script>,
     pub foreground: ThemeColor,
@@ -358,6 +361,61 @@ impl Row<'_> {
             // to align it with neighbouring rows that have one.
             .or_else(|| self.glyphs.first())
             .map_or(self.end, |g| g.offset)
+    }
+
+    /// Exclusive interior source offset for a selection ending at `column` on
+    /// this row, stopping before hidden closing delimiters and hard breaks.
+    pub fn hit_end(
+        &self,
+        column: u16,
+    ) -> usize {
+        if self.preview_only || self.glyphs.is_empty() {
+            return self.end;
+        }
+        if self.block_image.is_some() || self.details_row.is_some() {
+            return if column >= self.end_x() {
+                self.end
+            } else {
+                self.hit(column)
+            };
+        }
+        let at_or_past_end = column >= self.end_x();
+        let limit = if at_or_past_end {
+            self.table_end_x.unwrap_or(column)
+        } else {
+            column
+        };
+        for g in self.glyphs.iter().rev() {
+            if g.x.saturating_add(g.width) > limit {
+                continue;
+            }
+            if g.source_end == g.offset {
+                // On wrapped table rows, repeated cell dividers have zero
+                // source span (`source_end == offset`) and non-space text;
+                // stop at the cell boundary instead of crossing into a
+                // preceding cell.
+                if self.table_end_x.is_some() && g.text != " " {
+                    return if at_or_past_end {
+                        self.end
+                    } else {
+                        self.hit(column)
+                    };
+                }
+                continue;
+            }
+            if !at_or_past_end || g.source_end <= self.end {
+                return g.source_end;
+            }
+        }
+        if self.table_end_x.is_some() {
+            if at_or_past_end {
+                self.end
+            } else {
+                self.hit(column)
+            }
+        } else {
+            self.home()
+        }
     }
 }
 

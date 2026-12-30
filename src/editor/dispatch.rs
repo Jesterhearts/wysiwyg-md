@@ -34,6 +34,7 @@ use crate::selection;
 use crate::selection::ClickTargets;
 use crate::selection::Clicks;
 use crate::selection::DragAction;
+use crate::selection::DragMode;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
 
@@ -44,6 +45,32 @@ pub fn is_selection_event(kind: MouseEventKind) -> bool {
             | MouseEventKind::Drag(MouseButton::Left)
             | MouseEventKind::Up(MouseButton::Left)
     )
+}
+
+/// Combines two visual cell boundary pairs `(hit, hit_end)` into a raw
+/// directional `(anchor, cursor)` pair using the left cell's start offset and
+/// the right cell's interior end offset.
+fn interior_selection_endpoints(
+    anchor: (usize, usize),
+    target: (usize, usize),
+) -> (usize, usize) {
+    let (a_start, a_end) = anchor;
+    let (t_start, t_end) = target;
+    if t_start > a_start {
+        if a_start <= t_end {
+            (a_start, t_end)
+        } else {
+            (a_start, a_start)
+        }
+    } else if t_start < a_start {
+        if t_start <= a_end {
+            (a_end, t_start)
+        } else {
+            (a_start, a_start)
+        }
+    } else {
+        (a_start, a_start)
+    }
 }
 
 pub enum Action {
@@ -375,11 +402,20 @@ impl Editor {
                     && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) =>
             {
                 let origin = self.current_location();
-                let tab = &mut self.tabs[active];
                 let (row, x) = page.page_jump(k.code == KeyCode::PageDown, height);
                 let offset = page.rows[row].hit(x);
-                tab.selection
-                    .move_to(offset, k.modifiers.contains(KeyModifiers::SHIFT));
+                if k.modifiers.contains(KeyModifiers::SHIFT) {
+                    let anchor = self.tabs[active].selection.anchor;
+                    let end_offset = page.rows[row].hit_end(x);
+                    let (anchor, cursor) =
+                        self.resolve_interior_selection((anchor, anchor), (offset, end_offset));
+                    let tab = &mut self.tabs[active];
+                    tab.selection.anchor = anchor;
+                    tab.selection.cursor = cursor;
+                } else {
+                    self.tabs[active].selection.move_to(offset, false);
+                }
+                let tab = &mut self.tabs[active];
                 tab.last_match = None;
                 tab.preferred_caret = Some(page.caret_hint(row, x, tab.selection.cursor));
                 self.record_jump_from(origin);
@@ -415,6 +451,43 @@ impl Editor {
             _ => {}
         }
         false
+    }
+
+    pub(super) fn resolve_interior_selection(
+        &mut self,
+        anchor: (usize, usize),
+        target: (usize, usize),
+    ) -> (usize, usize) {
+        let (raw_anchor, raw_cursor) = interior_selection_endpoints(anchor, target);
+        self.resolve_hidden_selection(raw_anchor, raw_cursor)
+    }
+
+    pub(super) fn resolve_hidden_selection(
+        &mut self,
+        raw_anchor: usize,
+        raw_cursor: usize,
+    ) -> (usize, usize) {
+        if raw_anchor == raw_cursor {
+            return (raw_anchor, raw_cursor);
+        }
+        let active = self.active;
+        let active_match = active_highlights(&self.find, &self.tabs[active])
+            .active
+            .cloned();
+        let tab = &self.tabs[active];
+        let selection = tab.selection;
+        let reveal_cursor = selection.drag_reveal.map_or(selection.cursor, |r| r.cursor);
+        let reveal_anchor = selection.drag_reveal.map_or(selection.anchor, |r| r.anchor);
+        let preview = tab.document.preview(&mut self.syntax);
+        preview.resolve_hidden_selection(
+            tab.document.source(),
+            raw_anchor,
+            raw_cursor,
+            reveal_cursor,
+            reveal_anchor,
+            active_match.as_ref(),
+            self.kitty,
+        )
     }
 
     pub(super) fn restore_scroll(
@@ -1278,6 +1351,46 @@ impl Editor {
                             .preview(&mut self.syntax)
                             .list_item_selection_bounds_at(offset)
                     });
+                let hit_end = body_row
+                    .and_then(|row| page.hit_end(m.column, row, top, height))
+                    .map(|(row_idx, offset)| {
+                        let target_preview_end = page.rows[row_idx].preview_only
+                            && (is_drag_target
+                                || ((is_shift_down || self.clicks.is_extend_release(m))
+                                    && page.rows[row_idx].block_image.is_some()));
+                        if target_preview_end {
+                            page.rows[row_idx].end()
+                        } else {
+                            offset
+                        }
+                    });
+                let character_selection = hit.and_then(|(_, offset)| {
+                    let target_end = hit_end.unwrap_or(offset);
+                    if is_shift_down {
+                        let anchor = self.tabs[active].selection.anchor;
+                        Some(
+                            self.resolve_interior_selection((anchor, anchor), (offset, target_end)),
+                        )
+                    } else if matches!(
+                        m.kind,
+                        MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    ) && !self.clicks.is_double_click_release(m)
+                    {
+                        match self.tabs[active].selection.drag_reveal.map(|r| r.mode) {
+                            Some(DragMode::Character {
+                                anchor_start,
+                                anchor_end,
+                            }) => Some(self.resolve_interior_selection(
+                                (anchor_start, anchor_end),
+                                (offset, target_end),
+                            )),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
                 let tab = &mut self.tabs[active];
                 let before_sel = tab.selection;
                 if let Some(index) = tab.selection.mouse_with_targets(
@@ -1289,6 +1402,8 @@ impl Editor {
                         triple_click_bounds,
                         reveal_match,
                         window_bounds,
+                        anchor_end: hit_end,
+                        character_selection,
                     },
                     tab.document.source(),
                     &mut self.clicks,
@@ -1917,20 +2032,46 @@ impl Editor {
                 return;
             }
         }
-        let tab = &mut self.tabs[active];
-        match key_action(
-            k.code,
-            page,
-            || tab.document.source(),
-            tab.selection,
-            tab.newline,
-            k.modifiers,
-        ) {
+        let action = {
+            let tab = &self.tabs[active];
+            key_action(
+                k.code,
+                page,
+                || tab.document.source(),
+                tab.selection,
+                tab.newline,
+                k.modifiers,
+            )
+        };
+        match action {
             Action::Ignore => {
-                tab.document.break_edit_group();
+                self.tabs[active].document.break_edit_group();
             }
             Action::Move(offset) => {
                 let (row, x) = page.caret;
+                let extend = k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc;
+                let target_end = match k.code {
+                    KeyCode::Home => Some(offset),
+                    KeyCode::End => Some(page.rows[row].hit_end(u16::MAX)),
+                    KeyCode::Up => page.row_above(row).map(|i| page.rows[i].hit_end(x)),
+                    KeyCode::Down => page.row_below(row).map(|i| page.rows[i].hit_end(x)),
+                    _ => None,
+                };
+                let resolved = if extend && let Some(end_offset) = target_end {
+                    let anchor = self.tabs[active].selection.anchor;
+                    Some(self.resolve_interior_selection((anchor, anchor), (offset, end_offset)))
+                } else {
+                    None
+                };
+                let tab = &mut self.tabs[active];
+                let cursor = if let Some((anchor, cursor)) = resolved {
+                    tab.selection.anchor = anchor;
+                    tab.selection.cursor = cursor;
+                    cursor
+                } else {
+                    tab.selection.move_to(offset, extend);
+                    offset
+                };
                 tab.preferred_caret = match k.code {
                     KeyCode::Home => Some((row, 0)),
                     KeyCode::End => Some((row, u16::MAX)),
@@ -1938,15 +2079,12 @@ impl Editor {
                     KeyCode::Down => page.row_below(row).map(|i| (i, x)),
                     _ => None,
                 }
-                .map(|(i, col)| page.caret_hint(i, col, offset));
-                tab.selection.move_to(
-                    offset,
-                    k.modifiers.contains(KeyModifiers::SHIFT) && k.code != KeyCode::Esc,
-                );
+                .map(|(i, col)| page.caret_hint(i, col, cursor));
                 tab.last_match = None;
                 self.record_motion();
             }
             Action::Replace(range, value) => {
+                let tab = &mut self.tabs[active];
                 let tab_id = tab.id;
                 let changed = tab.document.text.byte_slice(range.clone()) != value.as_str();
                 tab.preferred_caret = None;
@@ -5011,11 +5149,12 @@ mod tests {
         assert_eq!(ed.tabs[0].selection, Selection::at(line1));
         now += Duration::from_millis(100);
         click(&mut ed, 6, 0, KeyModifiers::SHIFT, 40, 10, now);
-        let world = md.find("world").unwrap();
+        let bold_start = md.find("**world**").unwrap();
         assert_eq!(
             (ed.tabs[0].selection.anchor, ed.tabs[0].selection.cursor),
-            (line1, world)
+            (line1, bold_start)
         );
+        assert_eq!(&md[ed.tabs[0].selection.range()], "**world** today\n");
         ed.send(
             Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
             40,
@@ -5024,7 +5163,7 @@ mod tests {
         );
         assert_eq!(
             (ed.tabs[0].selection.anchor, ed.tabs[0].selection.cursor),
-            (line1, world - 1)
+            (line1, bold_start - 1)
         );
 
         // 2. Shift-click onto links, checkboxes, and collapsed details selects
@@ -5202,5 +5341,971 @@ mod tests {
             (sed.tabs[0].selection.anchor, sed.tabs[0].selection.cursor),
             (s_len + 3, 5 * s_len + 4)
         );
+    }
+
+    #[test]
+    fn selecting_collapsed_link_text_includes_opening_bracket_in_both_directions() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        let now = Instant::now();
+        let drag = |ed: &mut crate::editor::Editor,
+                    from: (u16, u16),
+                    to: (u16, u16),
+                    w: u16,
+                    h: u16,
+                    at: Instant| {
+            ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: from.0,
+                    row: from.1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                w,
+                h,
+                at,
+            );
+            ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: to.0,
+                    row: to.1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                w,
+                h,
+                at,
+            );
+            ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: to.0,
+                    row: to.1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                w,
+                h,
+                at,
+            );
+        };
+
+        let text = "Visit [Example Site](https://example.com) today";
+        let link_start = text.find('[').unwrap();
+        let link_end = text.find(')').unwrap() + 1;
+        let full_link = "[Example Site](https://example.com)";
+        let displayed_start = "Visit ".len() as u16; // col 6 ('E')
+        let displayed_end = "Visit Example Site".len() as u16; // col 18 (' ' after 'e')
+
+        // 1. Drag start -> end of displayed link text: selects full link
+        //    including `[` and copy/paste reproduces the full Markdown link.
+        let mut ed = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+            false,
+        );
+        drag(
+            &mut ed,
+            (displayed_start, 0),
+            (displayed_end, 0),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(
+            (ed.tabs[0].selection.anchor, ed.tabs[0].selection.cursor),
+            (link_start, link_end)
+        );
+        assert_eq!(&text[ed.tabs[0].selection.range()], full_link);
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(ed.clipboard.paste().unwrap(), full_link);
+
+        // Shrinking a full link selection by one character with Shift+Left
+        // keeps the opening `[` intact and only drops `)`.
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(
+            &text[ed.tabs[0].selection.range()],
+            "[Example Site](https://example.com"
+        );
+
+        // 2. Drag end -> start of displayed link text: places cursor before `[`
+        //    (not after `[`), selects the full link, and copies it completely.
+        let mut rev = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+            false,
+        );
+        drag(
+            &mut rev,
+            (displayed_end, 0),
+            (displayed_start, 0),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(
+            (rev.tabs[0].selection.anchor, rev.tabs[0].selection.cursor),
+            (link_end, link_start)
+        );
+        assert_eq!(&text[rev.tabs[0].selection.range()], full_link);
+        rev.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(rev.clipboard.paste().unwrap(), full_link);
+
+        // 3. Partial drag within the displayed label selects only the label
+        //    substring without `[` or `](url)`, and dragging back and forth
+        //    within one gesture updates the anchor reversibly.
+        let mut partial = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+            false,
+        );
+        let mid_col = "Visit Example".len() as u16;
+        partial.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: displayed_start,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            10,
+            now,
+        );
+        partial.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: displayed_end,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&text[partial.tabs[0].selection.range()], full_link);
+        partial.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: mid_col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            10,
+            now,
+        );
+        partial.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: mid_col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&text[partial.tabs[0].selection.range()], "Example");
+
+        // Dragging the second word `Site` up to the displayed end selects
+        // `Site` without trailing `](https://example.com)`.
+        let site_col = "Visit Example ".len() as u16;
+        let mut site_ed = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+            false,
+        );
+        drag(&mut site_ed, (site_col, 0), (displayed_end, 0), 80, 10, now);
+        assert_eq!(&text[site_ed.tabs[0].selection.range()], "Site");
+
+        // Link ending immediately before a backslash hard break: partial drags
+        // in both directions select only `Site` (excluding `](url)\`), and full
+        // displayed drags in both directions select `[Example Site](url)`.
+        let hb_doc = "[Example Site](url)\\\nnext";
+        for (from, to, expected) in [
+            (8u16, 12u16, "Site"),
+            (12u16, 8u16, "Site"),
+            (0u16, 12u16, "[Example Site](url)"),
+            (12u16, 0u16, "[Example Site](url)"),
+        ] {
+            let mut hb_ed = crate::editor::Editor::new(
+                vec![Tab::new("hb.md".into(), Document::new(hb_doc.into()))],
+                false,
+            );
+            hb_ed.tabs[0].selection = Selection::at(hb_doc.len());
+            drag(&mut hb_ed, (from, 0), (to, 0), 80, 10, now);
+            assert_eq!(
+                &hb_doc[hb_ed.tabs[0].selection.range()],
+                expected,
+                "from={from} to={to}"
+            );
+        }
+
+        // Dragging preceding prose up to the start of the link does not steal
+        // `[`, and dragging backward from the first displayed character then
+        // pressing Shift+Left keeps the anchor before `[`.
+        let mut pre_ed = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+            false,
+        );
+        drag(&mut pre_ed, (0, 0), (displayed_start, 0), 80, 10, now);
+        assert_eq!(&text[pre_ed.tabs[0].selection.range()], "Visit ");
+
+        let mut back_ed = crate::editor::Editor::new(
+            vec![Tab::new("back.md".into(), Document::new(text.into()))],
+            false,
+        );
+        drag(&mut back_ed, (displayed_start, 0), (2, 0), 80, 10, now);
+        assert_eq!(&text[back_ed.tabs[0].selection.range()], "sit ");
+        back_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&text[back_ed.tabs[0].selection.range()], "isit ");
+
+        // Adjacent spans: dragging backward from `bar` to `o` in `**foo**[bar](url)`
+        // selects `o`, and pressing Shift+Left extends to `oo` without `**`.
+        let adj = "**foo**[bar](https://example.com)";
+        let mut adj_ed = crate::editor::Editor::new(
+            vec![Tab::new("adj.md".into(), Document::new(adj.into()))],
+            false,
+        );
+        adj_ed.tabs[0].selection = Selection::at(adj.len());
+        drag(&mut adj_ed, (3, 0), (2, 0), 80, 10, now);
+        assert_eq!(&adj[adj_ed.tabs[0].selection.range()], "o");
+        adj_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&adj[adj_ed.tabs[0].selection.range()], "oo");
+
+        // Alt-clicking the first visible character of a link still reveals it
+        // for in-place editing with the cursor right before the label text.
+        let mut alt_ed = crate::editor::Editor::new(
+            vec![Tab::new("doc.md".into(), Document::new(text.into()))],
+            false,
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            alt_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: displayed_start,
+                    row: 0,
+                    modifiers: KeyModifiers::ALT,
+                }),
+                80,
+                10,
+                now,
+            );
+        }
+        assert_eq!(alt_ed.tabs[0].selection, Selection::at(link_start + 1));
+
+        // 4. Standalone link: Shift+Home from EOL puts cursor at 0 (before `[`)
+        //    and selects the complete link; Shift+Up / Shift+Down onto a link
+        //    on an adjacent line keeps `[` balanced.
+        let multi = "above\n[Example](https://example.com)\nbelow";
+        let mut kb = crate::editor::Editor::new(
+            vec![Tab::new("kb.md".into(), Document::new(multi.into()))],
+            false,
+        );
+        let line1_start = multi.find('[').unwrap();
+        let line1_end = multi.find(')').unwrap() + 1;
+        kb.tabs[0].selection = Selection::at(line1_end);
+        kb.send(
+            Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(
+            (kb.tabs[0].selection.anchor, kb.tabs[0].selection.cursor),
+            (line1_end, line1_start)
+        );
+        assert_eq!(
+            &multi[kb.tabs[0].selection.range()],
+            "[Example](https://example.com)"
+        );
+
+        // Pressing Home from EOL places the collapsed caret before `[`;
+        // Shift-clicking inside the label excludes `[`, while Shift-clicking
+        // past EOL selects the full link. Repeated Shift-clicks on col 0 from
+        // EOL stay idempotent.
+        let standalone = "[Example](https://example.com)";
+        let mut home_ed = crate::editor::Editor::new(
+            vec![Tab::new("home.md".into(), Document::new(standalone.into()))],
+            false,
+        );
+        home_ed.tabs[0].selection = Selection::at(standalone.len());
+        home_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(home_ed.tabs[0].selection, Selection::at(0));
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            home_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 0,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                80,
+                10,
+                now,
+            );
+        }
+        assert_eq!(&standalone[home_ed.tabs[0].selection.range()], "Ex");
+
+        home_ed.tabs[0].selection = Selection::at(standalone.len());
+        home_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            80,
+            10,
+            now,
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            home_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 20,
+                    row: 0,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                80,
+                10,
+                now,
+            );
+        }
+        assert_eq!(&standalone[home_ed.tabs[0].selection.range()], standalone);
+
+        home_ed.tabs[0].selection = Selection::at(standalone.len());
+        for _ in 0..2 {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                home_ed.send(
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: 0,
+                        row: 0,
+                        modifiers: KeyModifiers::SHIFT,
+                    }),
+                    80,
+                    10,
+                    now,
+                );
+            }
+            assert_eq!(
+                (
+                    home_ed.tabs[0].selection.anchor,
+                    home_ed.tabs[0].selection.cursor
+                ),
+                (standalone.len(), 0)
+            );
+            assert_eq!(&standalone[home_ed.tabs[0].selection.range()], standalone);
+        }
+
+        // Once a partial Shift-click reveals a link, a subsequent separate
+        // Shift+Home extends from the now-visible anchor without jumping it
+        // across visible delimiters.
+        home_ed.tabs[0].selection = Selection::at(standalone.len());
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            home_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row: 0,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                80,
+                10,
+                now,
+            );
+        }
+        assert_eq!(&standalone[home_ed.tabs[0].selection.range()], "mple");
+        home_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&standalone[home_ed.tabs[0].selection.range()], "[Example");
+
+        // Shift+Down from row 0 col 0 stops before `[`, and Shift+Up from
+        // row 2 col 0 includes `[`.
+        kb.tabs[0].selection = Selection::at(0);
+        kb.send(
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&multi[kb.tabs[0].selection.range()], "above\n");
+
+        let below_start = multi.find("below").unwrap();
+        kb.tabs[0].selection = Selection::at(below_start);
+        kb.send(
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(
+            (kb.tabs[0].selection.anchor, kb.tabs[0].selection.cursor),
+            (below_start, line1_start)
+        );
+        assert_eq!(
+            &multi[kb.tabs[0].selection.range()],
+            "[Example](https://example.com)\n"
+        );
+
+        // 5. Partial selection anchored inside a link reveals the link syntax
+        //    even when the cursor is outside the link.
+        let partial_page = crate::layout::test_selected_layout(
+            text,
+            Selection {
+                anchor: text.find("Site").unwrap(),
+                cursor: text.len(),
+                drag_reveal: None,
+            },
+            80,
+            10,
+            false,
+        );
+        let partial_row: String = partial_page.rows[0].glyphs.iter().map(|g| g.text).collect();
+        assert_eq!(partial_row, text);
+
+        // 6. Autolink, reference link, HTML link, and table link all select
+        //    their full syntax cleanly in both directions.
+        for (doc, from_col, to_col, expected) in [
+            (
+                "Go <https://example.com> now",
+                3u16,
+                22u16,
+                "<https://example.com>",
+            ),
+            (
+                "See [docs][r] now\n\n[r]: https://example.com",
+                4,
+                8,
+                "[docs][r]",
+            ),
+            (
+                "See <a href=\"https://example.com\">docs</a> now",
+                4,
+                8,
+                "<a href=\"https://example.com\">docs</a>",
+            ),
+            (
+                "| [docs](https://example.com) |\n| --- |\n| longer cell |\n",
+                1,
+                5,
+                "[docs](https://example.com)",
+            ),
+        ] {
+            for (a, b) in [(from_col, to_col), (to_col, from_col)] {
+                let mut e = crate::editor::Editor::new(
+                    vec![Tab::new("forms.md".into(), Document::new(doc.into()))],
+                    false,
+                );
+                // Put cursor at EOF so row 0 is collapsed.
+                e.tabs[0].selection = Selection::at(doc.len());
+                e.tabs[0].top = crate::layout::Anchor::at_offset(0);
+                e.follow = false;
+                drag(&mut e, (a, 0), (b, 0), 80, 10, now);
+                assert_eq!(
+                    &doc[e.tabs[0].selection.range()],
+                    expected,
+                    "doc={doc:?} from={a} to={b}"
+                );
+            }
+        }
+
+        // 7. Drag-scrolling offscreen from the first displayed character of a
+        //    link preserves its opening `[` even after line 0 leaves the layout
+        //    window.
+        let mut long_doc = String::from("[Top](https://example.com)\n");
+        for i in 0..50 {
+            long_doc.push_str(&format!("line {i:02}\n"));
+        }
+        let mut scroll_ed = crate::editor::Editor::new(
+            vec![Tab::new("long.md".into(), Document::new(long_doc.clone()))],
+            false,
+        );
+        scroll_ed.tabs[0].selection = Selection::at(long_doc.len());
+        scroll_ed.tabs[0].top = crate::layout::Anchor::at_offset(0);
+        scroll_ed.follow = false;
+        let mut t = now;
+        scroll_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            t,
+        );
+        for _ in 0..40 {
+            scroll_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: 4,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                6,
+                t,
+            );
+            t += crate::selection::DRAG_SCROLL_INTERVAL;
+        }
+        scroll_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 4,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            t,
+        );
+        assert!(scroll_ed.tabs[0].top.offset > 100);
+        assert_eq!(scroll_ed.tabs[0].selection.anchor, 0);
+        assert!(
+            long_doc[scroll_ed.tabs[0].selection.range()]
+                .starts_with("[Top](https://example.com)\n")
+        );
+
+        // Nested multiline emphasis enclosing a link on line 0: scrolling the
+        // link out of the layout window while staying inside the emphasis must
+        // still preserve the link's opening `[`.
+        let mut nested_long = String::from("**before [Top](https://example.com)\n");
+        for i in 0..50 {
+            nested_long.push_str(&format!("emph line {i:02}\n"));
+        }
+        nested_long.push_str("tail**");
+        let top_link_start = nested_long.find("[Top]").unwrap();
+        let mut nested_scroll = crate::editor::Editor::new(
+            vec![Tab::new(
+                "nested_long.md".into(),
+                Document::new(nested_long.clone()),
+            )],
+            false,
+        );
+        nested_scroll.tabs[0].selection = Selection::at(nested_long.len());
+        nested_scroll.tabs[0].top = crate::layout::Anchor::at_offset(0);
+        nested_scroll.follow = false;
+        let mut nt = now;
+        // Displayed row 0 is "before Top" -> 'T' is at column 7.
+        nested_scroll.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 7,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            nt,
+        );
+        for _ in 0..35 {
+            nested_scroll.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: 4,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                6,
+                nt,
+            );
+            nt += crate::selection::DRAG_SCROLL_INTERVAL;
+        }
+        nested_scroll.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 4,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            nt,
+        );
+        assert!(nested_scroll.tabs[0].top.offset > 100);
+        assert_eq!(nested_scroll.tabs[0].selection.anchor, top_link_start);
+        assert!(
+            nested_long[nested_scroll.tabs[0].selection.range()]
+                .starts_with("[Top](https://example.com)\n")
+        );
+
+        // 8. Combining marks adjacent to hidden link delimiters never split a
+        //    grapheme cluster on Shift-click or partial drag.
+        let comb_open = "[\u{301}abc](url)";
+        let mut comb_ed = crate::editor::Editor::new(
+            vec![Tab::new("c1.md".into(), Document::new(comb_open.into()))],
+            false,
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            comb_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 2, // 'c' in displayed "abc"
+                    row: 0,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                80,
+                10,
+                now,
+            );
+        }
+        assert_eq!(&comb_open[comb_ed.tabs[0].selection.range()], "ab");
+
+        let comb_close = "[abc](url)\u{301} xyz";
+        let mut comb_close_ed = crate::editor::Editor::new(
+            vec![Tab::new("c2.md".into(), Document::new(comb_close.into()))],
+            false,
+        );
+        comb_close_ed.tabs[0].selection = Selection::at(comb_close.len());
+        drag(&mut comb_close_ed, (1, 0), (3, 0), 80, 10, now);
+        assert_eq!(&comb_close[comb_close_ed.tabs[0].selection.range()], "bc");
+
+        // A link whose entire label is a combining mark merged with `[` has no
+        // visible text; selecting `a` up to the following space excludes both
+        // delimiters instead of leaving `[\u{301}` selected.
+        let comb_only = "a[\u{301}](url) b";
+        for (from, to) in [(0u16, 1u16), (1u16, 0u16)] {
+            let mut comb_only_ed = crate::editor::Editor::new(
+                vec![Tab::new("c3.md".into(), Document::new(comb_only.into()))],
+                false,
+            );
+            comb_only_ed.tabs[0].selection = Selection::at(comb_only.len());
+            drag(&mut comb_only_ed, (from, 0), (to, 0), 80, 10, now);
+            assert_eq!(&comb_only[comb_only_ed.tabs[0].selection.range()], "a");
+        }
+
+        // Nested empty link immediately after a hidden opening delimiter
+        // (`a **[\u{301}](x)bar** z`, rendered as `a bar z`): dragging between
+        // `a` and `b` in either direction stops before `**`, and dragging
+        // across `bar` in either direction selects the complete bold span.
+        let nested_empty = "a **[\u{301}](x)bar** z";
+        for (from, to, expected) in [
+            (0u16, 2u16, "a "),
+            (2u16, 0u16, "a "),
+            (2u16, 5u16, "**[\u{301}](x)bar**"),
+            (5u16, 2u16, "**[\u{301}](x)bar**"),
+        ] {
+            let mut ne_ed = crate::editor::Editor::new(
+                vec![Tab::new("c4.md".into(), Document::new(nested_empty.into()))],
+                false,
+            );
+            ne_ed.tabs[0].selection = Selection::at(nested_empty.len());
+            drag(&mut ne_ed, (from, 0), (to, 0), 80, 10, now);
+            assert_eq!(
+                &nested_empty[ne_ed.tabs[0].selection.range()],
+                expected,
+                "from={from} to={to}"
+            );
+        }
+
+        // 9. Backward drag-scroll from the displayed end of a line ending in a
+        //    hidden backslash hard break preserves the stripped hard-break
+        //    boundary even after the starting line scrolls out of the window.
+        let mut hb_scroll_doc = String::new();
+        for i in 0..50 {
+            hb_scroll_doc.push_str(&format!("row {i:02}\n"));
+        }
+        let hb_line_start = hb_scroll_doc.len();
+        hb_scroll_doc.push_str("tail\\\nend");
+        let hb_before_slash = hb_line_start + "tail".len();
+        let mut hb_scroll_ed = crate::editor::Editor::new(
+            vec![
+                Tab::new("hb_scroll.md".into(), Document::new(hb_scroll_doc.clone())),
+                Tab::new("other.md".into(), Document::new("other".into())),
+            ],
+            false,
+        );
+        // Position cursor at offset 0 (so `tail\` on row 50 is collapsed),
+        // scrolled to show the bottom of the file (row 0 = tab bar, rows
+        // 1..=4 = body, row 5 = status bar).
+        hb_scroll_ed.tabs[0].top = crate::layout::Anchor::at_offset(hb_line_start - 14);
+        hb_scroll_ed.follow = false;
+        let mut ht = now;
+        // Displayed body rows: row 1 = "row 48", row 2 = "row 49",
+        // row 3 = "tail" (cols 0..4, displayed end at col 4), row 4 = "end".
+        // Screen row for "tail" is 1 (tab bar) + 2 = 3.
+        hb_scroll_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            ht,
+        );
+        for _ in 0..55 {
+            hb_scroll_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: 0,
+                    row: 0, // tab bar -> drag-scroll up
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                6,
+                ht,
+            );
+            ht += crate::selection::DRAG_SCROLL_INTERVAL;
+        }
+        hb_scroll_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            6,
+            ht,
+        );
+        assert_eq!(hb_scroll_ed.tabs[0].top.offset, 0);
+        assert_eq!(hb_scroll_ed.tabs[0].selection.anchor, hb_before_slash);
+        assert!(hb_scroll_doc[hb_scroll_ed.tabs[0].selection.range()].ends_with("tail"));
+
+        // 10. Pressing Home and Shift-clicking after `b` in
+        //     `**[\u{301}](x)bar**` skips both `**` and the invisible link,
+        //     selecting only `b` (matching dragging over `b`).
+        let empty_home = "**[\u{301}](x)bar**";
+        let mut empty_home_ed = crate::editor::Editor::new(
+            vec![Tab::new("eh.md".into(), Document::new(empty_home.into()))],
+            false,
+        );
+        empty_home_ed.tabs[0].selection = Selection::at(empty_home.len());
+        empty_home_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(empty_home_ed.tabs[0].selection, Selection::at(0));
+        empty_home_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1, // right after displayed `b`
+                row: 0,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            80,
+            10,
+            now,
+        );
+        empty_home_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 1,
+                row: 0,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&empty_home[empty_home_ed.tabs[0].selection.range()], "b");
+
+        // 11. Scrolling away with the mouse wheel and Shift-clicking inside a
+        //     multiline collapsed emphasis span resolves the offscreen anchor
+        //     (skipping the opening `**` for a partial selection, and keeping
+        //     it for a full selection through the closing `**`).
+        let mut wheel_doc = String::from("**start\n");
+        for i in 0..50 {
+            wheel_doc.push_str(&format!("row {i:02}\n"));
+        }
+        wheel_doc.push_str("end**");
+        let mut wheel_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "wheel.md".into(),
+                Document::new(wheel_doc.clone()),
+            )],
+            false,
+        );
+        // Cursor starts at 0 (before `**`), so the multiline bold span is
+        // collapsed. Scroll down until the bottom of the file is visible.
+        for _ in 0..25 {
+            wheel_ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                6,
+                now,
+            );
+        }
+        assert!(wheel_ed.tabs[0].top.offset > "**start\n".len());
+        // Shift-click strictly inside the multiline span (row 1 = "row 48",
+        // col 3): shrinks the offscreen anchor past opening `**`.
+        wheel_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 3,
+                row: 1,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            40,
+            6,
+            now,
+        );
+        wheel_ed.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 3,
+                row: 1,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            40,
+            6,
+            now,
+        );
+        assert_eq!(wheel_ed.tabs[0].selection.anchor, 2);
+        assert!(wheel_doc[wheel_ed.tabs[0].selection.range()].starts_with("start\n"));
+
+        // 12. Collapsed links whose destination or title spans multiple lines
+        //     (`[abc](url\n "title") rest` and `[abc](\nurl) rest`): dragging
+        //     across `abc` in either direction selects the complete link (never
+        //     broken `abc](url`), dragging a suffix like `bc` selects only
+        //     `bc`, and dragging from row 0's end across ` rest` skips the
+        //     hidden closing delimiter.
+        for (doc, full_link) in [
+            ("[abc](url\n \"title\") rest", "[abc](url\n \"title\")"),
+            ("[abc](\nurl) rest", "[abc](\nurl)"),
+        ] {
+            for (from, to, expected) in [
+                ((0u16, 0u16), (3u16, 0u16), full_link),
+                ((3u16, 0u16), (0u16, 0u16), full_link),
+                ((1u16, 0u16), (3u16, 0u16), "bc"),
+                ((3u16, 0u16), (1u16, 0u16), "bc"),
+                ((3u16, 0u16), (5u16, 1u16), " rest"),
+            ] {
+                let mut ml_ed = crate::editor::Editor::new(
+                    vec![Tab::new("ml.md".into(), Document::new(doc.into()))],
+                    false,
+                );
+                ml_ed.tabs[0].selection = Selection::at(doc.len());
+                drag(&mut ml_ed, from, to, 80, 10, now);
+                assert_eq!(
+                    &doc[ml_ed.tabs[0].selection.range()],
+                    expected,
+                    "doc={doc:?} from={from:?} to={to:?}"
+                );
+            }
+        }
+
+        // 13. Wrapped closed table rows: Shift+End stops at that visual row's
+        //     logical end, and Shift+Down from `alpha` to `beta` selects `alpha
+        //     ` rather than collapsing on the repeated cell divider.
+        let wrapped_table = "| ID | Notes |\n| --- | --- |\n| 1 | alpha beta gamma |";
+        let alpha = wrapped_table.find("alpha").unwrap();
+        let beta = wrapped_table.find("beta").unwrap();
+        let mut wt_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "wt.md".into(),
+                Document::new(wrapped_table.into()),
+            )],
+            false,
+        );
+        wt_ed.tabs[0].selection = Selection::at(beta);
+        wt_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT)),
+            16,
+            24,
+            now,
+        );
+        assert_eq!(&wrapped_table[wt_ed.tabs[0].selection.range()], "beta");
+        wt_ed.tabs[0].selection = Selection::at(alpha);
+        wt_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+            16,
+            24,
+            now,
+        );
+        assert_eq!(&wrapped_table[wt_ed.tabs[0].selection.range()], "alpha ");
+
+        // 14. Shift+Down from column 0 above a collapsed `<details>` block
+        //     stops before `<details>` instead of swallowing the hidden block.
+        let details_doc = "before\n<details>\n<summary>Info</summary>\nsecret\n</details>\nafter";
+        let mut det_ed = crate::editor::Editor::new(
+            vec![Tab::new("det.md".into(), Document::new(details_doc.into()))],
+            false,
+        );
+        det_ed.tabs[0].selection = Selection::at(0);
+        det_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+            80,
+            10,
+            now,
+        );
+        assert_eq!(&details_doc[det_ed.tabs[0].selection.range()], "before\n");
+
+        // 15. Dragging across an inline image followed by a combining mark
+        //     keeps the combining mark attached (never splits the grapheme).
+        let img_comb = "![a](b.png)\u{0301} next";
+        let img_comb_end = "![a](b.png)\u{0301}".len();
+        let ic_width = "[img: a]".len() as u16;
+        for (from, to) in [(0u16, ic_width), (ic_width, 0u16)] {
+            let mut ic_ed = crate::editor::Editor::new(
+                vec![Tab::new("ic.md".into(), Document::new(img_comb.into()))],
+                false,
+            );
+            ic_ed.tabs[0].selection = Selection::at(img_comb.len());
+            drag(&mut ic_ed, (from, 0), (to, 0), 80, 10, now);
+            assert_eq!(
+                &img_comb[ic_ed.tabs[0].selection.range()],
+                &img_comb[..img_comb_end]
+            );
+        }
     }
 }

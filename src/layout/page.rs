@@ -859,6 +859,28 @@ impl Page<'_> {
         None
     }
 
+    pub fn hit_end(
+        &self,
+        column: u16,
+        line: u16,
+        top: usize,
+        height: u16,
+    ) -> Option<(usize, usize)> {
+        if line >= height {
+            return None;
+        }
+        for (index, y, row) in self.visible(top, height) {
+            if line < y + row.scale {
+                return Some((index, row.hit_end(column)));
+            }
+            if index + 1 == self.rows.len() {
+                // Dragging into the empty area below the file selects to EOF.
+                return Some((index, self.start + self.source.len()));
+            }
+        }
+        None
+    }
+
     // Wrap boundaries and repeated borders can share a source offset.
     pub fn prefer_position(
         &mut self,

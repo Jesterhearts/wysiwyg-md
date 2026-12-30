@@ -22,7 +22,10 @@ pub use drag_scroll::ScrollDirection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragMode {
-    Character,
+    Character {
+        anchor_start: usize,
+        anchor_end: usize,
+    },
     Word {
         anchor_start: usize,
         anchor_end: usize,
@@ -37,14 +40,27 @@ pub struct DragReveal {
 }
 
 impl DragReveal {
+    #[cfg(test)]
     pub fn character(
         anchor: usize,
         cursor: usize,
     ) -> Self {
+        Self::character_with_anchor(anchor, cursor, anchor, anchor)
+    }
+
+    pub fn character_with_anchor(
+        anchor: usize,
+        cursor: usize,
+        anchor_start: usize,
+        anchor_end: usize,
+    ) -> Self {
         Self {
             anchor,
             cursor,
-            mode: DragMode::Character,
+            mode: DragMode::Character {
+                anchor_start,
+                anchor_end,
+            },
         }
     }
 
@@ -81,6 +97,8 @@ pub struct ClickTargets {
     pub triple_click_bounds: Option<Range<usize>>,
     pub reveal_match: Option<Range<usize>>,
     pub window_bounds: Option<Range<usize>>,
+    pub anchor_end: Option<usize>,
+    pub character_selection: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,12 +269,13 @@ impl Selection {
         &mut self,
         offset: usize,
         target_range: Option<Range<usize>>,
+        character_selection: Option<(usize, usize)>,
         text: &str,
     ) {
         let Some(reveal) = self.drag_reveal else {
             return;
         };
-        self.apply_drag_mode(reveal.mode, offset, target_range, text);
+        self.apply_drag_mode(reveal.mode, offset, target_range, character_selection, text);
     }
 
     fn apply_drag_mode(
@@ -264,11 +283,14 @@ impl Selection {
         mode: DragMode,
         offset: usize,
         target_range: Option<Range<usize>>,
+        character_selection: Option<(usize, usize)>,
         text: &str,
     ) {
         match mode {
-            DragMode::Character => {
-                self.cursor = offset;
+            DragMode::Character { anchor_start, .. } => {
+                let (anchor, cursor) = character_selection.unwrap_or((anchor_start, offset));
+                self.anchor = anchor;
+                self.cursor = cursor;
             }
             DragMode::Word {
                 anchor_start,
@@ -353,7 +375,17 @@ impl Selection {
             }
             let (index, offset) = hit?;
             let shift_extend = m.modifiers == KeyModifiers::SHIFT;
-            let reveal = DragReveal::character(self.anchor, self.cursor);
+            let (anchor_start, anchor_end) = if shift_extend {
+                (self.anchor, self.anchor)
+            } else {
+                (offset, targets.anchor_end.unwrap_or(offset))
+            };
+            let reveal = DragReveal::character_with_anchor(
+                self.anchor,
+                self.cursor,
+                anchor_start,
+                anchor_end,
+            );
             clicks.last = Some(Click {
                 modifiers: m.modifiers,
                 cell,
@@ -370,10 +402,16 @@ impl Selection {
                 },
             });
             self.drag_reveal = Some(reveal);
-            if !shift_extend {
+            if shift_extend {
+                let (anchor, cursor) = targets
+                    .character_selection
+                    .unwrap_or((anchor_start, offset));
+                self.anchor = anchor;
+                self.cursor = cursor;
+            } else {
                 self.anchor = offset;
+                self.cursor = offset;
             }
-            self.cursor = offset;
             return Some(index);
         }
         if matches!(m.kind, MouseEventKind::Drag(_))
@@ -393,7 +431,13 @@ impl Selection {
         }
         let (index, offset) = hit?;
         let target_range = targets.image_range.or(targets.word_range);
-        self.apply_drag_mode(reveal.mode, offset, target_range, text);
+        self.apply_drag_mode(
+            reveal.mode,
+            offset,
+            target_range,
+            targets.character_selection,
+            text,
+        );
         Some(index)
     }
 }

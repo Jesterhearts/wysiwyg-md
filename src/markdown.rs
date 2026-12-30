@@ -17,6 +17,7 @@ mod html;
 mod index;
 mod list_selection;
 mod preview;
+mod selection;
 mod syntax;
 
 pub(crate) use common::RopeSource;

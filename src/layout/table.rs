@@ -191,6 +191,7 @@ fn parse_line<'a>(
                     width: cell_width,
                     explicit_width: measured.explicit_width,
                     offset: glyph_offset,
+                    source_end: span.end,
                     modifiers: format.modifiers,
                     script: format.script,
                     foreground: format.foreground,
@@ -345,6 +346,7 @@ pub(super) fn reflow<'a>(
                         width: 1,
                         explicit_width: None,
                         offset,
+                        source_end: offset,
                         modifiers: Default::default(),
                         script: None,
                         foreground: Default::default(),
@@ -360,6 +362,8 @@ pub(super) fn reflow<'a>(
             }
             row.glyphs.extend(blanks);
             for &(column, offset) in &dividers {
+                let is_closing = closed && column + 1 == x;
+                let repeated = if is_closing { first + i < last } else { i > 0 };
                 if offset < line.end
                     && active_match.is_some_and(|m| m.start <= offset && offset < m.end)
                 {
@@ -376,6 +380,11 @@ pub(super) fn reflow<'a>(
                     width: 1,
                     explicit_width: None,
                     offset,
+                    source_end: if !repeated && offset < line.end {
+                        offset + 1
+                    } else {
+                        offset
+                    },
                     modifiers: Default::default(),
                     script: None,
                     foreground: Default::default(),
@@ -567,6 +576,7 @@ fn place_cell<'a>(
                 width: 1,
                 explicit_width: None,
                 offset: line_end,
+                source_end: line_end,
                 modifiers: Default::default(),
                 script: None,
                 foreground: Default::default(),
@@ -608,6 +618,7 @@ fn delimiter_glyphs(
                 width: 1,
                 explicit_width: None,
                 offset: marker.map_or(cell.range.end, |g| g.glyph.offset),
+                source_end: marker.map_or(cell.range.end, |g| g.glyph.source_end),
                 modifiers: Default::default(),
                 script: None,
                 foreground: Default::default(),

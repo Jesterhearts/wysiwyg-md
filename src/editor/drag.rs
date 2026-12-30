@@ -14,6 +14,7 @@ pub(super) struct DragScrollTarget {
     pub(super) next_top: usize,
     pub(super) row_index: usize,
     pub(super) offset: usize,
+    pub(super) end_offset: usize,
     pub(super) hint_column: u16,
     pub(super) can_scroll_more: bool,
 }
@@ -60,17 +61,23 @@ pub(super) fn drag_scroll_target(
             let next_top = if step { top.saturating_sub(1) } else { top };
             let at_bof = next_top == 0 && page.start == 0;
             let row_index = next_top;
-            let (offset, hint_column) = if outside_body && at_bof {
-                (0, 0)
+            let (offset, end_offset, hint_column) = if outside_body && at_bof {
+                (0, 0, 0)
             } else if page.rows[row_index].preview_only {
-                (page.rows[row_index].end(), column)
+                let end = page.rows[row_index].end();
+                (end, end, column)
             } else {
-                (page.rows[row_index].hit(column), column)
+                (
+                    page.rows[row_index].hit(column),
+                    page.rows[row_index].hit_end(column),
+                    column,
+                )
             };
             DragScrollTarget {
                 next_top,
                 row_index,
                 offset,
+                end_offset,
                 hint_column,
                 can_scroll_more: !at_bof,
             }
@@ -82,17 +89,23 @@ pub(super) fn drag_scroll_target(
                 .visible(next_top, height)
                 .last()
                 .map_or(next_top, |(i, _, _)| i);
-            let (offset, hint_column) = if outside_body && at_eof {
-                (doc_len, u16::MAX)
+            let (offset, end_offset, hint_column) = if outside_body && at_eof {
+                (doc_len, doc_len, u16::MAX)
             } else if page.rows[row_index].preview_only {
-                (page.rows[row_index].end(), column)
+                let end = page.rows[row_index].end();
+                (end, end, column)
             } else {
-                (page.rows[row_index].hit(column), column)
+                (
+                    page.rows[row_index].hit(column),
+                    page.rows[row_index].hit_end(column),
+                    column,
+                )
             };
             DragScrollTarget {
                 next_top,
                 row_index,
                 offset,
+                end_offset,
                 hint_column,
                 can_scroll_more: !at_eof,
             }
@@ -190,11 +203,25 @@ impl Editor {
                 on_row,
             )
         });
+        let character_selection =
+            self.tabs[active]
+                .selection
+                .drag_reveal
+                .and_then(|reveal| match reveal.mode {
+                    DragMode::Character {
+                        anchor_start,
+                        anchor_end,
+                    } => Some(self.resolve_interior_selection(
+                        (anchor_start, anchor_end),
+                        (target.offset, target.end_offset),
+                    )),
+                    DragMode::Word { .. } => None,
+                });
         let tab = &mut self.tabs[active];
         tab.top = page.anchor(target.next_top);
         let source = tab.document.source();
         tab.selection
-            .extend_drag(target.offset, word_target, source);
+            .extend_drag(target.offset, word_target, character_selection, source);
         tab.preferred_caret = (!page.rows[target.row_index].preview_only)
             .then(|| page.caret_hint(target.row_index, target.hint_column, tab.selection.cursor));
         self.clicks = Clicks::default();

@@ -4,7 +4,6 @@ use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::GraphemeIncomplete;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::Callout;
 use super::DecodedEntity;
 use super::Format;
 use super::FormatText;
@@ -17,9 +16,9 @@ use super::Style;
 use super::Task;
 use super::TaskState;
 use super::Visibility;
+use super::selection::HiddenSyntaxSpan;
 use crate::style::Effects;
 use crate::theme::DEFAULT_THEME;
-use crate::theme::SemanticColors;
 use crate::theme::Theme;
 use crate::theme::ThemeColor;
 use crate::theme::ThemeStyle;
@@ -89,6 +88,12 @@ impl Index {
         let mut images = Vec::new();
         let mut hidden_lines = Vec::new();
         let mut entity_starts = Vec::new();
+        let reveal_ctx = RevealContext {
+            cursor,
+            selection_anchor,
+            active_match,
+            text_sizing,
+        };
         let local_cursor = cursor.checked_sub(base).unwrap_or(usize::MAX);
         let first = self.spans.partition_point(|s| s.furthest_end <= base);
         let local = |i: usize| i.clamp(base, window.end) - base;
@@ -103,7 +108,7 @@ impl Index {
             if range.end <= base {
                 continue;
             }
-            let (open, close, style) = match span.style {
+            match span.style {
                 Style::Link(i) => {
                     let link = &self.links[i];
                     for format in &mut result[local(range.start)..local(range.end)] {
@@ -112,52 +117,48 @@ impl Index {
                             format.foreground = theme.markdown.link;
                         }
                     }
-                    let revealed = match &link.syntax {
-                        LinkSyntax::Inline { label } => hide_syntax_pair(
-                            &mut result,
+                    let link_revealed = match &link.syntax {
+                        LinkSyntax::Inline { .. } => match self.delimiter_visibility(
+                            span,
+                            text,
                             base,
-                            window.end,
-                            range.clone(),
-                            range.start..label.start,
-                            label.end..range.end,
-                            cursor,
-                            active_match,
-                        ),
+                            &window,
+                            &reveal_ctx,
+                            &mut revealed,
+                        ) {
+                            DelimiterVisibility::Hidden { open, close, .. } => {
+                                hide_delimiter_pair(&mut result, base, window.end, open, close);
+                                false
+                            }
+                            DelimiterVisibility::Revealed | DelimiterVisibility::None => true,
+                        },
                         LinkSyntax::Segmented { outer, open, close } => is_syntax_revealed(
                             outer,
-                            outer.start..outer.start.saturating_add(*open),
-                            outer.end.saturating_sub(*close)..outer.end,
-                            cursor,
-                            active_match,
+                            &(outer.start..outer.start.saturating_add(*open)),
+                            &(outer.end.saturating_sub(*close)..outer.end),
+                            &reveal_ctx,
                         ),
-                        LinkSyntax::Plain { outer } => outer.start < cursor && cursor < outer.end,
+                        LinkSyntax::Plain { outer } => {
+                            strictly_inside(outer, cursor)
+                                || strictly_inside(outer, selection_anchor)
+                        }
                     };
                     links.push(Link {
                         range: link.range.clone(),
                         target: link.target.clone(),
-                        revealed,
+                        revealed: link_revealed,
                         span_len: link.span_len,
                     });
-                    continue;
                 }
-                Style::LinkSyntax { open, close } => {
-                    if range.len() > open + close {
-                        let _ = hide_syntax_pair(
-                            &mut result,
-                            base,
-                            window.end,
-                            range.clone(),
-                            range.start..range.start + open,
-                            range.end - close..range.end,
-                            cursor,
-                            active_match,
-                        );
+                Style::LinkSyntax { .. } => {
+                    if let DelimiterVisibility::Hidden { open, close, .. } = self
+                        .delimiter_visibility(span, text, base, &window, &reveal_ctx, &mut revealed)
+                    {
+                        hide_delimiter_pair(&mut result, base, window.end, open, close);
                     }
-                    continue;
                 }
                 Style::Image(i) => {
                     images.push(self.images[i].clone());
-                    continue;
                 }
                 Style::Math { display } => {
                     let width = if display { 2 } else { 1 };
@@ -167,29 +168,11 @@ impl Index {
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.foreground = theme.markdown.math_text;
                     }
-                    let (reveal_start, reveal_end) = if display {
-                        math_line_bounds(text, base, range)
-                    } else {
-                        (range.start, range.end)
-                    };
-                    if range.start < revealed
-                        || (reveal_start..=reveal_end).contains(&cursor)
-                        || active_match.is_some_and(|m| overlaps(m, range.clone()))
+                    if let DelimiterVisibility::Hidden { open, close, .. } = self
+                        .delimiter_visibility(span, text, base, &window, &reveal_ctx, &mut revealed)
                     {
-                        revealed = revealed.max(range.end);
-                        continue;
+                        hide_delimiter_pair(&mut result, base, window.end, open, close);
                     }
-                    hide(
-                        &mut result,
-                        local(range.start)..local(range.start + width),
-                        Visibility::HiddenOpening,
-                    );
-                    hide(
-                        &mut result,
-                        local(range.end - width)..local(range.end),
-                        Visibility::HiddenClosing,
-                    );
-                    continue;
                 }
                 Style::Task(state) => {
                     if range.start >= base && range.end <= window.end {
@@ -209,7 +192,6 @@ impl Index {
                             hide(&mut result, start + 1..end, Visibility::HiddenClosing);
                         }
                     }
-                    continue;
                 }
                 Style::Bullet(depth) => {
                     if range.start >= base && range.end <= window.end {
@@ -223,13 +205,12 @@ impl Index {
                             &mut result,
                         );
                     }
-                    continue;
                 }
                 Style::QuoteBar(callout) => {
                     if range.start >= base && range.end <= window.end {
-                        let revealed = (range.start..=range.end).contains(&cursor)
+                        let is_revealed = (range.start..=range.end).contains(&cursor)
                             || active_match.is_some_and(|m| overlaps(m, range.clone()));
-                        if !revealed {
+                        if !is_revealed {
                             let local_bar = range.start - base;
                             let color = callout
                                 .map_or(theme.markdown.quote_bar, |c| c.color(&theme.semantic));
@@ -237,19 +218,18 @@ impl Index {
                             result[local_bar].foreground = color;
                         }
                     }
-                    continue;
                 }
                 Style::AlertTag(callout) => {
-                    alert_tag(
-                        range,
-                        base,
-                        callout,
-                        cursor,
-                        active_match,
-                        &theme.semantic,
-                        &mut result,
-                    );
-                    continue;
+                    let color = callout.color(&theme.semantic);
+                    for format in &mut result[local(range.start)..local(range.end)] {
+                        format.modifiers |= Effects::BOLD;
+                        format.foreground = color;
+                    }
+                    if let DelimiterVisibility::Hidden { open, close, .. } = self
+                        .delimiter_visibility(span, text, base, &window, &reveal_ctx, &mut revealed)
+                    {
+                        hide_delimiter_pair(&mut result, base, window.end, open, close);
+                    }
                 }
                 Style::Rule => {
                     if range.start >= base {
@@ -263,28 +243,30 @@ impl Index {
                             &mut result,
                         );
                     }
-                    continue;
                 }
-                Style::Heading {
-                    level,
-                    open_end,
-                    close,
-                } => {
+                Style::Heading { level, .. } => {
                     if range.start >= base {
-                        heading(
+                        style_heading(
                             text,
                             base,
                             range.start..range.end.min(window.end),
                             level,
-                            open_end.min(window.end),
-                            close,
-                            local_cursor,
-                            active_match,
                             theme.markdown.heading_color(level),
                             &mut result,
                         );
+                        if let DelimiterVisibility::Hidden { open, close, .. } = self
+                            .delimiter_visibility(
+                                span,
+                                text,
+                                base,
+                                &window,
+                                &reveal_ctx,
+                                &mut revealed,
+                            )
+                        {
+                            hide_delimiter_pair(&mut result, base, window.end, open, close);
+                        }
                     }
-                    continue;
                 }
                 Style::SetextHeading {
                     level,
@@ -305,7 +287,6 @@ impl Index {
                         &mut result,
                         &mut hidden_lines,
                     );
-                    continue;
                 }
                 Style::Number(number) => {
                     if range.start >= base && range.end <= window.end {
@@ -319,7 +300,6 @@ impl Index {
                             theme.markdown.number,
                         );
                     }
-                    continue;
                 }
                 Style::Escape => {
                     if range.start >= base
@@ -338,23 +318,22 @@ impl Index {
                         );
                         result[local(range.end - 1)].text = FormatText::Escaped { prefix_len };
                     }
-                    continue;
                 }
                 Style::HardBreak => {
-                    if range.start >= base
-                        && range.end <= window.end
-                        && range.start >= revealed
-                        && !(range.start..=range.end).contains(&cursor)
-                        && !(range.start..=range.end).contains(&selection_anchor)
-                        && !active_match.is_some_and(|m| overlaps(m, range.clone()))
-                    {
+                    if let DelimiterVisibility::Hidden { open, .. } = self.delimiter_visibility(
+                        span,
+                        text,
+                        base,
+                        &window,
+                        &reveal_ctx,
+                        &mut revealed,
+                    ) {
                         hide(
                             &mut result,
-                            local(range.start)..local(range.end),
+                            local(open.start)..local(open.end),
                             Visibility::HiddenHardBreak,
                         );
                     }
-                    continue;
                 }
                 Style::Entity(decoded) => {
                     if range.start >= base
@@ -379,14 +358,12 @@ impl Index {
                             Visibility::HiddenClosing,
                         );
                     }
-                    continue;
                 }
                 Style::Syntax(token) => {
                     apply_theme_style(
                         &mut result[local(range.start)..local(range.end)],
                         theme.syntax.style(token),
                     );
-                    continue;
                 }
                 Style::InlineCode { open, close } => {
                     if (open == 0 && close == 0) || range.len() <= open + close {
@@ -396,40 +373,20 @@ impl Index {
                         &mut result[local(range.start)..local(range.end)],
                         theme.markdown.inline_code,
                     );
-                    if range.start < revealed
-                        || (range.start < cursor && cursor < range.end)
-                        || active_match.is_some_and(|m| {
-                            overlaps(m, range.start..range.start + open)
-                                || overlaps(m, range.end - close..range.end)
-                        })
+                    if let DelimiterVisibility::Hidden { open, close, .. } = self
+                        .delimiter_visibility(span, text, base, &window, &reveal_ctx, &mut revealed)
                     {
-                        revealed = revealed.max(range.end);
-                        continue;
+                        hide_delimiter_pair(&mut result, base, window.end, open, close);
                     }
-                    hide(
-                        &mut result,
-                        local(range.start)..local(range.start + open),
-                        Visibility::HiddenOpening,
-                    );
-                    hide(
-                        &mut result,
-                        local(range.end - close)..local(range.end),
-                        Visibility::HiddenClosing,
-                    );
-                    continue;
                 }
                 Style::InlineCodeRun => {
                     apply_theme_style(
                         &mut result[local(range.start)..local(range.end)],
                         theme.markdown.inline_code,
                     );
-                    continue;
                 }
                 Style::Script {
-                    open,
-                    close,
-                    hide_delimiters,
-                    kind,
+                    open, close, kind, ..
                 } => {
                     // Plain terminals cannot raise or lower text with OSC 66,
                     // so keep script delimiters visible unless text sizing is
@@ -444,30 +401,11 @@ impl Index {
                             format.script = Some(script);
                         }
                     }
-                    if range.start < revealed
-                        || (range.start < cursor && cursor < range.end)
-                        || active_match.is_some_and(|m| {
-                            overlaps(m, range.start..inner_start)
-                                || overlaps(m, inner_end..range.end)
-                        })
+                    if let DelimiterVisibility::Hidden { open, close, .. } = self
+                        .delimiter_visibility(span, text, base, &window, &reveal_ctx, &mut revealed)
                     {
-                        revealed = revealed.max(range.end);
-                        continue;
+                        hide_delimiter_pair(&mut result, base, window.end, open, close);
                     }
-                    if !hide_delimiters {
-                        continue;
-                    }
-                    hide(
-                        &mut result,
-                        local(range.start)..local(inner_start),
-                        Visibility::HiddenOpening,
-                    );
-                    hide(
-                        &mut result,
-                        local(inner_end)..local(range.end),
-                        Visibility::HiddenClosing,
-                    );
-                    continue;
                 }
                 Style::ScriptRun(kind) => {
                     if text_sizing {
@@ -475,50 +413,34 @@ impl Index {
                             format.script = Some(kind);
                         }
                     }
-                    continue;
                 }
                 Style::Effect(effects) => {
                     for format in &mut result[local(range.start)..local(range.end)] {
                         format.modifiers |= effects;
                     }
-                    continue;
                 }
                 Style::Inline {
                     open,
                     close,
                     effects,
-                } => (open, close, effects),
-            };
-            if (open == 0 && close == 0) || range.len() <= open + close {
-                continue;
-            }
-            if style != Effects::new() {
-                for format in &mut result[local(range.start)..local(range.end)] {
-                    format.modifiers |= style;
+                } => {
+                    if (open == 0 && close == 0) || range.len() <= open + close {
+                        continue;
+                    }
+                    if effects != Effects::new() {
+                        for format in &mut result[local(range.start)..local(range.end)] {
+                            format.modifiers |= effects;
+                        }
+                    }
+                    // Reveal the whole nested expression, including both pairs
+                    // in _**x**_.
+                    if let DelimiterVisibility::Hidden { open, close, .. } = self
+                        .delimiter_visibility(span, text, base, &window, &reveal_ctx, &mut revealed)
+                    {
+                        hide_delimiter_pair(&mut result, base, window.end, open, close);
+                    }
                 }
             }
-            // Reveal the whole nested expression, including both pairs in
-            // _**x**_.
-            if range.start < revealed
-                || (range.start < cursor && cursor < range.end)
-                || active_match.is_some_and(|m| {
-                    overlaps(m, range.start..range.start + open)
-                        || overlaps(m, range.end - close..range.end)
-                })
-            {
-                revealed = revealed.max(range.end);
-                continue;
-            }
-            hide(
-                &mut result,
-                local(range.start)..local(range.start + open),
-                Visibility::HiddenOpening,
-            );
-            hide(
-                &mut result,
-                local(range.end - close)..local(range.end),
-                Visibility::HiddenClosing,
-            );
         }
         if !entity_starts.is_empty() {
             revert_merging_entities(text, &mut result, &entity_starts);
@@ -564,6 +486,280 @@ impl Index {
             hidden_lines,
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_hidden_spans(
+        &self,
+        text: &str,
+        window: Range<usize>,
+        cursor: usize,
+        selection_anchor: usize,
+        active_match: Option<&Range<usize>>,
+        text_sizing: bool,
+        out: &mut Vec<HiddenSyntaxSpan>,
+    ) {
+        if window.is_empty() {
+            return;
+        }
+        let ctx = RevealContext {
+            cursor,
+            selection_anchor,
+            active_match,
+            text_sizing,
+        };
+        let mut revealed = 0;
+        let first = self
+            .spans
+            .partition_point(|s| s.furthest_end <= window.start);
+        for span in self.spans[first..]
+            .iter()
+            .take_while(|s| s.range.start < window.end)
+        {
+            if span.range.end <= window.start {
+                continue;
+            }
+            if let DelimiterVisibility::Hidden {
+                open,
+                close,
+                hard_break,
+            } = self.delimiter_visibility(span, text, 0, &window, &ctx, &mut revealed)
+            {
+                let inner = if hard_break {
+                    span.range.start..span.range.start
+                } else {
+                    open.end..close.start
+                };
+                if span.range.start <= inner.start
+                    && inner.start <= inner.end
+                    && inner.end <= span.range.end
+                    && (span.range.start < inner.start || inner.end < span.range.end)
+                {
+                    out.push(HiddenSyntaxSpan {
+                        outer: span.range.clone(),
+                        inner,
+                    });
+                }
+            }
+        }
+    }
+
+    fn delimiter_visibility(
+        &self,
+        span: &super::Span,
+        text: &str,
+        base: usize,
+        window: &Range<usize>,
+        ctx: &RevealContext<'_>,
+        revealed: &mut usize,
+    ) -> DelimiterVisibility {
+        let range = &span.range;
+        match span.style {
+            Style::Link(i) => match &self.links[i].syntax {
+                LinkSyntax::Inline { label } => {
+                    let open = range.start..label.start;
+                    let close = label.end..range.end;
+                    if is_syntax_revealed(range, &open, &close, ctx) {
+                        DelimiterVisibility::Revealed
+                    } else {
+                        DelimiterVisibility::Hidden {
+                            open,
+                            close,
+                            hard_break: false,
+                        }
+                    }
+                }
+                LinkSyntax::Segmented { .. } | LinkSyntax::Plain { .. } => {
+                    DelimiterVisibility::None
+                }
+            },
+            Style::LinkSyntax { open, close } => {
+                if range.len() <= open + close {
+                    return DelimiterVisibility::None;
+                }
+                let open_range = range.start..range.start + open;
+                let close_range = range.end - close..range.end;
+                if is_syntax_revealed(range, &open_range, &close_range, ctx) {
+                    DelimiterVisibility::Revealed
+                } else {
+                    DelimiterVisibility::Hidden {
+                        open: open_range,
+                        close: close_range,
+                        hard_break: false,
+                    }
+                }
+            }
+            Style::Math { display } => {
+                let width = if display { 2 } else { 1 };
+                if range.len() <= 2 * width {
+                    return DelimiterVisibility::None;
+                }
+                let (reveal_start, reveal_end) = if display {
+                    math_line_bounds(text, base, range)
+                } else {
+                    (range.start, range.end)
+                };
+                if range.start < *revealed
+                    || (reveal_start..=reveal_end).contains(&ctx.cursor)
+                    || strictly_inside(range, ctx.selection_anchor)
+                    || ctx.active_match.is_some_and(|m| overlaps(m, range.clone()))
+                {
+                    *revealed = (*revealed).max(range.end);
+                    DelimiterVisibility::Revealed
+                } else {
+                    DelimiterVisibility::Hidden {
+                        open: range.start..range.start + width,
+                        close: range.end - width..range.end,
+                        hard_break: false,
+                    }
+                }
+            }
+            Style::AlertTag(_) => {
+                if range.len() < 3 {
+                    return DelimiterVisibility::None;
+                }
+                if (range.start..=range.end).contains(&ctx.cursor)
+                    || strictly_inside(range, ctx.selection_anchor)
+                    || ctx.active_match.is_some_and(|m| overlaps(m, range.clone()))
+                {
+                    DelimiterVisibility::Revealed
+                } else {
+                    DelimiterVisibility::Hidden {
+                        open: range.start..range.start + 2,
+                        close: range.end - 1..range.end,
+                        hard_break: false,
+                    }
+                }
+            }
+            Style::Heading {
+                open_end, close, ..
+            } => {
+                if range.start < window.start {
+                    return DelimiterVisibility::None;
+                }
+                let clipped_end = range.end.min(window.end);
+                let clipped_open_end = open_end.min(window.end);
+                let first = line_start_before(text, base, range.start);
+                let syntax_matched = ctx.active_match.is_some_and(|m| {
+                    overlaps(m, range.start..clipped_open_end)
+                        || close.is_some_and(|(cs, ce)| overlaps(m, cs..ce))
+                });
+                if (first..=clipped_end).contains(&ctx.cursor)
+                    || strictly_inside(range, ctx.selection_anchor)
+                    || syntax_matched
+                {
+                    DelimiterVisibility::Revealed
+                } else {
+                    let close_range = close.map_or(range.end..range.end, |(cs, ce)| {
+                        let start = cs.clamp(open_end, range.end);
+                        let end = ce.clamp(start, range.end);
+                        start..end
+                    });
+                    DelimiterVisibility::Hidden {
+                        open: range.start..open_end.min(range.end),
+                        close: close_range,
+                        hard_break: false,
+                    }
+                }
+            }
+            Style::HardBreak => {
+                if range.start < window.start || range.end > window.end {
+                    return DelimiterVisibility::None;
+                }
+                if range.start < *revealed
+                    || (range.start..=range.end).contains(&ctx.cursor)
+                    || (range.start..=range.end).contains(&ctx.selection_anchor)
+                    || ctx.active_match.is_some_and(|m| overlaps(m, range.clone()))
+                {
+                    DelimiterVisibility::Revealed
+                } else {
+                    DelimiterVisibility::Hidden {
+                        open: range.clone(),
+                        close: range.end..range.end,
+                        hard_break: true,
+                    }
+                }
+            }
+            Style::InlineCode { open, close } | Style::Inline { open, close, .. } => {
+                if (open == 0 && close == 0) || range.len() <= open + close {
+                    return DelimiterVisibility::None;
+                }
+                let open_range = range.start..range.start + open;
+                let close_range = range.end - close..range.end;
+                if range.start < *revealed
+                    || is_syntax_revealed(range, &open_range, &close_range, ctx)
+                {
+                    *revealed = (*revealed).max(range.end);
+                    DelimiterVisibility::Revealed
+                } else {
+                    DelimiterVisibility::Hidden {
+                        open: open_range,
+                        close: close_range,
+                        hard_break: false,
+                    }
+                }
+            }
+            Style::Script {
+                open,
+                close,
+                hide_delimiters,
+                ..
+            } => {
+                if !ctx.text_sizing || range.len() < open + close {
+                    return DelimiterVisibility::None;
+                }
+                let open_range = range.start..range.start + open;
+                let close_range = range.end - close..range.end;
+                if range.start < *revealed
+                    || is_syntax_revealed(range, &open_range, &close_range, ctx)
+                {
+                    *revealed = (*revealed).max(range.end);
+                    DelimiterVisibility::Revealed
+                } else if hide_delimiters {
+                    DelimiterVisibility::Hidden {
+                        open: open_range,
+                        close: close_range,
+                        hard_break: false,
+                    }
+                } else {
+                    DelimiterVisibility::None
+                }
+            }
+            _ => DelimiterVisibility::None,
+        }
+    }
+}
+
+struct RevealContext<'a> {
+    cursor: usize,
+    selection_anchor: usize,
+    active_match: Option<&'a Range<usize>>,
+    text_sizing: bool,
+}
+
+enum DelimiterVisibility {
+    None,
+    Revealed,
+    Hidden {
+        open: Range<usize>,
+        close: Range<usize>,
+        hard_break: bool,
+    },
+}
+
+fn strictly_inside(
+    range: &Range<usize>,
+    offset: usize,
+) -> bool {
+    range.start < offset && offset < range.end
+}
+
+fn line_start_before(
+    text: &str,
+    base: usize,
+    offset: usize,
+) -> usize {
+    let local = offset.saturating_sub(base).min(text.len());
+    base + text[..local].rfind('\n').map_or(0, |i| i + 1)
 }
 
 fn overlaps(
@@ -687,38 +883,6 @@ fn apply_theme_style(
     }
 }
 
-fn alert_tag(
-    range: &Range<usize>,
-    base: usize,
-    callout: Callout,
-    cursor: usize,
-    active_match: Option<&Range<usize>>,
-    colors: &SemanticColors,
-    formats: &mut [Format],
-) {
-    let win_end = base + formats.len().saturating_sub(1);
-    let local = |i: usize| i.clamp(base, win_end) - base;
-    let color = callout.color(colors);
-    for format in &mut formats[local(range.start)..local(range.end)] {
-        format.modifiers |= Effects::BOLD;
-        format.foreground = color;
-    }
-    let revealed = (range.start..=range.end).contains(&cursor)
-        || active_match.is_some_and(|m| overlaps(m, range.clone()));
-    if !revealed && range.len() >= 3 {
-        hide(
-            formats,
-            local(range.start)..local(range.start + 2),
-            Visibility::HiddenOpening,
-        );
-        hide(
-            formats,
-            local(range.end - 1)..local(range.end),
-            Visibility::HiddenClosing,
-        );
-    }
-}
-
 fn horizontal_rule(
     text: &str,
     base: usize,
@@ -752,30 +916,24 @@ fn horizontal_rule(
 
 fn is_syntax_revealed(
     outer: &Range<usize>,
-    open: Range<usize>,
-    close: Range<usize>,
-    cursor: usize,
-    active_match: Option<&Range<usize>>,
+    open: &Range<usize>,
+    close: &Range<usize>,
+    ctx: &RevealContext<'_>,
 ) -> bool {
-    let cursor_inside = outer.start < cursor && cursor < outer.end;
-    let match_in_syntax = active_match.is_some_and(|m| overlaps(m, open) || overlaps(m, close));
-    cursor_inside || match_in_syntax
+    strictly_inside(outer, ctx.cursor)
+        || strictly_inside(outer, ctx.selection_anchor)
+        || ctx
+            .active_match
+            .is_some_and(|m| overlaps(m, open.clone()) || overlaps(m, close.clone()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn hide_syntax_pair(
+fn hide_delimiter_pair(
     formats: &mut [Format],
     base: usize,
     window_end: usize,
-    outer: Range<usize>,
     open: Range<usize>,
     close: Range<usize>,
-    cursor: usize,
-    active_match: Option<&Range<usize>>,
-) -> bool {
-    if is_syntax_revealed(&outer, open.clone(), close.clone(), cursor, active_match) {
-        return true;
-    }
+) {
     let local = |i: usize| i.clamp(base, window_end) - base;
     hide(
         formats,
@@ -787,7 +945,6 @@ fn hide_syntax_pair(
         local(close.start)..local(close.end),
         Visibility::HiddenClosing,
     );
-    false
 }
 
 fn hide(
@@ -944,16 +1101,11 @@ fn two_graphemes(
     matches!(cursor.is_boundary(&combined, 0), Ok(true))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn heading(
+fn style_heading(
     text: &str,
     base: usize,
     range: Range<usize>,
     level: usize,
-    open_end: usize,
-    close: Option<(usize, usize)>,
-    cursor: usize,
-    active_match: Option<&Range<usize>>,
     color: ThemeColor,
     formats: &mut [Format],
 ) {
@@ -967,24 +1119,6 @@ fn heading(
     if color != ThemeColor::Inherit {
         for format in &mut formats[local_start..=local_end] {
             format.foreground = color;
-        }
-    }
-    let syntax_matched = active_match.is_some_and(|m| {
-        overlaps(m, range.start..open_end) || close.is_some_and(|(cs, ce)| overlaps(m, cs..ce))
-    });
-    if !(first..=local_end).contains(&cursor) && !syntax_matched {
-        let local_open_end = open_end.clamp(range.start, range.end) - base;
-        hide(
-            formats,
-            local_start..local_open_end,
-            Visibility::HiddenOpening,
-        );
-        if let Some((cs, ce)) = close {
-            let local_cs = cs.clamp(range.start, range.end) - base;
-            let local_ce = ce.clamp(range.start, range.end) - base;
-            if local_cs < local_ce {
-                hide(formats, local_cs..local_ce, Visibility::HiddenClosing);
-            }
         }
     }
 }
