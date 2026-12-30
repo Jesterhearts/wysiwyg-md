@@ -1025,6 +1025,7 @@ impl IncrementalParser {
             &source,
             view,
             line,
+            self.options,
             top_level_preceding.as_ref(),
             || self.chunk_view_before_line(line_start),
         )

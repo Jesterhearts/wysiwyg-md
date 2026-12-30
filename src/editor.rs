@@ -873,12 +873,32 @@ impl Editor {
         &mut self,
         value: &str,
     ) {
+        let normalized = {
+            let tab = &self.tabs[self.active];
+            value
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\n', tab.newline)
+        };
+        if let Some(leading) = md_syntax::parse_leading_list_item(&normalized) {
+            let list_op = {
+                let tab = &self.tabs[self.active];
+                let preview = tab.document.preview(&mut self.syntax);
+                editing::paste_list_item(
+                    &tab.document.text,
+                    tab.selection,
+                    leading,
+                    tab.newline,
+                    preview,
+                )
+            };
+            if let Some(op) = list_op {
+                self.apply_edit(op);
+                return;
+            }
+        }
         let tab = &mut self.tabs[self.active];
         let tab_id = tab.id;
-        let normalized = value
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', tab.newline);
         let range = tab.selection.range();
         let changed = tab.document.text.byte_slice(range.clone()) != normalized.as_str();
         tab.adjust_details_after_edit(&range, normalized.len());

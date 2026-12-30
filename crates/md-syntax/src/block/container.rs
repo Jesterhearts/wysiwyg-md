@@ -786,3 +786,202 @@ fn resolve_line_container_prefix(
         quote_depth,
     }
 }
+
+/// Leading list item metadata parsed from a Markdown snippet, borrowing the
+/// parsed snippet slices so callers cannot pass mismatched text or invalid
+/// byte offsets into `rebase_list_item`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeadingListItem<'a> {
+    /// Bullet or ordered list kind for the first line's marker.
+    pub kind: ListKind,
+    /// True when line 0 contains only the list marker and optional horizontal
+    /// whitespace.
+    pub is_empty_item: bool,
+    first_line_from_marker: &'a str,
+    continuation_text: Option<&'a str>,
+    pub(crate) marker_start: usize,
+    pub(crate) pre_quote_indent_cols: usize,
+    pub(crate) quote_depth: usize,
+    pub(crate) indent_cols: usize,
+}
+
+/// Parses a leading list item from the first line of `text`, allowing
+/// arbitrary leading indentation and enclosing blockquote `>` markers (such as
+/// a list item copied from a nested or blockquoted list).
+///
+/// Rejects empty first lines and CommonMark thematic breaks (`---`, `- - -`,
+/// `* * *`), which take precedence over bullet markers.
+pub fn parse_leading_list_item(text: &str) -> Option<LeadingListItem<'_>> {
+    let (first_line, continuation_text) = split_first_raw_line(text);
+    if first_line.is_empty() {
+        return None;
+    }
+    let mut cursor = LineCursor::new(first_line, 0, first_line.len(), first_line.len());
+    let mut pre_quote_indent_cols = 0;
+    let mut quote_depth = 0;
+
+    // Allow arbitrary leading indentation before the first `>` so quoted items
+    // copied from inside nested lists (`    > - item`) parse cleanly, then use
+    // CommonMark's `<= 3` column rule for nested `>` markers.
+    let (non_ws, indent) = cursor.peek_indent();
+    if non_ws < cursor.content_end && first_line.as_bytes()[non_ws] == b'>' {
+        pre_quote_indent_cols = indent;
+        consume_leading_quote(&mut cursor);
+        quote_depth = 1;
+        while quote_depth < super::MAX_CONTAINER_DEPTH
+            && try_consume_blockquote(&mut cursor).is_some()
+        {
+            quote_depth += 1;
+        }
+    }
+
+    let (marker_byte, indent_cols) = cursor.peek_indent();
+    if marker_byte >= cursor.content_end {
+        return None;
+    }
+    let rest = &first_line[marker_byte..];
+    if super::leaf::parse_thematic_break(rest, 0).is_some() {
+        return None;
+    }
+    let marker_col = cursor.col + indent_cols;
+    let parsed = parse_list_marker(rest, marker_col, Some(0))?;
+    Some(LeadingListItem {
+        kind: parsed.kind,
+        is_empty_item: parsed.is_empty_item,
+        first_line_from_marker: rest,
+        continuation_text,
+        marker_start: marker_byte,
+        pre_quote_indent_cols,
+        quote_depth,
+        indent_cols,
+    })
+}
+
+/// Rebases a parsed list item snippet line by line onto `target_prefix`.
+///
+/// Line 0 begins at the parsed list marker verbatim. Continuation lines strip
+/// up to `leading`'s enclosing blockquote markers and indentation columns
+/// (clamping outdented lines at column 0 inside the target frame, and emitting
+/// remaining spaces if a tab was split across the stripped prefix) and prepend
+/// `target_prefix` (or its blank prefix on empty lines).
+///
+/// Interior `\t` characters after the stripped outer prefix are preserved
+/// verbatim rather than rewritten across 4-column tab stops. This matches
+/// `indent_list` and ordinary paste in `md-edit` and avoids corrupting literal
+/// tabs inside fenced code blocks, indented code blocks, HTML blocks, or
+/// inline code spans without coupling rebasing to full block parsing.
+pub fn rebase_list_item(
+    leading: LeadingListItem<'_>,
+    target_prefix: &super::ListContainerPrefix,
+    newline: &str,
+) -> String {
+    let cap = leading.first_line_from_marker.len()
+        + leading
+            .continuation_text
+            .map_or(0, |t| t.len() + newline.len());
+    let mut out = String::with_capacity(cap);
+    out.push_str(leading.first_line_from_marker);
+
+    if let Some(mut rest_lines) = leading.continuation_text {
+        loop {
+            let (line, next) = split_first_raw_line(rest_lines);
+            out.push_str(newline);
+            let stripped = strip_list_container_prefix(
+                line,
+                leading.pre_quote_indent_cols,
+                leading.quote_depth,
+                leading.indent_cols,
+            );
+            if stripped.leading_spaces == 0 && stripped.rest.is_empty() {
+                out.push_str(&target_prefix.blank);
+            } else {
+                out.push_str(&target_prefix.continuation);
+                for _ in 0..stripped.leading_spaces {
+                    out.push(' ');
+                }
+                out.push_str(stripped.rest);
+            }
+            match next {
+                Some(tail) => rest_lines = tail,
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+fn split_first_raw_line(text: &str) -> (&str, Option<&str>) {
+    match text.bytes().position(|b| matches!(b, b'\n' | b'\r')) {
+        Some(pos) => {
+            let next =
+                if text.as_bytes()[pos] == b'\r' && text.as_bytes().get(pos + 1) == Some(&b'\n') {
+                    pos + 2
+                } else {
+                    pos + 1
+                };
+            (&text[..pos], Some(&text[next..]))
+        }
+        None => (text, None),
+    }
+}
+
+/// Result of stripping leading blockquote markers and indentation columns from
+/// a list continuation line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StrippedListPrefix<'a> {
+    pub(crate) leading_spaces: usize,
+    pub(crate) rest: &'a str,
+}
+
+pub(crate) fn strip_list_container_prefix(
+    line: &str,
+    pre_quote_indent_cols: usize,
+    quote_depth: usize,
+    indent_cols: usize,
+) -> StrippedListPrefix<'_> {
+    let mut cursor = LineCursor::new(line, 0, line.len(), line.len());
+    let mut stripped_quotes = 0;
+    let max_first_quote_indent = pre_quote_indent_cols.saturating_add(3);
+    for step in 0..quote_depth {
+        if step == 0 {
+            let (non_ws, indent) = cursor.peek_indent();
+            if indent > max_first_quote_indent
+                || non_ws >= cursor.content_end
+                || line.as_bytes()[non_ws] != b'>'
+            {
+                break;
+            }
+            consume_leading_quote(&mut cursor);
+            stripped_quotes += 1;
+        } else if try_consume_blockquote(&mut cursor).is_some() {
+            stripped_quotes += 1;
+        } else {
+            break;
+        }
+    }
+    let strip_cols = if stripped_quotes == quote_depth {
+        indent_cols
+    } else if stripped_quotes == 0 {
+        pre_quote_indent_cols
+    } else {
+        0
+    };
+    if strip_cols > 0 {
+        let (_, available) = cursor.peek_indent();
+        let to_consume = available.min(strip_cols);
+        if to_consume > 0 {
+            cursor.consume_columns(to_consume);
+        }
+    }
+    StrippedListPrefix {
+        leading_spaces: cursor.virtual_spaces,
+        rest: cursor.rest(),
+    }
+}
+
+fn consume_leading_quote(cursor: &mut LineCursor<'_>) {
+    cursor.skip_ws();
+    cursor.byte += 1;
+    cursor.col += 1;
+    cursor.consume_columns(1);
+}

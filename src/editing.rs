@@ -14,6 +14,7 @@ pub use heading::set_heading;
 pub use inline::toggle_inline;
 pub use link::insert_link;
 pub use list::indent_list;
+pub use list::paste_list_item;
 pub use list::smart_enter;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

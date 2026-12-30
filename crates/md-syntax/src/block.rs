@@ -13,6 +13,7 @@ mod table;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+pub use container::LeadingListItem;
 pub use container::LineContainerPrefix;
 use container::LineCursor;
 pub use container::ParsedListMarker;
@@ -21,9 +22,13 @@ use container::extract_task_marker;
 pub use container::line_container_prefix;
 pub use container::line_continuation_prefix;
 use container::lists_compatible;
+pub use container::parse_leading_list_item;
 pub use container::parse_list_marker;
 pub use container::parse_task_marker;
+pub use container::rebase_list_item;
 pub use container::starts_footnote_def;
+#[cfg(test)]
+use container::strip_list_container_prefix;
 use container::try_consume_blockquote;
 use container::try_consume_footnote_def;
 use container::try_consume_list_marker;
@@ -50,8 +55,11 @@ pub use line_chain::LineContainer;
 pub use line_chain::LineContainerChain;
 pub use line_chain::LineContainerKind;
 pub use line_chain::LineListItem;
+pub use line_chain::ListContainerPrefix;
 pub use line_chain::ListIndentGuide;
+pub use line_chain::PendingEmptyListItem;
 pub use line_chain::line_container_chain;
+pub use line_chain::line_container_chain_with_options;
 use table::count_row_cells;
 pub(crate) use table::parse_delimiter_row;
 use table::try_parse_table_row;
@@ -1848,11 +1856,14 @@ fn build_text_lines(
 mod tests {
     use super::frontmatter_end;
     use super::leading_frontmatter;
+    use super::line_container_chain;
     use super::line_container_prefix;
     use super::line_continuation_prefix;
     use super::parse_blocks;
+    use super::parse_leading_list_item;
     use super::parse_list_marker;
     use super::parse_task_marker;
+    use super::strip_list_container_prefix;
     use crate::ast::AlertKind;
     use crate::ast::Alignment;
     use crate::ast::Block;
@@ -3220,5 +3231,241 @@ mod tests {
         };
         assert!(header.has_leading_pipe);
         assert!(!rows[0].has_leading_pipe);
+    }
+
+    #[test]
+    fn parses_leading_list_items_strips_prefixes_and_detects_pending_markers() {
+        let bullet = parse_leading_list_item("    - [x] item\n      cont").expect("bullet");
+        assert_eq!(bullet.kind, ListKind::Bullet { marker: b'-' });
+        assert_eq!(bullet.marker_start, 4);
+        assert_eq!(bullet.pre_quote_indent_cols, 0);
+        assert_eq!(bullet.quote_depth, 0);
+        assert_eq!(bullet.indent_cols, 4);
+        assert!(!bullet.is_empty_item);
+
+        let quoted = parse_leading_list_item("    > > 2) item").expect("quoted");
+        assert_eq!(
+            quoted.kind,
+            ListKind::Ordered {
+                start: 2,
+                delimiter: b')',
+            }
+        );
+        assert_eq!(quoted.pre_quote_indent_cols, 4);
+        assert_eq!(quoted.quote_depth, 2);
+        assert_eq!(quoted.indent_cols, 0);
+        assert_eq!(&"    > > 2) item"[quoted.marker_start..], "2) item");
+
+        let tab_quoted = parse_leading_list_item(">\t- item").expect("tab quoted");
+        assert_eq!(tab_quoted.quote_depth, 1);
+        assert_eq!(tab_quoted.indent_cols, 2);
+        assert_eq!(&">\t- item"[tab_quoted.marker_start..], "- item");
+
+        let empty = parse_leading_list_item("  -   ").expect("empty");
+        assert!(empty.is_empty_item);
+
+        for rejected in [
+            "", "\n- item", "hello", "-foo", "---", "- - -", "* * *", "> ---", "> quote",
+        ] {
+            assert!(
+                parse_leading_list_item(rejected).is_none(),
+                "expected None for {rejected:?}"
+            );
+        }
+
+        // Prefix stripping handles spaces, split tabs, quotes, and clamping.
+        fn strip(
+            line: &str,
+            pre_q: usize,
+            q: usize,
+            indent: usize,
+        ) -> (usize, &str) {
+            let s = strip_list_container_prefix(line, pre_q, q, indent);
+            (s.leading_spaces, s.rest)
+        }
+        assert_eq!(strip("    cont", 0, 0, 2), (0, "  cont"));
+        assert_eq!(strip("\tcont", 0, 0, 2), (2, "cont"));
+        assert_eq!(strip("\t\t- child", 0, 0, 2), (2, "\t- child"));
+        assert_eq!(strip("  outer", 0, 0, 4), (0, "outer"));
+        assert_eq!(strip("    ", 0, 0, 4), (0, ""));
+        assert_eq!(strip(">   cont", 0, 1, 0), (0, "  cont"));
+        assert_eq!(strip(">\t  cont", 0, 1, 2), (0, "  cont"));
+        assert_eq!(strip(">", 0, 1, 0), (0, ""));
+        assert_eq!(strip("> ", 0, 1, 0), (0, ""));
+        assert_eq!(strip("> - outer", 0, 2, 0), (0, "- outer"));
+        assert_eq!(strip("    > literal", 0, 1, 0), (0, "    > literal"));
+        assert_eq!(strip("    > - two", 2, 1, 0), (0, "- two"));
+        assert_eq!(strip("      > literal", 2, 1, 0), (0, "    > literal"));
+        assert_eq!(strip("    >   cont", 4, 1, 0), (0, "  cont"));
+        assert_eq!(strip("    cont", 4, 1, 0), (0, "cont"));
+
+        // `LineContainerChain` exposes list container prefixes, pending empty
+        // list markers after paragraphs, and paragraph-interruption status.
+        let nested_src = "> - parent\n>   - first\n>   - ";
+        let nested_doc = parse_blocks(nested_src, Options::extended());
+        let nested_line = TextRange::new(23, nested_src.len());
+        let nested_chain = line_container_chain(nested_src, &nested_doc.blocks, nested_line);
+        let nested_prefix = nested_chain
+            .list_item_container_prefix
+            .as_ref()
+            .expect("nested prefix");
+        assert_eq!(nested_prefix.continuation, ">   ");
+        assert_eq!(nested_prefix.blank, ">");
+        assert!(!nested_chain.interrupts_paragraph);
+
+        let tight_quote_src = "> para\n>- ";
+        let tight_quote_doc = parse_blocks(tight_quote_src, Options::extended());
+        let tight_quote_line = TextRange::new(7, tight_quote_src.len());
+        let tight_quote_chain =
+            line_container_chain(tight_quote_src, &tight_quote_doc.blocks, tight_quote_line);
+        let tight_pending = tight_quote_chain
+            .pending_empty_list_item
+            .as_ref()
+            .expect("tight quote pending");
+        assert_eq!(tight_pending.container_prefix.continuation, "> ");
+        assert_eq!(tight_pending.container_prefix.blank, ">");
+
+        let pending_nested_src = "> - parent\n>   - ";
+        let pending_nested_doc = parse_blocks(pending_nested_src, Options::extended());
+        let pending_nested_line = TextRange::new(11, pending_nested_src.len());
+        let pending_nested_chain = line_container_chain(
+            pending_nested_src,
+            &pending_nested_doc.blocks,
+            pending_nested_line,
+        );
+        assert!(pending_nested_chain.pending_empty_list_item.is_some());
+        assert!(pending_nested_chain.interrupts_paragraph);
+
+        let pending_src = "paragraph\n- ";
+        let pending_doc = parse_blocks(pending_src, Options::extended());
+        let pending_line = TextRange::new(10, pending_src.len());
+        let pending_chain = line_container_chain(pending_src, &pending_doc.blocks, pending_line);
+        let pending = pending_chain
+            .pending_empty_list_item
+            .expect("pending empty bullet");
+        assert_eq!(pending.kind, ListKind::Bullet { marker: b'-' });
+        assert_eq!(pending.marker, TextRange::new(10, 11));
+        assert_eq!(pending.prefix_end, 12);
+        assert!(pending_chain.interrupts_paragraph);
+
+        let task_pending_src = "1. parent\n   2. [ ] ";
+        let task_pending_doc = parse_blocks(task_pending_src, Options::extended());
+        let task_pending_line = TextRange::new(10, task_pending_src.len());
+        let task_pending_chain = line_container_chain(
+            task_pending_src,
+            &task_pending_doc.blocks,
+            task_pending_line,
+        );
+        let task_pending = task_pending_chain
+            .pending_empty_list_item
+            .expect("pending ordered task");
+        assert_eq!(
+            task_pending.kind,
+            ListKind::Ordered {
+                start: 2,
+                delimiter: b'.',
+            }
+        );
+        assert!(task_pending_chain.interrupts_paragraph);
+
+        // Pending task marker detection respects parser task-list options.
+        let ext_task_src = "para\n2. [~] ";
+        let ext_task_line = TextRange::new(5, ext_task_src.len());
+        let cm_doc = parse_blocks(ext_task_src, Options::commonmark());
+        assert!(
+            super::line_container_chain_with_options(
+                ext_task_src,
+                &cm_doc.blocks,
+                ext_task_line,
+                Options::commonmark(),
+            )
+            .pending_empty_list_item
+            .is_none()
+        );
+        let gfm_doc = parse_blocks(ext_task_src, Options::gfm());
+        assert!(
+            super::line_container_chain_with_options(
+                ext_task_src,
+                &gfm_doc.blocks,
+                ext_task_line,
+                Options::gfm(),
+            )
+            .pending_empty_list_item
+            .is_none()
+        );
+        let ext_doc = parse_blocks(ext_task_src, Options::extended());
+        assert!(
+            super::line_container_chain_with_options(
+                ext_task_src,
+                &ext_doc.blocks,
+                ext_task_line,
+                Options::extended(),
+            )
+            .pending_empty_list_item
+            .is_some()
+        );
+        let gfm_task_src = "para\n2. [ ] ";
+        let gfm_task_line = TextRange::new(5, gfm_task_src.len());
+        let cm_gfm_doc = parse_blocks(gfm_task_src, Options::commonmark());
+        assert!(
+            super::line_container_chain_with_options(
+                gfm_task_src,
+                &cm_gfm_doc.blocks,
+                gfm_task_line,
+                Options::commonmark(),
+            )
+            .pending_empty_list_item
+            .is_none()
+        );
+        let gfm_std_doc = parse_blocks(gfm_task_src, Options::gfm());
+        assert!(
+            super::line_container_chain_with_options(
+                gfm_task_src,
+                &gfm_std_doc.blocks,
+                gfm_task_line,
+                Options::gfm(),
+            )
+            .pending_empty_list_item
+            .is_some()
+        );
+
+        // Repeated markers on long lines rebase in linear time without
+        // rescanning suffixes for thematic breaks.
+        let mut long_line = "- ".repeat(5_000);
+        long_line.push('x');
+        let long_leading = parse_leading_list_item(&long_line).expect("long list line");
+        let empty_prefix = super::ListContainerPrefix {
+            continuation: String::new(),
+            blank: String::new(),
+        };
+        assert_eq!(
+            super::rebase_list_item(long_leading, &empty_prefix, "\n"),
+            long_line
+        );
+
+        // Non-marker paragraph continuations starting with digits or markers
+        // are rejected without matching as pending empty list items.
+        for non_pending in [
+            "para\n2026 was a great year",
+            "para\n1234567890. too many digits",
+            "para\n2. [ ] has text",
+            "para\n2.     [ ]",
+        ] {
+            let doc = parse_blocks(non_pending, Options::extended());
+            let line = TextRange::new(5, non_pending.len());
+            assert!(
+                line_container_chain(non_pending, &doc.blocks, line)
+                    .pending_empty_list_item
+                    .is_none(),
+                "expected no pending item for {non_pending:?}"
+            );
+        }
+
+        // Leading blank lines before a list item must not report
+        // `interrupts_paragraph`.
+        let leading_blank = "\n- ";
+        let lb_doc = parse_blocks(leading_blank, Options::extended());
+        let lb_chain = line_container_chain(leading_blank, &lb_doc.blocks, TextRange::new(1, 3));
+        assert!(!lb_chain.interrupts_paragraph);
     }
 }

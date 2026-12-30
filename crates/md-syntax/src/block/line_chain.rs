@@ -6,11 +6,14 @@
 //! syntax in callers.
 
 use super::container::empty_list_item_allows_next_line_source;
+use super::container::parse_task_marker;
 use crate::ast::Block;
 use crate::ast::BlockKind;
+use crate::ast::HeadingStyle;
 use crate::ast::ListItem;
 use crate::ast::ListKind;
 use crate::ast::TaskMarker;
+use crate::options::Options;
 use crate::source::TextSource;
 use crate::span::TextRange;
 use crate::text::advance_columns;
@@ -44,6 +47,12 @@ pub struct LineContainerChain {
     /// matching indentation (for example `"  "`, `"   "`, `">   "`, `"    "`),
     /// present whenever `previous_sibling` is `Some`.
     pub previous_sibling_continuation: Option<String>,
+    /// Continuation and blank-line prefixes placed before the innermost active
+    /// list item's marker on subsequent lines (for example `""`/`""`,
+    /// `"  "`/`""`, `"> "`/`">"`, `"  > "`/`"  >"`, or `"    "`/`""` for a
+    /// same-line footnote), present whenever a list item is active in
+    /// `containers`.
+    pub list_item_container_prefix: Option<ListContainerPrefix>,
     /// Exact line prefix to start the next sibling of the innermost active list
     /// item on a new line (for example `"- "`, `"2. "`, `"- [ ] "`, `"> 2. "`),
     /// present whenever a list item is active in `containers`.
@@ -64,6 +73,46 @@ pub struct LineContainerChain {
     /// True when the innermost active list item directly owns a non-suppressed
     /// leaf block on this line (paragraph, heading, or link definition).
     pub owns_leaf_content: bool,
+    /// Empty list item marker on this line that did not open a `ListItem`
+    /// because it follows a paragraph (CommonMark 5.2 forbids empty items and
+    /// ordered items starting at `!= 1` from interrupting a paragraph, and a
+    /// lone `-` line becomes a Setext heading underline until text is added).
+    pub pending_empty_list_item: Option<PendingEmptyListItem>,
+    /// True when the started or pending list item on this line immediately
+    /// follows a `Paragraph` in the same container with no intervening blank
+    /// line, so CommonMark 5.2 paragraph-interruption rules apply (ordered
+    /// lists must start at `1`, and empty items cannot interrupt).
+    pub interrupts_paragraph: bool,
+}
+
+/// Continuation and blank-line prefixes for lines inside a list item's
+/// enclosing container chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListContainerPrefix {
+    /// Prefix for non-blank continuation lines at the list marker's container
+    /// level, including the optional separating space after a trailing `>` so
+    /// subsequent indentation is not consumed as the blockquote separator.
+    pub continuation: String,
+    /// Prefix for blank lines inside the same enclosing blockquote chain
+    /// (empty when no blockquote encloses the list item).
+    pub blank: String,
+}
+
+/// An empty list item marker on a paragraph continuation or Setext underline
+/// line that CommonMark prevented from opening a `ListItem`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEmptyListItem {
+    /// Byte range of the item's marker token (`-`, `*`, `+`, `1.`, `10)`).
+    pub marker: TextRange,
+    /// Bullet or ordered list kind for this marker.
+    pub kind: ListKind,
+    /// Byte offset where the marker prefix (including one optional separating
+    /// space/tab and any empty task checkbox + optional space/tab) ends on
+    /// this line.
+    pub prefix_end: usize,
+    /// Continuation and blank-line prefixes for lines placed at this marker's
+    /// container level.
+    pub container_prefix: ListContainerPrefix,
 }
 
 impl LineContainerChain {
@@ -254,7 +303,8 @@ enum RawAncestor<'a> {
 }
 
 /// Resolves the active container chain, sibling list item, continuation
-/// prefixes, and indentation guides for `line` from full-document `blocks`.
+/// prefixes, and indentation guides for `line` from full-document `blocks`
+/// using `Options::extended()`.
 ///
 /// # Panics
 ///
@@ -265,11 +315,28 @@ pub fn line_container_chain(
     blocks: &[Block],
     line: TextRange,
 ) -> LineContainerChain {
+    line_container_chain_with_options(source, blocks, line, Options::extended())
+}
+
+/// Resolves the active container chain, sibling list item, continuation
+/// prefixes, and indentation guides for `line` from full-document `blocks`
+/// using the given parser `options`.
+///
+/// # Panics
+///
+/// Panics if `line.end() > source.byte_len()` or if `line` endpoints are not
+/// on UTF-8 character boundaries of `source`.
+pub fn line_container_chain_with_options(
+    source: &(impl TextSource + ?Sized),
+    blocks: &[Block],
+    line: TextRange,
+    options: Options,
+) -> LineContainerChain {
     let view = BlockView::Blocks {
         blocks,
         base_offset: 0,
     };
-    resolve_line_container_chain(&source, view, line, None, || view)
+    resolve_line_container_chain(&source, view, line, options, None, || view)
 }
 
 struct LineWalkState<'a> {
@@ -290,6 +357,9 @@ struct LineWalkState<'a> {
     innermost_list_owner: bool,
     owns_leaf_content: bool,
     inside_leaf_block: bool,
+    inside_paragraph: bool,
+    started_list_interrupts_paragraph: bool,
+    check_root_preceding_paragraph: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,8 +451,9 @@ pub(crate) fn resolve_line_container_chain<'a>(
     source: &dyn TextSource,
     view: BlockView<'a>,
     line: TextRange,
+    options: Options,
     top_level_preceding: Option<&TopLevelPrecedingItem>,
-    view_before_line: impl FnOnce() -> BlockView<'a>,
+    view_before_line: impl Fn() -> BlockView<'a>,
 ) -> LineContainerChain {
     let line_start = line.start();
     let line_end = strip_line_ending(source, line);
@@ -402,6 +473,9 @@ pub(crate) fn resolve_line_container_chain<'a>(
         innermost_list_owner: false,
         owns_leaf_content: false,
         inside_leaf_block: false,
+        inside_paragraph: false,
+        started_list_interrupts_paragraph: false,
+        check_root_preceding_paragraph: false,
     };
 
     let (mut cur_blocks, base_offset): (&[Block], usize) = match view {
@@ -422,6 +496,12 @@ pub(crate) fn resolve_line_container_chain<'a>(
                 let prev_sibling = top_level_preceding
                     .filter(|p| p.same_list)
                     .map(|p| (p.kind, p.head));
+                if top_level_preceding.is_none()
+                    && line_start <= item.marker.start() + base_offset
+                    && item.marker.start() + base_offset <= line_end
+                {
+                    state.check_root_preceding_paragraph = true;
+                }
                 let children = step_into_list_item(
                     &mut state,
                     source,
@@ -498,6 +578,27 @@ pub(crate) fn resolve_line_container_chain<'a>(
                 let item = &items[item_idx];
                 if item.range.end() + base_offset <= line_start {
                     break;
+                }
+                let started_here = line_start <= item.marker.start() + base_offset
+                    && item.marker.start() + base_offset <= line_end;
+                if started_here {
+                    state.started_list_interrupts_paragraph = false;
+                    state.check_root_preceding_paragraph = false;
+                    if item_idx == 0 {
+                        if let Some(prev_block) =
+                            block_idx.checked_sub(1).and_then(|i| cur_blocks.get(i))
+                        {
+                            state.started_list_interrupts_paragraph =
+                                matches!(prev_block.kind, BlockKind::Paragraph { .. })
+                                    && empty_list_item_allows_next_line_source(
+                                        source,
+                                        prev_block.range.offset_by(base_offset),
+                                        line_start,
+                                    );
+                        } else if state.raw_ancestors.is_empty() && top_level_preceding.is_none() {
+                            state.check_root_preceding_paragraph = true;
+                        }
+                    }
                 }
                 let prev_item = if item_idx > 0 {
                     Some((
@@ -586,8 +687,16 @@ pub(crate) fn resolve_line_container_chain<'a>(
                 cur_blocks = children;
             }
             BlockKind::Paragraph { .. }
-            | BlockKind::Heading { .. }
-            | BlockKind::LinkDefinition(_) => {
+            | BlockKind::Heading {
+                style: HeadingStyle::Setext,
+                ..
+            } => {
+                state.owns_leaf_content = state.innermost_list_owner;
+                state.inside_leaf_block = true;
+                state.inside_paragraph = true;
+                break;
+            }
+            BlockKind::Heading { .. } | BlockKind::LinkDefinition(_) => {
                 state.owns_leaf_content = state.innermost_list_owner;
                 state.inside_leaf_block = true;
                 break;
@@ -607,13 +716,14 @@ pub(crate) fn resolve_line_container_chain<'a>(
     let quote_continuation =
         build_quote_continuation(source, line_start, &state.containers, &state.raw_ancestors);
 
-    let (leading_indent_cols, blank_after_quote) = compute_leading_indent_cols(
+    let (leading_indent_cols, first_non_ws) = compute_leading_indent_cols(
         source,
         line_start,
         line_end,
         state.leading_quote_end,
         state.leading_quote_marker,
     );
+    let blank_after_quote = first_non_ws == line_end;
 
     let line_is_blank_after_quote =
         !state.started_non_quote_on_line && !state.inside_leaf_block && blank_after_quote;
@@ -645,16 +755,59 @@ pub(crate) fn resolve_line_container_chain<'a>(
         }
         None => (None, None),
     };
-    let next_list_item_prefix = state.innermost_list.map(|(kind, head, ancestor_len)| {
-        let mut prefix =
-            build_item_continuation_prefix(source, &state.raw_ancestors[..ancestor_len], head)
-                .before_marker;
-        if let Some(next_marker) = next_list_marker(source, head.marker, kind, head.task.is_some())
-        {
-            prefix.push_str(&next_marker);
+    let (list_item_container_prefix, next_list_item_prefix) = match state.innermost_list {
+        Some((kind, head, ancestor_len)) => {
+            let before_marker =
+                build_item_continuation_prefix(source, &state.raw_ancestors[..ancestor_len], head)
+                    .before_marker;
+            let container_prefix = build_list_container_prefix(&before_marker);
+            let mut next = before_marker;
+            if let Some(next_marker) =
+                next_list_marker(source, head.marker, kind, head.task.is_some())
+            {
+                next.push_str(&next_marker);
+            }
+            (Some(container_prefix), Some(next))
         }
-        prefix
-    });
+        None => (None, None),
+    };
+
+    let pending_empty_list_item =
+        if state.inside_paragraph && !state.started_non_quote_on_line && !blank_after_quote {
+            detect_pending_empty_list_item(
+                source,
+                line_start,
+                first_non_ws,
+                line_end,
+                leading_indent_cols,
+                state.ancestor_cols,
+                state.raw_ancestors.len(),
+                options,
+            )
+        } else {
+            None
+        };
+
+    let interrupts_paragraph = pending_empty_list_item.is_some()
+        || state.started_list_interrupts_paragraph
+        || (state.check_root_preceding_paragraph
+            && line_start > 0
+            && match view_before_line() {
+                BlockView::Blocks {
+                    blocks,
+                    base_offset,
+                } => blocks
+                    .partition_point(|b| b.range.start() + base_offset < line_start)
+                    .checked_sub(1)
+                    .map(|idx| &blocks[idx])
+                    .is_some_and(|prev| {
+                        let range = prev.range.offset_by(base_offset);
+                        range.end() <= line_start
+                            && matches!(prev.kind, BlockKind::Paragraph { .. })
+                            && empty_list_item_allows_next_line_source(source, range, line_start)
+                    }),
+                _ => false,
+            });
 
     LineContainerChain {
         containers: state.containers,
@@ -663,10 +816,154 @@ pub(crate) fn resolve_line_container_chain<'a>(
         quote_continuation,
         previous_sibling,
         previous_sibling_continuation,
+        list_item_container_prefix,
         next_list_item_prefix,
         indent_guides: state.indent_guides,
         is_blank_list_continuation,
         owns_leaf_content: state.owns_leaf_content,
+        pending_empty_list_item,
+        interrupts_paragraph,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_pending_empty_list_item(
+    source: &dyn TextSource,
+    line_start: usize,
+    marker_start: usize,
+    line_end: usize,
+    leading_indent_cols: usize,
+    ancestor_cols: usize,
+    ancestor_depth: usize,
+    options: Options,
+) -> Option<PendingEmptyListItem> {
+    // Only lines at 0..=3 columns past the matched container chain (and below
+    // `MAX_CONTAINER_DEPTH`) can open a list item interrupting the paragraph.
+    if ancestor_depth >= super::MAX_CONTAINER_DEPTH
+        || !(ancestor_cols..=ancestor_cols + 3).contains(&leading_indent_cols)
+        || marker_start >= line_end
+    {
+        return None;
+    }
+    let first = source.byte_at(marker_start)?;
+    let (kind, marker_bytes) = match first {
+        b'-' | b'*' | b'+' => (ListKind::Bullet { marker: first }, 1),
+        b'0'..=b'9' => {
+            let mut digits = 0usize;
+            let mut start = 0u64;
+            while digits < 9 && marker_start + digits < line_end {
+                let Some(b @ b'0'..=b'9') = source.byte_at(marker_start + digits) else {
+                    break;
+                };
+                start = start * 10 + u64::from(b - b'0');
+                digits += 1;
+            }
+            if marker_start + digits >= line_end {
+                return None;
+            }
+            let delim = source.byte_at(marker_start + digits)?;
+            if !matches!(delim, b'.' | b')') {
+                return None;
+            }
+            (
+                ListKind::Ordered {
+                    start,
+                    delimiter: delim,
+                },
+                digits + 1,
+            )
+        }
+        _ => return None,
+    };
+
+    let marker_end = marker_start + marker_bytes;
+    let marker = TextRange::new(marker_start, marker_end);
+    // CommonMark requires horizontal whitespace or EOL right after the marker.
+    if marker_end < line_end && !matches!(source.byte_at(marker_end), Some(b' ' | b'\t')) {
+        return None;
+    }
+
+    let mut after_ws = marker_end;
+    while after_ws < line_end && matches!(source.byte_at(after_ws), Some(b' ' | b'\t')) {
+        after_ws += 1;
+    }
+    let ws_bytes = after_ws - marker_end;
+
+    if after_ws == line_end {
+        let prefix_end = if ws_bytes > 0 {
+            marker_end + 1
+        } else {
+            marker_end
+        };
+        let raw_prefix = source.slice_range(TextRange::new(line_start, marker_start));
+        return Some(PendingEmptyListItem {
+            marker,
+            kind,
+            prefix_end,
+            container_prefix: build_list_container_prefix(&raw_prefix),
+        });
+    }
+
+    // Also recognize non-interrupting ordered task markers without text (for
+    // example `1. parent\n   2. [ ] `), matching CommonMark's `<= 4` padding
+    // column limit before a paragraph task checkbox and respecting the active
+    // task-list options.
+    if !options.task_lists
+        || ws_bytes == 0
+        || ws_bytes > 4
+        || source.byte_at(after_ws) != Some(b'[')
+    {
+        return None;
+    }
+    if after_ws + 3 > line_end || source.byte_at(after_ws + 2) != Some(b']') {
+        return None;
+    }
+    let task_end = after_ws + 3;
+    let mut scan = task_end;
+    while scan < line_end {
+        if !matches!(source.byte_at(scan), Some(b' ' | b'\t')) {
+            return None;
+        }
+        scan += 1;
+    }
+    let task_slice = source.slice_range(TextRange::new(after_ws, task_end));
+    parse_task_marker(&task_slice, options.extended_task_lists)?;
+
+    let raw_prefix = source.slice_range(TextRange::new(line_start, marker_start));
+    let after_marker_col = advance_columns(0, &raw_prefix) + marker_bytes;
+    let ws_slice = source.slice_range(TextRange::new(marker_end, after_ws));
+    let pad_cols = advance_columns(after_marker_col, &ws_slice) - after_marker_col;
+    if pad_cols > 4 {
+        return None;
+    }
+    let prefix_end = if task_end < line_end {
+        task_end + 1
+    } else {
+        task_end
+    };
+    Some(PendingEmptyListItem {
+        marker,
+        kind,
+        prefix_end,
+        container_prefix: build_list_container_prefix(&raw_prefix),
+    })
+}
+
+fn build_list_container_prefix(raw_before_marker: &str) -> ListContainerPrefix {
+    let mut continuation = raw_before_marker.to_owned();
+    // CommonMark consumes one optional space after `>` as part of the
+    // blockquote marker. Ensure a trailing `>` has a separating space so
+    // continuation indentation after it is preserved.
+    if continuation.ends_with('>') {
+        continuation.push(' ');
+    }
+    let blank = match continuation.rfind('>') {
+        Some(idx) => continuation[..=idx].to_owned(),
+        None => String::new(),
+    };
+    ListContainerPrefix {
+        continuation,
+        blank,
     }
 }
 
@@ -828,15 +1125,15 @@ fn list_indent_guide(
 /// Measures leading indentation columns on `line` after its leading blockquote
 /// prefix in a single pass using CommonMark 4-column tab stops and the
 /// 1-column optional blockquote separator (preserving remaining virtual spaces
-/// from a tab after `>`), and reports whether `leading_quote_end..line_end` is
-/// blank.
+/// from a tab after `>`), and returns `(indent_cols, first_non_ws)` where
+/// `first_non_ws == line_end` when `leading_quote_end..line_end` is blank.
 fn compute_leading_indent_cols(
     source: &dyn TextSource,
     line_start: usize,
     line_end: usize,
     leading_quote_end: usize,
     leading_quote_marker: Option<TextRange>,
-) -> (usize, bool) {
+) -> (usize, usize) {
     let (mut col, quote_sep_col) = match leading_quote_marker {
         Some(marker) => {
             let before_gt = source.slice_range(TextRange::new(line_start, marker.end()));
@@ -865,7 +1162,7 @@ fn compute_leading_indent_cols(
         pos += 1;
     }
 
-    (col.saturating_sub(quote_sep_col), pos == line_end)
+    (col.saturating_sub(quote_sep_col), pos)
 }
 
 /// Computes the continuation prefixes for `item` from its parser-emitted

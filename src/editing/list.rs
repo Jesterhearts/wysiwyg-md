@@ -1,11 +1,16 @@
 use std::ops::Range;
 
 use crop::Rope;
+use md_syntax::LeadingListItem;
+use md_syntax::LineContainer;
 use md_syntax::LineContainerChain;
 use md_syntax::LineContainerKind;
 use md_syntax::LineListItem;
+use md_syntax::ListKind;
+use md_syntax::rebase_list_item;
 use md_syntax::text::advance_columns;
 use md_syntax::text::consume_indent;
+use md_syntax::thematic_break_marker;
 
 use super::EditDelta;
 use super::EditOp;
@@ -65,6 +70,155 @@ pub fn smart_enter(
         return Some(op);
     }
     blank_list_continuation_clear(&chain, cursor, line_start, &line)
+}
+
+/// Replaces an empty list entry when pasting a list item whose list type
+/// (bullet vs ordered) matches the target entry, rebasing leading blockquote
+/// markers and indentation onto the target entry's container prefix.
+///
+/// # Design and Scope
+///
+/// This uses straightline line-based container prefix rebasing inside the
+/// target container frame (matching `indent_list`) rather than an AST
+/// re-serializer:
+///
+/// - Line 0 replaces the empty entry's marker with the pasted item starting at
+///   its marker, preserving the user's pasted marker and text verbatim.
+/// - Continuation lines strip up to the copied item's leading blockquote depth
+///   and indentation columns (clamping outdented lines at column 0 inside the
+///   target container so paste never escapes enclosing lists or blockquotes)
+///   and prepend the target entry's container prefix (or quote-only prefix on
+///   blank lines inside blockquotes).
+/// - Intentional contract boundaries: this does not attempt CommonMark AST
+///   isomorphism on contrived multi-block inputs (such as lazy continuations
+///   resembling block openers, mixed-indent sibling HTML blocks, or standalone
+///   task markers after link definitions), does not rewrite interior `\t`
+///   characters when columns shift modulo 4 (matching `indent_list` and
+///   ordinary paste, and avoiding corruption of literal tabs inside code blocks
+///   or HTML), and does not synthesize closing fences, HTML closing tags, or
+///   extra blank lines before existing document content. Normal Markdown rules
+///   apply to the resulting text, matching typing or ordinary paste.
+pub fn paste_list_item(
+    text: &Rope,
+    selection: Selection,
+    leading: LeadingListItem<'_>,
+    newline: &str,
+    preview: &Preview,
+) -> Option<EditOp> {
+    let len = text.byte_len();
+    let range = selection.range();
+    let start = range.start.min(len);
+    let end = range.end.min(len);
+    if preview.block_context_at(start) == BlockContext::Suppressed {
+        return None;
+    }
+
+    let (line_start, line) = markdown_line_at(text, start);
+    let line_content_end = line_start + line.len();
+    if end > line_content_end {
+        return None;
+    }
+
+    let chain = preview.line_containers(line_start..line_content_end);
+    let (target_kind, marker_start, prefix_end, target_prefix) =
+        match chain.innermost_started_container() {
+            Some(LineContainer {
+                prefix_end,
+                kind: LineContainerKind::ListItem(item),
+                ..
+            }) => {
+                if item.has_content {
+                    return None;
+                }
+                (
+                    item.kind,
+                    item.marker.start(),
+                    *prefix_end,
+                    chain.list_item_container_prefix.as_ref()?,
+                )
+            }
+            _ => {
+                let pending = chain.pending_empty_list_item.as_ref()?;
+                (
+                    pending.kind,
+                    pending.marker.start(),
+                    pending.prefix_end,
+                    &pending.container_prefix,
+                )
+            }
+        };
+    if !same_list_type(target_kind, leading.kind) || start < prefix_end {
+        return None;
+    }
+    if chain.interrupts_paragraph
+        && (leading.is_empty_item
+            || matches!(leading.kind, ListKind::Ordered { start, .. } if start != 1))
+    {
+        return None;
+    }
+    let after_prefix = &line[prefix_end.saturating_sub(line_start).min(line.len())..];
+    if !after_prefix.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+        return None;
+    }
+
+    let replace_start = marker_start.clamp(line_start, line_content_end);
+    let retained_prefix = &line[..replace_start - line_start];
+    let replacement = rebase_list_item(leading, target_prefix, newline);
+    if composed_first_line_forms_thematic_break(retained_prefix, &replacement, line_start, &chain) {
+        return None;
+    }
+    let next_cursor = replace_start + replacement.len();
+    Some(EditOp::single(
+        replace_start..line_content_end,
+        replacement,
+        Selection::at(next_cursor),
+    ))
+}
+
+/// Returns true if combining `retained_prefix` with the first line of
+/// `replacement` turns any active container segment on the line into a
+/// CommonMark thematic break (for example pasting `- -` into `- * ` to form
+/// `- - -`).
+fn composed_first_line_forms_thematic_break(
+    retained_prefix: &str,
+    replacement: &str,
+    line_start: usize,
+    chain: &LineContainerChain,
+) -> bool {
+    let first_line = replacement
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or(replacement);
+    let mut composed = String::with_capacity(retained_prefix.len() + first_line.len());
+    composed.push_str(retained_prefix);
+    composed.push_str(first_line);
+
+    let checks_as_rule = |abs_offset: usize| {
+        let rel = abs_offset.saturating_sub(line_start).min(composed.len());
+        thematic_break_marker(&composed[rel..]).is_some()
+    };
+
+    chain.containers.iter().any(|c| {
+        checks_as_rule(c.line_start)
+            || match &c.kind {
+                LineContainerKind::ListItem(item) if item.started_on_line => {
+                    checks_as_rule(item.marker.start())
+                }
+                LineContainerKind::BlockQuote { .. } => checks_as_rule(c.prefix_end),
+                _ => false,
+            }
+    })
+}
+
+fn same_list_type(
+    a: ListKind,
+    b: ListKind,
+) -> bool {
+    matches!(
+        (a, b),
+        (ListKind::Bullet { .. }, ListKind::Bullet { .. })
+            | (ListKind::Ordered { .. }, ListKind::Ordered { .. })
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2888,5 +3042,303 @@ mod tests {
             press(&mut ord_rt, KeyCode::BackTab, KeyModifiers::SHIFT);
             assert_eq!(ord_rt.tabs[0].document.source(), src, "{src:?}");
         }
+    }
+
+    #[test]
+    fn paste_list_item_replaces_empty_matching_entry_and_rebases_prefixes() {
+        use crossterm::event::Event;
+        use crossterm::event::KeyEvent;
+
+        let paste_into = |src: &str, cursor: usize, clip: &str| -> (String, usize) {
+            let mut ed = crate::editor::Editor::new(
+                vec![Tab::new("paste.md".into(), Document::new(src.into()))],
+                false,
+            );
+            ed.tabs[0].selection = Selection::at(cursor);
+            ed.send(Event::Paste(clip.into()), 80, 24, Instant::now());
+            (
+                ed.tabs[0].document.source().to_owned(),
+                ed.tabs[0].selection.cursor,
+            )
+        };
+
+        for (src, clip, expected) in [
+            // Matching bullet markers and task checkboxes replace the empty
+            // entry with the pasted item's marker and checkbox.
+            ("- ", "- foo", "- foo"),
+            ("- ", "* foo", "* foo"),
+            ("* ", "+ foo", "+ foo"),
+            ("- [ ] ", "- [x] done", "- [x] done"),
+            ("- [ ] ", "- plain", "- plain"),
+            ("- ", "- [~] wip", "- [~] wip"),
+            ("- ", "- [/] wip", "- [/] wip"),
+            ("- ", "- [-] dropped", "- [-] dropped"),
+            ("-", "- foo", "- foo"),
+            ("- ", "-", "-"),
+            // Matching ordered markers replace with the pasted ordered marker.
+            ("1. ", "1. foo", "1. foo"),
+            ("2. ", "1. foo", "1. foo"),
+            ("1. ", "3) foo", "3) foo"),
+            ("1. [ ] ", "2. [x] done", "2. [x] done"),
+            // Indentation rebasing for nested targets and indented clipboards.
+            ("- parent\n  - ", "- child", "- parent\n  - child"),
+            ("- parent\n  - ", "    - child", "- parent\n  - child"),
+            ("- ", "    - child", "- child"),
+            (
+                "- parent\n  - ",
+                "- item\n  cont\n  - sub",
+                "- parent\n  - item\n    cont\n    - sub",
+            ),
+            (
+                "- ",
+                "    - item\n      cont\n      - sub",
+                "- item\n  cont\n  - sub",
+            ),
+            // Sibling list items and blank lines rebase onto the target frame.
+            (
+                "- parent\n  - ",
+                "- one\n- two",
+                "- parent\n  - one\n  - two",
+            ),
+            (
+                "- parent\n  - ",
+                "- one\n\n- two",
+                "- parent\n  - one\n\n  - two",
+            ),
+            // Blockquote rebasing keeps pasted content inside enclosing quotes.
+            ("> - ", "- item", "> - item"),
+            ("> - ", "- one\n- two", "> - one\n> - two"),
+            ("> - ", "- one\n\n- two", "> - one\n>\n> - two"),
+            ("- ", "> - one\n> - two", "- one\n- two"),
+            ("- ", "> - one\n>\n> - two", "- one\n\n- two"),
+            ("- ", "  > - one\n    > - two", "- one\n- two"),
+            (
+                "> - parent\n>   - ",
+                "> > - item\n> >   cont",
+                "> - parent\n>   - item\n>     cont",
+            ),
+            ("- ", ">\t    - item\n>\t      cont", "- item\n  cont"),
+            // Outdented clipboard lines clamp inside the target container so
+            // paste never escapes an enclosing list or blockquote.
+            (
+                "- parent\n  - ",
+                "    - item\n  outer",
+                "- parent\n  - item\n  outer",
+            ),
+            ("> - ", "> > - item\n> outer", "> - item\n> outer"),
+            // Split tabs across the stripped outer container prefix emit
+            // remaining spaces; interior tabs (including inside fenced and
+            // indented code blocks) are preserved verbatim, matching
+            // `indent_list` and ordinary paste.
+            ("- ", "  - item\n\tcont", "- item\n  cont"),
+            ("> - ", "-     \tcommand", "> -     \tcommand"),
+            (
+                "> - ",
+                "-     first\n      \tsecond",
+                "> -     first\n>       \tsecond",
+            ),
+            (
+                "- parent\n  - ",
+                "- x\n  ```\n  \tcode\n  \t\n  ```",
+                "- parent\n  - x\n    ```\n    \tcode\n    \t\n    ```",
+            ),
+            ("> 1. ", "10. x\n\t- child", "> 10. x\n> \t- child"),
+            ("- ", "    - a\n    ", "- a\n"),
+            // Same-line nested containers and footnotes keep their prefix.
+            ("- > - ", "- one\n- two", "- > - one\n  > - two"),
+            ("[^note]: - ", "- one\n- two", "[^note]: - one\n    - two"),
+            // Pending empty list markers on paragraph continuation lines.
+            ("paragraph\n- ", "- item", "paragraph\n- item"),
+            ("> para\n> - ", "- item", "> para\n> - item"),
+            ("> para\n>- ", "- one\n  cont", "> para\n>- one\n>   cont"),
+            (
+                "1. parent\n   2. [ ] ",
+                "1. [x] child",
+                "1. parent\n   1. [x] child",
+            ),
+        ] {
+            let (actual, cursor) = paste_into(src, src.len(), clip);
+            assert_eq!(actual, expected, "src={src:?}, clip={clip:?}");
+            assert_eq!(
+                cursor,
+                expected.len(),
+                "cursor for src={src:?}, clip={clip:?}"
+            );
+        }
+
+        // Cursor before trailing spaces in `-   ` still replaces the entire
+        // empty item cleanly.
+        let (actual, cursor) = paste_into("-   ", 2, "- item");
+        assert_eq!(actual, "- item");
+        assert_eq!(cursor, 6);
+
+        // Trailing newlines inside blockquotes keep the blank line inside the
+        // quote so existing quoted items stay in the same blockquote.
+        let (quoted_trailing_nl, _) = paste_into("> - \n> - existing", 4, "- item\n");
+        assert_eq!(quoted_trailing_nl, "> - item\n>\n> - existing");
+
+        // Intentional contract: line-based rebasing does not synthesize blank
+        // lines before following paragraphs (matching typing after `- `).
+        let (following_para, _) = paste_into("- \nexisting", 2, "- item");
+        assert_eq!(following_para, "- item\nexisting");
+
+        // Mismatched list types, thematic breaks, plain text, non-empty items,
+        // leading blank lines, paragraph-interruption violations, composed
+        // thematic breaks, and suppressed contexts fall back to normal paste.
+        for (src, cursor, clip, expected) in [
+            ("- ", 2, "1. ordered", "- 1. ordered"),
+            ("1. ", 3, "- bullet", "1. - bullet"),
+            ("- [ ] ", 6, "1. [ ] ordered", "- [ ] 1. [ ] ordered"),
+            ("1. [ ] ", 7, "- [ ] bullet", "1. [ ] - [ ] bullet"),
+            ("- ", 2, "hello", "- hello"),
+            ("- ", 2, "-foo", "- -foo"),
+            ("- ", 2, "---", "- ---"),
+            ("- ", 2, "- - -", "- - - -"),
+            ("- ", 2, "* * *", "- * * *"),
+            ("- ", 2, "\n- item", "- \n- item"),
+            ("- ", 2, "> quote", "- > quote"),
+            ("- existing", 10, "- other", "- existing- other"),
+            ("- existing", 2, "- other", "- - otherexisting"),
+            ("- ", 0, "- before", "- before- "),
+            ("- ", 1, "- mid", "-- mid "),
+            ("- \n  child", 2, "- item", "- - item\n  child"),
+            ("- \n  - nested", 2, "- item", "- - item\n  - nested"),
+            ("-\n  [x] task", 1, "- item", "-- item\n  [x] task"),
+            ("- > ", 4, "- item", "- > - item"),
+            ("```\n- \n```", 6, "- item", "```\n- - item\n```"),
+            (
+                "---\ntags:\n  - \n---",
+                14,
+                "- item",
+                "---\ntags:\n  - - item\n---",
+            ),
+            ("- `code\n- `", 10, "- item", "- `code\n- - item`"),
+            ("para\n    - ", 11, "- item", "para\n    - - item"),
+            (
+                "1000. parent\n    - ",
+                19,
+                "- item",
+                "1000. parent\n    - - item",
+            ),
+            (
+                "paragraph\n  2.\t [ ] ",
+                20,
+                "1. [x] task",
+                "paragraph\n  2.\t [ ] 1. [x] task",
+            ),
+            // Composed first lines that would turn an enclosing list into a
+            // thematic break fall back to ordinary paste.
+            ("- * ", 4, "- -", "- * - -"),
+            ("> - * ", 6, "- -", "> - * - -"),
+            ("- - * ", 6, "- ", "- - * - "),
+            ("- parent\n    - * ", 17, "- -", "- parent\n    - * - -"),
+            // Ordered list items starting at != 1 (and empty items) cannot
+            // interrupt a paragraph in CommonMark.
+            ("paragraph\n1. ", 13, "2. copied", "paragraph\n1. 2. copied"),
+            (
+                "paragraph\n1. [ ] ",
+                17,
+                "2. copied",
+                "paragraph\n1. [ ] 2. copied",
+            ),
+            (
+                "- parent\n  1. [ ] ",
+                18,
+                "2. copied",
+                "- parent\n  1. [ ] 2. copied",
+            ),
+            (
+                "> paragraph\n> 1. [ ] ",
+                21,
+                "2. copied",
+                "> paragraph\n> 1. [ ] 2. copied",
+            ),
+            ("paragraph\n1. [ ] ", 17, "1. ", "paragraph\n1. [ ] 1. "),
+            ("paragraph\n- [ ] ", 16, "- ", "paragraph\n- [ ] - "),
+        ] {
+            let (actual, _) = paste_into(src, cursor, clip);
+            assert_eq!(
+                actual, expected,
+                "src={src:?}, cursor={cursor}, clip={clip:?}"
+            );
+        }
+
+        // CRLF documents preserve CRLF line endings when rebasing pasted items.
+        let (crlf_actual, crlf_cursor) =
+            paste_into("- parent\r\n  - ", 14, "- one\n  cont\r\n- two");
+        assert_eq!(crlf_actual, "- parent\r\n  - one\r\n    cont\r\n  - two");
+        assert_eq!(crlf_cursor, crlf_actual.len());
+
+        // Copy + Enter + Ctrl-V replaces the empty item in one undoable step,
+        // and pasting an identical empty marker is a no-op.
+        let mut ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "roundtrip.md".into(),
+                Document::new("- parent\n  - copied item".into()),
+            )],
+            false,
+        );
+        let now = Instant::now();
+        ed.tabs[0].selection = Selection {
+            anchor: 9,
+            cursor: 24,
+            drag_reveal: None,
+        };
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        ed.tabs[0].selection = Selection::at(24);
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(
+            ed.tabs[0].document.source(),
+            "- parent\n  - copied item\n  - "
+        );
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(
+            ed.tabs[0].document.source(),
+            "- parent\n  - copied item\n  - copied item"
+        );
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(
+            ed.tabs[0].document.source(),
+            "- parent\n  - copied item\n  - "
+        );
+        ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(
+            ed.tabs[0].document.source(),
+            "- parent\n  - copied item\n  - copied item"
+        );
+
+        let mut noop_ed = crate::editor::Editor::new(
+            vec![Tab::new("noop.md".into(), Document::new("- ".into()))],
+            false,
+        );
+        noop_ed.tabs[0].selection = Selection::at(2);
+        noop_ed.send(Event::Paste("- ".into()), 80, 24, now);
+        assert_eq!(noop_ed.tabs[0].document.source(), "- ");
+        assert!(!noop_ed.tabs[0].document.dirty());
     }
 }
