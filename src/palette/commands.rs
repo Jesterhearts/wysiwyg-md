@@ -244,7 +244,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         entry: PaletteEntry::Command(EditorCommand::NextTab),
         title: "Tab: Switch to Next Tab",
-        shortcut: "Ctrl-N",
+        shortcut: "Ctrl-PgDn",
         keywords: "cycle forward",
     },
     CommandSpec {
@@ -555,4 +555,25 @@ fn normalize_indices(
     out.sort_unstable();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COMMANDS;
+    use super::EditorCommand;
+    use super::PaletteEntry;
+
+    #[test]
+    fn next_and_prev_tab_shortcuts_use_ctrl_pgdn_and_ctrl_pgup() {
+        let next = COMMANDS
+            .iter()
+            .find(|spec| spec.entry == PaletteEntry::Command(EditorCommand::NextTab))
+            .expect("NextTab command");
+        let prev = COMMANDS
+            .iter()
+            .find(|spec| spec.entry == PaletteEntry::Command(EditorCommand::PrevTab))
+            .expect("PrevTab command");
+        assert_eq!(next.shortcut, "Ctrl-PgDn");
+        assert_eq!(prev.shortcut, "Ctrl-PgUp");
+    }
 }

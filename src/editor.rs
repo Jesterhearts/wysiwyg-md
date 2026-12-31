@@ -651,7 +651,7 @@ impl Editor {
             let count = self.tabs.len();
             let indicator = if count > 1 {
                 format!(
-                    "[{}/{count}] ^N Next ^PgUp Prev ^W Close | ",
+                    "[{}/{count}] ^PgDn Next ^PgUp Prev ^W Close | ",
                     self.active + 1
                 )
             } else {
@@ -2650,5 +2650,25 @@ mod tests {
         assert!(!ed.context_menu.is_open());
         assert!(ed.prose.centered);
         assert_eq!(ed.message, " Centered prose mode on (wrap: 40)");
+    }
+
+    #[test]
+    fn multi_tab_status_uses_ctrl_pgdn_and_ctrl_pgup_labels() {
+        let single = crate::editor::Editor::new(
+            vec![Tab::new("one.md".into(), Document::new("one".into()))],
+            false,
+        );
+        assert!(!single.status().contains("^PgDn Next"));
+
+        let multi = crate::editor::Editor::new(
+            vec![
+                Tab::new("one.md".into(), Document::new("one".into())),
+                Tab::new("two.md".into(), Document::new("two".into())),
+            ],
+            false,
+        );
+        let status = multi.status();
+        assert!(status.contains("[1/2] ^PgDn Next ^PgUp Prev ^W Close | "));
+        assert!(!status.contains("^N Next"));
     }
 }
