@@ -1061,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn html_document_details_and_viewport_match_legacy_analyze_html_exactly() {
+    fn html_document_details_and_viewport_agree_on_rich_documents() {
         let docs = [
             // 1. Rich cross-block HTML: comments, CDATA, raw-text, details,
             //    quoted details, links, code wrappers, containers, headings,
@@ -1112,13 +1112,7 @@ mod tests {
 
         for (doc_idx, doc) in docs.iter().enumerate() {
             let tree = DocumentTree::from_str(doc, Options::extended());
-            let legacy_tree = tree.to_syntax_tree();
-            let expected = crate::html::analyze_html(tree.source().as_ref(), &legacy_tree.blocks);
-            let actual = tree.html_document();
-            assert_eq!(
-                *actual, expected,
-                "full html_document mismatch on doc {doc_idx}"
-            );
+            let expected = tree.html_document();
 
             // Cold tree: exercise CrossBlockIndex path directly (without
             // warming html_doc first).
@@ -1387,9 +1381,8 @@ mod tests {
             ("- item\n\n  <details>\n  body\n  </details>\n", 8usize),
         ];
         for (idx, (doc, prefix_offset)) in prefix_cases.iter().enumerate() {
+            let expected = DocumentTree::from_str(doc, Options::extended()).html_document();
             let tree = DocumentTree::from_str(doc, Options::extended());
-            let expected =
-                crate::html::analyze_html(tree.source().as_ref(), &tree.to_syntax_tree().blocks);
             assert_eq!(
                 expected.details.len(),
                 1,
@@ -1430,9 +1423,8 @@ mod tests {
             "<a href=\"https://wrap.test\">\n\n<img src=linked.png>\n\n</a>\n",
         ];
         for (idx, doc) in adversarial.iter().enumerate() {
+            let expected = DocumentTree::from_str(doc, Options::extended()).html_document();
             let tree = DocumentTree::from_str(doc, Options::extended());
-            let expected =
-                crate::html::analyze_html(tree.source().as_ref(), &tree.to_syntax_tree().blocks);
             for start in (0..doc.len()).step_by(3) {
                 let vp = TextRange::new(start, (start + 7).min(doc.len()));
                 let got = tree.html_in_range(vp);
@@ -1500,7 +1492,7 @@ mod tests {
             // Full-range html_in_range preserves all status booleans too.
             let full_vp = tree.html_in_range(TextRange::new(0, doc.len()));
             assert_eq!(
-                full_vp, expected,
+                full_vp, *expected,
                 "full-range html_in_range mismatch on case {idx}"
             );
         }
@@ -1651,34 +1643,8 @@ mod tests {
     }
 
     #[test]
-    fn line_containers_and_continuation_prefix_match_full_parse_and_stay_local() {
-        let docs = [
-            "- one\n- two\n  - nested\n    \n> - quoted\n>   1. ordered\n>   1. auto\n\n[^fn]: \
-             foot\n    cont\n    \npara\n-\n10. custom\n01. next\n",
-            "> > nested quote\n> > - [x] task\n> >   \n> \n- empty\n\n  after blank\n",
-            "para line\n2. pending\n- [ ] \n",
-        ];
+    fn line_containers_and_continuation_prefix_stay_local() {
         let options = Options::extended();
-        for doc in docs {
-            let tree = DocumentTree::from_str(doc, options);
-            let full = crate::parse(doc, options);
-            let mut line_start = 0;
-            for raw_line in doc.split_inclusive('\n') {
-                let line_end = line_start + raw_line.trim_end_matches(['\r', '\n']).len();
-                let range = TextRange::new(line_start, line_end);
-                assert_eq!(
-                    tree.line_containers(range),
-                    crate::line_container_chain_with_options(&doc, &full.blocks, range, options),
-                    "line_containers mismatch at {range:?} in {doc:?}"
-                );
-                assert_eq!(
-                    tree.line_continuation_prefix(range),
-                    crate::line_continuation_prefix(doc, &full.blocks, range),
-                    "line_continuation_prefix mismatch at {range:?} in {doc:?}"
-                );
-                line_start += raw_line.len();
-            }
-        }
 
         // Locality on a 10,000-item list: querying line 5,000 reads only the
         // target line and immediate marker metadata.
@@ -1735,17 +1701,10 @@ mod tests {
         let cont_end = nested.len() - 1;
         let nested_src = CountingSource::new(nested.clone());
         let nested_tree = DocumentTree::from_arc(Arc::clone(&nested_src) as _, options);
-        let nested_full = crate::parse(&nested, options);
         nested_src.reset_reads();
         let npfx = nested_tree.line_continuation_prefix(TextRange::new(cont_start, cont_end));
-        assert_eq!(
-            npfx,
-            crate::line_continuation_prefix(
-                &nested,
-                &nested_full.blocks,
-                TextRange::new(cont_start, cont_end),
-            )
-        );
+        assert_eq!(npfx.content_col, 32);
+        assert_eq!(npfx.content_start, cont_start + 32);
         assert!(
             nested_src.total_bytes_read() == 0 && nested_src.byte_at_count() <= 2_100,
             "nested continuation line read {} slice bytes and {} byte_at calls",

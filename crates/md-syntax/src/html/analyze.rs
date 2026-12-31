@@ -5,25 +5,13 @@ use super::HtmlImage;
 use super::HtmlScanner;
 use super::HtmlStyleAttrs;
 use super::ScanScope;
-use super::details::build_details_blocks_in_bounds;
 use super::mapping::NormalizedHtml;
 use super::mapping::SourceMap;
-use super::mapping::normalize_code_lines;
-use super::mapping::normalize_fenced_code_block;
-use super::mapping::normalize_html_lines;
-use super::mapping::normalize_text_lines;
 use super::text::append_html_plain_text;
 use super::text::collapse_plain_text;
-use super::text::extract_inline_texts;
 use super::text::for_each_unsuppressed_subrange;
-use crate::ast::Block;
-use crate::ast::BlockKind;
-use crate::ast::CodeBlockKind;
 use crate::ast::HeadingLevel;
 use crate::ast::HtmlLine;
-use crate::ast::Inline;
-use crate::ast::InlineKind;
-use crate::ast::ListItem;
 use crate::ast::TextLine;
 use crate::source::TextSource;
 use crate::span::TextRange;
@@ -73,7 +61,8 @@ pub struct HtmlInlineStyle {
     pub inner_has_image_or_math: bool,
 }
 
-/// Common HTML block container tag recognized by [`analyze_html`].
+/// Common HTML block container tag recognized by
+/// [`crate::DocumentTree::html_document`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum HtmlContainerKind {
@@ -210,7 +199,8 @@ pub struct HtmlEntity {
     pub decoded: String,
 }
 
-/// Document-level HTML analysis produced by [`analyze_html`].
+/// Document-level HTML analysis produced by
+/// [`crate::DocumentTree::html_document`].
 ///
 /// Gives Markdown renderers and editors all HTML-derived images, `<details>`
 /// blocks, inline formatting spans, matched links, headings, horizontal rules,
@@ -318,363 +308,6 @@ impl HtmlDocument {
     }
 }
 
-/// Analyzes HTML blocks, inline HTML, cross-block suppression, `<details>`
-/// regions, and `<a href="...">` wrappers across the supplied `blocks` slice.
-///
-/// Scans strictly within the source ranges covered by `blocks` (never reading
-/// outside `blocks.first().range.start()..blocks.last().range.end()`), so
-/// callers may pass either a full [`crate::SyntaxTree::blocks`] slice or a
-/// windowed block slice.
-///
-/// See [`crate::html`] module docs for the deliberate scoping boundaries.
-pub fn analyze_html(
-    source: &dyn TextSource,
-    blocks: &[Block],
-) -> HtmlDocument {
-    enum Action<'a> {
-        Enter(&'a Block, usize),
-        EnterItem(&'a ListItem, usize),
-        ExitTopBlock,
-        ExitBlockQuote,
-        ExitHeading,
-        ExitTable,
-    }
-
-    let Some(first_block) = blocks.first() else {
-        return HtmlDocument::default();
-    };
-    let bounds = TextRange::new(
-        blocks
-            .iter()
-            .map(|b| b.range.start())
-            .min()
-            .unwrap_or(first_block.range.start()),
-        blocks
-            .iter()
-            .map(|b| b.range.end())
-            .max()
-            .unwrap_or(first_block.range.end()),
-    );
-
-    let mut scanner = HtmlScanner::new(bounds);
-    let mut quote_depth = 0usize;
-    let mut heading_depth = 0usize;
-    let mut table_depth = 0usize;
-    let mut has_cross_block_html = false;
-    let mut html_spans_buf: Vec<(TextRange, usize)> = Vec::new();
-
-    let mut stack: Vec<Action<'_>> = Vec::with_capacity(blocks.len() * 2);
-    for block in blocks.iter().rev() {
-        stack.push(Action::ExitTopBlock);
-        stack.push(Action::Enter(block, 0));
-    }
-
-    while let Some(action) = stack.pop() {
-        match action {
-            Action::ExitTopBlock => {
-                scanner.break_delimiter_run();
-                scanner.advance_top_block();
-                if scanner.has_open_state() {
-                    has_cross_block_html = true;
-                }
-            }
-            Action::ExitBlockQuote => {
-                quote_depth = quote_depth.saturating_sub(1);
-                scanner.set_quote_depth(quote_depth);
-                scanner.break_delimiter_run();
-            }
-            Action::ExitHeading => {
-                heading_depth = heading_depth.saturating_sub(1);
-                scanner.break_delimiter_run();
-            }
-            Action::ExitTable => {
-                table_depth = table_depth.saturating_sub(1);
-                scanner.break_delimiter_run();
-            }
-            Action::EnterItem(item, depth) => {
-                scanner.break_delimiter_run();
-                for child in item.children.iter().rev() {
-                    stack.push(Action::Enter(child, depth + 1));
-                }
-            }
-            Action::Enter(block, depth) => {
-                scanner.break_delimiter_run();
-                match &block.kind {
-                    BlockKind::Frontmatter { .. } | BlockKind::ThematicBreak { .. } => {}
-                    BlockKind::CodeBlock { kind, lines } => {
-                        match kind {
-                            CodeBlockKind::Fenced {
-                                open_fence,
-                                close_fence,
-                                ..
-                            } => {
-                                // Active suppression can close inside a fenced
-                                // code block (including multiline raw-text
-                                // closers spanning the fence opener and first
-                                // code line), but once suppression ends the
-                                // fenced code body is not treated as live
-                                // closing HTML wrappers.
-                                if scanner.suppresses_images() {
-                                    let norm = normalize_fenced_code_block(
-                                        source,
-                                        *open_fence,
-                                        lines,
-                                        *close_fence,
-                                    );
-                                    let _ = scanner.advance_suppression_normalized(&norm);
-                                }
-                            }
-                            CodeBlockKind::Indented => {
-                                if scanner.suppresses_images() && !lines.is_empty() {
-                                    let norm = normalize_code_lines(source, lines);
-                                    let _ = scanner.advance_suppression_normalized(&norm);
-                                }
-                            }
-                        }
-                        scanner.break_delimiter_run();
-                    }
-                    BlockKind::HtmlBlock { lines, .. } => {
-                        if heading_depth == 0 && table_depth == 0 {
-                            let images_before = scanner.doc.images.len();
-                            let styles_before = scanner.doc.inline_styles.len();
-                            let links_before = scanner.doc.links.len();
-                            let headings_before = scanner.doc.headings.len();
-                            let rules_before = scanner.doc.rules.len();
-                            let norm = normalize_html_lines(source, lines);
-                            scanner.scan_html_block(source, lines, &norm);
-                            scanner.clear_local_elements();
-                            finalize_html_block_headings(
-                                source,
-                                lines,
-                                &norm,
-                                &scanner.doc.suppressed_images,
-                                &mut scanner.doc.headings[headings_before..],
-                            );
-                            for rule in &mut scanner.doc.rules[rules_before..] {
-                                rule.standalone_line =
-                                    standalone_html_line(source, lines, rule.range);
-                            }
-                            finalize_html_block_elements(
-                                source,
-                                lines,
-                                &scanner.doc.images[images_before..],
-                                &mut scanner.doc.inline_styles[styles_before..],
-                                &mut scanner.doc.links[links_before..],
-                                &mut scanner.doc.headings[headings_before..],
-                            );
-                        }
-                    }
-                    BlockKind::Table { header, rows, .. } => {
-                        table_depth += 1;
-                        stack.push(Action::ExitTable);
-                        for row in std::iter::once(header).chain(rows.iter()) {
-                            visit_table_row(source, row, &mut scanner, &mut html_spans_buf);
-                        }
-                    }
-                    BlockKind::Heading {
-                        lines,
-                        attributes,
-                        inlines,
-                        ..
-                    } => {
-                        heading_depth += 1;
-                        stack.push(Action::ExitHeading);
-                        let styles_before = scanner.doc.inline_styles.len();
-                        let links_before = scanner.doc.links.len();
-                        visit_text_block(
-                            source,
-                            lines,
-                            inlines,
-                            ScanScope::StateOnly,
-                            &mut scanner,
-                            &mut html_spans_buf,
-                        );
-                        finalize_text_block_elements(
-                            source,
-                            lines,
-                            &[],
-                            false,
-                            &mut scanner.doc.inline_styles[styles_before..],
-                            &mut scanner.doc.links[links_before..],
-                            &mut [],
-                        );
-                        if scanner.suppresses_images()
-                            && let Some(attrs) = attributes
-                        {
-                            let raw = source.slice_range(attrs.range);
-                            let _ = scanner.advance_suppression_raw(&raw, attrs.range.start());
-                            scanner.break_delimiter_run();
-                        }
-                    }
-                    BlockKind::Paragraph { lines, inlines } => {
-                        let scope = if heading_depth == 0 && table_depth == 0 {
-                            ScanScope::InlineContent
-                        } else {
-                            ScanScope::StateOnly
-                        };
-                        let images_before = scanner.doc.images.len();
-                        let styles_before = scanner.doc.inline_styles.len();
-                        let links_before = scanner.doc.links.len();
-                        let headings_before = scanner.doc.headings.len();
-                        let breaks_before = scanner.doc.breaks.len();
-                        visit_text_block(
-                            source,
-                            lines,
-                            inlines,
-                            scope,
-                            &mut scanner,
-                            &mut html_spans_buf,
-                        );
-                        if scope.collects_content() {
-                            for br in &mut scanner.doc.breaks[breaks_before..] {
-                                if br.standalone_line.is_none() {
-                                    br.standalone_line =
-                                        standalone_text_line(source, lines, br.range);
-                                }
-                            }
-                        }
-                        if scope.collects_content() && scanner.doc.headings.len() > headings_before
-                        {
-                            let new_headings = &mut scanner.doc.headings[headings_before..];
-                            let targets: Vec<TextRange> = new_headings
-                                .iter()
-                                .map(|h| TextRange::new(h.open_tag.end(), h.close_tag.start()))
-                                .collect();
-                            let texts = extract_inline_texts(
-                                source,
-                                lines,
-                                inlines,
-                                &scanner.doc.suppressed_images,
-                                &targets,
-                            );
-                            for (heading, text) in new_headings.iter_mut().zip(texts) {
-                                heading.text = text;
-                            }
-                        }
-                        let need_images = scope.collects_content()
-                            && (scanner.doc.inline_styles.len() > styles_before
-                                || scanner.doc.links.len() > links_before);
-                        let block_images = if need_images {
-                            collect_ast_paragraph_images(
-                                &scanner,
-                                &scanner.doc.images[images_before..],
-                                inlines,
-                            )
-                        } else {
-                            Vec::new()
-                        };
-                        finalize_text_block_elements(
-                            source,
-                            lines,
-                            &block_images,
-                            scope.collects_content(),
-                            &mut scanner.doc.inline_styles[styles_before..],
-                            &mut scanner.doc.links[links_before..],
-                            &mut scanner.doc.headings[headings_before..],
-                        );
-                    }
-                    BlockKind::BlockQuote { children, .. } => {
-                        quote_depth += 1;
-                        scanner.set_quote_depth(quote_depth);
-                        stack.push(Action::ExitBlockQuote);
-                        for child in children.iter().rev() {
-                            stack.push(Action::Enter(child, depth + 1));
-                        }
-                    }
-                    BlockKind::FootnoteDefinition { children, .. } => {
-                        for child in children.iter().rev() {
-                            stack.push(Action::Enter(child, depth + 1));
-                        }
-                    }
-                    BlockKind::List { items, .. } => {
-                        for item in items.iter().rev() {
-                            if depth == 0 {
-                                stack.push(Action::ExitTopBlock);
-                            }
-                            stack.push(Action::EnterItem(item, depth));
-                        }
-                    }
-                    BlockKind::LinkDefinition(def) => {
-                        if scanner.suppresses_images() {
-                            let raw = source.slice_range(def.range);
-                            let _ = scanner.advance_suppression_raw(&raw, def.range.start());
-                            scanner.break_delimiter_run();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if scanner.has_open_state() {
-        has_cross_block_html = true;
-    }
-    let (mut doc, details_tags, comment_ranges) =
-        scanner.finish(bounds.end(), has_cross_block_html);
-    doc.details = build_details_blocks_in_bounds(
-        source,
-        blocks,
-        &details_tags,
-        &doc.suppressed_images,
-        &comment_ranges,
-        bounds,
-    );
-    doc
-}
-
-fn visit_text_block(
-    source: &dyn TextSource,
-    lines: &[TextLine],
-    inlines: &[Inline],
-    scope: ScanScope,
-    scanner: &mut HtmlScanner,
-    html_spans_buf: &mut Vec<(TextRange, usize)>,
-) {
-    html_spans_buf.clear();
-    collect_inline_html_spans(inlines, 0, html_spans_buf);
-    if !scanner.suppresses_images() && html_spans_buf.is_empty() {
-        return;
-    }
-    let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
-        return;
-    };
-    let block_norm = normalize_text_lines(source, lines);
-    visit_inline_html_region(
-        block_norm.as_str(),
-        block_norm.source_map(),
-        first_line.range.start(),
-        last_line.range.end(),
-        html_spans_buf,
-        scope,
-        scanner,
-    );
-}
-
-fn visit_table_row(
-    source: &dyn TextSource,
-    row: &crate::ast::TableRow,
-    scanner: &mut HtmlScanner,
-    html_spans_buf: &mut Vec<(TextRange, usize)>,
-) {
-    html_spans_buf.clear();
-    for (cell_idx, cell) in row.cells.iter().enumerate() {
-        collect_inline_html_spans(&cell.inlines, cell_idx, html_spans_buf);
-    }
-    if !scanner.suppresses_images() && html_spans_buf.is_empty() {
-        return;
-    }
-    let row_raw = source.slice_range(row.range);
-    visit_inline_html_region(
-        row_raw.as_ref(),
-        SourceMap::Direct(row.range.start()),
-        row.range.start(),
-        row.range.end(),
-        html_spans_buf,
-        ScanScope::StateOnly,
-        scanner,
-    );
-}
-
 /// Shared two-mode scan over a single normalized paragraph, heading, or table
 /// row buffer:
 /// - While suppressed, advances across `full_text` directly so closing
@@ -739,44 +372,6 @@ pub(super) fn visit_inline_html_region(
     }
     scanner.clear_local_elements();
     scanner.break_delimiter_run();
-}
-
-/// Collects `InlineKind::InlineHtml` spans tagged with `group` in source order
-/// while skipping `InlineKind::Image` subtrees so HTML inside image alt text
-/// cannot open wrappers or emit elements.
-fn collect_inline_html_spans(
-    inlines: &[Inline],
-    group: usize,
-    out: &mut Vec<(TextRange, usize)>,
-) {
-    let mut stack: Vec<&Inline> = inlines.iter().rev().collect();
-    while let Some(inl) = stack.pop() {
-        match &inl.kind {
-            InlineKind::InlineHtml => out.push((inl.range, group)),
-            InlineKind::Image { .. } => {}
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Insert { children }
-            | InlineKind::Highlight { children }
-            | InlineKind::Superscript { children }
-            | InlineKind::Subscript { children }
-            | InlineKind::Link { children, .. } => {
-                for child in children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            InlineKind::Text
-            | InlineKind::Escape { .. }
-            | InlineKind::Entity { .. }
-            | InlineKind::SoftBreak
-            | InlineKind::HardBreak { .. }
-            | InlineKind::CodeSpan { .. }
-            | InlineKind::InlineMath { .. }
-            | InlineKind::DisplayMath { .. }
-            | InlineKind::FootnoteReference { .. } => {}
-        }
-    }
 }
 
 fn contains_offset(
@@ -971,63 +566,6 @@ fn finalize_elements_in_lines(
         link.is_standalone_image_wrapper = collect_images
             && check_standalone_image_wrapper(source, line_count, &line_at, block_images, link);
     }
-}
-
-fn collect_ast_paragraph_images(
-    scanner: &HtmlScanner,
-    html_images: &[HtmlImage],
-    inlines: &[Inline],
-) -> Vec<TextRange> {
-    let mut ranges: Vec<TextRange> = html_images.iter().map(|img| img.range).collect();
-    let had_html = !ranges.is_empty();
-    let mut stack: Vec<&Inline> = inlines.iter().rev().collect();
-    let mut added_md = false;
-    while let Some(inl) = stack.pop() {
-        let r = inl.range;
-        match &inl.kind {
-            InlineKind::Image { .. } => {
-                if !scanner.is_offset_image_suppressed(r.start()) {
-                    ranges.push(r);
-                    added_md = true;
-                }
-            }
-            InlineKind::InlineMath { latex } => {
-                if !scanner.is_offset_image_suppressed(r.start())
-                    && !latex.trim().is_empty()
-                    && r.len() > 2
-                {
-                    ranges.push(r);
-                    added_md = true;
-                }
-            }
-            InlineKind::DisplayMath { latex } => {
-                if !scanner.is_offset_image_suppressed(r.start())
-                    && !latex.trim().is_empty()
-                    && r.len() > 4
-                {
-                    ranges.push(r);
-                    added_md = true;
-                }
-            }
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Superscript { children }
-            | InlineKind::Subscript { children }
-            | InlineKind::Insert { children }
-            | InlineKind::Highlight { children }
-            | InlineKind::Link { children, .. } => {
-                for child in children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            _ => {}
-        }
-    }
-    if had_html && added_md {
-        ranges.sort_by_key(|r| r.start());
-    }
-    ranges
 }
 
 fn find_first_line_ending_after(

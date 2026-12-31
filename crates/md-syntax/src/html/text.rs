@@ -3,9 +3,10 @@ use super::lexer::LexMode;
 use super::lexer::tokenize;
 use super::mapping::NormalizedHtml;
 use super::mapping::normalize_text_lines;
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::TextLine;
+use crate::doc_tree::InlineList;
+use crate::doc_tree::InlineNode;
+use crate::doc_tree::InlineNodeKind;
 use crate::source::TextSource;
 use crate::span::TextRange;
 
@@ -102,7 +103,7 @@ pub(super) fn append_html_plain_text(
 pub(super) fn extract_inline_texts(
     source: &dyn TextSource,
     block_lines: &[TextLine],
-    inlines: &[Inline],
+    inlines: &InlineList,
     suppressed: &[TextRange],
     targets: &[TextRange],
 ) -> Vec<String> {
@@ -126,6 +127,25 @@ pub(super) fn extract_inline_texts(
     out
 }
 
+fn partition_point_inlines(
+    inlines: &InlineList,
+    lo_offset: usize,
+    mut pred: impl FnMut(TextRange) -> bool,
+) -> usize {
+    let mut lo = lo_offset;
+    let mut hi = inlines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let range = inlines.get(mid).expect("in-bounds inline").range();
+        if pred(range) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo - lo_offset
+}
+
 /// Appends plain text from `inlines` into `outs` for each corresponding target
 /// range in `targets` (which must be sorted and non-overlapping, with
 /// `targets.len() == outs.len()`) in a single pre-order traversal.
@@ -133,7 +153,7 @@ pub(super) fn extract_inline_texts(
 pub(super) fn append_inline_texts_for_targets<'a>(
     source: &'a dyn TextSource,
     block_lines: &[TextLine],
-    inlines: &[Inline],
+    inlines: &InlineList,
     suppressed: &[TextRange],
     targets: &[TextRange],
     cached_norm: &mut Option<NormalizedHtml<'a>>,
@@ -144,44 +164,50 @@ pub(super) fn append_inline_texts_for_targets<'a>(
         return;
     };
     let last_end = targets.last().map_or(first_start, |r| r.end());
-    let first = inlines.partition_point(|inl| inl.range.end() <= first_start);
-    let count = inlines[first..].partition_point(|inl| inl.range.start() < last_end);
-    let mut stack: Vec<&Inline> = inlines[first..first + count].iter().rev().collect();
+    let first = partition_point_inlines(inlines, 0, |r| r.end() <= first_start);
+    let count = partition_point_inlines(inlines, first, |r| r.start() < last_end);
+    let mut stack: Vec<InlineNode> = (first..first + count)
+        .rev()
+        .filter_map(|i| inlines.get(i))
+        .collect();
     let mut target_idx = 0usize;
 
     while let Some(inl) = stack.pop() {
-        while target_idx < targets.len() && targets[target_idx].end() <= inl.range.start() {
+        let inl_range = inl.range();
+        while target_idx < targets.len() && targets[target_idx].end() <= inl_range.start() {
             target_idx += 1;
         }
         if target_idx >= targets.len() {
             break;
         }
         let cur_start = targets[target_idx].start();
-        if inl.range.end() <= cur_start || inl.range.start() >= last_end {
+        if inl_range.end() <= cur_start || inl_range.start() >= last_end {
             continue;
         }
-        if let Some(children) = inline_children(inl) {
-            let c_first = children.partition_point(|child| child.range.end() <= cur_start);
-            let c_count =
-                children[c_first..].partition_point(|child| child.range.start() < last_end);
-            for child in children[c_first..c_first + c_count].iter().rev() {
-                stack.push(child);
+        if has_inline_children(&inl) {
+            let children = inl.children_list();
+            let c_first = partition_point_inlines(&children, 0, |r| r.end() <= cur_start);
+            let c_count = partition_point_inlines(&children, c_first, |r| r.start() < last_end);
+            for i in (c_first..c_first + c_count).rev() {
+                if let Some(child) = children.get(i) {
+                    stack.push(child);
+                }
             }
             continue;
         }
         let mut idx = target_idx;
-        while idx < targets.len() && targets[idx].start() < inl.range.end() {
+        while idx < targets.len() && targets[idx].start() < inl_range.end() {
             let target = targets[idx];
-            if !target.is_empty() && inl.range.end() > target.start() {
+            if !target.is_empty() && inl_range.end() > target.start() {
                 let overlap = TextRange::new(
-                    inl.range.start().max(target.start()),
-                    inl.range.end().min(target.end()),
+                    inl_range.start().max(target.start()),
+                    inl_range.end().min(target.end()),
                 );
                 if !overlap.is_empty() {
                     append_inline_leaf_text(
                         source,
                         block_lines,
-                        inl,
+                        &inl,
                         suppressed,
                         overlap,
                         cached_norm,
@@ -189,7 +215,7 @@ pub(super) fn append_inline_texts_for_targets<'a>(
                     );
                 }
             }
-            if target.end() <= inl.range.end() {
+            if target.end() <= inl_range.end() {
                 idx += 1;
             } else {
                 break;
@@ -199,32 +225,32 @@ pub(super) fn append_inline_texts_for_targets<'a>(
     }
 }
 
-fn inline_children(inl: &Inline) -> Option<&[Inline]> {
-    match &inl.kind {
-        InlineKind::Emphasis { children, .. }
-        | InlineKind::Strong { children, .. }
-        | InlineKind::Strikethrough { children, .. }
-        | InlineKind::Insert { children }
-        | InlineKind::Highlight { children }
-        | InlineKind::Superscript { children }
-        | InlineKind::Subscript { children }
-        | InlineKind::Link { children, .. }
-        | InlineKind::Image { children, .. } => Some(children),
-        _ => None,
-    }
+fn has_inline_children(inl: &InlineNode) -> bool {
+    matches!(
+        inl.kind(),
+        InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Insert
+            | InlineNodeKind::Highlight
+            | InlineNodeKind::Superscript
+            | InlineNodeKind::Subscript
+            | InlineNodeKind::Link { .. }
+            | InlineNodeKind::Image { .. }
+    )
 }
 
 fn append_inline_leaf_text<'a>(
     source: &'a dyn TextSource,
     block_lines: &[TextLine],
-    inl: &Inline,
+    inl: &InlineNode,
     suppressed: &[TextRange],
     overlap: TextRange,
     cached_norm: &mut Option<NormalizedHtml<'a>>,
     joined: &mut String,
 ) {
-    match &inl.kind {
-        InlineKind::InlineHtml => {
+    match inl.kind() {
+        InlineNodeKind::InlineHtml => {
             for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
                 let raw_piece;
                 let text = if block_lines.is_empty() {
@@ -244,7 +270,7 @@ fn append_inline_leaf_text<'a>(
                 append_html_plain_text(text, joined);
             });
         }
-        InlineKind::CodeSpan { value, .. } => {
+        InlineNodeKind::CodeSpan { value, .. } => {
             append_suppressed_raw_inline(
                 source,
                 block_lines,
@@ -256,7 +282,7 @@ fn append_inline_leaf_text<'a>(
                 joined,
             );
         }
-        InlineKind::InlineMath { latex } | InlineKind::DisplayMath { latex } => {
+        InlineNodeKind::InlineMath { latex } | InlineNodeKind::DisplayMath { latex } => {
             append_suppressed_raw_inline(
                 source,
                 block_lines,
@@ -268,36 +294,36 @@ fn append_inline_leaf_text<'a>(
                 joined,
             );
         }
-        InlineKind::Text => {
+        InlineNodeKind::Text => {
             for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
                 joined.push_str(&crate::text::replace_nul(&source.slice_range(sub)));
             });
         }
-        InlineKind::Escape { ch } => {
+        InlineNodeKind::Escape { ch } => {
             if !is_offset_suppressed(suppressed, overlap.start()) {
                 joined.push(*ch);
             }
         }
-        InlineKind::Entity { decoded } => {
+        InlineNodeKind::Entity { decoded } => {
             if !is_offset_suppressed(suppressed, overlap.start()) {
                 joined.push_str(decoded);
             }
         }
-        InlineKind::SoftBreak | InlineKind::HardBreak { .. } => {
+        InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => {
             if !is_offset_suppressed(suppressed, overlap.start()) {
                 joined.push(' ');
             }
         }
-        InlineKind::FootnoteReference { .. }
-        | InlineKind::Emphasis { .. }
-        | InlineKind::Strong { .. }
-        | InlineKind::Strikethrough { .. }
-        | InlineKind::Insert { .. }
-        | InlineKind::Highlight { .. }
-        | InlineKind::Superscript { .. }
-        | InlineKind::Subscript { .. }
-        | InlineKind::Link { .. }
-        | InlineKind::Image { .. } => {}
+        InlineNodeKind::FootnoteReference { .. }
+        | InlineNodeKind::Emphasis { .. }
+        | InlineNodeKind::Strong { .. }
+        | InlineNodeKind::Strikethrough { .. }
+        | InlineNodeKind::Insert
+        | InlineNodeKind::Highlight
+        | InlineNodeKind::Superscript
+        | InlineNodeKind::Subscript
+        | InlineNodeKind::Link { .. }
+        | InlineNodeKind::Image { .. } => {}
     }
 }
 
@@ -307,7 +333,7 @@ fn append_inline_leaf_text<'a>(
 fn append_suppressed_raw_inline<'a>(
     source: &'a dyn TextSource,
     block_lines: &[TextLine],
-    inl: &Inline,
+    inl: &InlineNode,
     decoded_value: &str,
     suppressed: &[TextRange],
     overlap: TextRange,
@@ -321,7 +347,7 @@ fn append_suppressed_raw_inline<'a>(
     let Some(mut content) = inl.content_range() else {
         return;
     };
-    if matches!(inl.kind, InlineKind::CodeSpan { .. }) {
+    if matches!(inl.kind(), InlineNodeKind::CodeSpan { .. }) {
         content =
             code_span_trimmed_content(source, block_lines, content, decoded_value, cached_norm);
     }

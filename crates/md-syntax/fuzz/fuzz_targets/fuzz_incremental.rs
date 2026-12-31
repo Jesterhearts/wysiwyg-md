@@ -8,7 +8,6 @@ use md_syntax::DocumentTree;
 use md_syntax::Options;
 use md_syntax::TextEdit;
 use md_syntax::TextRange;
-use md_syntax::html::analyze_html;
 use md_syntax::parse;
 
 /// Bit-packed `Options` flags (2 bytes instead of 15) so short fuzz runs
@@ -125,8 +124,8 @@ fuzz_target!(|input: IncrementalInput| {
             .collect();
         assert_eq!(overlapping, expected_overlapping);
 
-        let full_html = analyze_html(&doc, &full.blocks);
-        assert_eq!(*tree.html_document(), full_html);
+        let full_html = DocumentTree::from_str(&doc, options).html_document();
+        assert_eq!(*tree.html_document(), *full_html);
         let win_html = tree.html_in_range(win);
         let expected_win_imgs: Vec<_> = full_html
             .images

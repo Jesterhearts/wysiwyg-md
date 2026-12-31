@@ -9,10 +9,7 @@ use std::sync::Arc;
 
 use super::container::empty_list_item_allows_next_line_source;
 use super::container::parse_task_marker;
-use crate::ast::Block;
-use crate::ast::BlockKind;
 use crate::ast::HeadingStyle;
-use crate::ast::ListItem;
 use crate::ast::ListKind;
 use crate::ast::TaskMarker;
 use crate::doc_tree::SyntaxKind;
@@ -285,27 +282,6 @@ pub(crate) struct ListItemHead {
 }
 
 impl ListItemHead {
-    pub(crate) fn from_shifted(
-        item: &ListItem,
-        base_offset: usize,
-    ) -> Self {
-        let task = item.task.map(|mut t| {
-            t.range = t.range.offset_by(base_offset);
-            t
-        });
-        Self {
-            range: item.range.offset_by(base_offset),
-            marker: item.marker.offset_by(base_offset),
-            content_col: item.content_col,
-            indent_cols: item.indent_cols,
-            marker_width: item.marker_width,
-            has_marker_ws: item.has_marker_ws,
-            has_same_line_container: item.has_same_line_container,
-            task,
-            has_children: !item.children.is_empty(),
-        }
-    }
-
     pub(crate) fn from_syntax_node(node: &SyntaxNode) -> Self {
         let GreenKind::ListItem(item) = &node.green().kind else {
             panic!("expected ListItem SyntaxNode");
@@ -330,11 +306,7 @@ impl ListItemHead {
 }
 
 #[derive(Clone)]
-enum RawAncestor<'a> {
-    BlockQuote {
-        markers: &'a [TextRange],
-        base_offset: usize,
-    },
+enum RawAncestor {
     BlockQuoteGreen {
         green: Arc<GreenNode>,
         base_offset: usize,
@@ -348,13 +320,9 @@ enum RawAncestor<'a> {
     },
 }
 
-impl<'a> RawAncestor<'a> {
+impl RawAncestor {
     fn blockquote_markers(&self) -> Option<(&[TextRange], usize)> {
         match self {
-            Self::BlockQuote {
-                markers,
-                base_offset,
-            } => Some((markers, *base_offset)),
             Self::BlockQuoteGreen { green, base_offset } => match &green.kind {
                 GreenKind::BlockQuote { marker_ranges, .. } => Some((marker_ranges, *base_offset)),
                 _ => None,
@@ -362,39 +330,6 @@ impl<'a> RawAncestor<'a> {
             _ => None,
         }
     }
-}
-
-/// Resolves the active container chain, sibling list item, continuation
-/// prefixes, and indentation guides for `line` from full-document `blocks`
-/// using `Options::extended()`.
-///
-/// # Panics
-///
-/// Panics if `line.end() > source.byte_len()` or if `line` endpoints are not
-/// on UTF-8 character boundaries of `source`.
-pub fn line_container_chain(
-    source: &(impl TextSource + ?Sized),
-    blocks: &[Block],
-    line: TextRange,
-) -> LineContainerChain {
-    line_container_chain_with_options(source, blocks, line, Options::extended())
-}
-
-/// Resolves the active container chain, sibling list item, continuation
-/// prefixes, and indentation guides for `line` from full-document `blocks`
-/// using the given parser `options`.
-///
-/// # Panics
-///
-/// Panics if `line.end() > source.byte_len()` or if `line` endpoints are not
-/// on UTF-8 character boundaries of `source`.
-pub fn line_container_chain_with_options(
-    source: &(impl TextSource + ?Sized),
-    blocks: &[Block],
-    line: TextRange,
-    options: Options,
-) -> LineContainerChain {
-    resolve_line_container_chain(&source, blocks, line, options)
 }
 
 #[derive(Clone, Copy)]
@@ -405,9 +340,9 @@ struct InnermostList {
     auto_number: OrderedAutoNumber,
 }
 
-struct LineWalkState<'a> {
+struct LineWalkState {
     containers: Vec<LineContainer>,
-    raw_ancestors: Vec<RawAncestor<'a>>,
+    raw_ancestors: Vec<RawAncestor>,
     ancestor_cols: usize,
     indent_guides: Vec<ListIndentGuide>,
     /// `(resolved_item, raw_head, ancestor_prefix_len)` for `previous_sibling`.
@@ -428,8 +363,8 @@ struct LineWalkState<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_into_list_item_head<'a>(
-    state: &mut LineWalkState<'a>,
+fn step_into_list_item_head(
+    state: &mut LineWalkState,
     source: &dyn TextSource,
     line_start: usize,
     line_end: usize,
@@ -504,45 +439,6 @@ fn step_into_list_item_head<'a>(
         marker_start: item_head.marker.start(),
         indent_cols: item_head.indent_cols,
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn step_into_list_item<'a>(
-    state: &mut LineWalkState<'a>,
-    source: &dyn TextSource,
-    line_start: usize,
-    line_end: usize,
-    kind: ListKind,
-    item: &'a ListItem,
-    base_offset: usize,
-    prev_guide_head: Option<ListItemHead>,
-    prev_sibling_head: Option<(ListKind, ListItemHead)>,
-    auto_number: OrderedAutoNumber,
-) -> &'a [Block] {
-    let item_head = ListItemHead::from_shifted(item, base_offset);
-    let first_child_container_start = item.children.first().and_then(|child| {
-        (child.range.start() + base_offset <= line_end
-            && matches!(
-                child.kind,
-                BlockKind::List { .. }
-                    | BlockKind::BlockQuote { .. }
-                    | BlockKind::FootnoteDefinition { .. }
-            ))
-        .then_some(child.range.start() + base_offset)
-    });
-    step_into_list_item_head(
-        state,
-        source,
-        line_start,
-        line_end,
-        kind,
-        item_head,
-        first_child_container_start,
-        prev_guide_head,
-        prev_sibling_head,
-        auto_number,
-    );
-    &item.children
 }
 
 /// Resolves [`LineContainerChain`] directly over a persistent [`SyntaxNode`]
@@ -833,12 +729,12 @@ fn find_tree_blank_line_guides(
     guides
 }
 
-fn finalize_line_container_chain<'a>(
+fn finalize_line_container_chain(
     source: &dyn TextSource,
     options: Options,
     line_start: usize,
     line_end: usize,
-    mut state: LineWalkState<'a>,
+    mut state: LineWalkState,
     blank_guides_fn: impl FnOnce(usize) -> Vec<ListIndentGuide>,
     root_precedes_paragraph_fn: impl FnOnce() -> bool,
 ) -> LineContainerChain {
@@ -941,258 +837,6 @@ fn finalize_line_container_chain<'a>(
         pending_empty_list_item,
         interrupts_paragraph,
     }
-}
-
-fn resolve_line_container_chain(
-    source: &dyn TextSource,
-    blocks: &[Block],
-    line: TextRange,
-    options: Options,
-) -> LineContainerChain {
-    let line_start = line.start();
-    let line_end = strip_line_ending(source, line);
-
-    let mut state = LineWalkState {
-        containers: Vec::new(),
-        raw_ancestors: Vec::new(),
-        ancestor_cols: 0,
-        indent_guides: Vec::new(),
-        previous_sibling: None,
-        innermost_list: None,
-        leading_quote_end: line_start,
-        leading_quote_marker: None,
-        started_list_on_line: false,
-        started_non_quote_on_line: false,
-        seg_cursor: line_start,
-        innermost_list_owner: false,
-        owns_leaf_content: false,
-        inside_leaf_block: false,
-        inside_paragraph: false,
-        started_list_interrupts_paragraph: false,
-        check_root_preceding_paragraph: false,
-    };
-
-    let mut cur_blocks = blocks;
-    let base_offset = 0usize;
-
-    while let Some(block_idx) = cur_blocks
-        .partition_point(|b| b.range.start() + base_offset <= line_end)
-        .checked_sub(1)
-    {
-        let block = &cur_blocks[block_idx];
-        // Strict `end > line_start` ensures an empty line immediately after a
-        // newline-terminated block is not treated as inside the ended block.
-        if block.range.end() + base_offset <= line_start {
-            break;
-        }
-        match &block.kind {
-            BlockKind::BlockQuote {
-                marker_ranges,
-                children,
-                ..
-            } => {
-                let m_idx = marker_ranges.partition_point(|m| m.start() + base_offset < line_start);
-                let marker_on_line = marker_ranges
-                    .get(m_idx)
-                    .map(|m| m.offset_by(base_offset))
-                    .filter(|m| m.start() <= line_end);
-                state.innermost_list_owner = false;
-                let Some(marker) = marker_on_line else {
-                    break;
-                };
-                let prefix_end = blockquote_prefix_end(source, line_end, marker);
-                let quote_line_start = state.seg_cursor.min(marker.start());
-                if block.range.start() + base_offset >= line_start {
-                    state.previous_sibling = None;
-                }
-                if !state.started_non_quote_on_line {
-                    state.leading_quote_end = prefix_end;
-                    state.leading_quote_marker = Some(marker);
-                    state.indent_guides.clear();
-                }
-                state.containers.push(LineContainer {
-                    line_start: quote_line_start,
-                    prefix_end,
-                    kind: LineContainerKind::BlockQuote { marker },
-                });
-                state.seg_cursor = prefix_end;
-                state.ancestor_cols = 0;
-                state.raw_ancestors.push(RawAncestor::BlockQuote {
-                    markers: marker_ranges,
-                    base_offset,
-                });
-                cur_blocks = children;
-            }
-            BlockKind::List {
-                kind,
-                auto_numbered,
-                items,
-                ..
-            } => {
-                let Some(item_idx) = items
-                    .partition_point(|it| it.range.start() + base_offset <= line_end)
-                    .checked_sub(1)
-                else {
-                    break;
-                };
-                let item = &items[item_idx];
-                if item.range.end() + base_offset <= line_start {
-                    break;
-                }
-                let started_here = line_start <= item.marker.start() + base_offset
-                    && item.marker.start() + base_offset <= line_end;
-                if started_here {
-                    state.started_list_interrupts_paragraph = false;
-                    state.check_root_preceding_paragraph = false;
-                    if item_idx == 0 {
-                        if let Some(prev_block) =
-                            block_idx.checked_sub(1).and_then(|i| cur_blocks.get(i))
-                        {
-                            state.started_list_interrupts_paragraph =
-                                matches!(prev_block.kind, BlockKind::Paragraph { .. })
-                                    && empty_list_item_allows_next_line_source(
-                                        source,
-                                        prev_block.range.offset_by(base_offset),
-                                        line_start,
-                                    );
-                        } else if state.raw_ancestors.is_empty() {
-                            state.check_root_preceding_paragraph = true;
-                        }
-                    }
-                }
-                let prev_item = if item_idx > 0 {
-                    Some((
-                        *kind,
-                        ListItemHead::from_shifted(&items[item_idx - 1], base_offset),
-                        true,
-                    ))
-                } else if let Some(prev_block) =
-                    block_idx.checked_sub(1).and_then(|i| cur_blocks.get(i))
-                    && let BlockKind::List {
-                        kind: prev_kind,
-                        items: prev_items,
-                        ..
-                    } = &prev_block.kind
-                {
-                    prev_items.last().map(|it| {
-                        (
-                            *prev_kind,
-                            ListItemHead::from_shifted(it, base_offset),
-                            false,
-                        )
-                    })
-                } else {
-                    None
-                };
-                let prev_guide = prev_item.map(|(_, head, _)| head);
-                let prev_sibling =
-                    prev_item.and_then(|(k, head, same_list)| same_list.then_some((k, head)));
-                let auto_number =
-                    resolve_block_list_auto_number(*kind, *auto_numbered, items, base_offset);
-                cur_blocks = step_into_list_item(
-                    &mut state,
-                    source,
-                    line_start,
-                    line_end,
-                    *kind,
-                    item,
-                    base_offset,
-                    prev_guide,
-                    prev_sibling,
-                    auto_number,
-                );
-            }
-            BlockKind::FootnoteDefinition {
-                marker_range,
-                children,
-                ..
-            } => {
-                let abs_marker = marker_range.offset_by(base_offset);
-                let started_here = block.range.start() + base_offset >= line_start;
-                if started_here {
-                    state.previous_sibling = None;
-                    state.started_non_quote_on_line = true;
-                }
-                let prefix_end = if started_here {
-                    // `try_consume_footnote_def` consumes all horizontal
-                    // whitespace after `[^label]:`, so any same-line child
-                    // block starts at the first non-whitespace byte; otherwise
-                    // the remainder of the opening line is blank.
-                    match children.first() {
-                        Some(first) if first.range.start() + base_offset <= line_end => {
-                            (first.range.start() + base_offset).max(abs_marker.end())
-                        }
-                        _ => line_end,
-                    }
-                } else {
-                    state.seg_cursor
-                };
-                state.containers.push(LineContainer {
-                    line_start: state.seg_cursor.min(abs_marker.start().max(line_start)),
-                    prefix_end,
-                    kind: LineContainerKind::FootnoteDefinition {
-                        marker: abs_marker,
-                        started_on_line: started_here,
-                    },
-                });
-                if started_here {
-                    state.seg_cursor = prefix_end;
-                }
-                state.innermost_list_owner = false;
-                state.ancestor_cols += 4;
-                state.raw_ancestors.push(RawAncestor::FootnoteDefinition {
-                    marker_start: abs_marker.start(),
-                });
-                cur_blocks = children;
-            }
-            BlockKind::Paragraph { .. }
-            | BlockKind::Heading {
-                style: HeadingStyle::Setext,
-                ..
-            } => {
-                state.owns_leaf_content = state.innermost_list_owner;
-                state.inside_leaf_block = true;
-                state.inside_paragraph = true;
-                break;
-            }
-            BlockKind::Heading { .. } | BlockKind::LinkDefinition(_) => {
-                state.owns_leaf_content = state.innermost_list_owner;
-                state.inside_leaf_block = true;
-                break;
-            }
-            BlockKind::Frontmatter { .. }
-            | BlockKind::CodeBlock { .. }
-            | BlockKind::HtmlBlock { .. }
-            | BlockKind::Table { .. }
-            | BlockKind::ThematicBreak { .. } => {
-                state.owns_leaf_content = false;
-                state.inside_leaf_block = true;
-                break;
-            }
-        }
-    }
-
-    finalize_line_container_chain(
-        source,
-        options,
-        line_start,
-        line_end,
-        state,
-        |active_quote_depth| {
-            find_blank_line_guides(source, blocks, line_start, line_end, active_quote_depth)
-        },
-        || {
-            blocks
-                .partition_point(|b| b.range.start() < line_start)
-                .checked_sub(1)
-                .map(|idx| &blocks[idx])
-                .is_some_and(|prev| {
-                    prev.range.end() <= line_start
-                        && matches!(prev.kind, BlockKind::Paragraph { .. })
-                        && empty_list_item_allows_next_line_source(source, prev.range, line_start)
-                })
-        },
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1346,73 +990,6 @@ fn list_item_allows_continuation(
         || empty_list_item_allows_next_line_source(source, item.range, line_start)
 }
 
-/// Collects `ListIndentGuide` entries for preceding continuable list items at
-/// `active_quote_depth` in `O(depth)` with zero string allocations.
-fn find_blank_line_guides(
-    source: &dyn TextSource,
-    mut blocks: &[Block],
-    line_start: usize,
-    line_end: usize,
-    active_quote_depth: usize,
-) -> Vec<ListIndentGuide> {
-    let mut guides = Vec::new();
-    let mut quote_depth = 0usize;
-    let mut ancestor_cols = 0usize;
-    let base_offset = 0usize;
-
-    while let Some(block_idx) = blocks
-        .partition_point(|b| b.range.start() + base_offset < line_start)
-        .checked_sub(1)
-    {
-        let block = &blocks[block_idx];
-        match &block.kind {
-            BlockKind::List { items, .. } => {
-                let Some(item_idx) = items
-                    .partition_point(|it| it.range.start() + base_offset < line_start)
-                    .checked_sub(1)
-                else {
-                    break;
-                };
-                let item = &items[item_idx];
-                if !record_blank_line_item_guide(
-                    source,
-                    ListItemHead::from_shifted(item, base_offset),
-                    line_start,
-                    quote_depth == active_quote_depth,
-                    &mut ancestor_cols,
-                    &mut guides,
-                ) {
-                    break;
-                }
-                blocks = &item.children;
-            }
-            BlockKind::BlockQuote {
-                marker_ranges,
-                children,
-                ..
-            } => {
-                let m_idx = marker_ranges.partition_point(|m| m.start() + base_offset < line_start);
-                let active_on_line = marker_ranges
-                    .get(m_idx)
-                    .is_some_and(|m| m.start() + base_offset <= line_end);
-                if !active_on_line {
-                    break;
-                }
-                quote_depth += 1;
-                ancestor_cols = 0;
-                blocks = children;
-            }
-            BlockKind::FootnoteDefinition { children, .. } => {
-                ancestor_cols += 4;
-                blocks = children;
-            }
-            _ => break,
-        }
-    }
-
-    guides
-}
-
 fn record_blank_line_item_guide(
     source: &dyn TextSource,
     item_head: ListItemHead,
@@ -1437,7 +1014,7 @@ struct ItemContinuationPrefix {
 }
 
 fn has_same_line_non_quote_ancestor(
-    ancestors: &[RawAncestor<'_>],
+    ancestors: &[RawAncestor],
     line_start: usize,
     stop_offset: usize,
 ) -> bool {
@@ -1449,7 +1026,7 @@ fn has_same_line_non_quote_ancestor(
         | RawAncestor::FootnoteDefinition {
             marker_start: outer_start,
         } => *outer_start >= line_start && *outer_start < stop_offset,
-        RawAncestor::BlockQuote { .. } | RawAncestor::BlockQuoteGreen { .. } => false,
+        RawAncestor::BlockQuoteGreen { .. } => false,
     })
 }
 
@@ -1514,7 +1091,7 @@ fn compute_leading_indent_cols(
 /// opening lines.
 fn build_item_continuation_prefix(
     source: &dyn TextSource,
-    raw_ancestors: &[RawAncestor<'_>],
+    raw_ancestors: &[RawAncestor],
     item: ListItemHead,
 ) -> ItemContinuationPrefix {
     let before_marker = if !item.has_same_line_container {
@@ -1602,7 +1179,7 @@ enum FinalQuoteSeparator {
 
 fn push_ancestor_continuation_prefix(
     out: &mut String,
-    ancestors: &[RawAncestor<'_>],
+    ancestors: &[RawAncestor],
     final_quote_sep: FinalQuoteSeparator,
 ) {
     for (idx, ancestor) in ancestors.iter().enumerate() {
@@ -1658,27 +1235,9 @@ fn push_ancestor_continuation_prefix(
             RawAncestor::FootnoteDefinition { .. } => {
                 out.push_str("    ");
             }
-            RawAncestor::BlockQuote { .. } | RawAncestor::BlockQuoteGreen { .. } => unreachable!(),
+            RawAncestor::BlockQuoteGreen { .. } => unreachable!(),
         }
     }
-}
-
-fn resolve_block_list_auto_number(
-    kind: ListKind,
-    auto_numbered: bool,
-    items: &[ListItem],
-    base_offset: usize,
-) -> OrderedAutoNumber {
-    let ListKind::Ordered { start, .. } = kind else {
-        return OrderedAutoNumber::Increment;
-    };
-    if !auto_numbered {
-        return OrderedAutoNumber::Increment;
-    }
-    let fallback_marker = (start != 1)
-        .then(|| items.get(1).map(|it| it.marker.offset_by(base_offset)))
-        .flatten();
-    OrderedAutoNumber::RepeatOne { fallback_marker }
 }
 
 fn next_list_marker(
@@ -1732,7 +1291,7 @@ fn build_quote_continuation(
     source: &dyn TextSource,
     line_start: usize,
     containers: &[LineContainer],
-    raw_ancestors: &[RawAncestor<'_>],
+    raw_ancestors: &[RawAncestor],
 ) -> Option<String> {
     let idx = containers
         .iter()

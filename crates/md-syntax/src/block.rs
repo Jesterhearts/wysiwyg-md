@@ -19,8 +19,6 @@ use container::LineCursor;
 pub use container::ParsedListMarker;
 pub use container::ParsedTaskMarker;
 use container::extract_task_marker;
-pub use container::line_container_prefix;
-pub use container::line_continuation_prefix;
 use container::lists_compatible;
 pub use container::parse_leading_list_item;
 pub use container::parse_list_marker;
@@ -59,8 +57,6 @@ pub use line_chain::LineListItem;
 pub use line_chain::ListContainerPrefix;
 pub use line_chain::ListIndentGuide;
 pub use line_chain::PendingEmptyListItem;
-pub use line_chain::line_container_chain;
-pub use line_chain::line_container_chain_with_options;
 use table::count_row_cells;
 pub(crate) use table::parse_delimiter_row;
 use table::try_parse_table_row;
@@ -1879,9 +1875,6 @@ fn build_text_lines(
 mod tests {
     use super::frontmatter_end;
     use super::leading_frontmatter;
-    use super::line_container_chain;
-    use super::line_container_prefix;
-    use super::line_continuation_prefix;
     use super::parse_blocks;
     use super::parse_leading_list_item;
     use super::parse_list_marker;
@@ -3086,10 +3079,10 @@ mod tests {
         ];
 
         for &(src, line_idx, exp_rest, exp_col, exp_quotes) in cases {
-            let doc = parse_blocks(src, Options::extended());
+            let tree = crate::DocumentTree::from_str(src, Options::extended());
             let lines = split_lines(src);
             let line = lines[line_idx];
-            let pfx = line_container_prefix(src, &doc.blocks, line.full);
+            let pfx = tree.line_continuation_prefix(line.full);
             assert_eq!(
                 &src[pfx.content_start..line.content.end()],
                 exp_rest,
@@ -3108,78 +3101,53 @@ mod tests {
         // Partial tab inside an indented code line of a list item preserves
         // remaining `virtual_spaces`.
         let tab_code = "-\t  code\n";
-        let doc = parse_blocks(tab_code, Options::extended());
+        let tab_tree = crate::DocumentTree::from_str(tab_code, Options::extended());
         let line = split_lines(tab_code)[0];
-        let pfx = line_container_prefix(tab_code, &doc.blocks, line.content);
+        let pfx = tab_tree.line_continuation_prefix(line.content);
         assert_eq!(&tab_code[pfx.content_start..line.content.end()], "  code");
         assert_eq!(pfx.content_col, 2);
         assert_eq!(pfx.virtual_spaces, 2);
 
-        // A container whose half-open range ends right at `line.start()` (such
-        // as an indented code line inside a list item ending with `\n`) does
-        // not enclose the following blank line, matching `DocumentTree`
-        // queries.
-        let ended_list = "-     x\n  \nout\n";
-        let full_doc = parse_blocks(ended_list, Options::extended());
-        let tree = crate::DocumentTree::from_str(ended_list, Options::extended());
-        let blank_line = split_lines(ended_list)[1].full;
-        let full_pfx = line_container_prefix(ended_list, &full_doc.blocks, blank_line);
-        let full_chain = line_container_chain(ended_list, &full_doc.blocks, blank_line);
-        let tree_chain = tree.line_containers(blank_line);
-        assert_eq!(full_chain, tree_chain);
-        assert_eq!(full_pfx.content_start, blank_line.start());
-        assert_eq!(full_pfx.content_col, 0);
-
         // `line_continuation_prefix` resolves trailing blank lines continuing
         // into open list items and footnotes (respecting CommonMark 5.2).
-        let cont_pfx = line_continuation_prefix(ended_list, &full_doc.blocks, blank_line);
-        assert_eq!(cont_pfx, tree.line_continuation_prefix(blank_line));
+        let ended_list = "-     x\n  \nout\n";
+        let tree = crate::DocumentTree::from_str(ended_list, Options::extended());
+        let blank_line = split_lines(ended_list)[1].full;
+        let cont_pfx = tree.line_continuation_prefix(blank_line);
         assert_eq!(cont_pfx.content_start, blank_line.start() + 2);
         assert_eq!(cont_pfx.content_col, 2);
 
         let quote_list_blank = "> - item\n>   \n";
-        let qdoc = parse_blocks(quote_list_blank, Options::extended());
+        let qtree = crate::DocumentTree::from_str(quote_list_blank, Options::extended());
         let qline = split_lines(quote_list_blank)[1].full;
-        let qpfx = line_continuation_prefix(quote_list_blank, &qdoc.blocks, qline);
+        let qpfx = qtree.line_continuation_prefix(qline);
         assert_eq!(qpfx.quote_depth, 1);
         assert_eq!(qpfx.content_col, 4);
 
         // Empty list item allows continuation on the immediately following
         // line, but not after an intervening blank line (CommonMark 5.2).
         let empty_ok = "-\n  \n";
-        let eok_doc = parse_blocks(empty_ok, Options::extended());
+        let eok_tree = crate::DocumentTree::from_str(empty_ok, Options::extended());
         let eok_line = split_lines(empty_ok)[1].full;
-        assert_eq!(
-            line_continuation_prefix(empty_ok, &eok_doc.blocks, eok_line).content_col,
-            2
-        );
+        assert_eq!(eok_tree.line_continuation_prefix(eok_line).content_col, 2);
 
         let empty_stopped = "-\n\n  \n";
-        let est_doc = parse_blocks(empty_stopped, Options::extended());
+        let est_tree = crate::DocumentTree::from_str(empty_stopped, Options::extended());
         let est_line = split_lines(empty_stopped)[2].full;
-        assert_eq!(
-            line_continuation_prefix(empty_stopped, &est_doc.blocks, est_line).content_col,
-            0
-        );
+        assert_eq!(est_tree.line_continuation_prefix(est_line).content_col, 0);
 
         // Checkbox-only task items are non-empty even though
         // `extract_task_marker` consumes their first paragraph, so they still
         // continue after a blank line.
         let task_only = "- [x]\n\n  \n";
-        let task_doc = parse_blocks(task_only, Options::extended());
+        let task_tree = crate::DocumentTree::from_str(task_only, Options::extended());
         let task_line = split_lines(task_only)[2].full;
-        assert_eq!(
-            line_continuation_prefix(task_only, &task_doc.blocks, task_line).content_col,
-            2
-        );
+        assert_eq!(task_tree.line_continuation_prefix(task_line).content_col, 2);
 
         let footnote_blank = "[^a]: body\n    \n";
-        let fdoc = parse_blocks(footnote_blank, Options::extended());
+        let ftree = crate::DocumentTree::from_str(footnote_blank, Options::extended());
         let fline = split_lines(footnote_blank)[1].full;
-        assert_eq!(
-            line_continuation_prefix(footnote_blank, &fdoc.blocks, fline).content_col,
-            4
-        );
+        assert_eq!(ftree.line_continuation_prefix(fline).content_col, 4);
     }
 
     #[test]
@@ -3327,9 +3295,9 @@ mod tests {
         // `LineContainerChain` exposes list container prefixes, pending empty
         // list markers after paragraphs, and paragraph-interruption status.
         let nested_src = "> - parent\n>   - first\n>   - ";
-        let nested_doc = parse_blocks(nested_src, Options::extended());
+        let nested_tree = crate::DocumentTree::from_str(nested_src, Options::extended());
         let nested_line = TextRange::new(23, nested_src.len());
-        let nested_chain = line_container_chain(nested_src, &nested_doc.blocks, nested_line);
+        let nested_chain = nested_tree.line_containers(nested_line);
         let nested_prefix = nested_chain
             .list_item_container_prefix
             .as_ref()
@@ -3339,10 +3307,9 @@ mod tests {
         assert!(!nested_chain.interrupts_paragraph);
 
         let tight_quote_src = "> para\n>- ";
-        let tight_quote_doc = parse_blocks(tight_quote_src, Options::extended());
+        let tight_quote_tree = crate::DocumentTree::from_str(tight_quote_src, Options::extended());
         let tight_quote_line = TextRange::new(7, tight_quote_src.len());
-        let tight_quote_chain =
-            line_container_chain(tight_quote_src, &tight_quote_doc.blocks, tight_quote_line);
+        let tight_quote_chain = tight_quote_tree.line_containers(tight_quote_line);
         let tight_pending = tight_quote_chain
             .pending_empty_list_item
             .as_ref()
@@ -3351,20 +3318,17 @@ mod tests {
         assert_eq!(tight_pending.container_prefix.blank, ">");
 
         let pending_nested_src = "> - parent\n>   - ";
-        let pending_nested_doc = parse_blocks(pending_nested_src, Options::extended());
+        let pending_nested_tree =
+            crate::DocumentTree::from_str(pending_nested_src, Options::extended());
         let pending_nested_line = TextRange::new(11, pending_nested_src.len());
-        let pending_nested_chain = line_container_chain(
-            pending_nested_src,
-            &pending_nested_doc.blocks,
-            pending_nested_line,
-        );
+        let pending_nested_chain = pending_nested_tree.line_containers(pending_nested_line);
         assert!(pending_nested_chain.pending_empty_list_item.is_some());
         assert!(pending_nested_chain.interrupts_paragraph);
 
         let pending_src = "paragraph\n- ";
-        let pending_doc = parse_blocks(pending_src, Options::extended());
+        let pending_tree = crate::DocumentTree::from_str(pending_src, Options::extended());
         let pending_line = TextRange::new(10, pending_src.len());
-        let pending_chain = line_container_chain(pending_src, &pending_doc.blocks, pending_line);
+        let pending_chain = pending_tree.line_containers(pending_line);
         let pending = pending_chain
             .pending_empty_list_item
             .expect("pending empty bullet");
@@ -3374,13 +3338,10 @@ mod tests {
         assert!(pending_chain.interrupts_paragraph);
 
         let task_pending_src = "1. parent\n   2. [ ] ";
-        let task_pending_doc = parse_blocks(task_pending_src, Options::extended());
+        let task_pending_tree =
+            crate::DocumentTree::from_str(task_pending_src, Options::extended());
         let task_pending_line = TextRange::new(10, task_pending_src.len());
-        let task_pending_chain = line_container_chain(
-            task_pending_src,
-            &task_pending_doc.blocks,
-            task_pending_line,
-        );
+        let task_pending_chain = task_pending_tree.line_containers(task_pending_line);
         let task_pending = task_pending_chain
             .pending_empty_list_item
             .expect("pending ordered task");
@@ -3396,62 +3357,42 @@ mod tests {
         // Pending task marker detection respects parser task-list options.
         let ext_task_src = "para\n2. [~] ";
         let ext_task_line = TextRange::new(5, ext_task_src.len());
-        let cm_doc = parse_blocks(ext_task_src, Options::commonmark());
+        let cm_tree = crate::DocumentTree::from_str(ext_task_src, Options::commonmark());
         assert!(
-            super::line_container_chain_with_options(
-                ext_task_src,
-                &cm_doc.blocks,
-                ext_task_line,
-                Options::commonmark(),
-            )
-            .pending_empty_list_item
-            .is_none()
+            cm_tree
+                .line_containers(ext_task_line)
+                .pending_empty_list_item
+                .is_none()
         );
-        let gfm_doc = parse_blocks(ext_task_src, Options::gfm());
+        let gfm_tree = crate::DocumentTree::from_str(ext_task_src, Options::gfm());
         assert!(
-            super::line_container_chain_with_options(
-                ext_task_src,
-                &gfm_doc.blocks,
-                ext_task_line,
-                Options::gfm(),
-            )
-            .pending_empty_list_item
-            .is_none()
+            gfm_tree
+                .line_containers(ext_task_line)
+                .pending_empty_list_item
+                .is_none()
         );
-        let ext_doc = parse_blocks(ext_task_src, Options::extended());
+        let ext_tree = crate::DocumentTree::from_str(ext_task_src, Options::extended());
         assert!(
-            super::line_container_chain_with_options(
-                ext_task_src,
-                &ext_doc.blocks,
-                ext_task_line,
-                Options::extended(),
-            )
-            .pending_empty_list_item
-            .is_some()
+            ext_tree
+                .line_containers(ext_task_line)
+                .pending_empty_list_item
+                .is_some()
         );
         let gfm_task_src = "para\n2. [ ] ";
         let gfm_task_line = TextRange::new(5, gfm_task_src.len());
-        let cm_gfm_doc = parse_blocks(gfm_task_src, Options::commonmark());
+        let cm_gfm_tree = crate::DocumentTree::from_str(gfm_task_src, Options::commonmark());
         assert!(
-            super::line_container_chain_with_options(
-                gfm_task_src,
-                &cm_gfm_doc.blocks,
-                gfm_task_line,
-                Options::commonmark(),
-            )
-            .pending_empty_list_item
-            .is_none()
+            cm_gfm_tree
+                .line_containers(gfm_task_line)
+                .pending_empty_list_item
+                .is_none()
         );
-        let gfm_std_doc = parse_blocks(gfm_task_src, Options::gfm());
+        let gfm_std_tree = crate::DocumentTree::from_str(gfm_task_src, Options::gfm());
         assert!(
-            super::line_container_chain_with_options(
-                gfm_task_src,
-                &gfm_std_doc.blocks,
-                gfm_task_line,
-                Options::gfm(),
-            )
-            .pending_empty_list_item
-            .is_some()
+            gfm_std_tree
+                .line_containers(gfm_task_line)
+                .pending_empty_list_item
+                .is_some()
         );
 
         // Repeated markers on long lines rebase in linear time without
@@ -3476,12 +3417,10 @@ mod tests {
             "para\n2. [ ] has text",
             "para\n2.     [ ]",
         ] {
-            let doc = parse_blocks(non_pending, Options::extended());
+            let tree = crate::DocumentTree::from_str(non_pending, Options::extended());
             let line = TextRange::new(5, non_pending.len());
             assert!(
-                line_container_chain(non_pending, &doc.blocks, line)
-                    .pending_empty_list_item
-                    .is_none(),
+                tree.line_containers(line).pending_empty_list_item.is_none(),
                 "expected no pending item for {non_pending:?}"
             );
         }
@@ -3489,8 +3428,8 @@ mod tests {
         // Leading blank lines before a list item must not report
         // `interrupts_paragraph`.
         let leading_blank = "\n- ";
-        let lb_doc = parse_blocks(leading_blank, Options::extended());
-        let lb_chain = line_container_chain(leading_blank, &lb_doc.blocks, TextRange::new(1, 3));
+        let lb_tree = crate::DocumentTree::from_str(leading_blank, Options::extended());
+        let lb_chain = lb_tree.line_containers(TextRange::new(1, 3));
         assert!(!lb_chain.interrupts_paragraph);
     }
 }

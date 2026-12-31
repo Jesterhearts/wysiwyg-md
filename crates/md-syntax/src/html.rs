@@ -2,7 +2,9 @@
 //!
 //! CommonMark leaves HTML blocks and inline HTML as raw text spans. This module
 //! extracts the subset of HTML structure needed for rich Markdown rendering and
-//! editing via [`analyze_html`]:
+//! editing via [`crate::DocumentTree::html_document`],
+//! [`crate::DocumentTree::details_blocks`], and
+//! [`crate::DocumentTree::html_in_range`]:
 //! - `<img ...>` tags (source URL, alt text, pixel/percent dimensions,
 //!   alignment, and any enclosing `<a href="...">` destination).
 //! - `<details>` / `<summary>` collapsible regions and spellcheckable
@@ -83,7 +85,6 @@ pub use analyze::HtmlInlineKind;
 pub use analyze::HtmlInlineStyle;
 pub use analyze::HtmlLink;
 pub use analyze::HtmlRule;
-pub use analyze::analyze_html;
 pub use attrs::HtmlDimension;
 pub use attrs::HtmlImage;
 pub use attrs::HtmlImageSize;
@@ -1104,12 +1105,20 @@ fn push_merged_link(
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
     use super::*;
+    use crate::doc_tree::DocumentTree;
     use crate::options::Options;
-    use crate::source::TextSource;
-    use crate::tree::parse;
+
+    fn analyze(src: &str) -> Arc<HtmlDocument> {
+        DocumentTree::from_str(src, Options::extended()).html_document()
+    }
+
+    fn analyze_with_options(
+        src: &str,
+        options: Options,
+    ) -> Arc<HtmlDocument> {
+        DocumentTree::from_str(src, options).html_document()
+    }
 
     #[test]
     fn scans_images_attributes_entities_utf8_and_recovery() {
@@ -1134,8 +1143,7 @@ mod tests {
             "<a href='ab\0cd&#0;'><img alt='ab\0cd&#xD800;' src='ab\0cd'></a>\n",
             "</div>"
         );
-        let tree = parse(src, Options::extended());
-        let doc = analyze_html(&src, &tree.blocks);
+        let doc = analyze(src);
         assert!(!doc.has_cross_block_html);
 
         let srcs: Vec<&str> = doc.images.iter().map(|img| img.src.as_str()).collect();
@@ -1178,8 +1186,7 @@ mod tests {
             "> <div>\n> <img\n> src=\"pic.png\" alt=\"Quoted\">\n> </div>",
             "> <div>\r\n> <img\r\n> src=\"pic.png\" alt=\"Quoted\">\r\n> </div>",
         ] {
-            let tree = parse(src, Options::extended());
-            let doc = analyze_html(&src, &tree.blocks);
+            let doc = analyze(src);
             assert_eq!(doc.images.len(), 1, "src: {src:?}");
             assert_eq!(doc.images[0].src, "pic.png");
             assert_eq!(doc.images[0].alt, "Quoted");
@@ -1190,8 +1197,7 @@ mod tests {
         // Multiline inline HTML inside a blockquote with raw-text close +
         // trailing `<img>` maps exact source range.
         let quoted_inline = "> text <textarea><!--</textarea>\n> <img src=\"b.png\"> -->";
-        let tree = parse(quoted_inline, Options::extended());
-        let doc = analyze_html(&quoted_inline, &tree.blocks);
+        let doc = analyze(quoted_inline);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "b.png");
         assert_eq!(
@@ -1203,14 +1209,12 @@ mod tests {
         // that closes `<details>`, whereas 4-space indented `    </details>` is
         // a CommonMark indented code block and does not close `<details>`.
         let three_space_close = "<details>\n<summary>Foo</summary>\n\n   </details>";
-        let tree = parse(three_space_close, Options::extended());
-        let doc = analyze_html(&three_space_close, &tree.blocks);
+        let doc = analyze(three_space_close);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Foo");
 
         let four_space_code = "<details>\n<summary>Foo</summary>\n\n    </details>";
-        let tree = parse(four_space_code, Options::extended());
-        let doc = analyze_html(&four_space_code, &tree.blocks);
+        let doc = analyze(four_space_code);
         assert!(doc.details.is_empty());
 
         // Rich `<summary>` with entities, `<br>`, comments, raw-text, CR line
@@ -1224,8 +1228,7 @@ mod tests {
             "body\r",
             "</details>\rafter"
         );
-        let tree = parse(rich, Options::extended());
-        let doc = analyze_html(&rich, &tree.blocks);
+        let doc = analyze(rich);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(
             doc.details[0].summary,
@@ -1237,16 +1240,14 @@ mod tests {
         // Blank-line Markdown `<summary>` preserves code spans as literal text.
         let md_summary = "<details>\n<summary>\n\nUsing `<script>` for local \
                           pages\n\n</summary>\n\nbody\n</details>";
-        let tree = parse(md_summary, Options::extended());
-        let doc = analyze_html(&md_summary, &tree.blocks);
+        let doc = analyze(md_summary);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Using <script> for local pages");
 
         // Literal `<` followed by whitespace inside `<summary>` preserves
         // spellcheck text and summary label.
         let lt_sum = "<details>\n<summary>count < limiit</summary>\nbody\n</details>";
-        let tree = parse(lt_sum, Options::extended());
-        let doc = analyze_html(&lt_sum, &tree.blocks);
+        let doc = analyze(lt_sum);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "count < limiit");
         let combined_spell: String = doc.summary_text.iter().map(|r| r.slice(lt_sum)).collect();
@@ -1256,16 +1257,14 @@ mod tests {
         // `<summary>` is not treated as an HTML comment in the header.
         let code_comment =
             "<details>\n\n    <!-- example -->\n\n<summary>Late</summary>\n</details>";
-        let tree = parse(code_comment, Options::extended());
-        let doc = analyze_html(&code_comment, &tree.blocks);
+        let doc = analyze(code_comment);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Details");
 
         // Closing `</details>` unwinds unclosed `<summary>`, and nested
         // `<details>` inside unclosed `<summary>` keeps summaries disjoint.
         let unclosed_sum = "<details>\n<summary>Missing close\n</details>\n\n<div>Unrelated</div>";
-        let tree = parse(unclosed_sum, Options::extended());
-        let doc = analyze_html(&unclosed_sum, &tree.blocks);
+        let doc = analyze(unclosed_sum);
         assert!(
             doc.summary_text
                 .iter()
@@ -1274,8 +1273,7 @@ mod tests {
 
         let nested_sum = "<details>\n<summary>\n<details>\n<summary>Inner</summary>\nbody\n</\
                           details>\n</summary>\n</details>";
-        let tree = parse(nested_sum, Options::extended());
-        let doc = analyze_html(&nested_sum, &tree.blocks);
+        let doc = analyze(nested_sum);
         assert_eq!(doc.details.len(), 2);
         assert_eq!(doc.details[0].summary, "Details");
         assert_eq!(doc.details[1].summary, "Inner");
@@ -1283,8 +1281,7 @@ mod tests {
         // Details tags inside headings keep outer `<details>` balanced.
         let heading_det =
             "<details>\n\n# Title <details>\n\nFirst\n\n</details>\n\nSecond\n\n</details>";
-        let tree = parse(heading_det, Options::extended());
-        let doc = analyze_html(&heading_det, &tree.blocks);
+        let doc = analyze(heading_det);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].range, TextRange::new(0, heading_det.len()));
     }
@@ -1294,8 +1291,7 @@ mod tests {
         // Cross-block comment suppresses images and text until `-->`, then
         // re-enables both afterward.
         let doc_src = "<div>\n<!--\n\n![hidden](a.png)\n\nfoo --> bar ![ok](b.png)";
-        let tree = parse(doc_src, Options::extended());
-        let doc = analyze_html(&doc_src, &tree.blocks);
+        let doc = analyze(doc_src);
         assert!(doc.has_cross_block_html);
         assert!(doc.is_image_suppressed(doc_src.find("![hidden]").unwrap()));
         assert!(doc.is_spell_suppressed(doc_src.find("foo").unwrap()));
@@ -1308,8 +1304,7 @@ mod tests {
         // though active suppression can still close inside them).
         let strict_indent = "<a href=\"outer.md\"><pre>\n\n    </a></pre>\n\n![keep](a.png) \
                              text\n\n</pre></a>\n\n![after](b.png) plain";
-        let tree = parse(strict_indent, Options::extended());
-        let doc = analyze_html(&strict_indent, &tree.blocks);
+        let doc = analyze(strict_indent);
         assert!(doc.has_cross_block_html);
         assert_eq!(
             doc.link_href_at(strict_indent.find("![keep]").unwrap())
@@ -1325,8 +1320,7 @@ mod tests {
 
         let strict_link_def =
             "<a href=\"#title\">\n\n[hidden]:\n</a>\n\n![still](a.png)\n\n</a>\n\n![after](b.png)";
-        let tree = parse(strict_link_def, Options::extended());
-        let doc = analyze_html(&strict_link_def, &tree.blocks);
+        let doc = analyze(strict_link_def);
         assert_eq!(
             doc.link_href_at(strict_link_def.find("![still]").unwrap())
                 .map(Arc::as_ref),
@@ -1343,8 +1337,7 @@ mod tests {
             "<div>\n<!--\n\n    -->\n\n![ok](a.png)",
             "<div>\n<!--\n\n[def]: /u \"-->\"\n\n![ok](a.png)",
         ] {
-            let tree = parse(src, Options::extended());
-            let doc = analyze_html(&src, &tree.blocks);
+            let doc = analyze(src);
             assert!(
                 !doc.is_image_suppressed(src.find("![ok]").unwrap()),
                 "src: {src:?}"
@@ -1353,8 +1346,7 @@ mod tests {
 
         // `</code>` does not close `<pre>`.
         let code_vs_pre = "<div>\n<pre>\n\n</code>\n\nstill\n\n</pre>\n\nafter";
-        let tree = parse(code_vs_pre, Options::extended());
-        let doc = analyze_html(&code_vs_pre, &tree.blocks);
+        let doc = analyze(code_vs_pre);
         assert!(doc.is_spell_suppressed(code_vs_pre.find("still").unwrap()));
         assert!(!doc.is_spell_suppressed(code_vs_pre.find("after").unwrap()));
 
@@ -1371,8 +1363,7 @@ mod tests {
             "<div>\n<![CDATA[\n\nExample [^ref]]> after ![ok](pic)\n\n[^ref]: Footnote",
             "<div>\n<!--\n\n| h |\n| - |\n| a | --> |\n| b |\n\n![ok](ok.png)",
         ] {
-            let tree = parse(src, Options::extended());
-            let doc = analyze_html(&src, &tree.blocks);
+            let doc = analyze(src);
             let ok_pos = src.find("![ok]").unwrap();
             assert!(!doc.is_image_suppressed(ok_pos), "src: {src:?}");
         }
@@ -1384,8 +1375,7 @@ mod tests {
             "<div>\n<!--\n\n![[x](-->) visible](a)",
             "<div>\n<!--\n\n| a\\|b --> visible |\n| --- |",
         ] {
-            let tree = parse(src, Options::extended());
-            let doc = analyze_html(&src, &tree.blocks);
+            let doc = analyze(src);
             assert!(
                 !doc.is_spell_suppressed(src.find("visible").unwrap()),
                 "src: {src:?}"
@@ -1395,8 +1385,7 @@ mod tests {
         // HTML inside Markdown image alt text cannot open wrappers or suppress
         // later images.
         let isolated = "# ![<title> card](logo.png)\n\n![ok](real.png)";
-        let tree = parse(isolated, Options::extended());
-        let doc = analyze_html(&isolated, &tree.blocks);
+        let doc = analyze(isolated);
         assert!(!doc.has_cross_block_html);
         assert!(!doc.is_image_suppressed(isolated.find("![ok]").unwrap()));
 
@@ -1408,8 +1397,7 @@ mod tests {
             "<!FOO <script>\n\n![ok](x)",
             "<div>\n<!NOTE <script>\n</div>\n\n<img src=\"ok.png\">",
         ] {
-            let tree = parse(decl, Options::extended());
-            let doc = analyze_html(&decl, &tree.blocks);
+            let doc = analyze(decl);
             assert!(!doc.has_cross_block_html, "decl: {decl:?}");
             if let Some(pos) = decl.find("![ok]") {
                 assert!(!doc.is_image_suppressed(pos), "decl: {decl:?}");
@@ -1420,8 +1408,7 @@ mod tests {
         }
 
         let short_pi = "<pre>List<?> names;</pre>\n\nplain text";
-        let tree = parse(short_pi, Options::extended());
-        let doc = analyze_html(&short_pi, &tree.blocks);
+        let doc = analyze(short_pi);
         assert!(!doc.has_cross_block_html);
         assert!(!doc.is_spell_suppressed(short_pi.find("plain").unwrap()));
 
@@ -1429,8 +1416,7 @@ mod tests {
         // `>` without matching a later `<?>`'s `?>`.
         let multi_short_pi =
             "<pre>List<?> names;</pre><img src=x><pre>List<?> other;</pre>\n\nvisible";
-        let tree = parse(multi_short_pi, Options::extended());
-        let doc = analyze_html(&multi_short_pi, &tree.blocks);
+        let doc = analyze(multi_short_pi);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "x");
         assert!(!doc.is_spell_suppressed(multi_short_pi.find("visible").unwrap()));
@@ -1439,8 +1425,7 @@ mod tests {
             "<details>\n<summary>List<?> A</summary>\n</details>\n",
             "<details>\n<summary>List<?> B</summary>\n</details>"
         );
-        let tree = parse(multi_short_pi_details, Options::extended());
-        let doc = analyze_html(&multi_short_pi_details, &tree.blocks);
+        let doc = analyze(multi_short_pi_details);
         assert_eq!(doc.details.len(), 2);
         assert_eq!(doc.details[0].summary, "List A");
         assert_eq!(doc.details[1].summary, "List B");
@@ -1452,8 +1437,7 @@ mod tests {
             "> before <script>\n>\n> ```\n> `</script\n> x\n> ```\n>\n> ![hidden](x)\n>\n> \
              </script>",
         ] {
-            let tree = parse(quoted, Options::extended());
-            let doc = analyze_html(&quoted, &tree.blocks);
+            let doc = analyze(quoted);
             assert!(
                 doc.is_image_suppressed(quoted.find("![hidden]").unwrap()),
                 "quoted: {quoted:?}"
@@ -1464,14 +1448,12 @@ mod tests {
         // self-contained blockquoted wrappers do not set
         // `has_cross_block_html`.
         let unterm = "<details>\n</details";
-        let tree = parse(unterm, Options::extended());
-        let doc = analyze_html(&unterm, &tree.blocks);
+        let doc = analyze(unterm);
         assert!(doc.details.is_empty());
         assert!(doc.has_cross_block_html);
 
         let self_contained = "> <a href='x'>\n>\n> ![yes](yes)\n>\n> </a>";
-        let tree = parse(self_contained, Options::extended());
-        let doc = analyze_html(&self_contained, &tree.blocks);
+        let doc = analyze(self_contained);
         assert!(!doc.has_cross_block_html);
         assert_eq!(
             doc.link_href_at(self_contained.find("![yes]").unwrap())
@@ -1481,130 +1463,15 @@ mod tests {
     }
 
     #[test]
-    fn analyze_html_never_reads_outside_supplied_block_window() {
-        struct BoundedSource<'a> {
-            full: &'a str,
-            bounds: TextRange,
-        }
-
-        impl TextSource for BoundedSource<'_> {
-            fn byte_len(&self) -> usize {
-                self.full.len()
-            }
-
-            fn byte_at(
-                &self,
-                index: usize,
-            ) -> Option<u8> {
-                assert!(
-                    index >= self.bounds.start() && index < self.bounds.end(),
-                    "byte_at({index}) escaped bounds {:?}",
-                    self.bounds
-                );
-                self.full.as_bytes().get(index).copied()
-            }
-
-            fn slice_range(
-                &self,
-                range: TextRange,
-            ) -> Cow<'_, str> {
-                assert!(
-                    range.start() >= self.bounds.start() && range.end() <= self.bounds.end(),
-                    "slice_range({range:?}) escaped bounds {:?}",
-                    self.bounds
-                );
-                Cow::Borrowed(range.slice(self.full))
-            }
-        }
-
-        let summary_win = "<summary>text\n\nnext";
-        let tree = parse(summary_win, Options::extended());
-        let first_only = &tree.blocks[..1];
-        let bounded = BoundedSource {
-            full: summary_win,
-            bounds: first_only[0].range,
-        };
-        let doc = analyze_html(&bounded, first_only);
-        assert_eq!(doc.summary_text, vec![TextRange::new(9, 13)]);
-
-        let det_win = "before\n\n<details>\n<summary>Hi</summary>\nbody\n</details>\n\nafter";
-        let tree = parse(det_win, Options::extended());
-        let det_slice = &tree.blocks[1..tree.blocks.len() - 1];
-        let det_bounds = TextRange::new(
-            det_slice.first().unwrap().range.start(),
-            det_slice.last().unwrap().range.end(),
-        );
-        let bounded_det = BoundedSource {
-            full: det_win,
-            bounds: det_bounds,
-        };
-        let doc = analyze_html(&bounded_det, det_slice);
-        assert_eq!(doc.details.len(), 1);
-        assert_eq!(doc.details[0].summary, "Hi");
-        assert!(doc.details[0].range.start() >= det_bounds.start());
-        assert!(doc.details[0].range.end() <= det_bounds.end());
-
-        // Standalone container blocks on non-initial lines must stay strictly
-        // inside the supplied block bounds (including indented blockquotes and
-        // list items).
-        let div_win = "before\n\n<div>\nhi\n</div>\n\nafter";
-        let div_tree = parse(div_win, Options::extended());
-        let div_slice = &div_tree.blocks[1..2];
-        let div_bounds = div_slice[0].range;
-        let bounded_div = BoundedSource {
-            full: div_win,
-            bounds: div_bounds,
-        };
-        let div_doc = analyze_html(&bounded_div, div_slice);
-        assert_eq!(div_doc.containers.len(), 1);
-        assert_eq!(
-            div_doc.containers[0].open_standalone_line,
-            Some(TextRange::new(8, 13))
-        );
-        assert_eq!(
-            div_doc.containers[0].close_standalone_line,
-            Some(TextRange::new(17, 23))
-        );
-
-        let quoted_div = "before\n\n  > <div>\n  > hi\n  > </div>\n\nafter";
-        let q_tree = parse(quoted_div, Options::extended());
-        let q_slice = &q_tree.blocks[1..2];
-        let q_bounds = q_slice[0].range;
-        let bounded_q = BoundedSource {
-            full: quoted_div,
-            bounds: q_bounds,
-        };
-        let q_doc = analyze_html(&bounded_q, q_slice);
-        assert_eq!(q_doc.containers.len(), 1);
-        assert!(q_doc.containers[0].open_standalone_line.is_some());
-        assert!(q_doc.containers[0].close_standalone_line.is_some());
-
-        let list_div = "before\n\n- <div>\n  hi\n  </div>\n\nafter";
-        let l_tree = parse(list_div, Options::extended());
-        let l_slice = &l_tree.blocks[1..2];
-        let l_bounds = l_slice[0].range;
-        let bounded_l = BoundedSource {
-            full: list_div,
-            bounds: l_bounds,
-        };
-        let l_doc = analyze_html(&bounded_l, l_slice);
-        assert_eq!(l_doc.containers.len(), 1);
-        assert!(l_doc.containers[0].open_standalone_line.is_none());
-        assert!(l_doc.containers[0].close_standalone_line.is_some());
-    }
-
-    #[test]
     fn handles_heading_attrs_summary_consistency_and_c1_entities() {
         // Heading attributes close active suppression without acting as live
         // HTML tags.
         let heading_attr = "<div>\n<!--\n\n# Heading {title=\"-->\"}\n\n![visible](x)";
-        let tree = parse(heading_attr, Options::extended());
-        let doc = analyze_html(&heading_attr, &tree.blocks);
+        let doc = analyze(heading_attr);
         assert!(!doc.is_image_suppressed(heading_attr.find("![visible]").unwrap()));
 
         let attr_only = "<div>\n<!--\n\n# {title=\"-->\"}\n\n![visible](x)";
-        let tree = parse(attr_only, Options::extended());
-        let doc = analyze_html(&attr_only, &tree.blocks);
+        let doc = analyze(attr_only);
         assert!(!doc.is_image_suppressed(attr_only.find("![visible]").unwrap()));
 
         // Indented `</summary>` / `</details>` after a blank line is a
@@ -1612,14 +1479,12 @@ mod tests {
         // closing tags after an indented code block still close the details
         // region and include the indented code line inside `<summary>`.
         let indented_only = "<details>\n<summary>Label\n\n    </summary>\n    Body\n    </details>";
-        let tree = parse(indented_only, Options::extended());
-        let doc = analyze_html(&indented_only, &tree.blocks);
+        let doc = analyze(indented_only);
         assert!(doc.details.is_empty());
 
         let indented_code_in_summary =
             "<details>\n<summary>Label\n\n    code\n\n</summary>\nBody\n</details>";
-        let tree = parse(indented_code_in_summary, Options::extended());
-        let doc = analyze_html(&indented_code_in_summary, &tree.blocks);
+        let doc = analyze(indented_code_in_summary);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Label code");
 
@@ -1666,8 +1531,7 @@ mod tests {
                 "Details",
             ),
         ] {
-            let tree = parse(src, Options::extended());
-            let doc = analyze_html(&src, &tree.blocks);
+            let doc = analyze(src);
             assert!(!doc.details.is_empty(), "src: {src:?}");
             assert_eq!(doc.details[0].summary, expected, "src: {src:?}");
         }
@@ -1676,33 +1540,28 @@ mod tests {
         // when containing `>` comparisons in inline HTML, HTML blocks, and
         // CommonMark Type 3 blocks spanning blank lines.
         let inline_pi = "before <?php if ($x > 0) echo \"<img src=x>\"; ?> after";
-        let tree = parse(inline_pi, Options::extended());
-        let doc = analyze_html(&inline_pi, &tree.blocks);
+        let doc = analyze(inline_pi);
         assert!(doc.images.is_empty());
 
         let pi_with_script = "x <?foo > <script> ?> y <img src=ok>";
-        let tree = parse(pi_with_script, Options::extended());
-        let doc = analyze_html(&pi_with_script, &tree.blocks);
+        let doc = analyze(pi_with_script);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "ok");
         assert!(!doc.has_cross_block_html);
 
         let block_pi = "<div>\n<?php if ($x > 0) echo \"<img src=x>\"; ?>\n<img src=y>";
-        let tree = parse(block_pi, Options::extended());
-        let doc = analyze_html(&block_pi, &tree.blocks);
+        let doc = analyze(block_pi);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "y");
 
         let summary_pi =
             "<details>\n<summary>Hi <?php if ($x > 0) echo \"yes\"; ?> Bye</summary>\n</details>";
-        let tree = parse(summary_pi, Options::extended());
-        let doc = analyze_html(&summary_pi, &tree.blocks);
+        let doc = analyze(summary_pi);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Hi Bye");
 
         let type3_pi = "<?php if (x > 0)\n\n<img src=hidden>\n\n?>\n\n<img src=shown>";
-        let tree = parse(type3_pi, Options::extended());
-        let doc = analyze_html(&type3_pi, &tree.blocks);
+        let doc = analyze(type3_pi);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "shown");
         assert!(doc.is_image_suppressed(type3_pi.find("hidden").unwrap()));
@@ -1711,14 +1570,12 @@ mod tests {
         // Self-closing syntax on non-void HTML wrappers (`<a/>`, `<code/>`)
         // follows HTML semantics and still opens the wrapper.
         let self_closing_anchor = "<div><a href=\"target\" /><img src=x></a></div>";
-        let tree = parse(self_closing_anchor, Options::extended());
-        let doc = analyze_html(&self_closing_anchor, &tree.blocks);
+        let doc = analyze(self_closing_anchor);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].link_href.as_deref(), Some("target"));
 
         let self_closing_code = "<details><summary><code/>hello</code></summary></details>";
-        let tree = parse(self_closing_code, Options::extended());
-        let doc = analyze_html(&self_closing_code, &tree.blocks);
+        let doc = analyze(self_closing_code);
         assert!(doc.summary_text.is_empty());
         assert!(doc.is_spell_suppressed(self_closing_code.find("hello").unwrap()));
 
@@ -1727,8 +1584,7 @@ mod tests {
         // `summary_text`.
         let unclosed_summary_in_pre = "<pre><summary>unclosed</pre><p>afterpre</p>\n\n<details>\\
                                        n<summary>keep</summary>\nbody\n</details>";
-        let tree = parse(unclosed_summary_in_pre, Options::extended());
-        let doc = analyze_html(&unclosed_summary_in_pre, &tree.blocks);
+        let doc = analyze(unclosed_summary_in_pre);
         let summary_slices: Vec<&str> = doc
             .summary_text
             .iter()
@@ -1739,24 +1595,21 @@ mod tests {
         // Multiline raw-text closers spanning a fenced code opener and first
         // body line close active suppression cleanly.
         let fence_split = "pre <script>\n\n~~~ </script\n>\n~~~\n\n![ok](ok.png)";
-        let tree = parse(fence_split, Options::extended());
-        let doc = analyze_html(&fence_split, &tree.blocks);
+        let doc = analyze(fence_split);
         assert!(!doc.is_image_suppressed(fence_split.find("![ok]").unwrap()));
 
         // A new non-self-closing `<a>` without `href` ends any previous open
         // anchor, mixed-case `Px` dimensions parse cleanly, and footnote
         // references are omitted from Markdown summary labels.
         let reset_a = "<a href=\"one\">text<a id=\"two\"><img src=\"pic.png\" width=\"320Px\"></a>";
-        let tree = parse(reset_a, Options::extended());
-        let doc = analyze_html(&reset_a, &tree.blocks);
+        let doc = analyze(reset_a);
         assert_eq!(doc.images.len(), 1);
         assert!(doc.images[0].link_href.is_none());
         assert_eq!(doc.images[0].size.width, Some(HtmlDimension::Pixels(320)));
 
         let fn_sum =
             "<details>\n<summary>\n\nTitle[^a]\n\n</summary>\n</details>\n\n[^a]: Explanation";
-        let tree = parse(fn_sum, Options::extended());
-        let doc = analyze_html(&fn_sum, &tree.blocks);
+        let doc = analyze(fn_sum);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Title");
 
@@ -1765,8 +1618,7 @@ mod tests {
         let c1 = "<a href='&#128;'><img src='&#128;.png' \
                   alt='&#x91;hi&#x92;'></a>\n<details><summary>&#128; \
                   &#x91;ok&#x92;</summary></details>";
-        let tree = parse(c1, Options::extended());
-        let doc = analyze_html(&c1, &tree.blocks);
+        let doc = analyze(c1);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "\u{20AC}.png");
         assert_eq!(doc.images[0].alt, "\u{2018}hi\u{2019}");
@@ -1777,14 +1629,12 @@ mod tests {
         // Repeated inline raw-text tags in blockquoted paragraphs and table
         // rows close cleanly without leaking suppression.
         let quoted_raw = "> x <script>y</script>\n> x <script>y</script>\n\n![ok](a.png)";
-        let tree = parse(quoted_raw, Options::extended());
-        let doc = analyze_html(&quoted_raw, &tree.blocks);
+        let doc = analyze(quoted_raw);
         assert!(!doc.has_cross_block_html);
         assert!(!doc.is_image_suppressed(quoted_raw.find("![ok]").unwrap()));
 
         let table_raw = "| <script>y</script> <script>z</script> |\n| --- |\n\n![ok](a.png)";
-        let tree = parse(table_raw, Options::gfm());
-        let doc = analyze_html(&table_raw, &tree.blocks);
+        let doc = analyze_with_options(table_raw, Options::gfm());
         assert!(!doc.has_cross_block_html);
         assert!(!doc.is_image_suppressed(table_raw.find("![ok]").unwrap()));
     }
@@ -1794,15 +1644,13 @@ mod tests {
         // Comment recovery closer `--!>` closes active comments across blocks,
         // while `--!->` stays inside the comment until `--!-->`.
         let bang_close = "<div>\n<!--x\n\ny--!> visible <img src=x>";
-        let tree = parse(bang_close, Options::extended());
-        let doc = analyze_html(&bang_close, &tree.blocks);
+        let doc = analyze(bang_close);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "x");
         assert!(!doc.is_image_suppressed(bang_close.find("visible").unwrap()));
 
         let bang_dash = "<div>\n<!--x\n\ny--!-> <img src=hidden> --!--> <img src=shown>";
-        let tree = parse(bang_dash, Options::extended());
-        let doc = analyze_html(&bang_dash, &tree.blocks);
+        let doc = analyze(bang_dash);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "shown");
 
@@ -1811,15 +1659,13 @@ mod tests {
         // scoping boundary 7.
         let single_block_script =
             "<div>\n<script><!--<script>\n</script> <img src=hidden>\n</script>\n<img src=shown>";
-        let tree = parse(single_block_script, Options::extended());
-        let doc = analyze_html(&single_block_script, &tree.blocks);
+        let doc = analyze(single_block_script);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "shown");
 
         // Self-closing raw-text start tags still suppress following content.
         let self_closing_script = "<div><script/><img src=hidden></script><img src=shown>";
-        let tree = parse(self_closing_script, Options::extended());
-        let doc = analyze_html(&self_closing_script, &tree.blocks);
+        let doc = analyze(self_closing_script);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "shown");
         assert!(doc.is_image_suppressed(self_closing_script.find("hidden").unwrap()));
@@ -1837,8 +1683,7 @@ mod tests {
             "<img width=\"bad\" width=\"100\" alt alt=\"second\" src=\"ok.png\">\n",
             "</div>"
         );
-        let tree = parse(dup_attrs, Options::extended());
-        let doc = analyze_html(&dup_attrs, &tree.blocks);
+        let doc = analyze(dup_attrs);
         assert_eq!(doc.images.len(), 2);
         assert_eq!(doc.images[0].src, "x");
         assert!(doc.images[0].link_href.is_none());
@@ -1851,8 +1696,7 @@ mod tests {
         // remain rejected.
         let quoted_details =
             "> <details>\n> <!-- note -->\n> <summary>Foo</summary>\n> body\n> </details>";
-        let tree = parse(quoted_details, Options::extended());
-        let doc = analyze_html(&quoted_details, &tree.blocks);
+        let doc = analyze(quoted_details);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Foo");
         assert!(doc.details[0].header.is_some());
@@ -1860,8 +1704,7 @@ mod tests {
 
         let nested_quoted_details =
             "> > <details>\n> > <summary>Bar</summary>\n> > body\n> > </details>";
-        let tree = parse(nested_quoted_details, Options::extended());
-        let doc = analyze_html(&nested_quoted_details, &tree.blocks);
+        let doc = analyze(nested_quoted_details);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Bar");
         assert!(doc.details[0].header.is_some());
@@ -1869,13 +1712,11 @@ mod tests {
 
         let literal_gt_details =
             "<div>\n> <details>\n> <summary>No</summary>\n> </details>\n</div>";
-        let tree = parse(literal_gt_details, Options::extended());
-        let doc = analyze_html(&literal_gt_details, &tree.blocks);
+        let doc = analyze(literal_gt_details);
         assert!(doc.details.is_empty());
 
         let literal_gt_between = "<details>\n>\n<summary>Late</summary>\n</details>";
-        let tree = parse(literal_gt_between, Options::extended());
-        let doc = analyze_html(&literal_gt_between, &tree.blocks);
+        let doc = analyze(literal_gt_between);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Details");
 
@@ -1906,8 +1747,7 @@ mod tests {
                 ),
             ]
         {
-            let tree = parse(src, Options::extended());
-            let doc = analyze_html(&src, &tree.blocks);
+            let doc = analyze(src);
             assert_eq!(doc.details.len(), 1, "src: {src:?}");
             assert_eq!(doc.details[0].summary, expected_summary, "src: {src:?}");
             assert!(doc.details[0].header.is_some(), "src: {src:?}");
@@ -1924,14 +1764,12 @@ mod tests {
             "body\n",
             "</details>"
         );
-        let tree = parse(comment_plus_textarea, Options::extended());
-        let doc = analyze_html(&comment_plus_textarea, &tree.blocks);
+        let doc = analyze(comment_plus_textarea);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Details");
 
         let two_comments = "<details>\n<!--a--><!--b--!>\n<summary>Ok</summary>\n</details>";
-        let tree = parse(two_comments, Options::extended());
-        let doc = analyze_html(&two_comments, &tree.blocks);
+        let doc = analyze(two_comments);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Ok");
 
@@ -1940,8 +1778,7 @@ mod tests {
         // drop trailing spellcheckable summary text.
         let nested_summary =
             "<details><summary>One <code><summary>nested</summary></code> Two</summary></details>";
-        let tree = parse(nested_summary, Options::extended());
-        let doc = analyze_html(&nested_summary, &tree.blocks);
+        let doc = analyze(nested_summary);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "One nested Two");
         let summary_pieces: Vec<&str> = doc
@@ -1974,8 +1811,7 @@ mod tests {
             "<a href=\"first\"><a href=\"second\">ok</a></a>\n",
             "<b>unclosed"
         );
-        let tree = parse(src, Options::extended());
-        let doc = analyze_html(&src, &tree.blocks);
+        let doc = analyze(src);
         assert!(!doc.has_cross_block_html);
 
         // Headings: h1 with id and quoted h2 (excluding heading inside `# ...`
@@ -2057,8 +1893,7 @@ mod tests {
         // Cross-block unclosed `<kbd>` suppresses spellcheck across blocks and
         // sets `has_cross_block_html`, while `</code>` does not close `<kbd>`.
         let cross_kbd = "<kbd>start\n\n</code>\n\nstill\n\n</kbd>\n\nafter";
-        let ktree = parse(cross_kbd, Options::extended());
-        let kdoc = analyze_html(&cross_kbd, &ktree.blocks);
+        let kdoc = analyze(cross_kbd);
         assert!(kdoc.has_cross_block_html);
         assert!(kdoc.is_spell_suppressed(cross_kbd.find("still").unwrap()));
         assert!(!kdoc.is_spell_suppressed(cross_kbd.find("after").unwrap()));
@@ -2073,8 +1908,7 @@ mod tests {
             many_unmatched.push_str("</i>");
         }
         many_unmatched.push_str("</b>");
-        let mtree = parse(&many_unmatched, Options::extended());
-        let mdoc = analyze_html(&many_unmatched, &mtree.blocks);
+        let mdoc = analyze(&many_unmatched);
         assert_eq!(mdoc.inline_styles.len(), 1);
         assert_eq!(mdoc.inline_styles[0].kind, HtmlInlineKind::Bold);
     }
@@ -2100,8 +1934,7 @@ mod tests {
             "prefix <h2>**bold** &amp; <i>ital</i></h2> &amp;\n",
             "<div>inline <hr> tail</div>\n",
         );
-        let tree = parse(src, Options::extended());
-        let doc = analyze_html(&src, &tree.blocks);
+        let doc = analyze(src);
 
         // Heading text: literal Markdown preserved in HtmlBlock, interpreted in
         // Paragraph; comments stripped, `<br>` -> space, entities decoded,
@@ -2167,8 +2000,7 @@ mod tests {
         // Windows-1252 C1 remapping, leading zeros, NUL/surrogate/overflow ->
         // U+FFFD, and rejection of unknown names with legacy prefixes.
         let html5_refs = "<h2>&#128; &#00000065; &#x0; &#xD800; &#9999999999; &notanentity;</h2>";
-        let h5_tree = parse(html5_refs, Options::extended());
-        let h5_doc = analyze_html(&html5_refs, &h5_tree.blocks);
+        let h5_doc = analyze(html5_refs);
         assert_eq!(
             h5_doc.headings[0].text,
             "\u{20AC} A \u{FFFD} \u{FFFD} \u{FFFD} \u{00AC}anentity;"
@@ -2191,8 +2023,7 @@ mod tests {
         // Verify full C1 range matches html5gum directly.
         for cp in 0u32..=0xA0 {
             let sample = format!("<h1>&#{cp};</h1>");
-            let stree = parse(&sample, Options::extended());
-            let sdoc = analyze_html(&sample, &stree.blocks);
+            let sdoc = analyze(&sample);
             assert_eq!(sdoc.entities.len(), 1);
             if !sdoc.entities[0]
                 .decoded
@@ -2216,8 +2047,7 @@ mod tests {
         for _ in 0..depth {
             many_headings.push_str(" a*");
         }
-        let mh_tree = parse(&many_headings, Options::extended());
-        let mh_doc = analyze_html(&many_headings, &mh_tree.blocks);
+        let mh_doc = analyze(&many_headings);
         assert_eq!(mh_doc.headings.len(), depth);
         assert_eq!(mh_doc.headings[0].text, "x");
         assert_eq!(mh_doc.headings[depth - 1].text, "x");
@@ -2225,8 +2055,7 @@ mod tests {
         // Form-feed whitespace around standalone headings and `<hr>` is
         // accepted as ASCII HTML whitespace.
         let ff_doc_src = "<div>\n\x0C<h1>Title</h1>\n<hr>\x0C\n</div>\n";
-        let ff_tree = parse(ff_doc_src, Options::extended());
-        let ff_doc = analyze_html(&ff_doc_src, &ff_tree.blocks);
+        let ff_doc = analyze(ff_doc_src);
         assert_eq!(ff_doc.headings.len(), 1);
         assert!(ff_doc.headings[0].standalone_line.is_some());
         assert_eq!(ff_doc.rules.len(), 1);
@@ -2235,8 +2064,7 @@ mod tests {
         // Many `<hr>` tags on one HTML block line reject standalone status in
         // O(1) per element without rescanning the full line.
         let many_hr = format!("{}{}", "   ", "<hr>".repeat(4_000));
-        let hr_tree = parse(&many_hr, Options::extended());
-        let hr_doc = analyze_html(&many_hr, &hr_tree.blocks);
+        let hr_doc = analyze(&many_hr);
         assert_eq!(hr_doc.rules.len(), 4_000);
         assert!(hr_doc.rules.iter().all(|r| r.standalone_line.is_none()));
 
@@ -2251,8 +2079,7 @@ mod tests {
                         prefix <h1>a<script>hidden `\n> line1</script>\n> shown` \
                         tail</h1>\n\n<details><summary>\n\na<script>hidden `</script>shown` \
                         tail</summary>\n\nbody\n</details>\n";
-        let mc_tree = parse(mid_code, Options::extended());
-        let mc_doc = analyze_html(&mid_code, &mc_tree.blocks);
+        let mc_doc = analyze(mid_code);
         let mc_texts: Vec<&str> = mc_doc.headings.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(
             mc_texts,
@@ -2327,8 +2154,7 @@ mod tests {
             "</div>\n",
             "<!-- <br> <div align=\"center\">ignored</div> -->\n",
         );
-        let tree = parse(src, Options::extended());
-        let doc = analyze_html(&src, &tree.blocks);
+        let doc = analyze(src);
         assert!(!doc.has_cross_block_html);
         assert!(doc.has_cross_block_container);
 
@@ -2412,8 +2238,7 @@ mod tests {
             unmatched.push_str("</section>");
         }
         unmatched.push_str("</div>");
-        let utree = parse(&unmatched, Options::extended());
-        let udoc = analyze_html(&unmatched, &utree.blocks);
+        let udoc = analyze(&unmatched);
         assert_eq!(udoc.containers.len(), 1);
         assert_eq!(udoc.containers[0].kind, HtmlContainerKind::Div);
 
@@ -2421,22 +2246,19 @@ mod tests {
         // `has_cross_block_container` on their own, while still flagging
         // `has_unmatched_container_tag` for local incremental edits.
         let unclosed_p = "<p>\n\nParagraph 1\n\nParagraph 2\n";
-        let up_tree = parse(unclosed_p, Options::extended());
-        let up_doc = analyze_html(&unclosed_p, &up_tree.blocks);
+        let up_doc = analyze(unclosed_p);
         assert!(!up_doc.has_cross_block_html);
         assert!(!up_doc.has_cross_block_container);
         assert!(up_doc.has_unmatched_container_tag);
 
         let stray_close = "Paragraph\n\n</div>\n";
-        let sc_tree = parse(stray_close, Options::extended());
-        let sc_doc = analyze_html(&stray_close, &sc_tree.blocks);
+        let sc_doc = analyze(stray_close);
         assert!(!sc_doc.has_cross_block_html);
         assert!(!sc_doc.has_cross_block_container);
         assert!(sc_doc.has_unmatched_container_tag);
 
         let mismatched = "<div><section>text</div>\n";
-        let mm_tree = parse(mismatched, Options::extended());
-        let mm_doc = analyze_html(&mismatched, &mm_tree.blocks);
+        let mm_doc = analyze(mismatched);
         assert_eq!(mm_doc.containers.len(), 1);
         assert!(!mm_doc.has_cross_block_container);
         assert!(mm_doc.has_unmatched_container_tag);

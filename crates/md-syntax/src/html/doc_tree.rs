@@ -28,7 +28,6 @@ use super::analyze::finalize_text_block_elements;
 use super::analyze::standalone_html_line;
 use super::analyze::standalone_text_line;
 use super::analyze::visit_inline_html_region;
-use super::details::DetailsTreeView;
 use super::details::build_details_blocks_in_bounds;
 use super::details::is_separator_suppressed;
 use super::lexer::LexMode;
@@ -1182,11 +1181,10 @@ fn visit_paragraph_node(
             .iter()
             .map(|h| TextRange::new(h.open_tag.end(), h.close_tag.start()))
             .collect();
-        let ast_inlines = inlines.to_inlines();
         let texts = extract_inline_texts(
             source,
             &lines,
-            &ast_inlines,
+            &inlines,
             &scanner.doc.suppressed_images,
             &targets,
         );
@@ -1383,192 +1381,186 @@ fn collect_inline_html_spans_list(
     }
 }
 
-impl DetailsTreeView for SyntaxNode {
-    fn leaf_line_content_start_on_line(
-        &self,
-        line_start: usize,
-        line_end: usize,
-    ) -> Option<usize> {
-        let mut base = self.base();
-        let mut green: &GreenNode = self.green();
-        loop {
-            match &green.kind {
-                GreenKind::Document { children } | GreenKind::BlockQuote { children, .. } => {
-                    let (child_base, child_green) =
-                        find_child_overlapping_line(children, base, line_start, line_end)?;
-                    base = child_base;
-                    green = child_green;
-                }
-                GreenKind::List { items, .. } => {
-                    let (child_base, child_green) =
-                        find_child_overlapping_line(items, base, line_start, line_end)?;
-                    base = child_base;
-                    green = child_green;
-                }
-                GreenKind::ListItem(item) => {
-                    let (child_base, child_green) =
-                        find_child_overlapping_line(&item.children, base, line_start, line_end)?;
-                    base = child_base;
-                    green = child_green;
-                }
-                GreenKind::FootnoteDefinition(fn_def) => {
-                    let (child_base, child_green) =
-                        find_child_overlapping_line(&fn_def.children, base, line_start, line_end)?;
-                    base = child_base;
-                    green = child_green;
-                }
-                GreenKind::HtmlBlock { lines, .. } => {
-                    let li = lines.partition_point(|l| l.range.end() + base <= line_start);
-                    let line = lines.get(li)?;
-                    let start = line.range.start() + base;
-                    return (start <= line_end).then_some(start);
-                }
-                GreenKind::Paragraph { lines, .. } => {
-                    let li = lines.partition_point(|l| l.range.end() + base <= line_start);
-                    let line = lines.get(li)?;
-                    let start = line.range.start() + base;
-                    return (start <= line_end).then_some(start);
-                }
-                GreenKind::Heading(h) => {
-                    let li = h
-                        .lines
-                        .partition_point(|l| l.range.end() + base <= line_start);
-                    let line = h.lines.get(li)?;
-                    let start = line.range.start() + base;
-                    return (start <= line_end).then_some(start);
-                }
-                GreenKind::CodeBlock(_)
-                | GreenKind::LinkDefinition(_)
-                | GreenKind::Table(_)
-                | GreenKind::TableRow { .. }
-                | GreenKind::Frontmatter(_)
-                | GreenKind::ThematicBreak { .. } => return None,
+pub(super) fn leaf_line_content_start_on_line_node(
+    root: &SyntaxNode,
+    line_start: usize,
+    line_end: usize,
+) -> Option<usize> {
+    let mut base = root.base();
+    let mut green: &GreenNode = root.green();
+    loop {
+        match &green.kind {
+            GreenKind::Document { children } | GreenKind::BlockQuote { children, .. } => {
+                let (child_base, child_green) =
+                    find_child_overlapping_line(children, base, line_start, line_end)?;
+                base = child_base;
+                green = child_green;
             }
+            GreenKind::List { items, .. } => {
+                let (child_base, child_green) =
+                    find_child_overlapping_line(items, base, line_start, line_end)?;
+                base = child_base;
+                green = child_green;
+            }
+            GreenKind::ListItem(item) => {
+                let (child_base, child_green) =
+                    find_child_overlapping_line(&item.children, base, line_start, line_end)?;
+                base = child_base;
+                green = child_green;
+            }
+            GreenKind::FootnoteDefinition(fn_def) => {
+                let (child_base, child_green) =
+                    find_child_overlapping_line(&fn_def.children, base, line_start, line_end)?;
+                base = child_base;
+                green = child_green;
+            }
+            GreenKind::HtmlBlock { lines, .. } => {
+                let li = lines.partition_point(|l| l.range.end() + base <= line_start);
+                let line = lines.get(li)?;
+                let start = line.range.start() + base;
+                return (start <= line_end).then_some(start);
+            }
+            GreenKind::Paragraph { lines, .. } => {
+                let li = lines.partition_point(|l| l.range.end() + base <= line_start);
+                let line = lines.get(li)?;
+                let start = line.range.start() + base;
+                return (start <= line_end).then_some(start);
+            }
+            GreenKind::Heading(h) => {
+                let li = h
+                    .lines
+                    .partition_point(|l| l.range.end() + base <= line_start);
+                let line = h.lines.get(li)?;
+                let start = line.range.start() + base;
+                return (start <= line_end).then_some(start);
+            }
+            GreenKind::CodeBlock(_)
+            | GreenKind::LinkDefinition(_)
+            | GreenKind::Table(_)
+            | GreenKind::TableRow { .. }
+            | GreenKind::Frontmatter(_)
+            | GreenKind::ThematicBreak { .. } => return None,
+        }
+    }
+}
+
+pub(super) fn extract_summary_label_node(
+    root: &SyntaxNode,
+    source: &dyn TextSource,
+    suppressed: &[TextRange],
+    content_range: TextRange,
+) -> String {
+    if content_range.is_empty() {
+        return "Details".into();
+    }
+    let mut stack: Vec<SyntaxNode> = root
+        .children_overlapping(content_range)
+        .into_iter()
+        .rev()
+        .collect();
+    let mut joined = String::with_capacity(content_range.len());
+    let mut prev_block_end: Option<usize> = None;
+
+    while let Some(node) = stack.pop() {
+        let node_range = node.range();
+        if node_range.end() <= content_range.start() || node_range.start() >= content_range.end() {
+            continue;
+        }
+        let block_sep_visible = !joined.is_empty()
+            && !is_separator_suppressed(suppressed, prev_block_end, node_range.start());
+
+        match node.kind() {
+            SyntaxKind::HtmlBlock => {
+                if block_sep_visible {
+                    joined.push(' ');
+                }
+                let block_overlap = TextRange::new(
+                    node_range.start().max(content_range.start()),
+                    node_range.end().min(content_range.end()),
+                );
+                if let Some(lines) = html_lines_for_summary(&node, block_overlap) {
+                    let norm = normalize_html_lines(source, &lines);
+                    let full_text = norm.as_str();
+                    let full_map = norm.source_map();
+                    for_each_unsuppressed_subrange(block_overlap, suppressed, |sub| {
+                        let norm_range = full_map.src_to_norm_range(sub, full_text.len());
+                        append_html_plain_text(&full_text[norm_range], &mut joined);
+                    });
+                }
+                prev_block_end = Some(block_overlap.end());
+            }
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if block_sep_visible {
+                    joined.push(' ');
+                }
+                if let Some(lines) = text_lines_for_summary(&node, content_range)
+                    && let Some(inlines) = node.inlines()
+                {
+                    let mut cached_norm = None;
+                    append_inline_texts_for_targets(
+                        source,
+                        &lines,
+                        &inlines,
+                        suppressed,
+                        &[content_range],
+                        &mut cached_norm,
+                        std::slice::from_mut(&mut joined),
+                    );
+                }
+                prev_block_end = Some(node_range.end().min(content_range.end()));
+            }
+            SyntaxKind::CodeBlock => {
+                if let Some(lines) = node.code_lines() {
+                    let mut pushed_sep = false;
+                    for line in lines.lines_in_range(content_range) {
+                        let overlap = TextRange::new(
+                            line.range.start().max(content_range.start()),
+                            line.range.end().min(content_range.end()),
+                        );
+                        for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
+                            if !pushed_sep && block_sep_visible {
+                                joined.push(' ');
+                                pushed_sep = true;
+                            }
+                            joined.push_str(&crate::text::replace_nul(&source.slice_range(sub)));
+                        });
+                    }
+                }
+                prev_block_end = Some(node_range.end().min(content_range.end()));
+            }
+            SyntaxKind::Table => {
+                for row in node.children_overlapping(content_range) {
+                    append_table_row_summary_node(
+                        source,
+                        &row,
+                        suppressed,
+                        content_range,
+                        &mut prev_block_end,
+                        &mut joined,
+                    );
+                }
+            }
+            SyntaxKind::BlockQuote
+            | SyntaxKind::FootnoteDefinition
+            | SyntaxKind::List
+            | SyntaxKind::ListItem
+            | SyntaxKind::Document => {
+                for child in node.children_overlapping(content_range).into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            SyntaxKind::Frontmatter
+            | SyntaxKind::LinkDefinition
+            | SyntaxKind::ThematicBreak
+            | SyntaxKind::TableRow => {}
         }
     }
 
-    fn extract_summary_label(
-        &self,
-        source: &dyn TextSource,
-        suppressed: &[TextRange],
-        content_range: TextRange,
-    ) -> String {
-        if content_range.is_empty() {
-            return "Details".into();
-        }
-        let mut stack: Vec<SyntaxNode> = self
-            .children_overlapping(content_range)
-            .into_iter()
-            .rev()
-            .collect();
-        let mut joined = String::with_capacity(content_range.len());
-        let mut prev_block_end: Option<usize> = None;
-
-        while let Some(node) = stack.pop() {
-            let node_range = node.range();
-            if node_range.end() <= content_range.start()
-                || node_range.start() >= content_range.end()
-            {
-                continue;
-            }
-            let block_sep_visible = !joined.is_empty()
-                && !is_separator_suppressed(suppressed, prev_block_end, node_range.start());
-
-            match node.kind() {
-                SyntaxKind::HtmlBlock => {
-                    if block_sep_visible {
-                        joined.push(' ');
-                    }
-                    let block_overlap = TextRange::new(
-                        node_range.start().max(content_range.start()),
-                        node_range.end().min(content_range.end()),
-                    );
-                    if let Some(lines) = html_lines_for_summary(&node, block_overlap) {
-                        let norm = normalize_html_lines(source, &lines);
-                        let full_text = norm.as_str();
-                        let full_map = norm.source_map();
-                        for_each_unsuppressed_subrange(block_overlap, suppressed, |sub| {
-                            let norm_range = full_map.src_to_norm_range(sub, full_text.len());
-                            append_html_plain_text(&full_text[norm_range], &mut joined);
-                        });
-                    }
-                    prev_block_end = Some(block_overlap.end());
-                }
-                SyntaxKind::Paragraph | SyntaxKind::Heading => {
-                    if block_sep_visible {
-                        joined.push(' ');
-                    }
-                    if let Some(lines) = text_lines_for_summary(&node, content_range)
-                        && let Some(inlines) = node.inlines()
-                    {
-                        let ast_inlines = inlines.to_inlines();
-                        let mut cached_norm = None;
-                        append_inline_texts_for_targets(
-                            source,
-                            &lines,
-                            &ast_inlines,
-                            suppressed,
-                            &[content_range],
-                            &mut cached_norm,
-                            std::slice::from_mut(&mut joined),
-                        );
-                    }
-                    prev_block_end = Some(node_range.end().min(content_range.end()));
-                }
-                SyntaxKind::CodeBlock => {
-                    if let Some(lines) = node.code_lines() {
-                        let mut pushed_sep = false;
-                        for line in lines.lines_in_range(content_range) {
-                            let overlap = TextRange::new(
-                                line.range.start().max(content_range.start()),
-                                line.range.end().min(content_range.end()),
-                            );
-                            for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
-                                if !pushed_sep && block_sep_visible {
-                                    joined.push(' ');
-                                    pushed_sep = true;
-                                }
-                                joined
-                                    .push_str(&crate::text::replace_nul(&source.slice_range(sub)));
-                            });
-                        }
-                    }
-                    prev_block_end = Some(node_range.end().min(content_range.end()));
-                }
-                SyntaxKind::Table => {
-                    for row in node.children_overlapping(content_range) {
-                        append_table_row_summary_node(
-                            source,
-                            &row,
-                            suppressed,
-                            content_range,
-                            &mut prev_block_end,
-                            &mut joined,
-                        );
-                    }
-                }
-                SyntaxKind::BlockQuote
-                | SyntaxKind::FootnoteDefinition
-                | SyntaxKind::List
-                | SyntaxKind::ListItem
-                | SyntaxKind::Document => {
-                    for child in node.children_overlapping(content_range).into_iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                SyntaxKind::Frontmatter
-                | SyntaxKind::LinkDefinition
-                | SyntaxKind::ThematicBreak
-                | SyntaxKind::TableRow => {}
-            }
-        }
-
-        let clean = collapse_plain_text(&joined);
-        if clean.is_empty() {
-            "Details".into()
-        } else {
-            clean
-        }
+    let clean = collapse_plain_text(&joined);
+    if clean.is_empty() {
+        "Details".into()
+    } else {
+        clean
     }
 }
 
@@ -1650,12 +1642,11 @@ fn append_table_row_summary_node(
             joined.push(' ');
         }
         if let Some(inlines) = row.table_cell_inlines(first + rel_idx) {
-            let ast_inlines = inlines.to_inlines();
             let mut cached_norm = None;
             append_inline_texts_for_targets(
                 source,
                 &[],
-                &ast_inlines,
+                &inlines,
                 suppressed,
                 &[content_range],
                 &mut cached_norm,

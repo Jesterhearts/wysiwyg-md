@@ -1,11 +1,7 @@
-use super::mapping::normalize_html_lines;
-use super::text::append_html_plain_text;
-use super::text::append_inline_texts_for_targets;
-use super::text::collapse_plain_text;
-use super::text::for_each_unsuppressed_subrange;
+use super::doc_tree::extract_summary_label_node;
+use super::doc_tree::leaf_line_content_start_on_line_node;
 use super::text::is_offset_suppressed;
-use crate::ast::Block;
-use crate::ast::BlockKind;
+use crate::doc_tree::SyntaxNode;
 use crate::source::TextSource;
 use crate::span::TextRange;
 
@@ -69,48 +65,11 @@ struct OpenDetails {
     summary: SummaryState,
 }
 
-/// Tree abstraction used by [`build_details_blocks_in_bounds`] so both legacy
-/// `&[Block]` slices and persistent [`crate::doc_tree::SyntaxNode`] roots share
-/// one `<details>` / `<summary>` matcher.
-pub(super) trait DetailsTreeView {
-    fn leaf_line_content_start_on_line(
-        &self,
-        line_start: usize,
-        line_end: usize,
-    ) -> Option<usize>;
-
-    fn extract_summary_label(
-        &self,
-        source: &dyn TextSource,
-        suppressed: &[TextRange],
-        content_range: TextRange,
-    ) -> String;
-}
-
-impl DetailsTreeView for [Block] {
-    fn leaf_line_content_start_on_line(
-        &self,
-        line_start: usize,
-        line_end: usize,
-    ) -> Option<usize> {
-        leaf_line_content_start_on_line(self, line_start, line_end)
-    }
-
-    fn extract_summary_label(
-        &self,
-        source: &dyn TextSource,
-        suppressed: &[TextRange],
-        content_range: TextRange,
-    ) -> String {
-        extract_summary_label(source, self, suppressed, content_range)
-    }
-}
-
 /// Matches `<details>` and `<summary>` tags within `bounds`, returning
 /// collapsible [`HtmlDetailsBlock`] entries ordered outer-before-inner.
-pub(super) fn build_details_blocks_in_bounds<T: DetailsTreeView + ?Sized>(
+pub(super) fn build_details_blocks_in_bounds(
     source: &dyn TextSource,
-    tree: &T,
+    tree: &SyntaxNode,
     tags: &[HtmlDetailsTag],
     suppressed: &[TextRange],
     comments: &[TextRange],
@@ -216,9 +175,9 @@ pub(super) fn build_details_blocks_in_bounds<T: DetailsTreeView + ?Sized>(
     out
 }
 
-fn finish_block<T: DetailsTreeView + ?Sized>(
+fn finish_block(
     source: &dyn TextSource,
-    tree: &T,
+    tree: &SyntaxNode,
     suppressed: &[TextRange],
     open: OpenDetails,
     close_tag: TextRange,
@@ -244,7 +203,8 @@ fn finish_block<T: DetailsTreeView + ?Sized>(
             open_tag: s_open,
             close_tag: s_close,
         } if s_open.end() <= s_close.start() && s_close.end() <= close_tag.start() => (
-            tree.extract_summary_label(
+            extract_summary_label_node(
+                tree,
                 source,
                 suppressed,
                 TextRange::new(s_open.end(), s_close.start()),
@@ -277,9 +237,9 @@ fn finish_block<T: DetailsTreeView + ?Sized>(
     })
 }
 
-fn leading_ws_or_quote_line_start<T: DetailsTreeView + ?Sized>(
+fn leading_ws_or_quote_line_start(
     source: &dyn TextSource,
-    tree: &T,
+    tree: &SyntaxNode,
     offset: usize,
     min_start: usize,
     max_quotes: usize,
@@ -307,7 +267,7 @@ fn leading_ws_or_quote_line_start<T: DetailsTreeView + ?Sized>(
     // Verify via the parsed AST that every `>` on this line belongs to an
     // enclosing blockquote container prefix (including blockquotes nested
     // inside indented list items) rather than literal content.
-    let content_start = tree.leaf_line_content_start_on_line(start, end)?;
+    let content_start = leaf_line_content_start_on_line_node(tree, start, end)?;
     if content_start < start || content_start > end {
         return None;
     }
@@ -333,53 +293,6 @@ fn is_ws_and_at_most_quotes(
         }
     }
     true
-}
-
-/// Returns the container-stripped content start byte offset for the leaf AST
-/// line overlapping `line_start..=line_end`, or `None` if
-/// `line_start..line_end` is a blank or container-only line between leaf
-/// blocks.
-fn leaf_line_content_start_on_line(
-    mut blocks: &[Block],
-    line_start: usize,
-    line_end: usize,
-) -> Option<usize> {
-    loop {
-        let idx = blocks.partition_point(|b| b.range.end() <= line_start);
-        let block = blocks.get(idx)?;
-        if block.range.start() > line_end {
-            return None;
-        }
-        match &block.kind {
-            BlockKind::BlockQuote { children, .. }
-            | BlockKind::FootnoteDefinition { children, .. } => {
-                blocks = children;
-            }
-            BlockKind::List { items, .. } => {
-                let item_idx = items.partition_point(|it| it.range.end() <= line_start);
-                let item = items.get(item_idx)?;
-                if item.range.start() > line_end {
-                    return None;
-                }
-                blocks = &item.children;
-            }
-            BlockKind::HtmlBlock { lines, .. } => {
-                let li = lines.partition_point(|l| l.range.end() <= line_start);
-                let line = lines.get(li)?;
-                return (line.range.start() <= line_end).then_some(line.range.start());
-            }
-            BlockKind::Paragraph { lines, .. } | BlockKind::Heading { lines, .. } => {
-                let li = lines.partition_point(|l| l.range.end() <= line_start);
-                let line = lines.get(li)?;
-                return (line.range.start() <= line_end).then_some(line.range.start());
-            }
-            BlockKind::CodeBlock { .. }
-            | BlockKind::LinkDefinition(_)
-            | BlockKind::Table { .. }
-            | BlockKind::Frontmatter { .. }
-            | BlockKind::ThematicBreak { .. } => return None,
-        }
-    }
 }
 
 fn trailing_ws_line_end(
@@ -435,9 +348,9 @@ fn line_end(
 /// comments (present in `comments`), so raw-text elements, CDATA sections, and
 /// literal comments inside indented code blocks are never mistaken for HTML
 /// header comments.
-fn is_ws_or_html_comments<T: DetailsTreeView + ?Sized>(
+fn is_ws_or_html_comments(
     source: &dyn TextSource,
-    tree: &T,
+    tree: &SyntaxNode,
     range: TextRange,
     comments: &[TextRange],
     max_quotes: usize,
@@ -460,7 +373,7 @@ fn is_ws_or_html_comments<T: DetailsTreeView + ?Sized>(
                 let abs_start = range.start() + i;
                 let abs_end = range.start() + line_rel_end;
                 let prefix_end = if let Some(content_start) =
-                    tree.leaf_line_content_start_on_line(abs_start, abs_end)
+                    leaf_line_content_start_on_line_node(tree, abs_start, abs_end)
                 {
                     content_start.clamp(abs_start, abs_end) - range.start()
                 } else {
@@ -502,190 +415,6 @@ fn is_ws_or_html_comments<T: DetailsTreeView + ?Sized>(
         }
     }
     true
-}
-
-/// Extracts a plain-text `<summary>` label from the parsed Markdown `blocks`
-/// overlapping `content_range`.
-///
-/// Reuses `suppressed` from [`super::analyze_html`] so comment/CDATA/raw-text
-/// suppression matches document scanning, preserves visible tails when
-/// suppression closes mid-way inside code or math spans, and relies on normal
-/// HTML lexing for declarations inside `<summary>` HTML blocks.
-fn extract_summary_label(
-    source: &dyn TextSource,
-    blocks: &[Block],
-    suppressed: &[TextRange],
-    content_range: TextRange,
-) -> String {
-    if content_range.is_empty() {
-        return "Details".into();
-    }
-    let mut stack: Vec<&Block> = Vec::new();
-    push_overlapping_blocks(blocks, content_range, &mut stack);
-
-    let mut joined = String::with_capacity(content_range.len());
-    let mut prev_block_end: Option<usize> = None;
-    while let Some(block) = stack.pop() {
-        if block.range.end() <= content_range.start() || block.range.start() >= content_range.end()
-        {
-            continue;
-        }
-        let block_sep_visible = !joined.is_empty()
-            && !is_separator_suppressed(suppressed, prev_block_end, block.range.start());
-        match &block.kind {
-            BlockKind::HtmlBlock { lines, .. } => {
-                if block_sep_visible {
-                    joined.push(' ');
-                }
-                let block_overlap = TextRange::new(
-                    block.range.start().max(content_range.start()),
-                    block.range.end().min(content_range.end()),
-                );
-                let first = lines.partition_point(|l| l.range.end() <= block_overlap.start());
-                let count =
-                    lines[first..].partition_point(|l| l.range.start() < block_overlap.end());
-                let norm = normalize_html_lines(source, &lines[first..first + count]);
-                let full_text = norm.as_str();
-                let full_map = norm.source_map();
-                for_each_unsuppressed_subrange(block_overlap, suppressed, |sub| {
-                    let norm_range = full_map.src_to_norm_range(sub, full_text.len());
-                    append_html_plain_text(&full_text[norm_range], &mut joined);
-                });
-                prev_block_end = Some(block_overlap.end());
-            }
-            BlockKind::Paragraph { lines, inlines } | BlockKind::Heading { lines, inlines, .. } => {
-                if block_sep_visible {
-                    joined.push(' ');
-                }
-                let first = lines.partition_point(|l| l.range.end() <= content_range.start());
-                let count =
-                    lines[first..].partition_point(|l| l.range.start() < content_range.end());
-                let mut cached_norm = None;
-                append_inline_texts_for_targets(
-                    source,
-                    &lines[first..first + count],
-                    inlines,
-                    suppressed,
-                    &[content_range],
-                    &mut cached_norm,
-                    std::slice::from_mut(&mut joined),
-                );
-                prev_block_end = Some(block.range.end().min(content_range.end()));
-            }
-            BlockKind::CodeBlock { lines, .. } => {
-                let mut pushed_sep = false;
-                for line in lines.lines_in_range(content_range) {
-                    let overlap = TextRange::new(
-                        line.range.start().max(content_range.start()),
-                        line.range.end().min(content_range.end()),
-                    );
-                    for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
-                        if !pushed_sep && block_sep_visible {
-                            joined.push(' ');
-                            pushed_sep = true;
-                        }
-                        joined.push_str(&crate::text::replace_nul(&source.slice_range(sub)));
-                    });
-                }
-                prev_block_end = Some(block.range.end().min(content_range.end()));
-            }
-            BlockKind::Table { header, rows, .. } => {
-                if header.range.start() < content_range.end()
-                    && header.range.end() > content_range.start()
-                {
-                    append_table_row_summary(
-                        source,
-                        header,
-                        suppressed,
-                        content_range,
-                        &mut prev_block_end,
-                        &mut joined,
-                    );
-                }
-                let first = rows.partition_point(|r| r.range.end() <= content_range.start());
-                for row in &rows[first..] {
-                    if row.range.start() >= content_range.end() {
-                        break;
-                    }
-                    append_table_row_summary(
-                        source,
-                        row,
-                        suppressed,
-                        content_range,
-                        &mut prev_block_end,
-                        &mut joined,
-                    );
-                }
-            }
-            BlockKind::BlockQuote { children, .. }
-            | BlockKind::FootnoteDefinition { children, .. } => {
-                push_overlapping_blocks(children, content_range, &mut stack);
-            }
-            BlockKind::List { items, .. } => {
-                let first = items.partition_point(|it| it.range.end() <= content_range.start());
-                let count =
-                    items[first..].partition_point(|it| it.range.start() < content_range.end());
-                for item in items[first..first + count].iter().rev() {
-                    push_overlapping_blocks(&item.children, content_range, &mut stack);
-                }
-            }
-            BlockKind::Frontmatter { .. }
-            | BlockKind::LinkDefinition(_)
-            | BlockKind::ThematicBreak { .. } => {}
-        }
-    }
-
-    let clean = collapse_plain_text(&joined);
-    if clean.is_empty() {
-        "Details".into()
-    } else {
-        clean
-    }
-}
-
-fn push_overlapping_blocks<'a>(
-    blocks: &'a [Block],
-    content_range: TextRange,
-    stack: &mut Vec<&'a Block>,
-) {
-    let first = blocks.partition_point(|b| b.range.end() <= content_range.start());
-    let count = blocks[first..].partition_point(|b| b.range.start() < content_range.end());
-    for block in blocks[first..first + count].iter().rev() {
-        stack.push(block);
-    }
-}
-
-fn append_table_row_summary(
-    source: &dyn TextSource,
-    row: &crate::ast::TableRow,
-    suppressed: &[TextRange],
-    content_range: TextRange,
-    prev_end: &mut Option<usize>,
-    joined: &mut String,
-) {
-    let first = row
-        .cells
-        .partition_point(|c| c.range.end() <= content_range.start());
-    for cell in &row.cells[first..] {
-        if cell.range.start() >= content_range.end() {
-            break;
-        }
-        if !joined.is_empty() && !is_separator_suppressed(suppressed, *prev_end, cell.range.start())
-        {
-            joined.push(' ');
-        }
-        let mut cached_norm = None;
-        append_inline_texts_for_targets(
-            source,
-            &[],
-            &cell.inlines,
-            suppressed,
-            &[content_range],
-            &mut cached_norm,
-            std::slice::from_mut(joined),
-        );
-        *prev_end = Some(cell.range.end().min(content_range.end()));
-    }
 }
 
 /// Returns true when the entire intervening boundary between `prev_end` and

@@ -11,7 +11,6 @@ use md_syntax::SyntaxKind;
 use md_syntax::TextEdit;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
-use md_syntax::html::analyze_html;
 use md_syntax::parse;
 
 /// Deterministic xorshift64 PRNG so stress tests are reproducible.
@@ -228,10 +227,10 @@ fn document_tree_randomized_edits_across_profiles_match_full_parse_and_html() {
                     expected.blocks.first().and_then(|b| b.as_frontmatter()),
                     "frontmatter mismatch profile={profile_idx} step={step}"
                 );
-                let expected_html = analyze_html(&doc.as_str(), &expected.blocks);
+                let expected_html = DocumentTree::from_str(&doc, options).html_document();
                 assert_eq!(
                     *tree.html_document(),
-                    expected_html,
+                    *expected_html,
                     "html_document mismatch profile={profile_idx} step={step}"
                 );
                 if step % 15 == 0 {
