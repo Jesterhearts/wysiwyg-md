@@ -1,6 +1,13 @@
+use std::sync::Arc;
+use std::sync::Mutex;
+
 use crate::ast::Alignment;
-use crate::ast::TableCell;
-use crate::ast::TableRow;
+use crate::doc_tree::green::GreenKind;
+use crate::doc_tree::green::GreenNode;
+use crate::doc_tree::green::GreenTableCell;
+use crate::doc_tree::green::NodeId;
+use crate::doc_tree::green::ParsedSlot;
+use crate::doc_tree::green::scan_html_flags;
 use crate::span::TextRange;
 
 /// Parses a GFM table delimiter row (e.g. `| :--- | :---: | ---: |`).
@@ -73,8 +80,9 @@ pub(crate) fn count_row_cells(rest: &str) -> usize {
     count
 }
 
-/// Parses a GFM table row into `TableRow`, stopping once `expected_cols` cells
-/// have been collected per GFM Section 4.10.
+/// Parses a GFM table row directly into a `GreenKind::TableRow` [`ParsedSlot`],
+/// stopping once `expected_cols` cells have been collected per GFM Section
+/// 4.10.
 ///
 /// Returns `None` when the line contains no cells (for example a lone `|`).
 /// Short rows keep only their present source cells; missing trailing cells are
@@ -83,7 +91,8 @@ pub(crate) fn try_parse_table_row(
     rest: &str,
     base: usize,
     expected_cols: usize,
-) -> Option<TableRow> {
+    is_header: bool,
+) -> Option<ParsedSlot> {
     if expected_cols == 0 {
         return None;
     }
@@ -94,7 +103,7 @@ pub(crate) fn try_parse_table_row(
     let mut i = bounds.start;
     while i < bounds.end {
         if bytes[i] == b'|' && !is_escaped_pipe(bytes, i) {
-            cells.push(make_cell(rest, base, cell_start, i));
+            cells.push(make_cell(rest, cell_start, i));
             cell_start = i + 1;
             if cells.len() == expected_cols {
                 break;
@@ -107,16 +116,24 @@ pub(crate) fn try_parse_table_row(
             || !cells.is_empty()
             || (bounds.had_leading_pipe && bounds.had_trailing_pipe))
     {
-        cells.push(make_cell(rest, base, cell_start, bounds.end));
+        cells.push(make_cell(rest, cell_start, bounds.end));
     }
     if cells.is_empty() {
         return None;
     }
-    let row_range = TextRange::new(base, base + rest.len());
-    Some(TableRow {
-        range: row_range,
-        has_leading_pipe: bounds.had_leading_pipe,
-        cells,
+    Some(ParsedSlot {
+        start: base,
+        node: Arc::new(GreenNode {
+            id: NodeId::fresh(),
+            byte_len: rest.len(),
+            flags: scan_html_flags(rest.as_bytes(), false),
+            kind: GreenKind::TableRow {
+                is_header,
+                has_leading_pipe: bounds.had_leading_pipe,
+                cells: Arc::from(cells),
+                cell_inlines: Mutex::new(None),
+            },
+        }),
     })
 }
 
@@ -170,10 +187,9 @@ fn find_row_bounds(rest: &str) -> RowBounds {
 
 fn make_cell(
     rest: &str,
-    base: usize,
     start: usize,
     end: usize,
-) -> TableCell {
+) -> GreenTableCell {
     let bytes = rest.as_bytes();
     let mut trim_start = start;
     while trim_start < end && matches!(bytes[trim_start], b' ' | b'\t') {
@@ -183,17 +199,13 @@ fn make_cell(
     while trim_end > trim_start && matches!(bytes[trim_end - 1], b' ' | b'\t') {
         trim_end -= 1;
     }
-    let range = TextRange::new(base + start, base + end);
+    let range = TextRange::new(start, end);
     let content = if trim_start < trim_end {
-        TextRange::new(base + trim_start, base + trim_end)
+        TextRange::new(trim_start, trim_end)
     } else {
-        TextRange::empty(base + trim_start)
+        TextRange::empty(trim_start)
     };
-    TableCell {
-        range,
-        content,
-        inlines: Vec::new(),
-    }
+    GreenTableCell { range, content }
 }
 
 fn is_escaped_pipe(

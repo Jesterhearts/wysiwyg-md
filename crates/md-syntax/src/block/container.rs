@@ -1,12 +1,13 @@
 use crate::ast::Alert;
 use crate::ast::AlertKind;
-use crate::ast::Block;
-use crate::ast::BlockKind;
 use crate::ast::ListKind;
 use crate::ast::TaskMarker;
 use crate::ast::TaskState;
+use crate::ast::TextLine;
 use crate::doc_tree::SyntaxNode;
 use crate::doc_tree::green::GreenKind;
+use crate::doc_tree::green::ParsedSlot;
+use crate::doc_tree::green::build_paragraph_slot;
 use crate::source::TextSource;
 use crate::span::TextRange;
 use crate::text::advance_columns;
@@ -498,19 +499,27 @@ pub fn parse_task_marker(
 /// when only the checkbox occupied the first line.
 pub(crate) fn extract_task_marker(
     source: &str,
-    children: &mut Vec<Block>,
+    children: &mut Vec<ParsedSlot>,
     extended: bool,
 ) -> Option<TaskMarker> {
     let first_idx = children
         .iter()
-        .position(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)))?;
-    let first = &mut children[first_idx];
-    let BlockKind::Paragraph { lines, .. } = &mut first.kind else {
+        .position(|s| !matches!(s.node.kind, GreenKind::LinkDefinition(_)))?;
+    let para_start = children[first_idx].start;
+    let para_end = children[first_idx].end();
+    let GreenKind::Paragraph { lines, .. } = &children[first_idx].node.kind else {
         return None;
     };
-    let first_line = lines.first_mut()?;
-    let slice = first_line.range.slice(source);
-    let parsed = parse_task_marker(slice, extended)?;
+    let first_abs_range = lines.first()?.range.offset_by(para_start);
+    let parsed = parse_task_marker(first_abs_range.slice(source), extended)?;
+    let mut abs_lines: Vec<TextLine> = lines
+        .iter()
+        .map(|l| TextLine {
+            range: l.range.offset_by(para_start),
+            synthesized_spaces: l.synthesized_spaces,
+        })
+        .collect();
+    let first_line = &mut abs_lines[0];
     let task_range = TextRange::new(
         first_line.range.start(),
         first_line.range.start() + parsed.marker_bytes,
@@ -518,13 +527,13 @@ pub(crate) fn extract_task_marker(
     let new_start = first_line.range.start() + parsed.marker_bytes + parsed.trailing_ws_bytes;
     if new_start < first_line.range.end() {
         first_line.range = TextRange::new(new_start, first_line.range.end());
-        let new_para_end = first.range.end().max(new_start);
-        first.range = TextRange::new(new_start, new_para_end);
+        let new_para_end = para_end.max(new_start);
+        children[first_idx] = build_paragraph_slot(source, new_start, new_para_end, &abs_lines);
     } else {
-        lines.remove(0);
-        if lines.is_empty() {
+        abs_lines.remove(0);
+        if abs_lines.is_empty() {
             children.remove(first_idx);
-        } else if let Some(next_first) = lines.first_mut() {
+        } else if let Some(next_first) = abs_lines.first_mut() {
             let trimmed_start = next_first.range.start()
                 + next_first
                     .range
@@ -537,10 +546,10 @@ pub(crate) fn extract_task_marker(
                 next_first.range.end(),
             );
             next_first.synthesized_spaces = 0;
-            first.range = TextRange::new(
-                next_first.range.start(),
-                first.range.end().max(next_first.range.start()),
-            );
+            let new_para_start = next_first.range.start();
+            let new_para_end = para_end.max(new_para_start);
+            children[first_idx] =
+                build_paragraph_slot(source, new_para_start, new_para_end, &abs_lines);
         }
     }
     Some(TaskMarker {

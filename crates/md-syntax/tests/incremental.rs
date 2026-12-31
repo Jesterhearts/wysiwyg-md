@@ -11,7 +11,6 @@ use md_syntax::SyntaxKind;
 use md_syntax::TextEdit;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
-use md_syntax::parse;
 
 /// Deterministic xorshift64 PRNG so stress tests are reproducible.
 struct Rng(u64);
@@ -185,7 +184,6 @@ fn document_tree_randomized_edits_across_profiles_match_full_parse_and_html() {
              [k]: https://example.com\n\nSee [k] and <b>hi</b>.\n",
         );
         let mut tree = DocumentTree::from_str(&doc, options);
-        assert_eq!(tree.to_syntax_tree(), parse(&doc, options));
 
         for step in 0..160 {
             let prev_doc = doc.clone();
@@ -216,27 +214,25 @@ fn document_tree_randomized_edits_across_profiles_match_full_parse_and_html() {
             tree = next_tree;
 
             if step % 3 == 0 || step == 159 {
-                let expected = parse(&doc, options);
-                assert_eq!(
-                    tree.to_syntax_tree(),
-                    expected,
+                let expected = DocumentTree::from_str(&doc, options);
+                assert!(
+                    tree.structural_eq(&expected),
                     "AST mismatch profile={profile_idx} step={step}\ndoc={doc:?}"
                 );
                 assert_eq!(
                     tree.frontmatter(),
-                    expected.blocks.first().and_then(|b| b.as_frontmatter()),
+                    expected.frontmatter(),
                     "frontmatter mismatch profile={profile_idx} step={step}"
                 );
-                let expected_html = DocumentTree::from_str(&doc, options).html_document();
+                let expected_html = expected.html_document();
                 assert_eq!(
                     *tree.html_document(),
                     *expected_html,
                     "html_document mismatch profile={profile_idx} step={step}"
                 );
                 if step % 15 == 0 {
-                    assert_eq!(
-                        prev_tree.to_syntax_tree(),
-                        parse(&prev_doc, options),
+                    assert!(
+                        prev_tree.structural_eq(&DocumentTree::from_str(&prev_doc, options)),
                         "previous snapshot corrupted at profile={profile_idx} step={step}"
                     );
                 }
@@ -332,7 +328,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
             delimiter: b'.',
         }
     );
-    assert_eq!(tree2.to_syntax_tree(), parse(&doc, options));
+    assert!(tree2.structural_eq(&DocumentTree::from_str(&doc, options)));
 
     // Tail link-def update invalidates new snapshot's inlines while keeping
     // old snapshot `tree0` resolving the original URL.
@@ -411,7 +407,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     assert_ne!(t1.id(), t0.id());
     assert_eq!(t1.child(101).unwrap().id(), row_100_id);
     assert_eq!(t1.child(4001).unwrap().id(), row_4000_id);
-    assert_eq!(t_tree1.to_syntax_tree(), parse(&table_doc, options));
+    assert!(t_tree1.structural_eq(&DocumentTree::from_str(&table_doc, options)));
 
     // Appending at the exact end of a body row (immediately before '\n') and at
     // the exact end of the final body row must both keep row-level reuse.
@@ -431,7 +427,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     let t2 = t_tree2.root().child(0).unwrap();
     assert_eq!(t2.child(101).unwrap().id(), row_100_id);
     assert_eq!(t2.child(4001).unwrap().id(), row_4000_id);
-    assert_eq!(t_tree2.to_syntax_tree(), parse(&table_doc, options));
+    assert!(t_tree2.structural_eq(&DocumentTree::from_str(&table_doc, options)));
 
     let last_row_end = table_doc.len() - 1;
     table_doc.insert(last_row_end, '!');
@@ -449,7 +445,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     let t3 = t_tree3.root().child(0).unwrap();
     assert_eq!(t3.child(101).unwrap().id(), row_100_id);
     assert_eq!(t3.child(4001).unwrap().id(), row_4000_id);
-    assert_eq!(t_tree3.to_syntax_tree(), parse(&table_doc, options));
+    assert!(t_tree3.structural_eq(&DocumentTree::from_str(&table_doc, options)));
 
     // Deleting '\n' before an indented body row inside a table must merge rows
     // cleanly.
@@ -459,7 +455,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     indented_table.remove(nl_pos);
     let (it_tree1, _) =
         it_tree0.apply_edit(TextEdit::new(nl_pos..nl_pos + 1, 0), indented_table.clone());
-    assert_eq!(it_tree1.to_syntax_tree(), parse(&indented_table, options));
+    assert!(it_tree1.structural_eq(&DocumentTree::from_str(&indented_table, options)));
 
     // 3. 5,000-line blank gap: editing inside the blank gap reuses both sides.
     let mut gap_doc = format!("# Before\n\n{}# After\n", "\n".repeat(5_000));
@@ -478,7 +474,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     assert_eq!(g_tree1.block_count(), 3);
     assert_eq!(g_tree1.root().child(0).unwrap().id(), before_id);
     assert_eq!(g_tree1.root().child(2).unwrap().id(), after_id);
-    assert_eq!(g_tree1.to_syntax_tree(), parse(&gap_doc, options));
+    assert!(g_tree1.structural_eq(&DocumentTree::from_str(&gap_doc, options)));
 
     // 4. Targeted regressions for boundary, frontmatter, auto-numbering,
     //    blank-gap, and unified list-resync edge cases. a) Inserting before
@@ -489,21 +485,21 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     fm_doc.insert_str(0, "hello\n\n");
     let (fm_tree1, _) = fm_tree0.apply_edit(TextEdit::new(0..0, 7), fm_doc.clone());
     assert!(fm_tree1.frontmatter().is_none());
-    assert_eq!(fm_tree1.to_syntax_tree(), parse(&fm_doc, options));
+    assert!(fm_tree1.structural_eq(&DocumentTree::from_str(&fm_doc, options)));
 
     //    b) Deleting the newline between two list items merges them.
     let mut nl_del = String::from("- a\n- b\n- c\n- d\n");
     let nl_tree0 = DocumentTree::from_str(&nl_del, options);
     nl_del.replace_range(3..4, "");
     let (nl_tree1, _) = nl_tree0.apply_edit(TextEdit::new(3..4, 0), nl_del.clone());
-    assert_eq!(nl_tree1.to_syntax_tree(), parse(&nl_del, options));
+    assert!(nl_tree1.structural_eq(&DocumentTree::from_str(&nl_del, options)));
 
     //    c) Auto-numbering allows non-1 start when all subsequent items use 1.
     let mut auto_doc = String::from("2. a\n1. b\n1. c\n1. d\n");
     let auto_tree0 = DocumentTree::from_str(&auto_doc, options);
     auto_doc.replace_range(3..4, "z");
     let (auto_tree1, _) = auto_tree0.apply_edit(TextEdit::new(3..4, 1), auto_doc.clone());
-    assert_eq!(auto_tree1.to_syntax_tree(), parse(&auto_doc, options));
+    assert!(auto_tree1.structural_eq(&DocumentTree::from_str(&auto_doc, options)));
     assert!(
         auto_tree1
             .root()
@@ -549,7 +545,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
         pl_src.sliced()
     );
     assert_eq!(pl_tree2.root().child(0).unwrap().id(), pl_a_id);
-    assert_eq!(pl_tree2.to_syntax_tree(), parse(&pre_list_gap, options));
+    assert!(pl_tree2.structural_eq(&DocumentTree::from_str(&pre_list_gap, options)));
 
     //    f) Replacing the first list item with a blank line stores the suffix
     //       list's clean gap relative to the preceding heading.
@@ -557,10 +553,10 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     let hl_tree0 = DocumentTree::from_str(&head_list, options);
     head_list.replace_range(4..8, "\n");
     let (hl_tree1, _) = hl_tree0.apply_edit(TextEdit::new(4..8, 1), head_list.clone());
-    assert_eq!(hl_tree1.to_syntax_tree(), parse(&head_list, options));
+    assert!(hl_tree1.structural_eq(&DocumentTree::from_str(&head_list, options)));
     head_list.insert(3, 'x');
     let (hl_tree2, _) = hl_tree1.apply_edit(TextEdit::new(3..3, 1), head_list.clone());
-    assert_eq!(hl_tree2.to_syntax_tree(), parse(&head_list, options));
+    assert!(hl_tree2.structural_eq(&DocumentTree::from_str(&head_list, options)));
 
     //    g) Deleting the first newline of a 50,000-newline blank-only document
     //       and inserting at offset 25,000 both stay local.
@@ -586,7 +582,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
         ins_sum.reparsed_range.len(),
         ins_src.sliced()
     );
-    assert_eq!(bo_tree2.to_syntax_tree(), parse(&blank_only, options));
+    assert!(bo_tree2.structural_eq(&DocumentTree::from_str(&blank_only, options)));
 
     //    h) Unified post-list locality: editing a heading separated from a
     //       5,000-item list by a paragraph without a blank line reuses the
@@ -611,7 +607,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
         post_sum.reparsed_range.len(),
         post_src.sliced()
     );
-    assert_eq!(post_tree1.to_syntax_tree(), parse(&post_list, options));
+    assert!(post_tree1.structural_eq(&DocumentTree::from_str(&post_list, options)));
 
     //    Turning `# Intro` into `Intro` before the 5,000-item list resyncs at
     //    the list rather than reparsing all 5,000 items.
@@ -625,7 +621,7 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
         pre_sum.reparsed_range.len(),
         pre_src.sliced()
     );
-    assert_eq!(post_tree2.to_syntax_tree(), parse(&post_list, options));
+    assert!(post_tree2.structural_eq(&DocumentTree::from_str(&post_list, options)));
 
     //    i) Non-def edit in a document with 500 link definitions keeps
     //       abs_link_defs lazy while still returning exact shifted spans when
@@ -638,7 +634,10 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     many_defs.replace_range(0..5, "Changed");
     let (md_tree1, md_sum) = md_tree0.apply_edit(TextEdit::new(0..5, 7), many_defs.clone());
     assert!(!md_sum.defs_changed);
-    assert_eq!(md_tree1.link_defs(), parse(&many_defs, options).link_defs);
+    assert_eq!(
+        md_tree1.link_defs(),
+        DocumentTree::from_str(&many_defs, options).link_defs()
+    );
 
     //    j) Editing earlier items in a list whose reused suffix item contains a
     //       link definition must invalidate cached absolute link_defs spans.
@@ -648,11 +647,9 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
     list_def_doc.insert_str(2, "xy");
     let (ld_tree1, ld_sum) = ld_tree0.apply_edit(TextEdit::new(2..2, 2), list_def_doc.clone());
     assert!(!ld_sum.defs_changed);
-    assert_eq!(
-        ld_tree1.link_defs(),
-        parse(&list_def_doc, options).link_defs
-    );
-    assert_eq!(ld_tree1.to_syntax_tree(), parse(&list_def_doc, options));
+    let ld_full = DocumentTree::from_str(&list_def_doc, options);
+    assert_eq!(ld_tree1.link_defs(), ld_full.link_defs());
+    assert!(ld_tree1.structural_eq(&ld_full));
 
     //    k) Editing the middle of a single-block list reports both preserved
     //       prefix and suffix list segments in `EditSummary`.
@@ -664,5 +661,5 @@ fn document_tree_large_lists_tables_blank_gaps_and_snapshots_stay_local() {
         six_tree0.apply_edit(TextEdit::new(item3..item3 + 1, 5), six_list.clone());
     assert_eq!(six_sum.reused_prefix_blocks, 1);
     assert_eq!(six_sum.reused_suffix_blocks, 1);
-    assert_eq!(six_tree1.to_syntax_tree(), parse(&six_list, options));
+    assert!(six_tree1.structural_eq(&DocumentTree::from_str(&six_list, options)));
 }

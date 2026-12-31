@@ -1,10 +1,5 @@
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub use crate::ast_ops::shift_block;
-pub use crate::ast_ops::shift_inlines;
-pub use crate::ast_ops::shift_link_def;
 use crate::span::TextRange;
 use crate::text::LabelKey;
 
@@ -172,32 +167,6 @@ pub struct TaskMarker {
     /// Byte range of the 3-byte checkbox token.
     pub range: TextRange,
     pub state: TaskState,
-}
-
-/// One item inside a bullet or ordered list.
-#[derive(Clone)]
-pub struct ListItem {
-    pub range: TextRange,
-    /// Byte range of the item marker (e.g. `-` or `1.`).
-    pub marker: TextRange,
-    /// Starting column of the item's content area after its marker.
-    pub content_col: usize,
-    /// Required indentation in columns (relative to the enclosing container)
-    /// for continuation lines belonging to this list item.
-    pub indent_cols: usize,
-    /// Visual column width of the marker token plus its CommonMark effective
-    /// separating padding (for example `2` for `- `, `3` for `1. `, `4` for
-    /// `10. ` or `-   `).
-    pub marker_width: usize,
-    /// True when at least one horizontal whitespace byte follows `marker` on
-    /// its opening line.
-    pub has_marker_ws: bool,
-    /// True when an enclosing list item or footnote definition started on the
-    /// same opening line as `marker`.
-    pub has_same_line_container: bool,
-    /// Optional GFM task list checkbox at the start of the first paragraph.
-    pub task: Option<TaskMarker>,
-    pub children: Vec<Block>,
 }
 
 /// One source line inside a fenced or indented code block.
@@ -541,28 +510,6 @@ pub enum Alignment {
     Right,
 }
 
-/// One cell in a GFM table row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableCell {
-    /// Source range of the raw cell slice between pipe delimiters.
-    pub range: TextRange,
-    /// Trimmed content range parsed for inline elements.
-    pub content: TextRange,
-    pub inlines: Vec<Inline>,
-}
-
-/// One row (header or body) in a GFM table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableRow {
-    pub range: TextRange,
-    /// Whether this row starts with an unescaped leading `|` (after optional
-    /// horizontal whitespace).
-    pub has_leading_pipe: bool,
-    /// Parsed cells present in this source row, truncated to the table's column
-    /// count. Any missing trailing cells are implicitly empty.
-    pub cells: Vec<TableCell>,
-}
-
 /// A parsed link reference definition (`[label]: destination "title"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkDef {
@@ -579,6 +526,24 @@ pub struct LinkDef {
     /// references).
     pub title: Option<Arc<str>>,
     pub title_range: Option<TextRange>,
+}
+
+impl LinkDef {
+    /// Shifts every byte range inside `self` by `delta`.
+    pub(crate) fn shift(
+        &mut self,
+        delta: isize,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        self.range = self.range.shift(delta);
+        self.label_range = self.label_range.shift(delta);
+        self.destination_range = self.destination_range.shift(delta);
+        if let Some(tr) = &mut self.title_range {
+            *tr = tr.shift(delta);
+        }
+    }
 }
 
 /// Syntactic form of a Markdown link or image.
@@ -600,360 +565,14 @@ pub enum LinkKind {
     ExtendedAutolink,
 }
 
-/// A block-level Markdown syntax node.
-///
-/// `Clone`, `Debug`, `PartialEq`, `Eq`, and `Drop` are implemented iteratively
-/// so arbitrarily deep trees never overflow the call stack.
-#[derive(PartialEq, Eq)]
-pub struct Block {
-    pub range: TextRange,
-    pub kind: BlockKind,
-}
-
-/// Payload for each block-level syntax node.
-#[derive(Clone)]
-pub enum BlockKind {
-    Frontmatter {
-        kind: FrontmatterKind,
-        /// Opening fence line (`---` or `+++`), excluding line ending.
-        open_fence: TextRange,
-        /// Body byte range between opening and closing fences.
-        body: TextRange,
-        /// Closing fence line (`---`, `...`, or `+++`), excluding line ending.
-        close_fence: TextRange,
-        /// Full byte range covering `0..body_start` (inclusive of the closing
-        /// fence line's trailing line ending when present).
-        full_range: TextRange,
-    },
-    Heading {
-        level: HeadingLevel,
-        style: HeadingStyle,
-        /// Leading `#` marker for ATX headings, or underline span for Setext.
-        marker: TextRange,
-        /// Bounding source span of the heading text content.
-        content: TextRange,
-        /// Content lines (stripped of enclosing container prefixes, preserving
-        /// continuation whitespace and virtual spaces from partially consumed
-        /// tabs) used for inline parsing.
-        lines: Vec<TextLine>,
-        /// Optional trailing closing `#` sequence on ATX headings.
-        closing_marker: Option<TextRange>,
-        /// Optional `{#id .class k=v}` attributes on ATX headings.
-        attributes: Option<HeadingAttributes>,
-        inlines: Vec<Inline>,
-    },
-    Paragraph {
-        /// Individual line segments belonging to this paragraph, preserving
-        /// continuation whitespace and partial-tab virtual spaces.
-        lines: Vec<TextLine>,
-        inlines: Vec<Inline>,
-    },
-    BlockQuote {
-        /// Byte range of each `>` marker belonging directly to this blockquote.
-        marker_ranges: Vec<TextRange>,
-        /// Optional GitHub alert tag (`[!NOTE]`, etc.).
-        alert: Option<Alert>,
-        children: Vec<Block>,
-    },
-    List {
-        kind: ListKind,
-        tight: bool,
-        /// True when an ordered list uses repeated `1.` / `1)` auto-numbering
-        /// (including single-item ordered lists starting at `1`).
-        auto_numbered: bool,
-        items: Vec<ListItem>,
-    },
-    CodeBlock {
-        kind: CodeBlockKind,
-        lines: CodeLines,
-    },
-    HtmlBlock {
-        kind: HtmlBlockKind,
-        /// Content lines (after stripping enclosing container prefixes,
-        /// preserving virtual spaces from partially consumed tabs).
-        lines: Vec<HtmlLine>,
-    },
-    Table {
-        alignments: Vec<Alignment>,
-        header: TableRow,
-        /// Byte range of the delimiter row (`| --- | :---: |`).
-        delimiter_range: TextRange,
-        rows: Vec<TableRow>,
-    },
-    FootnoteDefinition {
-        label: String,
-        label_range: TextRange,
-        /// Byte range of `[^label]:`.
-        marker_range: TextRange,
-        children: Vec<Block>,
-    },
-    LinkDefinition(LinkDef),
-    ThematicBreak {
-        marker: TextRange,
-    },
-}
-
-/// An inline-level Markdown syntax node.
-///
-/// `Clone`, `Debug`, `PartialEq`, `Eq`, and `Drop` are implemented iteratively
-/// so arbitrarily deep trees never overflow the call stack.
-#[derive(PartialEq, Eq)]
-pub struct Inline {
-    pub range: TextRange,
-    pub kind: InlineKind,
-}
-
-/// Payload for each inline-level syntax node.
-#[derive(Clone)]
-pub enum InlineKind {
-    /// Plain literal text slice (exact substring of source at `range`).
-    Text,
-    /// Backslash-escaped ASCII punctuation (`\*` -> `*`).
-    Escape { ch: char },
-    /// HTML named or numeric character reference (`&amp;` -> `&`).
-    Entity { decoded: String },
-    /// Soft line break (single newline inside inline content).
-    SoftBreak,
-    /// Hard line break (trailing backslash or two or more spaces before `\n`).
-    HardBreak { backslash: bool },
-    /// Inline code span (`` `code` ``).
-    CodeSpan {
-        ticks: usize,
-        content_range: TextRange,
-        value: String,
-    },
-    /// Italic / emphasis (`*text*` or `_text_`).
-    Emphasis { marker: u8, children: Vec<Inline> },
-    /// Bold / strong emphasis (`**text**` or `__text__`).
-    Strong { marker: u8, children: Vec<Inline> },
-    /// Strikethrough (`~~text~~`, or `~text~` when subscript is disabled).
-    Strikethrough {
-        marker_len: usize,
-        children: Vec<Inline>,
-    },
-    /// Superscript (`^text^`).
-    Superscript { children: Vec<Inline> },
-    /// Subscript (`~text~`).
-    Subscript { children: Vec<Inline> },
-    /// Inserted or underlined text (`++text++`).
-    Insert { children: Vec<Inline> },
-    /// Highlighted or marked text (`==text==`).
-    Highlight { children: Vec<Inline> },
-    /// Hyperlink.
-    Link {
-        kind: LinkKind,
-        /// Exact source byte range strictly between the opening and closing
-        /// label delimiters (`[`..`]` for bracketed links, `<`..`>` for angle
-        /// autolinks, `None` for bare extended autolinks).
-        ///
-        /// For multiline bracketed links inside containers, `label_range.end()`
-        /// is always the exact byte offset of the closing `]` in the source.
-        label_range: Option<TextRange>,
-        /// Exact source byte range strictly between `[` and `]` for the
-        /// explicit reference label in full reference links (`[text][ref]`).
-        ref_label_range: Option<TextRange>,
-        destination: Arc<str>,
-        title: Option<Arc<str>>,
-        children: Vec<Inline>,
-    },
-    /// Inline or reference image.
-    Image {
-        kind: LinkKind,
-        /// Exact source byte range strictly between `![` and the closing `]`.
-        label_range: Option<TextRange>,
-        /// Exact source byte range strictly between `[` and `]` for the
-        /// explicit reference label in full reference images (`![alt][ref]`).
-        ref_label_range: Option<TextRange>,
-        destination: Arc<str>,
-        title: Option<Arc<str>>,
-        children: Vec<Inline>,
-    },
-    /// Footnote reference (`[^label]`).
-    FootnoteReference { label: String },
-    /// Raw inline HTML tag, comment, declaration, processing instruction, or
-    /// CDATA section.
-    InlineHtml,
-    /// Inline LaTeX math (`$...$`).
-    InlineMath { latex: String },
-    /// Display LaTeX math (`$$...$$`).
-    DisplayMath { latex: String },
-}
-
-impl Block {
-    /// Returns exact frontmatter spans when this block is a
-    /// [`BlockKind::Frontmatter`].
-    pub fn as_frontmatter(&self) -> Option<FrontmatterSpan> {
-        let BlockKind::Frontmatter {
-            kind,
-            open_fence,
-            body,
-            close_fence,
-            full_range,
-        } = self.kind
-        else {
-            return None;
-        };
-        Some(FrontmatterSpan {
-            kind,
-            range: self.range,
-            full_range,
-            open_fence,
-            body,
-            close_fence,
-        })
-    }
-
-    /// Returns the opening prefix range (`#` markers plus following horizontal
-    /// whitespace) for an ATX heading, or `None` for non-ATX blocks.
-    pub fn atx_opening_range(&self) -> Option<TextRange> {
-        let BlockKind::Heading {
-            style: HeadingStyle::Atx,
-            marker,
-            content,
-            ..
-        } = &self.kind
-        else {
-            return None;
-        };
-        Some(TextRange::new(
-            marker.start(),
-            content.start().max(marker.end()),
-        ))
-    }
-
-    /// Returns the full closing `#` sequence range (including preceding
-    /// horizontal whitespace, plus trailing whitespace when no heading
-    /// attributes follow the closing `#` markers) for an ATX heading.
-    pub fn atx_closing_range(&self) -> Option<TextRange> {
-        let BlockKind::Heading {
-            style: HeadingStyle::Atx,
-            content,
-            closing_marker: Some(closing),
-            attributes,
-            ..
-        } = &self.kind
-        else {
-            return None;
-        };
-        let (start, end) = match attributes {
-            Some(attr) if attr.range.start() >= closing.end() => {
-                // `# Title   ###   {#id}`: keep `{#id}` and the spaces before
-                // it.
-                (content.end().min(closing.start()), closing.end())
-            }
-            Some(attr) => {
-                // `# Title  {#id}   ###  `: include spaces between `{#id}` and
-                // `###` plus any trailing spaces up to line content end.
-                (
-                    attr.range.end().min(closing.start()),
-                    self.range.end().max(closing.end()),
-                )
-            }
-            None => {
-                // `# Title   ###  `: include preceding and trailing spaces.
-                (
-                    content.end().min(closing.start()),
-                    self.range.end().max(closing.end()),
-                )
-            }
-        };
-        Some(TextRange::new(start, end))
-    }
-}
-
-impl Inline {
-    /// Returns the exact opening and closing syntax delimiter ranges for
-    /// delimited inline nodes, or `None` for undelimited nodes (`Text`,
-    /// `Escape`, `Entity`, `SoftBreak`, `HardBreak`, `ExtendedAutolink`,
-    /// `FootnoteReference`, `InlineHtml`).
-    pub fn delimiter_ranges(&self) -> Option<(TextRange, TextRange)> {
-        let start = self.range.start();
-        let end = self.range.end();
-        let symmetric = |width: usize| -> Option<(TextRange, TextRange)> {
-            if width == 0 || self.range.len() < 2 * width {
-                return None;
-            }
-            Some((
-                TextRange::new(start, start + width),
-                TextRange::new(end - width, end),
-            ))
-        };
-        match &self.kind {
-            InlineKind::Emphasis { .. }
-            | InlineKind::Superscript { .. }
-            | InlineKind::Subscript { .. }
-            | InlineKind::InlineMath { .. } => symmetric(1),
-            InlineKind::Strong { .. }
-            | InlineKind::Insert { .. }
-            | InlineKind::Highlight { .. }
-            | InlineKind::DisplayMath { .. } => symmetric(2),
-            InlineKind::Strikethrough { marker_len, .. } => symmetric(*marker_len),
-            InlineKind::CodeSpan { ticks, .. } => symmetric(*ticks),
-            InlineKind::Link {
-                label_range: Some(label),
-                ..
-            }
-            | InlineKind::Image {
-                label_range: Some(label),
-                ..
-            } => Some((
-                TextRange::new(start, label.start().max(start)),
-                TextRange::new(label.end().min(end), end),
-            )),
-            _ => None,
-        }
-    }
-
-    /// Returns the exact inner content range strictly between the opening and
-    /// closing delimiters of a delimited inline node.
-    pub fn content_range(&self) -> Option<TextRange> {
-        let (open, close) = self.delimiter_ranges()?;
-        Some(TextRange::new(open.end(), close.start().max(open.end())))
-    }
-}
-
-/// Complete or windowed syntax tree produced on demand from a document.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SyntaxTree {
-    pub range: TextRange,
-    pub blocks: Vec<Block>,
-    /// Document-wide link reference definitions keyed by normalized label.
-    pub link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
-    /// Document-wide defined footnote labels keyed by normalized label.
-    pub footnote_defs: Arc<BTreeSet<LabelKey>>,
-}
-
-impl SyntaxTree {
-    /// Creates an empty syntax tree covering `range`.
-    pub fn empty(range: TextRange) -> Self {
-        Self {
-            range,
-            blocks: Vec::new(),
-            link_defs: Arc::new(BTreeMap::new()),
-            footnote_defs: Arc::new(BTreeSet::new()),
-        }
-    }
-
-    /// Returns true if the tree contains no block nodes.
-    pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::AlertKind;
-    use super::Block;
-    use super::BlockKind;
     use super::HeadingLevel;
-    use super::HeadingStyle;
-    use super::Inline;
-    use super::InlineKind;
-    use super::ListItem;
-    use super::ListKind;
-    use super::TextLine;
-    use super::shift_block;
-    use crate::span::TextRange;
+    use super::LinkKind;
+    use crate::doc_tree::DocumentTree;
+    use crate::doc_tree::InlineNodeKind;
+    use crate::options::Options;
 
     #[test]
     fn heading_levels_and_alert_tags_round_trip() {
@@ -979,132 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_block_updates_nested_inline_and_marker_ranges() {
-        let mut block = Block {
-            range: TextRange::new(0, 12),
-            kind: BlockKind::Heading {
-                level: HeadingLevel::H2,
-                style: HeadingStyle::Atx,
-                marker: TextRange::new(0, 2),
-                content: TextRange::new(3, 12),
-                lines: vec![TextLine {
-                    range: TextRange::new(3, 12),
-                    synthesized_spaces: 0,
-                }],
-                closing_marker: None,
-                attributes: None,
-                inlines: vec![Inline {
-                    range: TextRange::new(3, 12),
-                    kind: InlineKind::Strong {
-                        marker: b'*',
-                        children: vec![Inline {
-                            range: TextRange::new(5, 10),
-                            kind: InlineKind::Text,
-                        }],
-                    },
-                }],
-            },
-        };
-        shift_block(&mut block, 10);
-        assert_eq!(block.range, TextRange::new(10, 22));
-        let BlockKind::Heading {
-            marker,
-            content,
-            inlines,
-            ..
-        } = &block.kind
-        else {
-            panic!("expected heading");
-        };
-        assert_eq!(*marker, TextRange::new(10, 12));
-        assert_eq!(*content, TextRange::new(13, 22));
-        assert_eq!(inlines[0].range, TextRange::new(13, 22));
-        let InlineKind::Strong { children, .. } = &inlines[0].kind else {
-            panic!("expected strong");
-        };
-        assert_eq!(children[0].range, TextRange::new(15, 20));
-    }
-
-    #[test]
-    fn deeply_nested_blocks_and_inlines_clone_eq_debug_shift_and_drop_safely() {
-        let depth = 10_000usize;
-        let mut inline = Inline {
-            range: TextRange::new(0, 1),
-            kind: InlineKind::Text,
-        };
-        for _ in 0..depth {
-            inline = Inline {
-                range: TextRange::new(0, 1),
-                kind: InlineKind::Emphasis {
-                    marker: b'*',
-                    children: vec![inline],
-                },
-            };
-        }
-        let mut block = Block {
-            range: TextRange::new(0, 1),
-            kind: BlockKind::Paragraph {
-                lines: vec![TextLine {
-                    range: TextRange::new(0, 1),
-                    synthesized_spaces: 0,
-                }],
-                inlines: vec![inline],
-            },
-        };
-        for i in 0..depth {
-            block = if i % 2 == 0 {
-                Block {
-                    range: TextRange::new(0, 1),
-                    kind: BlockKind::BlockQuote {
-                        marker_ranges: vec![TextRange::new(0, 1)],
-                        alert: None,
-                        children: vec![block],
-                    },
-                }
-            } else {
-                Block {
-                    range: TextRange::new(0, 1),
-                    kind: BlockKind::List {
-                        kind: ListKind::Bullet { marker: b'-' },
-                        tight: true,
-                        auto_numbered: false,
-                        items: vec![ListItem {
-                            range: TextRange::new(0, 1),
-                            marker: TextRange::new(0, 1),
-                            content_col: 2,
-                            indent_cols: 2,
-                            marker_width: 2,
-                            has_marker_ws: true,
-                            has_same_line_container: false,
-                            task: None,
-                            children: vec![block],
-                        }],
-                    },
-                }
-            };
-        }
-
-        let cloned = block.clone();
-        assert_eq!(block, cloned);
-
-        let debug_str = format!("{block:?}");
-        assert!(debug_str.starts_with("Block { range: "));
-        assert!(debug_str.contains("Emphasis"));
-
-        let mut shifted = cloned;
-        shift_block(&mut shifted, 5);
-        assert_eq!(shifted.range, TextRange::new(5, 6));
-        assert_ne!(block, shifted);
-
-        drop(block);
-        drop(shifted);
-    }
-
-    #[test]
     fn block_and_inline_cst_span_helpers_match_source_exactly() {
-        use crate::options::Options;
-        use crate::tree::parse;
-
         let cases = [
             ("##   Title   ###  ", "##   ", Some("   ###  ")),
             ("## Title  ###  {#id}  ", "## ", Some("  ###")),
@@ -1114,51 +608,44 @@ mod tests {
             ("##", "##", None),
         ];
         for (src, exp_open, exp_close) in cases {
-            let tree = parse(src, Options::extended());
-            let block = &tree.blocks[0];
+            let tree = DocumentTree::from_str(src, Options::extended());
+            let info = tree.root().child(0).unwrap().heading_info().unwrap();
             assert_eq!(
-                block.atx_opening_range().map(|r| r.slice(src)),
+                info.atx_opening_range().map(|r| r.slice(src)),
                 Some(exp_open),
                 "opening mismatch for {src:?}"
             );
             assert_eq!(
-                block.atx_closing_range().map(|r| r.slice(src)),
+                info.atx_closing_range().map(|r| r.slice(src)),
                 exp_close,
                 "closing mismatch for {src:?}"
             );
         }
 
         // Trailing spaces on Setext underlines and thematic breaks stay inside
-        // `block.range` while `marker` stays exact.
+        // node range while `marker` stays exact.
         let setext = "Title\n===   \n\n---   \n";
-        let tree = parse(setext, Options::extended());
-        assert_eq!(tree.blocks[0].range.slice(setext), "Title\n===   ");
-        let BlockKind::Heading { marker, .. } = &tree.blocks[0].kind else {
-            panic!("expected setext heading");
-        };
-        assert_eq!(marker.slice(setext), "===");
-        assert_eq!(tree.blocks[1].range.slice(setext), "---   ");
-        let BlockKind::ThematicBreak { marker } = &tree.blocks[1].kind else {
-            panic!("expected thematic break");
-        };
-        assert_eq!(marker.slice(setext), "---");
+        let tree = DocumentTree::from_str(setext, Options::extended());
+        let h = tree.root().child(0).unwrap();
+        assert_eq!(h.range().slice(setext), "Title\n===   ");
+        assert_eq!(h.heading_info().unwrap().marker.slice(setext), "===");
+        let hr = tree.root().child(1).unwrap();
+        assert_eq!(hr.range().slice(setext), "---   ");
+        assert_eq!(hr.thematic_break_marker().unwrap().slice(setext), "---");
 
         // ListItem exposes exact `indent_cols`.
         let list = "  10.  item\n";
-        let tree = parse(list, Options::extended());
-        let BlockKind::List { items, .. } = &tree.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert_eq!(items[0].marker.slice(list), "10.");
-        assert_eq!(items[0].indent_cols, 7);
+        let tree = DocumentTree::from_str(list, Options::extended());
+        let item = tree.root().child(0).unwrap().child(0).unwrap();
+        let item_info = item.list_item_info().unwrap();
+        assert_eq!(item_info.marker.slice(list), "10.");
+        assert_eq!(item_info.indent_cols, 7);
 
         // Inline delimiter ranges and inner content ranges.
         let inl_src =
             "*a* **b** ~~c~~ ^d^ ~e~ ++f++ ==g== ``h`` $i$ $$j$$ [k](u) ![m](v) <https://x.y>";
-        let tree = parse(inl_src, Options::extended());
-        let BlockKind::Paragraph { inlines, .. } = &tree.blocks[0].kind else {
-            panic!("expected paragraph");
-        };
+        let tree = DocumentTree::from_str(inl_src, Options::extended());
+        let inlines = tree.root().child(0).unwrap().inlines().unwrap();
         let delims: Vec<(&str, &str, &str)> = inlines
             .iter()
             .filter_map(|inl| {
@@ -1196,20 +683,19 @@ mod tests {
             ("https://example.com www.example.com user@example.com", 3),
             ("https://a.test/x&amp;y user@b.test/\\*", 2),
         ] {
-            let bare_tree = parse(bare_src, Options::extended());
-            let BlockKind::Paragraph { inlines, .. } = &bare_tree.blocks[0].kind else {
-                panic!("expected paragraph");
-            };
+            let bare_tree = DocumentTree::from_str(bare_src, Options::extended());
+            let inlines = bare_tree.root().child(0).unwrap().inlines().unwrap();
             let mut bare_count = 0usize;
-            for inl in inlines {
-                if let InlineKind::Link {
-                    kind: crate::ast::LinkKind::ExtendedAutolink,
-                    label_range,
-                    ..
-                } = &inl.kind
-                {
+            for inl in inlines.iter() {
+                if matches!(
+                    inl.kind(),
+                    InlineNodeKind::Link {
+                        kind: LinkKind::ExtendedAutolink,
+                        ..
+                    }
+                ) {
                     bare_count += 1;
-                    assert_eq!(*label_range, None);
+                    assert_eq!(inl.link_label_range(), None);
                     assert_eq!(inl.delimiter_ranges(), None);
                     assert_eq!(inl.content_range(), None);
                 }
@@ -1218,19 +704,20 @@ mod tests {
         }
 
         // Multiline code span inside a blockquote keeps
-        // `CodeSpan::content_range` identical to `Inline::content_range()`.
+        // `code_span_content_range()` identical to `content_range()`.
         let quoted_code = "> `a\n> `\n";
-        let quoted_tree = parse(quoted_code, Options::extended());
-        let BlockKind::BlockQuote { children, .. } = &quoted_tree.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
-            panic!("expected paragraph");
-        };
-        let InlineKind::CodeSpan { content_range, .. } = &inlines[0].kind else {
-            panic!("expected code span");
-        };
-        assert_eq!(Some(*content_range), inlines[0].content_range());
+        let quoted_tree = DocumentTree::from_str(quoted_code, Options::extended());
+        let inlines = quoted_tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .inlines()
+            .unwrap();
+        let code = inlines.get(0).unwrap();
+        let content_range = code.code_span_content_range().unwrap();
+        assert_eq!(Some(content_range), code.content_range());
         assert_eq!(content_range.slice(quoted_code), "a\n> ");
     }
 }

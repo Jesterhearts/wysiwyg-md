@@ -5,6 +5,10 @@ use icu_properties::props::GeneralCategory;
 use icu_properties::props::GeneralCategoryGroup;
 use unicase::UniCase;
 
+use crate::ast::CodeBlockKind;
+use crate::ast::CodeLines;
+use crate::ast::HtmlLine;
+use crate::ast::TextLine;
 use crate::span::TextRange;
 
 /// Byte offsets for a single source line.
@@ -312,6 +316,113 @@ pub fn unescape_table_pipes(raw: &str) -> Cow<'_, str> {
     }
     out.push_str(&raw[seg_start..]);
     Cow::Owned(out)
+}
+
+/// Computes a GitHub-style heading anchor slug from plain heading text.
+pub fn heading_anchor_from_text(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(|&c| c.is_alphanumeric() || is_unicode_mark(c) || matches!(c, ' ' | '-' | '_'))
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+/// Extracts `range` intersected with container-stripped `lines`, joining
+/// overlapping lines with `\n` and re-inserting `synthesized_spaces` from
+/// partially consumed tabs so enclosing blockquote/list prefixes are never
+/// included in multiline inline slices.
+pub fn slice_in_lines(
+    source: &str,
+    lines: &[TextLine],
+    range: TextRange,
+) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    let start_idx = lines.partition_point(|line| line.range.end() < range.start());
+    for line in &lines[start_idx..] {
+        if line.range.start() > range.end() {
+            break;
+        }
+        let start = line.range.start().max(range.start());
+        let end = line.range.end().min(range.end());
+        if !first {
+            out.push('\n');
+            if start == line.range.start() {
+                for _ in 0..line.synthesized_spaces {
+                    out.push(' ');
+                }
+            }
+        }
+        first = false;
+        out.push_str(&source[start..end]);
+    }
+    if first {
+        range.slice(source).to_owned()
+    } else {
+        out
+    }
+}
+
+/// Extracts normalized LF code-block content from `lines`, preserving
+/// `synthesized_spaces` from partially consumed tabs and trimming trailing
+/// blank lines on indented code blocks per CommonMark ASCII whitespace rules.
+pub fn code_block_content(
+    source: &str,
+    kind: &CodeBlockKind,
+    lines: &CodeLines,
+) -> String {
+    let mut content = String::new();
+    for line in lines {
+        for _ in 0..line.synthesized_spaces {
+            content.push(' ');
+        }
+        let stripped = strip_single_newline(line.range.slice(source));
+        content.push_str(stripped);
+        content.push('\n');
+    }
+    if matches!(kind, CodeBlockKind::Indented) {
+        while content.ends_with("\n\n") {
+            content.pop();
+        }
+        if content
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            content.clear();
+        }
+    }
+    content
+}
+
+/// Extracts normalized LF HTML-block content from `lines`, preserving leading
+/// indentation, `synthesized_spaces`, and any trailing blank lines inside the
+/// HTML block.
+pub fn html_block_content(
+    source: &str,
+    lines: &[HtmlLine],
+) -> String {
+    let mut content = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            content.push('\n');
+        }
+        for _ in 0..line.synthesized_spaces {
+            content.push(' ');
+        }
+        content.push_str(strip_single_newline(line.range.slice(source)));
+    }
+    if content.contains('\r') {
+        content.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        content
+    }
+}
+
+fn strip_single_newline(raw: &str) -> &str {
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .or_else(|| raw.strip_suffix('\r'))
+        .unwrap_or(raw)
 }
 
 #[cfg(test)]

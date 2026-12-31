@@ -1,17 +1,53 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::LinkKind;
+use crate::ast::TextLine;
+use crate::doc_tree::green::GreenInlineEntry;
+use crate::doc_tree::green::GreenInlineSpans;
+use crate::doc_tree::green::GreenInlines;
+use crate::doc_tree::green::InlineFlags;
+use crate::doc_tree::green::InlineNodeKind;
+use crate::doc_tree::green::NO_INLINE_INDEX;
+use crate::doc_tree::green::inline_own_flags;
+use crate::inline::autolink::rewrite_autolink_list;
 use crate::span::TextRange;
 
-/// Arena-stored inline payload before final iterative materialization into
-/// `Vec<Inline>`.
+/// Children source for a temporary [`FlatInline`] during BFS materialization.
+pub(crate) enum FlatChildren {
+    None,
+    /// Arena head index of child sibling chain.
+    Arena(usize),
+    /// Pre-built flat leaf children for angle or extended autolinks.
+    Leaves(Vec<(TextRange, InlineNodeKind)>),
+}
+
+/// Temporary per-level sibling entry materialized from [`InlineArena`] before
+/// optional extended autolink expansion and insertion into [`GreenInlines`].
+pub(crate) struct FlatInline {
+    pub(crate) range: TextRange,
+    pub(crate) kind: InlineNodeKind,
+    pub(crate) spans: GreenInlineSpans,
+    pub(crate) children: FlatChildren,
+}
+
+/// Arena-stored inline payload before final BFS materialization into
+/// [`GreenInlines`].
 pub(crate) enum NodePayload {
     /// Atomic inline node with no children (`Text`, `Escape`, `Entity`,
     /// `SoftBreak`, `HardBreak`, `CodeSpan`, `FootnoteReference`, `InlineHtml`,
-    /// `InlineMath`, `DisplayMath`, or self-contained `Autolink`).
-    Leaf(InlineKind),
+    /// `InlineMath`, or `DisplayMath`).
+    Leaf {
+        kind: InlineNodeKind,
+        spans: GreenInlineSpans,
+    },
+    /// Self-contained angle-bracket URI or email autolink whose pre-built leaf
+    /// children (`Text`, `Escape`, `Entity`) live in `children`.
+    Autolink {
+        kind: InlineNodeKind,
+        spans: GreenInlineSpans,
+        children: Vec<(TextRange, InlineNodeKind)>,
+    },
     /// Emphasis container whose children live in `ArenaNode.first_child..`.
     Emphasis { marker: u8 },
     /// Strong emphasis container.
@@ -89,19 +125,71 @@ impl InlineArena {
         }
     }
 
-    /// Appends a new leaf node at the tail of the top-level list and returns
-    /// its arena index.
+    /// Appends a new leaf node with no sub-spans at the tail of the top-level
+    /// list and returns its arena index.
     pub(crate) fn push_leaf(
         &mut self,
         range: TextRange,
         buf_start: usize,
         buf_end: usize,
-        kind: InlineKind,
+        kind: InlineNodeKind,
     ) -> usize {
-        self.push_leaf_inner(range, buf_start, buf_end, kind, false)
+        self.push_payload(
+            range,
+            buf_start,
+            buf_end,
+            NodePayload::Leaf {
+                kind,
+                spans: GreenInlineSpans::None,
+            },
+            false,
+        )
     }
 
-    /// Appends a pinned `InlineKind::Text` node whose index will be held by
+    /// Appends a new leaf node with extra relative sub-spans (such as
+    /// `CodeSpan`) at the tail of the top-level list.
+    pub(crate) fn push_leaf_with_spans(
+        &mut self,
+        range: TextRange,
+        buf_start: usize,
+        buf_end: usize,
+        kind: InlineNodeKind,
+        spans: GreenInlineSpans,
+    ) -> usize {
+        self.push_payload(
+            range,
+            buf_start,
+            buf_end,
+            NodePayload::Leaf { kind, spans },
+            false,
+        )
+    }
+
+    /// Appends a self-contained angle-bracket autolink with pre-built leaf
+    /// children at the tail of the top-level list.
+    pub(crate) fn push_autolink(
+        &mut self,
+        range: TextRange,
+        buf_start: usize,
+        buf_end: usize,
+        kind: InlineNodeKind,
+        spans: GreenInlineSpans,
+        children: Vec<(TextRange, InlineNodeKind)>,
+    ) -> usize {
+        self.push_payload(
+            range,
+            buf_start,
+            buf_end,
+            NodePayload::Autolink {
+                kind,
+                spans,
+                children,
+            },
+            false,
+        )
+    }
+
+    /// Appends a pinned `InlineNodeKind::Text` node whose index will be held by
     /// `DelimiterStack` or `BracketStack`.
     pub(crate) fn push_pinned_text(
         &mut self,
@@ -109,12 +197,21 @@ impl InlineArena {
         buf_start: usize,
         buf_end: usize,
     ) -> usize {
-        self.push_leaf_inner(range, buf_start, buf_end, InlineKind::Text, true)
+        self.push_payload(
+            range,
+            buf_start,
+            buf_end,
+            NodePayload::Leaf {
+                kind: InlineNodeKind::Text,
+                spans: GreenInlineSpans::None,
+            },
+            true,
+        )
     }
 
-    /// Appends plain literal `InlineKind::Text`, extending the tail `Text` node
-    /// in place when contiguous and unpinned so runs of unmatched punctuation
-    /// never allocate one arena node per byte.
+    /// Appends plain literal `InlineNodeKind::Text`, extending the tail `Text`
+    /// node in place when contiguous and unpinned so runs of unmatched
+    /// punctuation never allocate one arena node per byte.
     pub(crate) fn push_text(
         &mut self,
         range: TextRange,
@@ -124,7 +221,13 @@ impl InlineArena {
         if let Some(tail_idx) = self.tail {
             let tail = &mut self.nodes[tail_idx];
             if !tail.pinned
-                && matches!(tail.payload, NodePayload::Leaf(InlineKind::Text))
+                && matches!(
+                    tail.payload,
+                    NodePayload::Leaf {
+                        kind: InlineNodeKind::Text,
+                        ..
+                    }
+                )
                 && tail.buf_end == buf_start
                 && tail.range.end() == range.start()
             {
@@ -133,15 +236,24 @@ impl InlineArena {
                 return;
             }
         }
-        self.push_leaf_inner(range, buf_start, buf_end, InlineKind::Text, false);
+        self.push_payload(
+            range,
+            buf_start,
+            buf_end,
+            NodePayload::Leaf {
+                kind: InlineNodeKind::Text,
+                spans: GreenInlineSpans::None,
+            },
+            false,
+        );
     }
 
-    fn push_leaf_inner(
+    fn push_payload(
         &mut self,
         range: TextRange,
         buf_start: usize,
         buf_end: usize,
-        kind: InlineKind,
+        payload: NodePayload,
         pinned: bool,
     ) -> usize {
         let prev = self.tail;
@@ -150,7 +262,7 @@ impl InlineArena {
             buf_start,
             buf_end,
             pinned,
-            payload: NodePayload::Leaf(kind),
+            payload,
             prev,
             next: None,
             first_child: None,
@@ -204,7 +316,13 @@ impl InlineArena {
             return;
         }
         self.nodes[idx].pinned = false;
-        if !matches!(self.nodes[idx].payload, NodePayload::Leaf(InlineKind::Text)) {
+        if !matches!(
+            self.nodes[idx].payload,
+            NodePayload::Leaf {
+                kind: InlineNodeKind::Text,
+                ..
+            }
+        ) {
             return;
         }
 
@@ -213,7 +331,10 @@ impl InlineArena {
             let can_merge = !self.nodes[prev].pinned
                 && matches!(
                     self.nodes[prev].payload,
-                    NodePayload::Leaf(InlineKind::Text)
+                    NodePayload::Leaf {
+                        kind: InlineNodeKind::Text,
+                        ..
+                    }
                 )
                 && self.nodes[prev].buf_end == self.nodes[cur].buf_start
                 && self.nodes[prev].range.end() == self.nodes[cur].range.start();
@@ -230,7 +351,10 @@ impl InlineArena {
             let can_merge = !self.nodes[next].pinned
                 && matches!(
                     self.nodes[next].payload,
-                    NodePayload::Leaf(InlineKind::Text)
+                    NodePayload::Leaf {
+                        kind: InlineNodeKind::Text,
+                        ..
+                    }
                 )
                 && self.nodes[cur].buf_end == self.nodes[next].buf_start
                 && self.nodes[cur].range.end() == self.nodes[next].range.start();
@@ -286,13 +410,8 @@ impl InlineArena {
         wrapper_idx
     }
 
-    /// Replaces the entire span from `open_idx` through `close_idx` (inclusive,
-    /// where `open_idx` is a bracket opener and `close_idx` is the closing
-    /// bracket marker) with a new container node whose children are the nodes
-    /// strictly between `open_idx` and `close_idx`.
-    ///
-    /// If `close_idx` is `None`, all nodes strictly after `open_idx` up to
-    /// `self.tail` become children of the new container.
+    /// Replaces the entire span from `open_idx` through `self.tail` with a new
+    /// container node whose children are the nodes strictly after `open_idx`.
     pub(crate) fn wrap_bracket_to_tail(
         &mut self,
         open_idx: usize,
@@ -337,128 +456,252 @@ impl InlineArena {
         wrapper_idx
     }
 
-    /// Iteratively materializes the top-level sibling chain into `Vec<Inline>`,
-    /// coalescing contiguous `Text` nodes on the same source span.
-    pub(crate) fn materialize(mut self) -> Vec<Inline> {
-        struct Frame {
-            parent_idx: Option<usize>,
-            cursor: Option<usize>,
-            out: Vec<Inline>,
+    /// Materializes this arena directly into a flat BFS [`GreenInlines`] arena
+    /// iteratively without recursion, coalescing contiguous `Text` siblings and
+    /// optionally running post-emphasis GFM Section 6.9 extended autolink
+    /// expansion per non-link sibling list.
+    pub(crate) fn materialize_green(
+        mut self,
+        source: &str,
+        lines: Option<&[TextLine]>,
+        expand_autolinks: bool,
+    ) -> GreenInlines {
+        let mut root_siblings = self.collect_siblings(self.head);
+        if expand_autolinks {
+            rewrite_autolink_list(source, &mut root_siblings);
         }
 
-        let mut stack = vec![Frame {
-            parent_idx: None,
-            cursor: self.head,
-            out: Vec::new(),
-        }];
+        let mut entries: Vec<GreenInlineEntry> = Vec::with_capacity(root_siblings.len());
+        let mut queue: VecDeque<(usize, FlatChildren, bool)> = VecDeque::new();
+        let mut has_image_or_math = false;
 
-        while let Some(top) = stack.last_mut() {
-            let Some(idx) = top.cursor else {
-                let finished = stack.pop().expect("non-empty stack");
-                let Some(parent_idx) = finished.parent_idx else {
-                    return finished.out;
-                };
-                let parent_node = &mut self.nodes[parent_idx];
-                let range = parent_node.range;
-                let payload = std::mem::replace(&mut parent_node.payload, NodePayload::Removed);
-                let inline = build_container_inline(range, payload, finished.out);
-                push_coalesced(&mut stack.last_mut().expect("parent frame").out, inline);
-                continue;
-            };
+        for item in root_siblings {
+            let idx = entries.len();
+            let flags = inline_own_flags(&item.kind, item.range, lines);
+            if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
+                has_image_or_math = true;
+            }
+            let allow_child_autolinks = expand_autolinks
+                && !matches!(
+                    item.kind,
+                    InlineNodeKind::Link { .. } | InlineNodeKind::Image { .. }
+                );
+            entries.push(GreenInlineEntry {
+                range: item.range,
+                kind: item.kind,
+                spans: item.spans,
+                parent: NO_INLINE_INDEX,
+                children_start: 0,
+                children_len: 0,
+                flags,
+            });
+            if !matches!(item.children, FlatChildren::None) {
+                queue.push_back((idx, item.children, allow_child_autolinks));
+            }
+        }
+        let root_count = u32::try_from(entries.len()).expect("inline arena exceeds u32 capacity");
 
-            top.cursor = self.nodes[idx].next;
-            let range = self.nodes[idx].range;
-            let first_child = self.nodes[idx].first_child;
-            match &self.nodes[idx].payload {
-                NodePayload::Removed => {}
-                NodePayload::Leaf(_) => {
-                    let NodePayload::Leaf(kind) =
-                        std::mem::replace(&mut self.nodes[idx].payload, NodePayload::Removed)
-                    else {
-                        unreachable!()
-                    };
-                    push_coalesced(&mut top.out, Inline { range, kind });
+        while let Some((parent_idx, child_src, allow_autolinks)) = queue.pop_front() {
+            match child_src {
+                FlatChildren::None => {}
+                FlatChildren::Leaves(leaves) => {
+                    if leaves.is_empty() {
+                        continue;
+                    }
+                    let start =
+                        u32::try_from(entries.len()).expect("inline arena exceeds u32 capacity");
+                    let len =
+                        u32::try_from(leaves.len()).expect("inline arena exceeds u32 capacity");
+                    entries[parent_idx].children_start = start;
+                    entries[parent_idx].children_len = len;
+                    for (range, kind) in leaves {
+                        let flags = inline_own_flags(&kind, range, lines);
+                        if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
+                            has_image_or_math = true;
+                        }
+                        entries.push(GreenInlineEntry {
+                            range,
+                            kind,
+                            spans: GreenInlineSpans::None,
+                            parent: parent_idx as u32,
+                            children_start: 0,
+                            children_len: 0,
+                            flags,
+                        });
+                    }
                 }
-                _ => {
-                    stack.push(Frame {
-                        parent_idx: Some(idx),
-                        cursor: first_child,
-                        out: Vec::new(),
-                    });
+                FlatChildren::Arena(first_child) => {
+                    let mut siblings = self.collect_siblings(Some(first_child));
+                    if allow_autolinks {
+                        rewrite_autolink_list(source, &mut siblings);
+                    }
+                    if siblings.is_empty() {
+                        continue;
+                    }
+                    let start =
+                        u32::try_from(entries.len()).expect("inline arena exceeds u32 capacity");
+                    let len =
+                        u32::try_from(siblings.len()).expect("inline arena exceeds u32 capacity");
+                    entries[parent_idx].children_start = start;
+                    entries[parent_idx].children_len = len;
+                    for item in siblings {
+                        let child_idx = entries.len();
+                        let flags = inline_own_flags(&item.kind, item.range, lines);
+                        if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
+                            has_image_or_math = true;
+                        }
+                        let allow_grandchild_autolinks = allow_autolinks
+                            && !matches!(
+                                item.kind,
+                                InlineNodeKind::Link { .. } | InlineNodeKind::Image { .. }
+                            );
+                        entries.push(GreenInlineEntry {
+                            range: item.range,
+                            kind: item.kind,
+                            spans: item.spans,
+                            parent: parent_idx as u32,
+                            children_start: 0,
+                            children_len: 0,
+                            flags,
+                        });
+                        if !matches!(item.children, FlatChildren::None) {
+                            queue.push_back((child_idx, item.children, allow_grandchild_autolinks));
+                        }
+                    }
                 }
             }
         }
-        Vec::new()
+
+        GreenInlines::finalize(entries, root_count, has_image_or_math)
+    }
+
+    fn collect_siblings(
+        &mut self,
+        first: Option<usize>,
+    ) -> Vec<FlatInline> {
+        let mut out = Vec::new();
+        let mut cursor = first;
+        while let Some(idx) = cursor {
+            cursor = self.nodes[idx].next;
+            let range = self.nodes[idx].range;
+            let first_child = self.nodes[idx].first_child;
+            let payload = std::mem::replace(&mut self.nodes[idx].payload, NodePayload::Removed);
+            let item = match payload {
+                NodePayload::Removed => continue,
+                NodePayload::Leaf { kind, spans } => FlatInline {
+                    range,
+                    kind,
+                    spans,
+                    children: FlatChildren::None,
+                },
+                NodePayload::Autolink {
+                    kind,
+                    spans,
+                    children,
+                } => FlatInline {
+                    range,
+                    kind,
+                    spans,
+                    children: if children.is_empty() {
+                        FlatChildren::None
+                    } else {
+                        FlatChildren::Leaves(children)
+                    },
+                },
+                NodePayload::Emphasis { marker } => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Emphasis { marker },
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::Strong { marker } => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Strong { marker },
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::Strikethrough { marker_len } => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Strikethrough { marker_len },
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::Superscript => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Superscript,
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::Subscript => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Subscript,
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::Insert => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Insert,
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::Highlight => FlatInline {
+                    range,
+                    kind: InlineNodeKind::Highlight,
+                    spans: GreenInlineSpans::None,
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+                NodePayload::LinkOrImage {
+                    is_image,
+                    kind,
+                    label_range,
+                    ref_label_range,
+                    destination,
+                    title,
+                } => FlatInline {
+                    range,
+                    kind: if is_image {
+                        InlineNodeKind::Image {
+                            kind,
+                            destination,
+                            title,
+                        }
+                    } else {
+                        InlineNodeKind::Link {
+                            kind,
+                            destination,
+                            title,
+                        }
+                    },
+                    spans: GreenInlineSpans::LinkLike {
+                        label_range,
+                        ref_label_range,
+                    },
+                    children: first_child.map_or(FlatChildren::None, FlatChildren::Arena),
+                },
+            };
+            push_coalesced(&mut out, item);
+        }
+        out
     }
 }
 
-fn build_container_inline(
-    range: TextRange,
-    payload: NodePayload,
-    children: Vec<Inline>,
-) -> Inline {
-    let kind = match payload {
-        NodePayload::Emphasis { marker } => InlineKind::Emphasis { marker, children },
-        NodePayload::Strong { marker } => InlineKind::Strong { marker, children },
-        NodePayload::Strikethrough { marker_len } => InlineKind::Strikethrough {
-            marker_len,
-            children,
-        },
-        NodePayload::Superscript => InlineKind::Superscript { children },
-        NodePayload::Subscript => InlineKind::Subscript { children },
-        NodePayload::Insert => InlineKind::Insert { children },
-        NodePayload::Highlight => InlineKind::Highlight { children },
-        NodePayload::LinkOrImage {
-            is_image,
-            kind,
-            label_range,
-            ref_label_range,
-            destination,
-            title,
-        } => {
-            if is_image {
-                InlineKind::Image {
-                    kind,
-                    label_range,
-                    ref_label_range,
-                    destination,
-                    title,
-                    children,
-                }
-            } else {
-                InlineKind::Link {
-                    kind,
-                    label_range,
-                    ref_label_range,
-                    destination,
-                    title,
-                    children,
-                }
-            }
-        }
-        NodePayload::Leaf(kind) => kind,
-        NodePayload::Removed => unreachable!("removed node cannot be materialized"),
-    };
-    Inline { range, kind }
-}
-
-/// Pushes `inline` onto `out`, merging consecutive `InlineKind::Text` nodes
+/// Pushes `item` onto `out`, merging consecutive `InlineNodeKind::Text` nodes
 /// whose source ranges are strictly contiguous (`prev.end() == next.start()`).
 fn push_coalesced(
-    out: &mut Vec<Inline>,
-    inline: Inline,
+    out: &mut Vec<FlatInline>,
+    item: FlatInline,
 ) {
-    if matches!(inline.kind, InlineKind::Text) {
-        if inline.range.is_empty() {
+    if matches!(item.kind, InlineNodeKind::Text) {
+        if item.range.is_empty() {
             return;
         }
         if let Some(prev) = out.last_mut()
-            && matches!(prev.kind, InlineKind::Text)
-            && prev.range.end() == inline.range.start()
+            && matches!(prev.kind, InlineNodeKind::Text)
+            && prev.range.end() == item.range.start()
         {
-            prev.range = TextRange::new(prev.range.start(), inline.range.end());
+            prev.range = TextRange::new(prev.range.start(), item.range.end());
             return;
         }
     }
-    out.push(inline);
+    out.push(item);
 }

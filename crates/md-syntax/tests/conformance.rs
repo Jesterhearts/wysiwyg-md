@@ -1,31 +1,24 @@
 use md_syntax::AlertKind;
 use md_syntax::Alignment;
-use md_syntax::Block;
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::DocumentTree;
 use md_syntax::FrontmatterKind;
 use md_syntax::HeadingLevel;
 use md_syntax::HeadingStyle;
 use md_syntax::HtmlBlockKind;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
 use md_syntax::LabelKey;
 use md_syntax::LinkKind;
 use md_syntax::ListKind;
 use md_syntax::Options;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TaskState;
-use md_syntax::heading_anchor;
-use md_syntax::parse;
-use md_syntax::plain_text;
-use md_syntax::walk_blocks;
-use md_syntax::walk_inlines;
 
-fn paragraph_inlines(block: &Block) -> &[Inline] {
-    match &block.kind {
-        BlockKind::Paragraph { inlines, .. } => inlines,
-        other => panic!("expected paragraph, got {other:?}"),
-    }
+fn paragraph_inlines(node: &SyntaxNode) -> InlineList {
+    assert_eq!(node.kind(), SyntaxKind::Paragraph);
+    node.inlines().expect("paragraph inlines")
 }
 
 #[test]
@@ -68,172 +61,97 @@ block html
 
 <span>inline tag</span>
 ";
-    let tree = parse(src, Options::commonmark());
-    assert_eq!(
-        DocumentTree::from_str(src, Options::commonmark()).to_syntax_tree(),
-        tree
-    );
-    assert_eq!(tree.blocks.len(), 15);
+    let tree = DocumentTree::from_str(src, Options::commonmark());
+    let blocks = tree.root().children();
+    assert_eq!(blocks.len(), 15);
 
-    match &tree.blocks[0].kind {
-        BlockKind::Heading {
-            level,
-            style,
-            closing_marker,
-            inlines,
-            ..
-        } => {
-            assert_eq!(*level, HeadingLevel::H1);
-            assert_eq!(*style, HeadingStyle::Atx);
-            assert!(closing_marker.is_some());
-            assert_eq!(plain_text(src, inlines), "ATX One");
-        }
-        other => panic!("expected ATX H1, got {other:?}"),
-    }
+    let h0 = blocks[0].heading_info().expect("ATX H1");
+    assert_eq!(h0.level, HeadingLevel::H1);
+    assert_eq!(h0.style, HeadingStyle::Atx);
+    assert!(h0.closing_marker.is_some());
+    assert_eq!(blocks[0].plain_text().as_deref(), Some("ATX One"));
 
-    match &tree.blocks[1].kind {
-        BlockKind::Heading {
-            level,
-            closing_marker,
-            inlines,
-            ..
-        } => {
-            assert_eq!(*level, HeadingLevel::H2);
-            assert!(closing_marker.is_none());
-            assert_eq!(plain_text(src, inlines), "Escaped ##");
-        }
-        other => panic!("expected ATX H2, got {other:?}"),
-    }
+    let h1 = blocks[1].heading_info().expect("ATX H2");
+    assert_eq!(h1.level, HeadingLevel::H2);
+    assert!(h1.closing_marker.is_none());
+    assert_eq!(blocks[1].plain_text().as_deref(), Some("Escaped ##"));
 
-    assert!(matches!(tree.blocks[2].kind, BlockKind::Paragraph { .. }));
+    assert_eq!(blocks[2].kind(), SyntaxKind::Paragraph);
 
-    match &tree.blocks[3].kind {
-        BlockKind::Heading {
-            level,
-            style,
-            inlines,
-            ..
-        } => {
-            assert_eq!(*level, HeadingLevel::H1);
-            assert_eq!(*style, HeadingStyle::Setext);
-            assert_eq!(plain_text(src, inlines), "Setext H1");
-        }
-        other => panic!("expected Setext H1, got {other:?}"),
-    }
+    let h3 = blocks[3].heading_info().expect("Setext H1");
+    assert_eq!(h3.level, HeadingLevel::H1);
+    assert_eq!(h3.style, HeadingStyle::Setext);
+    assert_eq!(blocks[3].plain_text().as_deref(), Some("Setext H1"));
 
-    match &tree.blocks[4].kind {
-        BlockKind::Heading {
-            level,
-            style,
-            inlines,
-            ..
-        } => {
-            assert_eq!(*level, HeadingLevel::H2);
-            assert_eq!(*style, HeadingStyle::Setext);
-            assert_eq!(plain_text(src, inlines), "Line one Line two");
-        }
-        other => panic!("expected Setext H2, got {other:?}"),
-    }
+    let h4 = blocks[4].heading_info().expect("Setext H2");
+    assert_eq!(h4.level, HeadingLevel::H2);
+    assert_eq!(h4.style, HeadingStyle::Setext);
+    assert_eq!(blocks[4].plain_text().as_deref(), Some("Line one Line two"));
 
     // A link reference definition before `---` becomes a definition plus a
     // thematic break rather than a Setext heading (CommonMark 4.3).
-    assert!(matches!(tree.blocks[5].kind, BlockKind::LinkDefinition(_)));
-    assert!(matches!(
-        tree.blocks[6].kind,
-        BlockKind::ThematicBreak { .. }
-    ));
-    assert!(matches!(
-        tree.blocks[7].kind,
-        BlockKind::ThematicBreak { .. }
-    ));
-    assert!(matches!(
-        tree.blocks[8].kind,
-        BlockKind::ThematicBreak { .. }
-    ));
+    assert_eq!(blocks[5].kind(), SyntaxKind::LinkDefinition);
+    assert_eq!(blocks[6].kind(), SyntaxKind::ThematicBreak);
+    assert_eq!(blocks[7].kind(), SyntaxKind::ThematicBreak);
+    assert_eq!(blocks[8].kind(), SyntaxKind::ThematicBreak);
 
-    match &tree.blocks[9].kind {
-        BlockKind::CodeBlock {
-            kind: CodeBlockKind::Indented,
-            lines,
-        } => {
-            assert_eq!(lines.len(), 2);
-            assert_eq!(lines.get(0).unwrap().range.slice(src), "indented\n");
-            assert_eq!(lines.get(1).unwrap().range.slice(src), "code\n");
-        }
-        other => panic!("expected indented code block, got {other:?}"),
-    }
+    assert_eq!(blocks[9].code_block_kind(), Some(CodeBlockKind::Indented));
+    let ind_lines = blocks[9].code_lines().unwrap();
+    assert_eq!(ind_lines.len(), 2);
+    assert_eq!(ind_lines.get(0).unwrap().range.slice(src), "indented\n");
+    assert_eq!(ind_lines.get(1).unwrap().range.slice(src), "code\n");
 
-    match &tree.blocks[10].kind {
-        BlockKind::CodeBlock {
-            kind:
-                CodeBlockKind::Fenced {
-                    fence_char,
-                    fence_len,
-                    language,
-                    info,
-                    close_fence,
-                    ..
-                },
-            lines,
-        } => {
-            assert_eq!(*fence_char, b'`');
-            assert_eq!(*fence_len, 3);
+    match blocks[10].code_block_kind() {
+        Some(CodeBlockKind::Fenced {
+            fence_char,
+            fence_len,
+            language,
+            info,
+            close_fence,
+            ..
+        }) => {
+            assert_eq!(fence_char, b'`');
+            assert_eq!(fence_len, 3);
             assert_eq!(language.as_deref(), Some("rust"));
             assert_eq!(info, "rust title=\"demo\"");
             assert!(close_fence.is_some());
+            let lines = blocks[10].code_lines().unwrap();
             assert_eq!(lines.len(), 1);
             assert_eq!(lines.get(0).unwrap().range.slice(src), "fn main() {}\n");
         }
         other => panic!("expected backtick fenced code, got {other:?}"),
     }
 
-    match &tree.blocks[11].kind {
-        BlockKind::CodeBlock {
-            kind: CodeBlockKind::Fenced { fence_char, .. },
-            lines,
-        } => {
-            assert_eq!(*fence_char, b'~');
+    match blocks[11].code_block_kind() {
+        Some(CodeBlockKind::Fenced { fence_char, .. }) => {
+            assert_eq!(fence_char, b'~');
+            let lines = blocks[11].code_lines().unwrap();
             assert_eq!(lines.get(0).unwrap().range.slice(src), "inner ```\n");
         }
         other => panic!("expected tilde fenced code, got {other:?}"),
     }
 
-    assert!(matches!(
-        tree.blocks[12].kind,
-        BlockKind::HtmlBlock {
-            kind: HtmlBlockKind::Comment,
-            ..
-        }
-    ));
-    assert!(matches!(
-        tree.blocks[13].kind,
-        BlockKind::HtmlBlock {
-            kind: HtmlBlockKind::BlockTag,
-            ..
-        }
-    ));
-    assert!(matches!(tree.blocks[14].kind, BlockKind::Paragraph { .. }));
+    assert_eq!(blocks[12].html_block_kind(), Some(HtmlBlockKind::Comment));
+    assert_eq!(blocks[13].html_block_kind(), Some(HtmlBlockKind::BlockTag));
+    assert_eq!(blocks[14].kind(), SyntaxKind::Paragraph);
 
     // HTML type 7 cannot interrupt a paragraph even when the exact same
     // standalone tag line opens a type 7 block at block start.
     let no_interrupt = "para\n<span>\nline\n</span>\n";
-    let no_int_tree = parse(no_interrupt, Options::commonmark());
-    assert_eq!(no_int_tree.blocks.len(), 1);
-    assert!(matches!(
-        no_int_tree.blocks[0].kind,
-        BlockKind::Paragraph { .. }
-    ));
+    let no_int_tree = DocumentTree::from_str(no_interrupt, Options::commonmark());
+    assert_eq!(no_int_tree.block_count(), 1);
+    assert_eq!(
+        no_int_tree.root().child(0).unwrap().kind(),
+        SyntaxKind::Paragraph
+    );
 
     // Standalone type 7 HTML block IS recognized at block start.
     let type7 = "<span>\nline\n</span>\n";
-    let type7_tree = parse(type7, Options::commonmark());
-    assert!(matches!(
-        type7_tree.blocks[0].kind,
-        BlockKind::HtmlBlock {
-            kind: HtmlBlockKind::CompleteTag,
-            ..
-        }
-    ));
+    let type7_tree = DocumentTree::from_str(type7, Options::commonmark());
+    assert_eq!(
+        type7_tree.root().child(0).unwrap().html_block_kind(),
+        Some(HtmlBlockKind::CompleteTag)
+    );
 }
 
 #[test]
@@ -256,90 +174,63 @@ fn commonmark_containers_lists_and_tightness() {
 > quoted
 lazy continuation
 ";
-    let tree = parse(src, Options::commonmark());
-    assert_eq!(tree.blocks.len(), 5);
+    let tree = DocumentTree::from_str(src, Options::commonmark());
+    let blocks = tree.root().children();
+    assert_eq!(blocks.len(), 5);
 
-    match &tree.blocks[0].kind {
-        BlockKind::List {
-            kind, tight, items, ..
-        } => {
-            assert_eq!(*kind, ListKind::Bullet { marker: b'-' });
-            assert!(*tight);
-            assert_eq!(items.len(), 2);
-        }
-        other => panic!("expected tight '-' list, got {other:?}"),
-    }
+    let l0 = blocks[0].list_info().expect("tight '-' list");
+    assert_eq!(l0.kind, ListKind::Bullet { marker: b'-' });
+    assert!(l0.tight);
+    assert_eq!(l0.item_count, 2);
 
-    match &tree.blocks[1].kind {
-        BlockKind::List {
-            kind, tight, items, ..
-        } => {
-            assert_eq!(*kind, ListKind::Bullet { marker: b'*' });
-            assert!(*tight);
-            assert_eq!(items.len(), 1);
-        }
-        other => panic!("expected tight '*' list, got {other:?}"),
-    }
+    let l1 = blocks[1].list_info().expect("tight '*' list");
+    assert_eq!(l1.kind, ListKind::Bullet { marker: b'*' });
+    assert!(l1.tight);
+    assert_eq!(l1.item_count, 1);
 
-    match &tree.blocks[2].kind {
-        BlockKind::List {
-            kind, tight, items, ..
-        } => {
-            assert_eq!(
-                *kind,
-                ListKind::Ordered {
-                    start: 3,
-                    delimiter: b')',
-                }
-            );
-            assert!(!*tight);
-            assert_eq!(items.len(), 2);
+    let l2 = blocks[2].list_info().expect("loose ordered list");
+    assert_eq!(
+        l2.kind,
+        ListKind::Ordered {
+            start: 3,
+            delimiter: b')',
         }
-        other => panic!("expected loose ordered list starting at 3, got {other:?}"),
-    }
+    );
+    assert!(!l2.tight);
+    assert_eq!(l2.item_count, 2);
 
     // CommonMark example 317: blank line followed by a link definition still
     // makes the list loose.
-    match &tree.blocks[3].kind {
-        BlockKind::List { tight, items, .. } => {
-            assert!(!*tight);
-            assert_eq!(items.len(), 2);
-        }
-        other => panic!("expected loose CM 317 list, got {other:?}"),
-    }
+    let l3 = blocks[3].list_info().expect("loose CM 317 list");
+    assert!(!l3.tight);
+    assert_eq!(l3.item_count, 2);
 
-    match &tree.blocks[4].kind {
-        BlockKind::BlockQuote {
-            alert, children, ..
-        } => {
-            assert!(alert.is_none());
-            assert_eq!(children.len(), 1);
-            assert_eq!(
-                plain_text(src, paragraph_inlines(&children[0])),
-                "quoted lazy continuation"
-            );
-        }
-        other => panic!("expected blockquote, got {other:?}"),
-    }
+    assert_eq!(blocks[4].kind(), SyntaxKind::BlockQuote);
+    assert!(blocks[4].blockquote_alert().is_none());
+    assert_eq!(blocks[4].child_count(), 1);
+    assert_eq!(
+        blocks[4].child(0).unwrap().plain_text().as_deref(),
+        Some("quoted lazy continuation")
+    );
 
     // Empty list item cannot span a blank line (CommonMark 5.2).
     let empty_item = "-\n\n  foo\n";
-    let empty_tree = parse(empty_item, Options::commonmark());
-    assert_eq!(empty_tree.blocks.len(), 2);
-    assert!(matches!(empty_tree.blocks[0].kind, BlockKind::List { .. }));
-    assert!(matches!(
-        empty_tree.blocks[1].kind,
-        BlockKind::Paragraph { .. }
-    ));
+    let empty_tree = DocumentTree::from_str(empty_item, Options::commonmark());
+    assert_eq!(empty_tree.block_count(), 2);
+    assert_eq!(empty_tree.root().child(0).unwrap().kind(), SyntaxKind::List);
+    assert_eq!(
+        empty_tree.root().child(1).unwrap().kind(),
+        SyntaxKind::Paragraph
+    );
 
     // Non-1 ordered list items cannot interrupt paragraphs.
     let no_int = "hello\n2. world\n";
-    let no_int_tree = parse(no_int, Options::commonmark());
-    assert_eq!(no_int_tree.blocks.len(), 1);
-    assert!(matches!(
-        no_int_tree.blocks[0].kind,
-        BlockKind::Paragraph { .. }
-    ));
+    let no_int_tree = DocumentTree::from_str(no_int, Options::commonmark());
+    assert_eq!(no_int_tree.block_count(), 1);
+    assert_eq!(
+        no_int_tree.root().child(0).unwrap().kind(),
+        SyntaxKind::Paragraph
+    );
 }
 
 #[test]
@@ -354,94 +245,88 @@ fn commonmark_inlines_flanking_mod3_links_code_entities_and_breaks() {
 [short]: /first
 [short]: /second-ignored
 ";
-    let tree = parse(src, Options::commonmark());
-    assert_eq!(tree.blocks.len(), 4);
+    let tree = DocumentTree::from_str(src, Options::commonmark());
+    assert_eq!(tree.block_count(), 4);
 
     // First link definition wins, with case-folded label matching.
+    let link_defs = tree.link_defs();
     assert_eq!(
-        tree.link_defs
+        link_defs
             .get(&LabelKey::new("short"))
             .map(|d| d.destination.as_ref()),
         Some("/first")
     );
     assert_eq!(
-        tree.link_defs
+        link_defs
             .get(&LabelKey::new("img"))
             .and_then(|d| d.title.as_deref()),
         Some("pic title")
     );
 
-    let inlines = paragraph_inlines(&tree.blocks[0]);
+    let inlines = paragraph_inlines(&tree.root().child(0).unwrap());
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Emphasis { marker: b'*', .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Emphasis { marker: b'*' }))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Strong { marker: b'*', .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Strong { marker: b'*' }))
     );
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::CodeSpan { ticks: 2, value, .. } if value == "`code`"
+        i.kind(),
+        InlineNodeKind::CodeSpan { ticks: 2, value } if value.as_ref() == "`code`"
     )));
+    assert!(inlines.iter().any(
+        |i| matches!(i.kind(), InlineNodeKind::Entity { decoded } if decoded.as_ref() == "&")
+    ));
+    assert!(inlines.iter().any(
+        |i| matches!(i.kind(), InlineNodeKind::Entity { decoded } if decoded.as_ref() == "A")
+    ));
+    assert!(inlines.iter().any(
+        |i| matches!(i.kind(), InlineNodeKind::Entity { decoded } if decoded.as_ref() == "B")
+    ));
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(&i.kind, InlineKind::Entity { decoded } if decoded == "&"))
-    );
-    assert!(
-        inlines
-            .iter()
-            .any(|i| matches!(&i.kind, InlineKind::Entity { decoded } if decoded == "A"))
-    );
-    assert!(
-        inlines
-            .iter()
-            .any(|i| matches!(&i.kind, InlineKind::Entity { decoded } if decoded == "B"))
-    );
-    assert!(
-        inlines
-            .iter()
-            .any(|i| matches!(i.kind, InlineKind::Escape { ch: '*' }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Escape { ch: '*' }))
     );
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::Link {
+        i.kind(),
+        InlineNodeKind::Link {
             kind: LinkKind::Inline,
             destination,
             title,
-            ..
         } if destination.as_ref() == "https://example.com" && title.as_deref() == Some("hi")
     )));
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::Image {
+        i.kind(),
+        InlineNodeKind::Image {
             kind: LinkKind::FullReference,
             destination,
             ..
         } if destination.as_ref() == "/pic.png"
     )));
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::Link {
+        i.kind(),
+        InlineNodeKind::Link {
             kind: LinkKind::ShortcutReference,
             destination,
             ..
         } if destination.as_ref() == "/first"
     )));
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::Link {
+        i.kind(),
+        InlineNodeKind::Link {
             kind: LinkKind::Autolink,
             destination,
             ..
         } if destination.as_ref() == "https://a.test"
     )));
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::Link {
+        i.kind(),
+        InlineNodeKind::Link {
             kind: LinkKind::EmailAutolink,
             destination,
             ..
@@ -450,21 +335,21 @@ fn commonmark_inlines_flanking_mod3_links_code_entities_and_breaks() {
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::InlineHtml))
+            .any(|i| matches!(i.kind(), InlineNodeKind::InlineHtml))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::HardBreak { backslash: false }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::HardBreak { backslash: false }))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::HardBreak { backslash: true }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::HardBreak { backslash: true }))
     );
 
     // Intraword underscores do not emphasize; intraword asterisks do.
-    let txt = plain_text(src, inlines);
+    let txt = inlines.plain_text(src);
     assert!(txt.contains("foo_bar_baz"));
     assert!(txt.contains("foobarbaz"));
 
@@ -472,48 +357,49 @@ fn commonmark_inlines_flanking_mod3_links_code_entities_and_breaks() {
     // match is disallowed if the sum of delimiter run lengths is a multiple of
     // 3 and neither run length is itself a multiple of 3 (2 + 1 = 3).
     let mod3_src = "foo**bar*baz";
-    let mod3 = parse(mod3_src, Options::commonmark());
-    let mod3_inlines = paragraph_inlines(&mod3.blocks[0]);
-    let mut saw_emph_or_strong = false;
-    walk_inlines(mod3_inlines, |inl| {
-        if matches!(
-            inl.kind,
-            InlineKind::Emphasis { .. } | InlineKind::Strong { .. }
-        ) {
-            saw_emph_or_strong = true;
-        }
+    let mod3 = DocumentTree::from_str(mod3_src, Options::commonmark());
+    let mod3_inlines = paragraph_inlines(&mod3.root().child(0).unwrap());
+    let saw_emph_or_strong = mod3_inlines.walk().any(|inl| {
+        matches!(
+            inl.kind(),
+            InlineNodeKind::Emphasis { .. } | InlineNodeKind::Strong { .. }
+        )
     });
     assert!(
         !saw_emph_or_strong,
         "mod-3 rule should block `**` (len 2) and `*` (len 1) from matching"
     );
-    assert_eq!(plain_text(mod3_src, mod3_inlines), mod3_src);
+    assert_eq!(mod3_inlines.plain_text(mod3_src), mod3_src);
 
     // Link inside link is disallowed; image inside link is allowed.
-    let nested_link = parse("[outer [inner](/in)](/out)", Options::commonmark());
-    let nl_inlines = paragraph_inlines(&nested_link.blocks[0]);
-    let mut link_dests = Vec::new();
-    walk_inlines(nl_inlines, |inl| {
-        if let InlineKind::Link { destination, .. } = &inl.kind {
-            link_dests.push(destination.as_ref().to_string());
-        }
-    });
+    let nested_link = DocumentTree::from_str("[outer [inner](/in)](/out)", Options::commonmark());
+    let nl_inlines = paragraph_inlines(&nested_link.root().child(0).unwrap());
+    let link_dests: Vec<String> = nl_inlines
+        .walk()
+        .filter_map(|inl| match inl.kind() {
+            InlineNodeKind::Link { destination, .. } => Some(destination.as_ref().to_string()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(link_dests, vec!["/in"]);
 
-    let img_in_link = parse("[![alt](/img.png)](/out)", Options::commonmark());
-    let il_inlines = paragraph_inlines(&img_in_link.blocks[0]);
+    let img_in_link = DocumentTree::from_str("[![alt](/img.png)](/out)", Options::commonmark());
+    let il_inlines = paragraph_inlines(&img_in_link.root().child(0).unwrap());
+    let first = il_inlines.get(0).unwrap();
     assert!(matches!(
-        &il_inlines[0].kind,
-        InlineKind::Link { children, destination, .. }
-            if destination.as_ref() == "/out"
-            && matches!(children.first().map(|c| &c.kind), Some(InlineKind::Image { .. }))
+        first.kind(),
+        InlineNodeKind::Link { destination, .. } if destination.as_ref() == "/out"
+    ));
+    assert!(matches!(
+        first.child(0).as_ref().map(|c| c.kind()),
+        Some(InlineNodeKind::Image { .. })
     ));
 
     // NUL byte replacement per CommonMark 2.3.
-    let nul = parse("a\0b &#0;", Options::commonmark());
+    let nul = DocumentTree::from_str("a\0b &#0;", Options::commonmark());
     assert_eq!(
-        plain_text("a\0b &#0;", paragraph_inlines(&nul.blocks[0])),
-        "a\u{FFFD}b \u{FFFD}"
+        nul.root().child(0).unwrap().plain_text().as_deref(),
+        Some("a\u{FFFD}b \u{FFFD}")
     );
 }
 
@@ -541,108 +427,114 @@ Text with [^fn1] and [^missing].
 ";
 
     // Strict CommonMark disables all GFM extensions.
-    let cm = parse(src, Options::commonmark());
+    let cm = DocumentTree::from_str(src, Options::commonmark());
     assert!(
-        !cm.blocks
+        !cm.root()
+            .children()
             .iter()
-            .any(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .any(|b| b.kind() == SyntaxKind::Table)
     );
     assert!(
-        !cm.blocks
+        !cm.root()
+            .children()
             .iter()
-            .any(|b| matches!(b.kind, BlockKind::FootnoteDefinition { .. }))
+            .any(|b| b.kind() == SyntaxKind::FootnoteDefinition)
     );
-    assert!(cm.footnote_defs.is_empty());
+    assert!(cm.footnote_defs().is_empty());
     let mut saw_gfm_inline = false;
-    walk_blocks(&cm.blocks, |b| {
-        if let BlockKind::BlockQuote { alert, .. } = &b.kind
-            && alert.is_some()
-        {
+    for b in cm.root().walk() {
+        if b.blockquote_alert().is_some() {
             saw_gfm_inline = true;
         }
-        if let BlockKind::List { items, .. } = &b.kind
-            && items.iter().any(|it| it.task.is_some())
-        {
+        if b.list_item_info().is_some_and(|it| it.task.is_some()) {
             saw_gfm_inline = true;
         }
-        if let BlockKind::Paragraph { inlines, .. } = &b.kind {
-            walk_inlines(inlines, |inl| {
-                if matches!(
-                    inl.kind,
-                    InlineKind::Strikethrough { .. }
-                        | InlineKind::FootnoteReference { .. }
-                        | InlineKind::Link {
+        if b.kind() == SyntaxKind::Paragraph
+            && let Some(inlines) = b.inlines()
+            && inlines.walk().any(|inl| {
+                matches!(
+                    inl.kind(),
+                    InlineNodeKind::Strikethrough { .. }
+                        | InlineNodeKind::FootnoteReference { .. }
+                        | InlineNodeKind::Link {
                             kind: LinkKind::ExtendedAutolink,
                             ..
                         }
-                ) {
-                    saw_gfm_inline = true;
-                }
-            });
+                )
+            })
+        {
+            saw_gfm_inline = true;
         }
-    });
+    }
     assert!(!saw_gfm_inline);
 
     // GFM profile enables tables, tasks, strikethrough (~ and ~~), autolinks,
     // alerts, and footnotes.
-    let gfm = parse(src, Options::gfm());
-    assert_eq!(gfm.blocks.len(), 6);
+    let gfm = DocumentTree::from_str(src, Options::gfm());
+    let blocks = gfm.root().children();
+    assert_eq!(blocks.len(), 6);
 
-    match &gfm.blocks[0].kind {
-        BlockKind::Table {
-            alignments,
-            header,
-            rows,
-            ..
-        } => {
-            assert_eq!(
-                alignments,
-                &[
-                    Alignment::Left,
-                    Alignment::Center,
-                    Alignment::Right,
-                    Alignment::None
-                ]
-            );
-            assert_eq!(header.cells.len(), 4);
-            assert_eq!(rows.len(), 2);
-            // Row 0 has escaped pipe `a|b`, code-span pipe `c|d`, and 3 cells.
-            assert_eq!(rows[0].cells.len(), 3);
-            assert_eq!(plain_text(src, &rows[0].cells[0].inlines), "a|b");
-            assert_eq!(plain_text(src, &rows[0].cells[1].inlines), "c|d");
-            // Row 1 truncates the 5th extra cell to 4 columns.
-            assert_eq!(rows[1].cells.len(), 4);
-        }
-        other => panic!("expected GFM table, got {other:?}"),
-    }
+    assert_eq!(blocks[0].kind(), SyntaxKind::Table);
+    assert_eq!(
+        blocks[0].table_alignments().unwrap().as_ref(),
+        &[
+            Alignment::Left,
+            Alignment::Center,
+            Alignment::Right,
+            Alignment::None
+        ]
+    );
+    let header = blocks[0].table_header().unwrap();
+    assert_eq!(header.table_row_info().unwrap().cell_count, 4);
+    assert_eq!(blocks[0].child_count(), 3); // header + 2 body rows
+    let row0 = blocks[0].child(1).unwrap();
+    assert_eq!(row0.table_row_info().unwrap().cell_count, 3);
+    assert_eq!(row0.table_cell_inlines(0).unwrap().plain_text(src), "a|b");
+    assert_eq!(row0.table_cell_inlines(1).unwrap().plain_text(src), "c|d");
+    let row1 = blocks[0].child(2).unwrap();
+    assert_eq!(row1.table_row_info().unwrap().cell_count, 4);
 
-    match &gfm.blocks[1].kind {
-        BlockKind::List { items, .. } => {
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0].task.map(|t| t.state), Some(TaskState::Unchecked));
-            assert_eq!(items[1].task.map(|t| t.state), Some(TaskState::Checked));
-        }
-        other => panic!("expected task list, got {other:?}"),
-    }
+    assert_eq!(blocks[1].kind(), SyntaxKind::List);
+    assert_eq!(blocks[1].child_count(), 2);
+    assert_eq!(
+        blocks[1]
+            .child(0)
+            .unwrap()
+            .list_item_info()
+            .unwrap()
+            .task
+            .map(|t| t.state),
+        Some(TaskState::Unchecked)
+    );
+    assert_eq!(
+        blocks[1]
+            .child(1)
+            .unwrap()
+            .list_item_info()
+            .unwrap()
+            .task
+            .map(|t| t.state),
+        Some(TaskState::Checked)
+    );
 
-    let p_inlines = paragraph_inlines(&gfm.blocks[2]);
+    let p_inlines = paragraph_inlines(&blocks[2]);
     let strike_lens: Vec<usize> = p_inlines
         .iter()
-        .filter_map(|i| match i.kind {
-            InlineKind::Strikethrough { marker_len, .. } => Some(marker_len),
+        .filter_map(|i| match i.kind() {
+            InlineNodeKind::Strikethrough { marker_len } => Some(*marker_len),
             _ => None,
         })
         .collect();
     assert_eq!(strike_lens, vec![1, 2]);
 
-    let auto_dests: Vec<&str> = p_inlines
+    let auto_dests: Vec<String> = p_inlines
         .iter()
-        .filter_map(|i| match &i.kind {
-            InlineKind::Link {
+        .filter_map(|i| match i.kind() {
+            InlineNodeKind::Link {
                 kind: LinkKind::ExtendedAutolink,
                 destination,
                 ..
-            } => Some(destination.as_ref()),
+            } => Some(destination.as_ref().to_string()),
             _ => None,
         })
         .collect();
@@ -656,24 +548,22 @@ Text with [^fn1] and [^missing].
         ]
     );
 
-    match &gfm.blocks[3].kind {
-        BlockKind::BlockQuote { alert, .. } => {
-            assert_eq!(alert.map(|a| a.kind), Some(AlertKind::Warning));
-        }
-        other => panic!("expected alert blockquote, got {other:?}"),
-    }
+    assert_eq!(
+        blocks[3].blockquote_alert().map(|a| a.kind),
+        Some(AlertKind::Warning)
+    );
 
-    let fn_para = paragraph_inlines(&gfm.blocks[4]);
-    let fn_refs: Vec<&str> = fn_para
+    let fn_para = paragraph_inlines(&blocks[4]);
+    let fn_refs: Vec<String> = fn_para
         .iter()
-        .filter_map(|i| match &i.kind {
-            InlineKind::FootnoteReference { label } => Some(label.as_str()),
+        .filter_map(|i| match i.kind() {
+            InlineNodeKind::FootnoteReference { label } => Some(label.as_ref().to_string()),
             _ => None,
         })
         .collect();
     assert_eq!(fn_refs, vec!["fn1"]);
-    assert!(plain_text(src, fn_para).contains("[^missing]"));
-    assert!(gfm.footnote_defs.contains(&LabelKey::new("fn1")));
+    assert!(fn_para.plain_text(src).contains("[^missing]"));
+    assert!(gfm.footnote_defs().contains(&LabelKey::new("fn1")));
 }
 
 #[test]
@@ -689,170 +579,152 @@ title = \"Hello\"
 
 x^2^ + H~2~O + ~~old~~ + ++new++ + ==mark== + $a_1 + b^2$ + $$\\sum_{i=1}^n i$$
 ";
-    let ext = parse(toml_doc, Options::extended());
-    assert_eq!(ext.blocks.len(), 4);
+    let ext = DocumentTree::from_str(toml_doc, Options::extended());
+    let blocks = ext.root().children();
+    assert_eq!(blocks.len(), 4);
 
-    match &ext.blocks[0].kind {
-        BlockKind::Frontmatter { kind, body, .. } => {
-            assert_eq!(*kind, FrontmatterKind::Toml);
-            assert_eq!(body.slice(toml_doc), "title = \"Hello\"\n");
-        }
-        other => panic!("expected TOML frontmatter, got {other:?}"),
-    }
+    let fm = blocks[0].as_frontmatter().expect("TOML frontmatter");
+    assert_eq!(fm.kind, FrontmatterKind::Toml);
+    assert_eq!(fm.body.slice(toml_doc), "title = \"Hello\"\n");
 
-    match &ext.blocks[1].kind {
-        BlockKind::Heading {
-            attributes,
-            inlines,
-            ..
-        } => {
-            let attrs = attributes.as_ref().expect("heading attributes");
-            assert_eq!(attrs.id.as_deref(), Some("custom-id"));
-            assert_eq!(attrs.classes, vec!["hero", "lead"]);
-            assert_eq!(
-                attrs.attrs,
-                vec![("data-x".to_string(), Some("1 2".to_string()))]
-            );
-            assert_eq!(heading_anchor(toml_doc, inlines), "my-heading");
-        }
-        other => panic!("expected heading with attributes, got {other:?}"),
-    }
+    let h1 = blocks[1].heading_info().expect("heading with attributes");
+    let attrs = h1.attributes.as_ref().expect("heading attributes");
+    assert_eq!(attrs.id.as_deref(), Some("custom-id"));
+    assert_eq!(attrs.classes, vec!["hero", "lead"]);
+    assert_eq!(
+        attrs.attrs,
+        vec![("data-x".to_string(), Some("1 2".to_string()))]
+    );
+    assert_eq!(blocks[1].heading_anchor().as_deref(), Some("my-heading"));
 
-    match &ext.blocks[2].kind {
-        BlockKind::Heading {
-            attributes,
-            inlines,
-            ..
-        } => {
-            assert!(attributes.is_none());
-            assert_eq!(heading_anchor(toml_doc, inlines), "second-heading");
-        }
-        other => panic!("expected second heading, got {other:?}"),
-    }
+    let h2 = blocks[2].heading_info().expect("second heading");
+    assert!(h2.attributes.is_none());
+    assert_eq!(
+        blocks[2].heading_anchor().as_deref(),
+        Some("second-heading")
+    );
 
-    let inlines = paragraph_inlines(&ext.blocks[3]);
+    let inlines = paragraph_inlines(&blocks[3]);
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Superscript { .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Superscript))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Subscript { .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Subscript))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Strikethrough { marker_len: 2, .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Strikethrough { marker_len: 2 }))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Insert { .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Insert))
     );
     assert!(
         inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Highlight { .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Highlight))
     );
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::InlineMath { latex } if latex == "a_1 + b^2"
+        i.kind(),
+        InlineNodeKind::InlineMath { latex } if latex.as_ref() == "a_1 + b^2"
     )));
     assert!(inlines.iter().any(|i| matches!(
-        &i.kind,
-        InlineKind::DisplayMath { latex } if latex == "\\sum_{i=1}^n i"
+        i.kind(),
+        InlineNodeKind::DisplayMath { latex } if latex.as_ref() == "\\sum_{i=1}^n i"
     )));
 
     // YAML frontmatter closes with `...` as well as `---`, and is disabled in
     // `Options::gfm()`.
     let yaml_doc = "---\nkey: val\n...\n\nbody\n";
-    let yaml_ext = parse(yaml_doc, Options::extended());
-    assert!(matches!(
-        yaml_ext.blocks[0].kind,
-        BlockKind::Frontmatter {
-            kind: FrontmatterKind::Yaml,
-            ..
-        }
-    ));
-    let yaml_gfm = parse(yaml_doc, Options::gfm());
-    assert!(matches!(
-        yaml_gfm.blocks[0].kind,
-        BlockKind::ThematicBreak { .. }
-    ));
+    let yaml_ext = DocumentTree::from_str(yaml_doc, Options::extended());
+    assert_eq!(
+        yaml_ext.frontmatter().map(|f| f.kind),
+        Some(FrontmatterKind::Yaml)
+    );
+    let yaml_gfm = DocumentTree::from_str(yaml_doc, Options::gfm());
+    assert_eq!(
+        yaml_gfm.root().child(0).unwrap().kind(),
+        SyntaxKind::ThematicBreak
+    );
 
     // Extended inline syntax and heading attributes stay disabled under
     // `Options::gfm()` (single `~...~` is GFM strikethrough, not subscript).
     let gfm_src = "# h {#id}\n\nx^2^ H~2~O ++ins++ ==mark== $a+b$ $$c+d$$\n";
-    let gfm_only = parse(gfm_src, Options::gfm());
-    assert_eq!(gfm_only.blocks.len(), 2);
-    match &gfm_only.blocks[0].kind {
-        BlockKind::Heading {
-            attributes,
-            inlines,
-            ..
-        } => {
-            assert!(attributes.is_none());
-            assert_eq!(plain_text(gfm_src, inlines), "h {#id}");
-        }
-        other => panic!("expected standalone heading, got {other:?}"),
-    }
-    let gfm_inlines = paragraph_inlines(&gfm_only.blocks[1]);
+    let gfm_only = DocumentTree::from_str(gfm_src, Options::gfm());
+    assert_eq!(gfm_only.block_count(), 2);
+    let gh = gfm_only.root().child(0).unwrap();
+    assert!(gh.heading_info().unwrap().attributes.is_none());
+    assert_eq!(gh.plain_text().as_deref(), Some("h {#id}"));
+    let gfm_inlines = paragraph_inlines(&gfm_only.root().child(1).unwrap());
     assert!(
         gfm_inlines
             .iter()
-            .any(|i| matches!(i.kind, InlineKind::Strikethrough { marker_len: 1, .. }))
+            .any(|i| matches!(i.kind(), InlineNodeKind::Strikethrough { marker_len: 1 }))
     );
     assert!(!gfm_inlines.iter().any(|i| matches!(
-        i.kind,
-        InlineKind::Superscript { .. }
-            | InlineKind::Subscript { .. }
-            | InlineKind::Insert { .. }
-            | InlineKind::Highlight { .. }
-            | InlineKind::InlineMath { .. }
-            | InlineKind::DisplayMath { .. }
+        i.kind(),
+        InlineNodeKind::Superscript
+            | InlineNodeKind::Subscript
+            | InlineNodeKind::Insert
+            | InlineNodeKind::Highlight
+            | InlineNodeKind::InlineMath { .. }
+            | InlineNodeKind::DisplayMath { .. }
     )));
 
     // Extended task list markers (`[~]`, `[/]`, `[-]`) parse under
     // `Options::extended()` and stay plain text under `Options::gfm()` or
     // when `task_lists` is disabled.
     let task_src = "- [~] wip\n- [/] half\n- [-] dropped\n- [~]tight\n- [-]: /url\n- [/]\n";
-    let task_ext = parse(task_src, Options::extended());
-    let BlockKind::List { items, .. } = &task_ext.blocks[0].kind else {
-        panic!("expected extended task list");
-    };
+    let task_ext = DocumentTree::from_str(task_src, Options::extended());
+    let items = task_ext.root().child(0).unwrap().children();
     assert_eq!(items.len(), 6);
-    assert_eq!(items[0].task.map(|t| t.state), Some(TaskState::Partial));
-    assert_eq!(items[0].task.unwrap().range.slice(task_src), "[~]");
+    let info0 = items[0].list_item_info().unwrap();
+    assert_eq!(info0.task.map(|t| t.state), Some(TaskState::Partial));
+    assert_eq!(info0.task.unwrap().range.slice(task_src), "[~]");
     assert_eq!(
-        plain_text(task_src, paragraph_inlines(&items[0].children[0])),
-        "wip"
+        items[0].child(0).unwrap().plain_text().as_deref(),
+        Some("wip")
     );
-    assert_eq!(items[1].task.map(|t| t.state), Some(TaskState::Partial));
-    assert_eq!(items[1].task.unwrap().range.slice(task_src), "[/]");
+    let info1 = items[1].list_item_info().unwrap();
+    assert_eq!(info1.task.map(|t| t.state), Some(TaskState::Partial));
+    assert_eq!(info1.task.unwrap().range.slice(task_src), "[/]");
     assert_eq!(
-        plain_text(task_src, paragraph_inlines(&items[1].children[0])),
-        "half"
+        items[1].child(0).unwrap().plain_text().as_deref(),
+        Some("half")
     );
-    assert_eq!(items[2].task.map(|t| t.state), Some(TaskState::Canceled));
-    assert_eq!(items[2].task.unwrap().range.slice(task_src), "[-]");
+    let info2 = items[2].list_item_info().unwrap();
+    assert_eq!(info2.task.map(|t| t.state), Some(TaskState::Canceled));
+    assert_eq!(info2.task.unwrap().range.slice(task_src), "[-]");
     assert_eq!(
-        plain_text(task_src, paragraph_inlines(&items[2].children[0])),
-        "dropped"
+        items[2].child(0).unwrap().plain_text().as_deref(),
+        Some("dropped")
     );
-    assert!(items[3].task.is_none());
-    assert!(items[4].task.is_none());
-    assert_eq!(items[5].task.map(|t| t.state), Some(TaskState::Partial));
-    assert!(items[5].children.is_empty());
+    assert!(items[3].list_item_info().unwrap().task.is_none());
+    assert!(items[4].list_item_info().unwrap().task.is_none());
+    assert_eq!(
+        items[5].list_item_info().unwrap().task.map(|t| t.state),
+        Some(TaskState::Partial)
+    );
+    assert_eq!(items[5].child_count(), 0);
 
-    let task_gfm = parse(task_src, Options::gfm());
-    let BlockKind::List { items, .. } = &task_gfm.blocks[0].kind else {
-        panic!("expected GFM list");
-    };
-    assert!(items.iter().all(|it| it.task.is_none()));
+    let task_gfm = DocumentTree::from_str(task_src, Options::gfm());
+    assert!(
+        task_gfm
+            .root()
+            .child(0)
+            .unwrap()
+            .children()
+            .iter()
+            .all(|it| it.list_item_info().unwrap().task.is_none())
+    );
 
-    let task_disabled = parse(
+    let task_disabled = DocumentTree::from_str(
         task_src,
         Options {
             task_lists: false,
@@ -860,10 +732,15 @@ x^2^ + H~2~O + ~~old~~ + ++new++ + ==mark== + $a_1 + b^2$ + $$\\sum_{i=1}^n i$$
             ..Options::commonmark()
         },
     );
-    let BlockKind::List { items, .. } = &task_disabled.blocks[0].kind else {
-        panic!("expected plain list");
-    };
-    assert!(items.iter().all(|it| it.task.is_none()));
+    assert!(
+        task_disabled
+            .root()
+            .child(0)
+            .unwrap()
+            .children()
+            .iter()
+            .all(|it| it.list_item_info().unwrap().task.is_none())
+    );
 }
 
 #[test]
@@ -878,39 +755,47 @@ fn walkers_and_deep_nesting_are_stack_safe() {
         deep.push_str("**");
     }
 
-    let tree = parse(&deep, Options::extended());
-    assert_eq!(tree.blocks.len(), 1);
-    let mut block_count = 0usize;
+    let tree = DocumentTree::from_str(&deep, Options::extended());
+    assert_eq!(tree.block_count(), 1);
+    let mut para_count = 0usize;
     let mut strong_count = 0usize;
     let mut saw_inner_text = false;
-    walk_blocks(&tree.blocks, |b| {
-        block_count += 1;
-        if let BlockKind::Paragraph { inlines, .. } = &b.kind {
+    for b in tree.root().walk() {
+        if b.kind() == SyntaxKind::Paragraph {
+            para_count += 1;
+            let inlines = b.inlines().unwrap();
             assert_eq!(inlines.len(), 1, "expected single nested root inline");
-            walk_inlines(inlines, |inl| match inl.kind {
-                InlineKind::Strong { .. } => strong_count += 1,
-                InlineKind::Text if inl.range.slice(&deep) == "x" => saw_inner_text = true,
-                _ => {}
-            });
+            for inl in inlines.walk() {
+                match inl.kind() {
+                    InlineNodeKind::Strong { .. } => strong_count += 1,
+                    InlineNodeKind::Text if inl.range().slice(&deep) == "x" => {
+                        saw_inner_text = true;
+                    }
+                    _ => {}
+                }
+            }
         }
-    });
-    assert_eq!(block_count, 1);
+    }
+    assert_eq!(para_count, 1);
     assert_eq!(strong_count, depth);
     assert!(saw_inner_text);
 
-    // Also verify `walk_blocks` traverses deeply nested containers iteratively.
+    // Also verify `SyntaxNode::walk` traverses deeply nested containers
+    // iteratively.
     let mut nested_quotes = "> ".repeat(64);
     nested_quotes.push_str("leaf\n");
-    let q_tree = parse(&nested_quotes, Options::extended());
+    let q_tree = DocumentTree::from_str(&nested_quotes, Options::extended());
     let mut quote_count = 0usize;
     let mut leaf_text = None;
-    walk_blocks(&q_tree.blocks, |b| match &b.kind {
-        BlockKind::BlockQuote { .. } => quote_count += 1,
-        BlockKind::Paragraph { inlines, .. } => {
-            leaf_text = Some(plain_text(&nested_quotes, inlines));
+    for b in q_tree.root().walk() {
+        match b.kind() {
+            SyntaxKind::BlockQuote => quote_count += 1,
+            SyntaxKind::Paragraph => {
+                leaf_text = b.plain_text();
+            }
+            _ => {}
         }
-        _ => {}
-    });
+    }
     assert!(quote_count >= 16);
     assert_eq!(leaf_text.as_deref(), Some("leaf"));
 }

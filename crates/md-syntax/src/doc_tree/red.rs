@@ -25,8 +25,6 @@ use super::green::resolve_leaf_inlines;
 use super::green::resolve_table_row_inlines;
 use crate::ast::Alert;
 use crate::ast::Alignment;
-use crate::ast::Block;
-use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
 use crate::ast::CodeLines;
 use crate::ast::FrontmatterSpan;
@@ -35,19 +33,14 @@ use crate::ast::HeadingLevel;
 use crate::ast::HeadingStyle;
 use crate::ast::HtmlBlockKind;
 use crate::ast::HtmlLine;
-use crate::ast::Inline;
 use crate::ast::LinkDef;
-use crate::ast::ListItem;
 use crate::ast::ListKind;
-use crate::ast::TableCell;
-use crate::ast::TableRow;
 use crate::ast::TaskMarker;
 use crate::ast::TextLine;
-use crate::ast_ops::shift_link_def;
 use crate::span::TextRange;
 use crate::sum_tree::SumTree;
+use crate::text::heading_anchor_from_text;
 use crate::text::replace_nul;
-use crate::tree::heading_anchor_from_text;
 
 /// Kind tag for a block or container [`SyntaxNode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -705,8 +698,8 @@ impl SyntaxNode {
     }
 
     /// Extracts rendered plain text from the cached inlines of a `Paragraph`
-    /// or `Heading`, matching [`crate::plain_text`] without requiring a flat
-    /// full-document `&str`.
+    /// or `Heading` directly through the document text source without
+    /// requiring a flat full-document `&str`.
     pub fn plain_text(&self) -> Option<String> {
         let inlines = self.inlines()?;
         let source = self.inner.ctx.source.as_ref();
@@ -734,8 +727,8 @@ impl SyntaxNode {
         Some(out)
     }
 
-    /// Computes a GitHub-style heading anchor slug for a `Heading` node,
-    /// matching [`crate::heading_anchor`] without requiring a flat `&str`.
+    /// Computes a GitHub-style heading anchor slug for a `Heading` node
+    /// using [`heading_anchor_from_text`] on its extracted plain text.
     pub fn heading_anchor(&self) -> Option<String> {
         if self.kind() != SyntaxKind::Heading {
             return None;
@@ -1003,7 +996,7 @@ impl SyntaxNode {
         let mut abs = (**def).clone();
         if self.inner.base != 0 {
             let delta = isize::try_from(self.inner.base).expect("link def base fits in isize");
-            shift_link_def(&mut abs, delta);
+            abs.shift(delta);
         }
         Some(abs)
     }
@@ -1066,23 +1059,6 @@ impl SyntaxNode {
         Some(InlineList::new_root(
             Arc::clone(&all[cell_index]),
             self.inner.base,
-        ))
-    }
-
-    /// Materializes this node into a legacy [`Block`] iteratively without
-    /// recursion. Returns `None` for non-block nodes (`Document`, `ListItem`,
-    /// `TableRow`).
-    pub fn to_block(&self) -> Option<Block> {
-        if matches!(
-            self.kind(),
-            SyntaxKind::Document | SyntaxKind::ListItem | SyntaxKind::TableRow
-        ) {
-            return None;
-        }
-        Some(materialize_block_iter(
-            self.inner.base,
-            Arc::clone(&self.inner.green),
-            &self.inner.ctx,
         ))
     }
 }
@@ -1159,419 +1135,6 @@ fn enclosing_child(
     }
 }
 
-enum MatFrame {
-    BlockQuote {
-        base: usize,
-        green: Arc<GreenNode>,
-        pending: Vec<(usize, Arc<GreenNode>)>,
-        children: Vec<Block>,
-    },
-    List {
-        base: usize,
-        green: Arc<GreenNode>,
-        pending: Vec<(usize, Arc<GreenNode>)>,
-        items: Vec<ListItem>,
-    },
-    ListItem {
-        base: usize,
-        green: Arc<GreenNode>,
-        pending: Vec<(usize, Arc<GreenNode>)>,
-        children: Vec<Block>,
-    },
-    FootnoteDefinition {
-        base: usize,
-        green: Arc<GreenNode>,
-        pending: Vec<(usize, Arc<GreenNode>)>,
-        children: Vec<Block>,
-    },
-}
-
-fn collect_pending_children(
-    base: usize,
-    tree: &SumTree<ChildSlot>,
-) -> Vec<(usize, Arc<GreenNode>)> {
-    let mut out = Vec::with_capacity(tree.len());
-    for (_, prefix, slot) in tree.iter_range(0..tree.len()) {
-        let start = base + prefix.byte_len + slot.lead_gap;
-        out.push((start, Arc::clone(&slot.node)));
-    }
-    out.reverse();
-    out
-}
-
-fn materialize_block_iter(
-    root_base: usize,
-    root_green: Arc<GreenNode>,
-    ctx: &TreeContext,
-) -> Block {
-    let mut frames: Vec<MatFrame> = Vec::new();
-    let mut current: Option<(usize, Arc<GreenNode>)> = Some((root_base, root_green));
-
-    loop {
-        if let Some((base, green)) = current.take() {
-            match &green.kind {
-                GreenKind::BlockQuote { children, .. } => {
-                    let pending = collect_pending_children(base, children);
-                    frames.push(MatFrame::BlockQuote {
-                        base,
-                        green,
-                        pending,
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
-                GreenKind::List { items, .. } => {
-                    let pending = collect_pending_children(base, items);
-                    frames.push(MatFrame::List {
-                        base,
-                        green,
-                        pending,
-                        items: Vec::new(),
-                    });
-                    continue;
-                }
-                GreenKind::ListItem(item) => {
-                    let pending = collect_pending_children(base, &item.children);
-                    frames.push(MatFrame::ListItem {
-                        base,
-                        green,
-                        pending,
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
-                GreenKind::FootnoteDefinition(fn_def) => {
-                    let pending = collect_pending_children(base, &fn_def.children);
-                    frames.push(MatFrame::FootnoteDefinition {
-                        base,
-                        green,
-                        pending,
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
-                _ => {
-                    let block = materialize_leaf_block(base, &green, ctx);
-                    if let Some(top) = frames.last_mut() {
-                        push_materialized_block(top, block);
-                    } else {
-                        return block;
-                    }
-                }
-            }
-        }
-
-        let Some(top) = frames.last_mut() else {
-            unreachable!("materialize_block_iter always returns a block");
-        };
-        let next_child = match top {
-            MatFrame::BlockQuote { pending, .. }
-            | MatFrame::List { pending, .. }
-            | MatFrame::ListItem { pending, .. }
-            | MatFrame::FootnoteDefinition { pending, .. } => pending.pop(),
-        };
-        if let Some(child) = next_child {
-            current = Some(child);
-            continue;
-        }
-
-        let finished = frames.pop().expect("frame exists");
-        match finished {
-            MatFrame::BlockQuote {
-                base,
-                green,
-                children,
-                ..
-            } => {
-                let GreenKind::BlockQuote {
-                    marker_ranges,
-                    alert,
-                    ..
-                } = &green.kind
-                else {
-                    unreachable!()
-                };
-                let block = Block {
-                    range: TextRange::new(base, base + green.byte_len),
-                    kind: BlockKind::BlockQuote {
-                        marker_ranges: marker_ranges.iter().map(|r| r.offset_by(base)).collect(),
-                        alert: alert.map(|a| Alert {
-                            kind: a.kind,
-                            marker: a.marker.offset_by(base),
-                        }),
-                        children,
-                    },
-                };
-                if let Some(parent) = frames.last_mut() {
-                    push_materialized_block(parent, block);
-                } else {
-                    return block;
-                }
-            }
-            MatFrame::List {
-                base, green, items, ..
-            } => {
-                let GreenKind::List {
-                    kind,
-                    tight,
-                    auto_numbered,
-                    ..
-                } = &green.kind
-                else {
-                    unreachable!()
-                };
-                let block = Block {
-                    range: TextRange::new(base, base + green.byte_len),
-                    kind: BlockKind::List {
-                        kind: *kind,
-                        tight: *tight,
-                        auto_numbered: *auto_numbered,
-                        items,
-                    },
-                };
-                if let Some(parent) = frames.last_mut() {
-                    push_materialized_block(parent, block);
-                } else {
-                    return block;
-                }
-            }
-            MatFrame::ListItem {
-                base,
-                green,
-                children,
-                ..
-            } => {
-                let GreenKind::ListItem(item) = &green.kind else {
-                    unreachable!()
-                };
-                let list_item = ListItem {
-                    range: TextRange::new(base, base + green.byte_len),
-                    marker: item.marker.offset_by(base),
-                    content_col: item.content_col,
-                    indent_cols: item.indent_cols,
-                    marker_width: item.marker_width,
-                    has_marker_ws: item.has_marker_ws,
-                    has_same_line_container: item.has_same_line_container,
-                    task: item.task.map(|t| TaskMarker {
-                        range: t.range.offset_by(base),
-                        state: t.state,
-                    }),
-                    children,
-                };
-                match frames.last_mut() {
-                    Some(MatFrame::List { items, .. }) => items.push(list_item),
-                    _ => unreachable!("ListItem always belongs to a List frame"),
-                }
-            }
-            MatFrame::FootnoteDefinition {
-                base,
-                green,
-                children,
-                ..
-            } => {
-                let GreenKind::FootnoteDefinition(fn_def) = &green.kind else {
-                    unreachable!()
-                };
-                let block = Block {
-                    range: TextRange::new(base, base + green.byte_len),
-                    kind: BlockKind::FootnoteDefinition {
-                        label: fn_def.label.to_string(),
-                        label_range: fn_def.label_range.offset_by(base),
-                        marker_range: fn_def.marker_range.offset_by(base),
-                        children,
-                    },
-                };
-                if let Some(parent) = frames.last_mut() {
-                    push_materialized_block(parent, block);
-                } else {
-                    return block;
-                }
-            }
-        }
-    }
-}
-
-fn push_materialized_block(
-    frame: &mut MatFrame,
-    block: Block,
-) {
-    match frame {
-        MatFrame::BlockQuote { children, .. }
-        | MatFrame::ListItem { children, .. }
-        | MatFrame::FootnoteDefinition { children, .. } => children.push(block),
-        MatFrame::List { .. } => unreachable!("List children are always ListItems"),
-    }
-}
-
-fn materialize_leaf_block(
-    base: usize,
-    green: &GreenNode,
-    ctx: &TreeContext,
-) -> Block {
-    let range = TextRange::new(base, base + green.byte_len);
-    let kind = match &green.kind {
-        GreenKind::Frontmatter(fm) => BlockKind::Frontmatter {
-            kind: fm.kind,
-            open_fence: fm.open_fence.offset_by(base),
-            body: fm.body.offset_by(base),
-            close_fence: fm.close_fence.offset_by(base),
-            full_range: fm.full_range.offset_by(base),
-        },
-        GreenKind::Heading(h) => {
-            let inlines = resolve_leaf_inlines(&h.inlines, &h.lines, base, green.byte_len, ctx)
-                .to_inlines(base);
-            let lines = h
-                .lines
-                .iter()
-                .map(|l| TextLine {
-                    range: l.range.offset_by(base),
-                    synthesized_spaces: l.synthesized_spaces,
-                })
-                .collect();
-            let attributes = h.attributes.as_ref().map(|a| HeadingAttributes {
-                range: a.range.offset_by(base),
-                id: a.id.clone(),
-                classes: a.classes.clone(),
-                attrs: a.attrs.clone(),
-            });
-            BlockKind::Heading {
-                level: h.level,
-                style: h.style,
-                marker: h.marker.offset_by(base),
-                content: h.content.offset_by(base),
-                lines,
-                closing_marker: h.closing_marker.map(|r| r.offset_by(base)),
-                attributes,
-                inlines,
-            }
-        }
-        GreenKind::Paragraph { lines, inlines } => {
-            let resolved =
-                resolve_leaf_inlines(inlines, lines, base, green.byte_len, ctx).to_inlines(base);
-            let abs_lines = lines
-                .iter()
-                .map(|l| TextLine {
-                    range: l.range.offset_by(base),
-                    synthesized_spaces: l.synthesized_spaces,
-                })
-                .collect();
-            BlockKind::Paragraph {
-                lines: abs_lines,
-                inlines: resolved,
-            }
-        }
-        GreenKind::CodeBlock(cb) => {
-            let kind = match &cb.kind {
-                CodeBlockKind::Fenced {
-                    fence_char,
-                    fence_len,
-                    open_fence,
-                    info,
-                    info_range,
-                    language,
-                    close_fence,
-                } => CodeBlockKind::Fenced {
-                    fence_char: *fence_char,
-                    fence_len: *fence_len,
-                    open_fence: open_fence.offset_by(base),
-                    info: info.clone(),
-                    info_range: info_range.map(|r| r.offset_by(base)),
-                    language: language.clone(),
-                    close_fence: close_fence.map(|r| r.offset_by(base)),
-                },
-                CodeBlockKind::Indented => CodeBlockKind::Indented,
-            };
-            let mut lines = cb.lines.clone();
-            if base != 0 {
-                let delta = isize::try_from(base).expect("code block base fits in isize");
-                lines.shift(delta);
-            }
-            BlockKind::CodeBlock { kind, lines }
-        }
-        GreenKind::HtmlBlock { kind, lines } => BlockKind::HtmlBlock {
-            kind: *kind,
-            lines: lines
-                .iter()
-                .map(|l| HtmlLine {
-                    range: l.range.offset_by(base),
-                    synthesized_spaces: l.synthesized_spaces,
-                })
-                .collect(),
-        },
-        GreenKind::Table(table) => {
-            let mut header = None;
-            let mut rows = Vec::with_capacity(table.rows.len().saturating_sub(1));
-            for (_, prefix, slot) in table.rows.iter_range(0..table.rows.len()) {
-                let row_base = base + prefix.byte_len + slot.lead_gap;
-                let row = materialize_table_row(row_base, &slot.node, ctx);
-                if header.is_none() {
-                    header = Some(row);
-                } else {
-                    rows.push(row);
-                }
-            }
-            BlockKind::Table {
-                alignments: table.alignments.to_vec(),
-                header: header.expect("Table always has a header row"),
-                delimiter_range: table.delimiter_range.offset_by(base),
-                rows,
-            }
-        }
-        GreenKind::LinkDefinition(def) => {
-            let mut abs = (**def).clone();
-            if base != 0 {
-                let delta = isize::try_from(base).expect("link def base fits in isize");
-                shift_link_def(&mut abs, delta);
-            }
-            BlockKind::LinkDefinition(abs)
-        }
-        GreenKind::ThematicBreak { marker } => BlockKind::ThematicBreak {
-            marker: marker.offset_by(base),
-        },
-        GreenKind::Document { .. }
-        | GreenKind::BlockQuote { .. }
-        | GreenKind::List { .. }
-        | GreenKind::ListItem(_)
-        | GreenKind::TableRow { .. }
-        | GreenKind::FootnoteDefinition(_) => {
-            unreachable!("materialize_leaf_block called on non-leaf green node")
-        }
-    };
-    Block { range, kind }
-}
-
-fn materialize_table_row(
-    row_base: usize,
-    row_green: &GreenNode,
-    ctx: &TreeContext,
-) -> TableRow {
-    let GreenKind::TableRow {
-        has_leading_pipe,
-        cells,
-        cell_inlines,
-        ..
-    } = &row_green.kind
-    else {
-        unreachable!("Table children are always TableRows");
-    };
-    let resolved_row =
-        resolve_table_row_inlines(cell_inlines, cells, row_base, row_green.byte_len, ctx);
-    let abs_cells = cells
-        .iter()
-        .enumerate()
-        .map(|(i, cell)| TableCell {
-            range: cell.range.offset_by(row_base),
-            content: cell.content.offset_by(row_base),
-            inlines: resolved_row[i].to_inlines(row_base),
-        })
-        .collect();
-    TableRow {
-        range: TextRange::new(row_base, row_base + row_green.byte_len),
-        has_leading_pipe: *has_leading_pipe,
-        cells: abs_cells,
-    }
-}
-
 /// Iterative pre-order iterator over a [`SyntaxNode`] and its descendants.
 #[derive(Clone)]
 pub struct SyntaxWalkIter {
@@ -1612,7 +1175,7 @@ impl fmt::Debug for InlineList {
 
 impl InlineList {
     #[inline]
-    fn new_root(
+    pub(crate) fn new_root(
         green: Arc<GreenInlines>,
         base: usize,
     ) -> Self {
@@ -1803,13 +1366,6 @@ impl InlineList {
             };
             idx = child_idx;
         }
-    }
-
-    /// Materializes this inline list into owned legacy [`Inline`] nodes with
-    /// absolute byte ranges iteratively without recursion.
-    pub fn to_inlines(&self) -> Vec<Inline> {
-        self.green
-            .to_inlines_slice(self.base, self.start as usize, self.len as usize)
     }
 }
 
@@ -2019,7 +1575,7 @@ impl InlineNode {
     }
 
     /// Returns the absolute opening and closing delimiter ranges for delimited
-    /// inline nodes, matching [`Inline::delimiter_ranges`].
+    /// inline nodes (emphasis, strong, strikethrough, math, code spans, etc.).
     pub fn delimiter_ranges(&self) -> Option<(TextRange, TextRange)> {
         let range = self.range();
         let start = range.start();

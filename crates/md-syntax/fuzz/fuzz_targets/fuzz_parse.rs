@@ -2,13 +2,9 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use md_syntax::BlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::Options;
-use md_syntax::heading_anchor;
-use md_syntax::parse;
-use md_syntax::plain_text;
-use md_syntax::walk_blocks;
-use md_syntax::walk_inlines;
+use md_syntax::SyntaxKind;
 
 /// Bit-packed `Options` flags (2 bytes instead of 15) so short fuzz runs
 /// starting from an empty corpus decode valid inputs immediately.
@@ -46,43 +42,52 @@ struct ParseInput {
 fuzz_target!(|input: ParseInput| {
     let options: Options = input.options.into();
     let src = &input.source;
-    let tree = parse(src, options);
+    let tree = DocumentTree::from_str(src, options);
 
-    walk_blocks(&tree.blocks, |block| {
-        assert!(block.range.end() <= src.len());
-        assert!(src.is_char_boundary(block.range.start()));
-        assert!(src.is_char_boundary(block.range.end()));
+    for node in tree.root().walk() {
+        let range = node.range();
+        assert!(range.end() <= src.len());
+        assert!(src.is_char_boundary(range.start()));
+        assert!(src.is_char_boundary(range.end()));
 
-        match &block.kind {
-            BlockKind::Paragraph { inlines, .. } => {
-                let _ = plain_text(src, inlines);
-                walk_inlines(inlines, |inl| {
-                    assert!(inl.range.end() <= src.len());
-                    assert!(src.is_char_boundary(inl.range.start()));
-                    assert!(src.is_char_boundary(inl.range.end()));
-                });
+        match node.kind() {
+            SyntaxKind::Paragraph => {
+                let _ = node.plain_text();
+                if let Some(inlines) = node.inlines() {
+                    for inl in inlines.walk() {
+                        let r = inl.range();
+                        assert!(r.end() <= src.len());
+                        assert!(src.is_char_boundary(r.start()));
+                        assert!(src.is_char_boundary(r.end()));
+                    }
+                }
             }
-            BlockKind::Heading { inlines, .. } => {
-                let _ = heading_anchor(src, inlines);
-                walk_inlines(inlines, |inl| {
-                    assert!(inl.range.end() <= src.len());
-                    assert!(src.is_char_boundary(inl.range.start()));
-                    assert!(src.is_char_boundary(inl.range.end()));
-                });
+            SyntaxKind::Heading => {
+                let _ = node.heading_anchor();
+                if let Some(inlines) = node.inlines() {
+                    for inl in inlines.walk() {
+                        let r = inl.range();
+                        assert!(r.end() <= src.len());
+                        assert!(src.is_char_boundary(r.start()));
+                        assert!(src.is_char_boundary(r.end()));
+                    }
+                }
             }
-            BlockKind::Table { header, rows, .. } => {
-                for row in std::iter::once(header).chain(rows.iter()) {
-                    for cell in &row.cells {
-                        let _ = plain_text(src, &cell.inlines);
-                        walk_inlines(&cell.inlines, |inl| {
-                            assert!(inl.range.end() <= src.len());
-                            assert!(src.is_char_boundary(inl.range.start()));
-                            assert!(src.is_char_boundary(inl.range.end()));
-                        });
+            SyntaxKind::TableRow => {
+                let cell_count = node.table_row_info().map_or(0, |i| i.cell_count);
+                for ci in 0..cell_count {
+                    if let Some(inlines) = node.table_cell_inlines(ci) {
+                        let _ = inlines.plain_text(src);
+                        for inl in inlines.walk() {
+                            let r = inl.range();
+                            assert!(r.end() <= src.len());
+                            assert!(src.is_char_boundary(r.start()));
+                            assert!(src.is_char_boundary(r.end()));
+                        }
                     }
                 }
             }
             _ => {}
         }
-    });
+    }
 });

@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -19,8 +18,6 @@ use std::sync::atomic::Ordering;
 
 use crate::ast::Alert;
 use crate::ast::Alignment;
-use crate::ast::Block;
-use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
 use crate::ast::CodeLines;
 use crate::ast::FrontmatterKind;
@@ -29,17 +26,11 @@ use crate::ast::HeadingLevel;
 use crate::ast::HeadingStyle;
 use crate::ast::HtmlBlockKind;
 use crate::ast::HtmlLine;
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::LinkDef;
 use crate::ast::LinkKind;
-use crate::ast::ListItem;
 use crate::ast::ListKind;
-use crate::ast::TableRow;
 use crate::ast::TaskMarker;
 use crate::ast::TextLine;
-use crate::ast_ops::shift_link_def;
-use crate::block::TopListItemMeta;
 use crate::block::parse_delimiter_row;
 use crate::html::doc_tree::CrossBlockIndex;
 use crate::html::doc_tree::IndexedHtml;
@@ -705,7 +696,7 @@ fn range_has_line_break_in_text_lines(
         .is_some_and(|l| l.range.start() <= range.start() && range.end() <= l.range.end())
 }
 
-fn inline_own_flags(
+pub(crate) fn inline_own_flags(
     kind: &InlineNodeKind,
     range: TextRange,
     lines: Option<&[TextLine]>,
@@ -733,68 +724,23 @@ fn inline_own_flags(
 }
 
 impl GreenInlines {
-    /// Converts a Phase-2 `Vec<Inline>` (with 0-based ranges relative to the
-    /// owning leaf block or table row) into a flat BFS [`GreenInlines`] arena
-    /// iteratively without recursion.
-    pub(crate) fn from_inlines(
-        inlines: Vec<Inline>,
-        lines: Option<&[TextLine]>,
+    /// Returns an empty [`GreenInlines`] arena.
+    pub(crate) fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            root_count: 0,
+            has_image_or_math: false,
+        }
+    }
+
+    /// Finalizes a BFS-ordered `entries` vector by checking capacity and
+    /// propagating subtree `HAS_IMAGE_OR_MATH` and `HAS_INLINE_HTML` flags
+    /// bottom-up in reverse BFS order.
+    pub(crate) fn finalize(
+        mut entries: Vec<GreenInlineEntry>,
+        root_count: u32,
+        has_image_or_math: bool,
     ) -> Self {
-        let mut entries = Vec::with_capacity(inlines.len());
-        let mut queue: VecDeque<(usize, Vec<Inline>)> = VecDeque::new();
-        let mut has_image_or_math = false;
-
-        for mut inline in inlines {
-            let idx = entries.len();
-            let raw_kind = std::mem::replace(&mut inline.kind, InlineKind::Text);
-            let (kind, spans, children) = split_ast_inline(raw_kind);
-            let flags = inline_own_flags(&kind, inline.range, lines);
-            if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
-                has_image_or_math = true;
-            }
-            entries.push(GreenInlineEntry {
-                range: inline.range,
-                kind,
-                spans,
-                parent: NO_INLINE_INDEX,
-                children_start: 0,
-                children_len: 0,
-                flags,
-            });
-            if !children.is_empty() {
-                queue.push_back((idx, children));
-            }
-        }
-        let root_count = u32::try_from(entries.len()).expect("inline arena exceeds u32 capacity");
-
-        while let Some((parent_idx, children)) = queue.pop_front() {
-            let start = u32::try_from(entries.len()).expect("inline arena exceeds u32 capacity");
-            let len = u32::try_from(children.len()).expect("inline arena exceeds u32 capacity");
-            entries[parent_idx].children_start = start;
-            entries[parent_idx].children_len = len;
-
-            for mut child in children {
-                let child_idx = entries.len();
-                let raw_kind = std::mem::replace(&mut child.kind, InlineKind::Text);
-                let (kind, spans, grand_children) = split_ast_inline(raw_kind);
-                let flags = inline_own_flags(&kind, child.range, lines);
-                if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
-                    has_image_or_math = true;
-                }
-                entries.push(GreenInlineEntry {
-                    range: child.range,
-                    kind,
-                    spans,
-                    parent: parent_idx as u32,
-                    children_start: 0,
-                    children_len: 0,
-                    flags,
-                });
-                if !grand_children.is_empty() {
-                    queue.push_back((child_idx, grand_children));
-                }
-            }
-        }
         assert!(
             entries.len() < NO_INLINE_INDEX as usize,
             "inline arena exceeds u32 capacity"
@@ -831,303 +777,6 @@ impl GreenInlines {
             has_image_or_math,
         }
     }
-
-    /// Reconstructs an owned `Vec<Inline>` for the sibling slice
-    /// `start..start + len` with absolute ranges shifted by `base` iteratively
-    /// without recursion, allocating only for the requested subtree.
-    pub(crate) fn to_inlines_slice(
-        &self,
-        base: usize,
-        start: usize,
-        len: usize,
-    ) -> Vec<Inline> {
-        if len == 0 || self.entries.is_empty() {
-            return Vec::new();
-        }
-        // Collect only the requested sibling slice and its descendants in BFS
-        // order so unrelated sibling subtrees are never allocated or visited.
-        let mut order: Vec<usize> = Vec::with_capacity(len);
-        order.extend(start..start + len);
-        let mut child_starts: Vec<usize> = Vec::with_capacity(len);
-        let mut cursor = 0usize;
-        while cursor < order.len() {
-            let entry = &self.entries[order[cursor]];
-            let c_start = entry.children_start as usize;
-            let c_end = c_start + entry.children_len as usize;
-            child_starts.push(order.len());
-            order.extend(c_start..c_end);
-            cursor += 1;
-        }
-        // Every parent's children sit strictly after the parent in `order`, so
-        // iterating in reverse materializes every child before its parent.
-        let mut built: Vec<Option<Inline>> = vec![None; order.len()];
-        for pos in (0..order.len()).rev() {
-            let entry = &self.entries[order[pos]];
-            let c_len = entry.children_len as usize;
-            let c_pos = child_starts[pos];
-            let mut children = Vec::with_capacity(c_len);
-            for slot in &mut built[c_pos..c_pos + c_len] {
-                children.push(slot.take().expect("BFS child materialized before parent"));
-            }
-            built[pos] = Some(Inline {
-                range: entry.range.offset_by(base),
-                kind: entry.to_ast_kind(base, children),
-            });
-        }
-        (0..len)
-            .map(|i| built[i].take().expect("slice inline materialized"))
-            .collect()
-    }
-
-    /// Reconstructs an owned `Vec<Inline>` for the top-level roots with
-    /// absolute ranges shifted by `base` iteratively without recursion.
-    pub(crate) fn to_inlines(
-        &self,
-        base: usize,
-    ) -> Vec<Inline> {
-        self.to_inlines_slice(base, 0, self.root_count as usize)
-    }
-}
-
-impl GreenInlineEntry {
-    fn to_ast_kind(
-        &self,
-        base: usize,
-        children: Vec<Inline>,
-    ) -> InlineKind {
-        match &self.kind {
-            InlineNodeKind::Text => InlineKind::Text,
-            InlineNodeKind::Escape { ch } => InlineKind::Escape { ch: *ch },
-            InlineNodeKind::Entity { decoded } => InlineKind::Entity {
-                decoded: decoded.to_string(),
-            },
-            InlineNodeKind::SoftBreak => InlineKind::SoftBreak,
-            InlineNodeKind::HardBreak { backslash } => InlineKind::HardBreak {
-                backslash: *backslash,
-            },
-            InlineNodeKind::CodeSpan { ticks, value } => {
-                let content_range = match self.spans {
-                    GreenInlineSpans::CodeSpan { content_range } => content_range.offset_by(base),
-                    _ => unreachable!("CodeSpan entry always stores CodeSpan spans"),
-                };
-                InlineKind::CodeSpan {
-                    ticks: *ticks,
-                    content_range,
-                    value: value.to_string(),
-                }
-            }
-            InlineNodeKind::Emphasis { marker } => InlineKind::Emphasis {
-                marker: *marker,
-                children,
-            },
-            InlineNodeKind::Strong { marker } => InlineKind::Strong {
-                marker: *marker,
-                children,
-            },
-            InlineNodeKind::Strikethrough { marker_len } => InlineKind::Strikethrough {
-                marker_len: *marker_len,
-                children,
-            },
-            InlineNodeKind::Superscript => InlineKind::Superscript { children },
-            InlineNodeKind::Subscript => InlineKind::Subscript { children },
-            InlineNodeKind::Insert => InlineKind::Insert { children },
-            InlineNodeKind::Highlight => InlineKind::Highlight { children },
-            InlineNodeKind::Link {
-                kind,
-                destination,
-                title,
-            } => {
-                let (label_range, ref_label_range) = match self.spans {
-                    GreenInlineSpans::LinkLike {
-                        label_range,
-                        ref_label_range,
-                    } => (
-                        label_range.map(|r| r.offset_by(base)),
-                        ref_label_range.map(|r| r.offset_by(base)),
-                    ),
-                    _ => unreachable!("Link entry always stores LinkLike spans"),
-                };
-                InlineKind::Link {
-                    kind: *kind,
-                    label_range,
-                    ref_label_range,
-                    destination: Arc::clone(destination),
-                    title: title.as_ref().map(Arc::clone),
-                    children,
-                }
-            }
-            InlineNodeKind::Image {
-                kind,
-                destination,
-                title,
-            } => {
-                let (label_range, ref_label_range) = match self.spans {
-                    GreenInlineSpans::LinkLike {
-                        label_range,
-                        ref_label_range,
-                    } => (
-                        label_range.map(|r| r.offset_by(base)),
-                        ref_label_range.map(|r| r.offset_by(base)),
-                    ),
-                    _ => unreachable!("Image entry always stores LinkLike spans"),
-                };
-                InlineKind::Image {
-                    kind: *kind,
-                    label_range,
-                    ref_label_range,
-                    destination: Arc::clone(destination),
-                    title: title.as_ref().map(Arc::clone),
-                    children,
-                }
-            }
-            InlineNodeKind::FootnoteReference { label } => InlineKind::FootnoteReference {
-                label: label.to_string(),
-            },
-            InlineNodeKind::InlineHtml => InlineKind::InlineHtml,
-            InlineNodeKind::InlineMath { latex } => InlineKind::InlineMath {
-                latex: latex.to_string(),
-            },
-            InlineNodeKind::DisplayMath { latex } => InlineKind::DisplayMath {
-                latex: latex.to_string(),
-            },
-        }
-    }
-}
-
-fn split_ast_inline(kind: InlineKind) -> (InlineNodeKind, GreenInlineSpans, Vec<Inline>) {
-    match kind {
-        InlineKind::Text => (InlineNodeKind::Text, GreenInlineSpans::None, Vec::new()),
-        InlineKind::Escape { ch } => (
-            InlineNodeKind::Escape { ch },
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::Entity { decoded } => (
-            InlineNodeKind::Entity {
-                decoded: Arc::from(decoded),
-            },
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::SoftBreak => (
-            InlineNodeKind::SoftBreak,
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::HardBreak { backslash } => (
-            InlineNodeKind::HardBreak { backslash },
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::CodeSpan {
-            ticks,
-            content_range,
-            value,
-        } => (
-            InlineNodeKind::CodeSpan {
-                ticks,
-                value: Arc::from(value),
-            },
-            GreenInlineSpans::CodeSpan { content_range },
-            Vec::new(),
-        ),
-        InlineKind::Emphasis { marker, children } => (
-            InlineNodeKind::Emphasis { marker },
-            GreenInlineSpans::None,
-            children,
-        ),
-        InlineKind::Strong { marker, children } => (
-            InlineNodeKind::Strong { marker },
-            GreenInlineSpans::None,
-            children,
-        ),
-        InlineKind::Strikethrough {
-            marker_len,
-            children,
-        } => (
-            InlineNodeKind::Strikethrough { marker_len },
-            GreenInlineSpans::None,
-            children,
-        ),
-        InlineKind::Superscript { children } => (
-            InlineNodeKind::Superscript,
-            GreenInlineSpans::None,
-            children,
-        ),
-        InlineKind::Subscript { children } => {
-            (InlineNodeKind::Subscript, GreenInlineSpans::None, children)
-        }
-        InlineKind::Insert { children } => {
-            (InlineNodeKind::Insert, GreenInlineSpans::None, children)
-        }
-        InlineKind::Highlight { children } => {
-            (InlineNodeKind::Highlight, GreenInlineSpans::None, children)
-        }
-        InlineKind::Link {
-            kind,
-            label_range,
-            ref_label_range,
-            destination,
-            title,
-            children,
-        } => (
-            InlineNodeKind::Link {
-                kind,
-                destination,
-                title,
-            },
-            GreenInlineSpans::LinkLike {
-                label_range,
-                ref_label_range,
-            },
-            children,
-        ),
-        InlineKind::Image {
-            kind,
-            label_range,
-            ref_label_range,
-            destination,
-            title,
-            children,
-        } => (
-            InlineNodeKind::Image {
-                kind,
-                destination,
-                title,
-            },
-            GreenInlineSpans::LinkLike {
-                label_range,
-                ref_label_range,
-            },
-            children,
-        ),
-        InlineKind::FootnoteReference { label } => (
-            InlineNodeKind::FootnoteReference {
-                label: Arc::from(label),
-            },
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::InlineHtml => (
-            InlineNodeKind::InlineHtml,
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::InlineMath { latex } => (
-            InlineNodeKind::InlineMath {
-                latex: Arc::from(latex),
-            },
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-        InlineKind::DisplayMath { latex } => (
-            InlineNodeKind::DisplayMath {
-                latex: Arc::from(latex),
-            },
-            GreenInlineSpans::None,
-            Vec::new(),
-        ),
-    }
 }
 
 /// Resolves and caches Phase-2 inlines for a single `Paragraph` or `Heading`.
@@ -1152,7 +801,7 @@ pub(crate) fn resolve_leaf_inlines(
     let slice = ctx
         .source
         .slice_range(TextRange::new(leaf_base, leaf_base + leaf_byte_len));
-    let parsed = parse_inlines_with_extra_defs(
+    let built = Arc::new(parse_inlines_with_extra_defs(
         &slice,
         lines,
         &ctx.link_defs,
@@ -1160,8 +809,7 @@ pub(crate) fn resolve_leaf_inlines(
         ctx.extra_link_defs.as_deref(),
         ctx.extra_footnote_defs.as_deref(),
         ctx.options,
-    );
-    let built = Arc::new(GreenInlines::from_inlines(parsed, Some(lines)));
+    ));
 
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((cached_key, cached)) = guard.as_ref()
@@ -1199,7 +847,7 @@ pub(crate) fn resolve_table_row_inlines(
     let parsed_cells: Vec<Arc<GreenInlines>> = cells
         .iter()
         .map(|cell| {
-            let parsed = parse_table_cell_inlines_with_extra_defs(
+            Arc::new(parse_table_cell_inlines_with_extra_defs(
                 &slice,
                 cell.content,
                 &ctx.link_defs,
@@ -1207,8 +855,7 @@ pub(crate) fn resolve_table_row_inlines(
                 ctx.extra_link_defs.as_deref(),
                 ctx.extra_footnote_defs.as_deref(),
                 ctx.options,
-            );
-            Arc::new(GreenInlines::from_inlines(parsed, None))
+            ))
         })
         .collect();
     let built: Arc<[Arc<GreenInlines>]> = Arc::from(parsed_cells);
@@ -1223,26 +870,84 @@ pub(crate) fn resolve_table_row_inlines(
     built
 }
 
-/// Builds a uniform `Document` [`GreenNode`] iteratively from Phase-1
-/// [`Block`]s along with the earliest clean-root offset in the trailing blank
-/// tail (if any).
-pub(crate) fn build_document_green(
+/// A finalized relative-offset [`GreenNode`] paired with its absolute start
+/// byte offset inside the currently parsed slice.
+pub(crate) struct ParsedSlot {
+    pub(crate) start: usize,
+    pub(crate) node: Arc<GreenNode>,
+}
+
+impl ParsedSlot {
+    #[inline]
+    pub(crate) fn end(&self) -> usize {
+        self.start + self.node.byte_len
+    }
+}
+
+/// Builds a `SumTree<ChildSlot>` for container children relative to
+/// `parent_start`.
+pub(crate) fn build_child_sum_tree(
+    parent_start: usize,
+    children: Vec<ParsedSlot>,
+) -> SumTree<ChildSlot> {
+    if children.is_empty() {
+        return SumTree::new();
+    }
+    let mut cursor = parent_start;
+    let mut slots = Vec::with_capacity(children.len());
+    for child in children {
+        let lead_gap = child
+            .start
+            .checked_sub(cursor)
+            .expect("child block starts before previous sibling or container start");
+        cursor = child.end();
+        slots.push(ChildSlot::with_meta(
+            lead_gap,
+            child.node,
+            SlotBoundary::default(),
+            SlotMeta::EMPTY,
+        ));
+    }
+    SumTree::from_items(slots)
+}
+
+/// Builds a `GreenKind::Paragraph` [`ParsedSlot`] from absolute `TextLine`s.
+pub(crate) fn build_paragraph_slot(
     source: &str,
-    lines: &[LineSpan],
-    blocks: Vec<Block>,
+    start: usize,
+    end: usize,
+    lines: &[TextLine],
+) -> ParsedSlot {
+    let byte_len = end - start;
+    let rel_lines: Vec<TextLine> = lines
+        .iter()
+        .map(|l| TextLine {
+            range: rel_range(l.range, start),
+            synthesized_spaces: l.synthesized_spaces,
+        })
+        .collect();
+    let raw_bytes = &source.as_bytes()[start..end];
+    ParsedSlot {
+        start,
+        node: Arc::new(GreenNode {
+            id: NodeId::fresh(),
+            byte_len,
+            flags: ContentFlags::PARAGRAPH.union(scan_html_flags(raw_bytes, false)),
+            kind: GreenKind::Paragraph {
+                lines: Arc::from(rel_lines),
+                inlines: Mutex::new(None),
+            },
+        }),
+    }
+}
+
+/// Wraps top-level `ChildSlot`s into a `Document` [`GreenNode`] along with the
+/// earliest clean-root offset in the trailing blank tail (if any).
+pub(crate) fn build_document_green(
+    slots: Vec<ChildSlot>,
     root_clean_offsets: &[usize],
-    top_list_item_meta: &[TopListItemMeta],
-    options: Options,
     doc_len: usize,
 ) -> (Arc<GreenNode>, Option<usize>) {
-    let slots = build_top_level_slots(
-        source,
-        lines,
-        blocks,
-        root_clean_offsets,
-        top_list_item_meta,
-        options,
-    );
     let last_end = slots.iter().map(|s| s.lead_gap + s.node.byte_len).sum();
     let trailing_clean = find_clean_root_in_gap(root_clean_offsets, last_end, doc_len);
     let children = SumTree::from_items(slots);
@@ -1254,260 +959,6 @@ pub(crate) fn build_document_green(
         kind: GreenKind::Document { children },
     });
     (root, trailing_clean)
-}
-
-/// Converts top-level Phase-1 `blocks` parsed from `source` (`0..source.len()`)
-/// into `ChildSlot`s carrying exact `SlotBoundary` and top-level `ListItem`
-/// metadata.
-pub(crate) fn build_top_level_slots(
-    source: &str,
-    lines: &[LineSpan],
-    blocks: Vec<Block>,
-    root_clean_offsets: &[usize],
-    top_list_item_meta: &[TopListItemMeta],
-    options: Options,
-) -> Vec<ChildSlot> {
-    if blocks.is_empty() {
-        return Vec::new();
-    }
-    let mut frames = vec![BuildFrame {
-        parent_lead_gap: 0,
-        parent_boundary: SlotBoundary::default(),
-        parent_meta: SlotMeta::EMPTY,
-        cursor: 0,
-        pending: blocks.into_iter().rev().map(PendingChild::Block).collect(),
-        slots: Vec::new(),
-        kind: FrameKind::RootCollector,
-    }];
-    let mut list_meta_cursor = 0usize;
-
-    loop {
-        let is_root_frame = matches!(
-            frames.last().expect("frame exists").kind,
-            FrameKind::RootCollector
-        );
-        let is_top_list_frame = matches!(
-            frames.last().expect("frame exists").kind,
-            FrameKind::List {
-                is_top_level: true,
-                ..
-            }
-        );
-        let next = frames
-            .last_mut()
-            .expect("root frame always exists")
-            .pending
-            .pop();
-
-        match next {
-            Some(PendingChild::Block(mut block)) => {
-                let frame = frames.last_mut().expect("frame exists");
-                let prev_end = frame.cursor;
-                let start = block.range.start();
-                let end = block.range.end();
-                let lead_gap = start
-                    .checked_sub(prev_end)
-                    .expect("block starts before previous sibling or container start");
-                frame.cursor = end;
-                let byte_len = end - start;
-                let boundary = if is_root_frame {
-                    compute_slot_boundary(lines, root_clean_offsets, prev_end, start)
-                } else {
-                    SlotBoundary::default()
-                };
-                let raw_kind = std::mem::replace(
-                    &mut block.kind,
-                    BlockKind::ThematicBreak {
-                        marker: TextRange::empty(0),
-                    },
-                );
-
-                match raw_kind {
-                    BlockKind::BlockQuote {
-                        marker_ranges,
-                        alert,
-                        children,
-                    } => {
-                        let rel_markers: Vec<TextRange> = marker_ranges
-                            .into_iter()
-                            .map(|r| rel_range(r, start))
-                            .collect();
-                        let rel_alert = alert.map(|a| Alert {
-                            kind: a.kind,
-                            marker: rel_range(a.marker, start),
-                        });
-                        frames.push(BuildFrame {
-                            parent_lead_gap: lead_gap,
-                            parent_boundary: boundary,
-                            parent_meta: SlotMeta::EMPTY,
-                            cursor: start,
-                            pending: children
-                                .into_iter()
-                                .rev()
-                                .map(PendingChild::Block)
-                                .collect(),
-                            slots: Vec::new(),
-                            kind: FrameKind::BlockQuote {
-                                byte_len,
-                                marker_ranges: Arc::from(rel_markers),
-                                alert: rel_alert,
-                            },
-                        });
-                    }
-                    BlockKind::List {
-                        kind,
-                        tight,
-                        auto_numbered,
-                        items,
-                    } => {
-                        let parent_meta = if is_root_frame {
-                            SlotMeta::IS_TOP_LEVEL_LIST
-                        } else {
-                            SlotMeta::EMPTY
-                        };
-                        frames.push(BuildFrame {
-                            parent_lead_gap: lead_gap,
-                            parent_boundary: boundary,
-                            parent_meta,
-                            cursor: start,
-                            pending: items
-                                .into_iter()
-                                .rev()
-                                .map(PendingChild::ListItem)
-                                .collect(),
-                            slots: Vec::new(),
-                            kind: FrameKind::List {
-                                byte_len,
-                                kind,
-                                tight,
-                                auto_numbered,
-                                is_top_level: is_root_frame,
-                            },
-                        });
-                    }
-                    BlockKind::FootnoteDefinition {
-                        label,
-                        label_range,
-                        marker_range,
-                        children,
-                    } => {
-                        frames.push(BuildFrame {
-                            parent_lead_gap: lead_gap,
-                            parent_boundary: boundary,
-                            parent_meta: SlotMeta::EMPTY,
-                            cursor: start,
-                            pending: children
-                                .into_iter()
-                                .rev()
-                                .map(PendingChild::Block)
-                                .collect(),
-                            slots: Vec::new(),
-                            kind: FrameKind::FootnoteDefinition {
-                                byte_len,
-                                label: Arc::from(label),
-                                label_range: rel_range(label_range, start),
-                                marker_range: rel_range(marker_range, start),
-                            },
-                        });
-                    }
-                    leaf_kind => {
-                        let node = build_leaf_green(source, start, byte_len, leaf_kind);
-                        frame.slots.push(ChildSlot::with_meta(
-                            lead_gap,
-                            node,
-                            boundary,
-                            SlotMeta::EMPTY,
-                        ));
-                    }
-                }
-            }
-            Some(PendingChild::ListItem(mut item)) => {
-                let frame = frames.last_mut().expect("frame exists");
-                let prev_end = frame.cursor;
-                let item_index = frame.slots.len();
-                let start = item.range.start();
-                let end = item.range.end();
-                let lead_gap = start
-                    .checked_sub(prev_end)
-                    .expect("list item starts before previous sibling or list start");
-                frame.cursor = end;
-                let byte_len = end - start;
-                let (top_meta, slot_meta) = if is_top_list_frame {
-                    let list_kind = match frame.kind {
-                        FrameKind::List { kind, .. } => kind,
-                        _ => unreachable!(),
-                    };
-                    let next_item_line_start = frame
-                        .pending
-                        .last()
-                        .and_then(|p| match p {
-                            PendingChild::ListItem(next_item) => {
-                                Some(line_start_for_offset(lines, next_item.range.start()))
-                            }
-                            PendingChild::Block(_) => None,
-                        })
-                        .unwrap_or(source.len());
-                    compute_top_list_item_meta(
-                        source,
-                        lines,
-                        &item,
-                        list_kind,
-                        item_index,
-                        prev_end,
-                        next_item_line_start,
-                        top_list_item_meta,
-                        &mut list_meta_cursor,
-                        options,
-                    )
-                } else {
-                    (None, SlotMeta::EMPTY)
-                };
-                let rel_task = item.task.map(|t| TaskMarker {
-                    range: rel_range(t.range, start),
-                    state: t.state,
-                });
-                let children = std::mem::take(&mut item.children);
-                frames.push(BuildFrame {
-                    parent_lead_gap: lead_gap,
-                    parent_boundary: SlotBoundary::default(),
-                    parent_meta: slot_meta,
-                    cursor: start,
-                    pending: children
-                        .into_iter()
-                        .rev()
-                        .map(PendingChild::Block)
-                        .collect(),
-                    slots: Vec::new(),
-                    kind: FrameKind::ListItem {
-                        byte_len,
-                        marker: rel_range(item.marker, start),
-                        content_col: item.content_col,
-                        indent_cols: item.indent_cols,
-                        marker_width: item.marker_width,
-                        has_marker_ws: item.has_marker_ws,
-                        has_same_line_container: item.has_same_line_container,
-                        task: rel_task,
-                        top_meta,
-                    },
-                });
-            }
-            None => {
-                let finished = frames.pop().expect("frame exists");
-                if matches!(finished.kind, FrameKind::RootCollector) {
-                    return finished.slots;
-                }
-                let lead_gap = finished.parent_lead_gap;
-                let boundary = finished.parent_boundary;
-                let meta = finished.parent_meta;
-                let node = finish_frame(finished);
-                frames
-                    .last_mut()
-                    .expect("non-root frame always has parent")
-                    .slots
-                    .push(ChildSlot::with_meta(lead_gap, node, boundary, meta));
-            }
-        }
-    }
 }
 
 /// Rebuilds a top-level `GreenKind::List` node from a non-empty
@@ -1653,55 +1104,29 @@ fn line_end_for_offset(
         .map_or(offset, |l| l.full.end())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_top_list_item_meta(
+/// Computes `TopLevelListItemMeta` for a finalized top-level `ListItem`.
+pub(crate) fn compute_top_level_list_item_meta(
     source: &str,
     lines: &[LineSpan],
-    item: &ListItem,
-    fallback_kind: ListKind,
-    item_index: usize,
-    prev_end: usize,
-    next_item_line_start: usize,
-    top_list_item_meta: &[TopListItemMeta],
-    cursor: &mut usize,
+    item_start: usize,
+    item_end: usize,
+    marker: TextRange,
+    item_kind: ListKind,
     options: Options,
-) -> (Option<TopLevelListItemMeta>, SlotMeta) {
-    let marker_start = item.marker.start();
-    let meta = match top_list_item_meta
-        .get(*cursor)
-        .filter(|m| m.marker_start == marker_start)
-    {
-        Some(&m) => {
-            *cursor += 1;
-            m
-        }
-        None => top_list_item_meta
-            .binary_search_by_key(&marker_start, |m| m.marker_start)
-            .map(|idx| {
-                *cursor = idx + 1;
-                top_list_item_meta[idx]
-            })
-            .unwrap_or(TopListItemMeta {
-                marker_start,
-                item_kind: fallback_kind,
-                has_internal_blank: false,
-                trailing_blank_start: None,
-            }),
-    };
-
-    let item_start = item.range.start();
+) -> TopLevelListItemMeta {
     let line_idx = lines.partition_point(|l| l.full.end() <= item_start);
     let first_line = lines.get(line_idx).copied().unwrap_or(LineSpan {
-        full: TextRange::new(item_start, item.range.end()),
-        content: TextRange::new(item_start, item.range.end()),
+        full: TextRange::new(item_start, item_end),
+        content: TextRange::new(item_start, item_end),
     });
     let line_start = first_line.full.start();
     let line_lead_bytes = u16::try_from(item_start.saturating_sub(line_start)).unwrap_or(u16::MAX);
     let first_line_len =
         u32::try_from(first_line.full.end().saturating_sub(item_start)).unwrap_or(u32::MAX);
 
+    let marker_start = marker.start();
     let leading_indent = advance_columns(0, &source[line_start..marker_start]).min(3) as u8;
-    let after_marker = item.marker.end();
+    let after_marker = marker.end();
     let first_content_end = first_line.content.end().max(after_marker);
     let line0_after = &source[after_marker..first_content_end];
     let first_line_non_empty = line0_after.bytes().any(|b| !matches!(b, b' ' | b'\t'));
@@ -1710,443 +1135,50 @@ fn compute_top_list_item_meta(
     let can_interrupt_paragraph = first_line_non_empty
         && !can_be_table_delim
         && matches!(
-            meta.item_kind,
+            item_kind,
             ListKind::Bullet { .. } | ListKind::Ordered { start: 1, .. }
         );
 
-    let item_chunk_end = line_end_for_offset(lines, item.range.end())
-        .max(item.range.end())
+    TopLevelListItemMeta {
+        item_kind,
+        line_lead_bytes,
+        first_line_len,
+        leading_indent,
+        can_interrupt_paragraph,
+    }
+}
+
+/// Computes `SlotMeta` for one item slot inside a top-level `List`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_top_level_list_item_slot_meta(
+    lines: &[LineSpan],
+    item_start: usize,
+    item_end: usize,
+    item_kind: ListKind,
+    item_index: usize,
+    prev_end: usize,
+    next_item_line_start: usize,
+    has_internal_blank: bool,
+    trailing_blank_start: Option<usize>,
+) -> SlotMeta {
+    let line_start = line_start_for_offset(lines, item_start);
+    let item_chunk_end = line_end_for_offset(lines, item_end)
+        .max(item_end)
         .min(next_item_line_start);
     let mut slot_meta = SlotMeta::EMPTY;
-    if meta.has_internal_blank {
+    if has_internal_blank {
         slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_INTERNAL_BLANK);
     }
-    if meta
-        .trailing_blank_start
-        .is_some_and(|start| start < item_chunk_end)
-    {
+    if trailing_blank_start.is_some_and(|start| start < item_chunk_end) {
         slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_TRAILING_BLANK);
     }
     if item_index > 0 && gap_has_blank_line(lines, prev_end, line_start) {
         slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_LEAD_GAP_BLANK);
     }
-    if matches!(meta.item_kind, ListKind::Ordered { start, .. } if start != 1) {
+    if matches!(item_kind, ListKind::Ordered { start, .. } if start != 1) {
         slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_NON_ONE_ORDERED);
     }
-
-    (
-        Some(TopLevelListItemMeta {
-            item_kind: meta.item_kind,
-            line_lead_bytes,
-            first_line_len,
-            leading_indent,
-            can_interrupt_paragraph,
-        }),
-        slot_meta,
-    )
-}
-
-enum PendingChild {
-    Block(Block),
-    ListItem(ListItem),
-}
-
-enum FrameKind {
-    RootCollector,
-    BlockQuote {
-        byte_len: usize,
-        marker_ranges: Arc<[TextRange]>,
-        alert: Option<Alert>,
-    },
-    List {
-        byte_len: usize,
-        kind: ListKind,
-        tight: bool,
-        auto_numbered: bool,
-        is_top_level: bool,
-    },
-    ListItem {
-        byte_len: usize,
-        marker: TextRange,
-        content_col: usize,
-        indent_cols: usize,
-        marker_width: usize,
-        has_marker_ws: bool,
-        has_same_line_container: bool,
-        task: Option<TaskMarker>,
-        top_meta: Option<TopLevelListItemMeta>,
-    },
-    FootnoteDefinition {
-        byte_len: usize,
-        label: Arc<str>,
-        label_range: TextRange,
-        marker_range: TextRange,
-    },
-}
-
-struct BuildFrame {
-    parent_lead_gap: usize,
-    parent_boundary: SlotBoundary,
-    parent_meta: SlotMeta,
-    cursor: usize,
-    pending: Vec<PendingChild>,
-    slots: Vec<ChildSlot>,
-    kind: FrameKind,
-}
-
-fn finish_frame(frame: BuildFrame) -> Arc<GreenNode> {
-    let children = SumTree::from_items(frame.slots);
-    let child_flags = children.summary().flags;
-    match frame.kind {
-        FrameKind::RootCollector => unreachable!("RootCollector returns its slots directly"),
-        FrameKind::BlockQuote {
-            byte_len,
-            marker_ranges,
-            alert,
-        } => {
-            let mut flags = ContentFlags::BLOCKQUOTE.union(child_flags);
-            if alert.is_some() {
-                flags = flags.union(ContentFlags::ALERT);
-            }
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags,
-                kind: GreenKind::BlockQuote {
-                    marker_ranges,
-                    alert,
-                    children,
-                },
-            })
-        }
-        FrameKind::List {
-            byte_len,
-            kind,
-            tight,
-            auto_numbered,
-            ..
-        } => Arc::new(GreenNode {
-            id: NodeId::fresh(),
-            byte_len,
-            flags: ContentFlags::LIST.union(child_flags),
-            kind: GreenKind::List {
-                kind,
-                tight,
-                auto_numbered,
-                items: children,
-            },
-        }),
-        FrameKind::ListItem {
-            byte_len,
-            marker,
-            content_col,
-            indent_cols,
-            marker_width,
-            has_marker_ws,
-            has_same_line_container,
-            task,
-            top_meta,
-        } => {
-            let mut flags = child_flags;
-            if task.is_some() {
-                flags = flags.union(ContentFlags::TASK_ITEM);
-            }
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags,
-                kind: GreenKind::ListItem(Box::new(GreenListItem {
-                    marker,
-                    content_col,
-                    indent_cols,
-                    marker_width,
-                    has_marker_ws,
-                    has_same_line_container,
-                    task,
-                    top_meta,
-                    children,
-                })),
-            })
-        }
-        FrameKind::FootnoteDefinition {
-            byte_len,
-            label,
-            label_range,
-            marker_range,
-        } => Arc::new(GreenNode {
-            id: NodeId::fresh(),
-            byte_len,
-            flags: ContentFlags::FOOTNOTE_DEF.union(child_flags),
-            kind: GreenKind::FootnoteDefinition(Box::new(GreenFootnoteDef {
-                label,
-                label_range,
-                marker_range,
-                children,
-            })),
-        }),
-    }
-}
-
-fn build_leaf_green(
-    source: &str,
-    base: usize,
-    byte_len: usize,
-    kind: BlockKind,
-) -> Arc<GreenNode> {
-    let raw_bytes = &source.as_bytes()[base..base + byte_len];
-    match kind {
-        BlockKind::Frontmatter {
-            kind,
-            open_fence,
-            body,
-            close_fence,
-            full_range,
-        } => Arc::new(GreenNode {
-            id: NodeId::fresh(),
-            byte_len,
-            flags: ContentFlags::FRONTMATTER,
-            kind: GreenKind::Frontmatter(Box::new(GreenFrontmatter {
-                kind,
-                open_fence: rel_range(open_fence, base),
-                body: rel_range(body, base),
-                close_fence: rel_range(close_fence, base),
-                full_range: rel_range(full_range, base),
-            })),
-        }),
-        BlockKind::Heading {
-            level,
-            style,
-            marker,
-            content,
-            lines,
-            closing_marker,
-            attributes,
-            ..
-        } => {
-            let rel_lines: Vec<TextLine> = lines
-                .into_iter()
-                .map(|l| TextLine {
-                    range: rel_range(l.range, base),
-                    synthesized_spaces: l.synthesized_spaces,
-                })
-                .collect();
-            let rel_attrs = attributes.map(|mut a| {
-                a.range = rel_range(a.range, base);
-                a
-            });
-            let has_bare_cr = if style == HeadingStyle::Setext {
-                let b_start = content.start().saturating_sub(base).min(raw_bytes.len());
-                let b_end = marker.end().saturating_sub(base).min(raw_bytes.len());
-                b_start < b_end && has_bare_cr_in_bytes(&raw_bytes[b_start..b_end])
-            } else {
-                false
-            };
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags: ContentFlags::HEADING.union(scan_html_flags(raw_bytes, false)),
-                kind: GreenKind::Heading(Box::new(GreenHeading {
-                    level,
-                    style,
-                    has_bare_cr,
-                    marker: rel_range(marker, base),
-                    content: rel_range(content, base),
-                    lines: Arc::from(rel_lines),
-                    closing_marker: closing_marker.map(|r| rel_range(r, base)),
-                    attributes: rel_attrs,
-                    inlines: Mutex::new(None),
-                })),
-            })
-        }
-        BlockKind::Paragraph { lines, .. } => {
-            let rel_lines: Vec<TextLine> = lines
-                .into_iter()
-                .map(|l| TextLine {
-                    range: rel_range(l.range, base),
-                    synthesized_spaces: l.synthesized_spaces,
-                })
-                .collect();
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags: ContentFlags::PARAGRAPH.union(scan_html_flags(raw_bytes, false)),
-                kind: GreenKind::Paragraph {
-                    lines: Arc::from(rel_lines),
-                    inlines: Mutex::new(None),
-                },
-            })
-        }
-        BlockKind::CodeBlock { kind, mut lines } => {
-            let rel_kind = match kind {
-                CodeBlockKind::Fenced {
-                    fence_char,
-                    fence_len,
-                    open_fence,
-                    info,
-                    info_range,
-                    language,
-                    close_fence,
-                } => CodeBlockKind::Fenced {
-                    fence_char,
-                    fence_len,
-                    open_fence: rel_range(open_fence, base),
-                    info,
-                    info_range: info_range.map(|r| rel_range(r, base)),
-                    language,
-                    close_fence: close_fence.map(|r| rel_range(r, base)),
-                },
-                CodeBlockKind::Indented => CodeBlockKind::Indented,
-            };
-            if base != 0 {
-                let delta = isize::try_from(base)
-                    .expect("block base fits in isize")
-                    .checked_neg()
-                    .expect("negated block base fits in isize");
-                lines.shift(delta);
-            }
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags: ContentFlags::CODE_BLOCK.union(scan_suppression_close_flags(raw_bytes)),
-                kind: GreenKind::CodeBlock(Box::new(GreenCodeBlock {
-                    kind: rel_kind,
-                    lines,
-                })),
-            })
-        }
-        BlockKind::HtmlBlock { kind, lines } => {
-            let rel_lines: Vec<HtmlLine> = lines
-                .into_iter()
-                .map(|l| HtmlLine {
-                    range: rel_range(l.range, base),
-                    synthesized_spaces: l.synthesized_spaces,
-                })
-                .collect();
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags: ContentFlags::HTML_BLOCK.union(scan_html_flags(raw_bytes, true)),
-                kind: GreenKind::HtmlBlock {
-                    kind,
-                    lines: Arc::from(rel_lines),
-                },
-            })
-        }
-        BlockKind::Table {
-            alignments,
-            header,
-            delimiter_range,
-            rows,
-        } => {
-            let mut row_slots = Vec::with_capacity(1 + rows.len());
-            let mut cursor = base;
-            let src_bytes = source.as_bytes();
-
-            let h_start = header.range.start();
-            let h_end = header.range.end();
-            let h_gap = h_start
-                .checked_sub(cursor)
-                .expect("table header starts before table start");
-            let h_meta =
-                table_row_bare_cr_meta(&src_bytes[cursor..h_start], &src_bytes[h_start..h_end]);
-            cursor = h_end;
-            row_slots.push(ChildSlot::with_meta(
-                h_gap,
-                build_table_row_green(source, header, true),
-                SlotBoundary::default(),
-                h_meta,
-            ));
-
-            for row in rows {
-                let r_start = row.range.start();
-                let r_end = row.range.end();
-                let r_gap = r_start
-                    .checked_sub(cursor)
-                    .expect("table row starts before previous row");
-                let r_meta =
-                    table_row_bare_cr_meta(&src_bytes[cursor..r_start], &src_bytes[r_start..r_end]);
-                cursor = r_end;
-                row_slots.push(ChildSlot::with_meta(
-                    r_gap,
-                    build_table_row_green(source, row, false),
-                    SlotBoundary::default(),
-                    r_meta,
-                ));
-            }
-
-            let tail_has_bare_cr = has_bare_cr_in_bytes(&src_bytes[cursor..base + byte_len]);
-            let rows_tree = SumTree::from_items(row_slots);
-            let flags = ContentFlags::TABLE.union(rows_tree.summary().flags);
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags,
-                kind: GreenKind::Table(Box::new(GreenTable {
-                    alignments: Arc::from(alignments),
-                    delimiter_range: rel_range(delimiter_range, base),
-                    tail_has_bare_cr,
-                    rows: rows_tree,
-                })),
-            })
-        }
-        BlockKind::LinkDefinition(mut def) => {
-            if base != 0 {
-                let delta = isize::try_from(base)
-                    .expect("block base fits in isize")
-                    .checked_neg()
-                    .expect("negated block base fits in isize");
-                shift_link_def(&mut def, delta);
-            }
-            Arc::new(GreenNode {
-                id: NodeId::fresh(),
-                byte_len,
-                flags: ContentFlags::LINK_DEF.union(scan_suppression_close_flags(raw_bytes)),
-                kind: GreenKind::LinkDefinition(Box::new(def)),
-            })
-        }
-        BlockKind::ThematicBreak { marker } => Arc::new(GreenNode {
-            id: NodeId::fresh(),
-            byte_len,
-            flags: ContentFlags::THEMATIC_BREAK,
-            kind: GreenKind::ThematicBreak {
-                marker: rel_range(marker, base),
-            },
-        }),
-        BlockKind::BlockQuote { .. }
-        | BlockKind::List { .. }
-        | BlockKind::FootnoteDefinition { .. } => {
-            unreachable!("container blocks are handled by build_document_green")
-        }
-    }
-}
-
-pub(crate) fn build_table_row_green(
-    source: &str,
-    row: TableRow,
-    is_header: bool,
-) -> Arc<GreenNode> {
-    let base = row.range.start();
-    let byte_len = row.range.len();
-    let raw_bytes = &source.as_bytes()[base..base + byte_len];
-    let cells: Vec<GreenTableCell> = row
-        .cells
-        .into_iter()
-        .map(|cell| GreenTableCell {
-            range: rel_range(cell.range, base),
-            content: rel_range(cell.content, base),
-        })
-        .collect();
-    Arc::new(GreenNode {
-        id: NodeId::fresh(),
-        byte_len,
-        flags: scan_html_flags(raw_bytes, false),
-        kind: GreenKind::TableRow {
-            is_header,
-            has_leading_pipe: row.has_leading_pipe,
-            cells: Arc::from(cells),
-            cell_inlines: Mutex::new(None),
-        },
-    })
+    slot_meta
 }
 
 /// Returns true if `bytes` contains a `\r` not immediately followed by `\n`.
@@ -2307,7 +1339,7 @@ pub(crate) fn collect_document_defs(
                     let mut abs = (**def).clone();
                     if base != 0 {
                         let delta = isize::try_from(base).expect("link def offset fits in isize");
-                        shift_link_def(&mut abs, delta);
+                        abs.shift(delta);
                     }
                     links.insert(abs.normalized_label.clone(), abs);
                 }
@@ -2339,7 +1371,7 @@ pub(crate) fn collect_document_defs(
 }
 
 #[inline]
-fn rel_range(
+pub(crate) fn rel_range(
     range: TextRange,
     base: usize,
 ) -> TextRange {

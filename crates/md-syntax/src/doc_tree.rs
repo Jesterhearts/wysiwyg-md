@@ -48,7 +48,6 @@ use self::green::collect_document_defs;
 use self::green::fresh_defs_key;
 use crate::ast::FrontmatterSpan;
 use crate::ast::LinkDef;
-use crate::ast::SyntaxTree;
 use crate::block::LineContainerChain;
 use crate::block::LineContainerPrefix;
 use crate::block::UnclosedFrontmatter;
@@ -153,21 +152,14 @@ impl DocumentTree {
     ) -> Self {
         let doc_len = source.byte_len();
         let (root, unclosed_frontmatter, trailing_clean_root_offset) = if doc_len == 0 {
-            let (root, trailing) = build_document_green("", &[], Vec::new(), &[], &[], options, 0);
+            let (root, trailing) = build_document_green(Vec::new(), &[], 0);
             (root, None, trailing)
         } else {
             let slice = source.slice_range(TextRange::new(0, doc_len));
             let lines = split_lines(&slice);
             let output = parse_blocks_from_lines_with_status(&slice, &lines, options, true);
-            let (root, trailing) = build_document_green(
-                &slice,
-                &lines,
-                output.doc.blocks,
-                &output.root_clean_offsets,
-                &output.top_list_item_meta,
-                options,
-                doc_len,
-            );
+            let (root, trailing) =
+                build_document_green(output.slots, &output.root_clean_offsets, doc_len);
             (root, output.unclosed_frontmatter, trailing)
         };
         let (link_defs, footnote_defs) = collect_document_defs(&root);
@@ -637,22 +629,110 @@ impl DocumentTree {
         resolve_tree_line_continuation_prefix(&self.root(), line)
     }
 
-    /// Materializes a complete legacy [`SyntaxTree`] from this `DocumentTree`
-    /// iteratively without recursion.
-    pub fn to_syntax_tree(&self) -> SyntaxTree {
-        let blocks = self
-            .root()
-            .children()
-            .into_iter()
-            .filter_map(|child| child.to_block())
-            .collect();
-        SyntaxTree {
-            range: TextRange::new(0, self.doc_len()),
-            blocks,
-            link_defs: self.link_defs(),
-            footnote_defs: Arc::clone(&self.ctx.footnote_defs),
+    /// Compares two `DocumentTree`s for full structural equality iteratively
+    /// without recursion (ignoring internal `NodeId`s and pointer identity).
+    ///
+    /// Checks document length, link and footnote definitions, and every block,
+    /// container, table cell, and resolved inline node's kind, absolute spans,
+    /// content flags, and metadata.
+    pub fn structural_eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        if self.doc_len() != other.doc_len()
+            || self.link_defs() != other.link_defs()
+            || self.footnote_defs() != other.footnote_defs()
+        {
+            return false;
+        }
+        let mut stack = vec![(self.root(), other.root())];
+        while let Some((a, b)) = stack.pop() {
+            if a.kind() != b.kind()
+                || a.range() != b.range()
+                || a.content_flags() != b.content_flags()
+                || a.child_count() != b.child_count()
+            {
+                return false;
+            }
+            let same_payload = match a.kind() {
+                SyntaxKind::Document => true,
+                SyntaxKind::Frontmatter => a.as_frontmatter() == b.as_frontmatter(),
+                SyntaxKind::Heading => {
+                    a.heading_info() == b.heading_info()
+                        && a.text_lines() == b.text_lines()
+                        && inline_list_structural_eq(&a.inlines().unwrap(), &b.inlines().unwrap())
+                }
+                SyntaxKind::Paragraph => {
+                    a.text_lines() == b.text_lines()
+                        && inline_list_structural_eq(&a.inlines().unwrap(), &b.inlines().unwrap())
+                }
+                SyntaxKind::BlockQuote => {
+                    a.blockquote_marker_ranges() == b.blockquote_marker_ranges()
+                        && a.blockquote_alert() == b.blockquote_alert()
+                }
+                SyntaxKind::List => a.list_info() == b.list_info(),
+                SyntaxKind::ListItem => a.list_item_info() == b.list_item_info(),
+                SyntaxKind::CodeBlock => {
+                    a.code_block_kind() == b.code_block_kind() && a.code_lines() == b.code_lines()
+                }
+                SyntaxKind::HtmlBlock => {
+                    a.html_block_kind() == b.html_block_kind() && a.html_lines() == b.html_lines()
+                }
+                SyntaxKind::Table => {
+                    a.table_alignments() == b.table_alignments()
+                        && a.table_delimiter_range() == b.table_delimiter_range()
+                        && a.table_has_bare_cr() == b.table_has_bare_cr()
+                }
+                SyntaxKind::TableRow => {
+                    let a_info = a.table_row_info();
+                    let b_info = b.table_row_info();
+                    a_info == b_info
+                        && a.table_cells() == b.table_cells()
+                        && (0..a_info.map_or(0, |info| info.cell_count)).all(|ci| {
+                            inline_list_structural_eq(
+                                &a.table_cell_inlines(ci).unwrap(),
+                                &b.table_cell_inlines(ci).unwrap(),
+                            )
+                        })
+                }
+                SyntaxKind::FootnoteDefinition => a.footnote_def_info() == b.footnote_def_info(),
+                SyntaxKind::LinkDefinition => a.link_def() == b.link_def(),
+                SyntaxKind::ThematicBreak => a.thematic_break_marker() == b.thematic_break_marker(),
+            };
+            if !same_payload {
+                return false;
+            }
+            for i in (0..a.child_count()).rev() {
+                stack.push((a.child(i).unwrap(), b.child(i).unwrap()));
+            }
+        }
+        true
+    }
+}
+
+fn inline_list_structural_eq(
+    a: &InlineList,
+    b: &InlineList,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut stack: Vec<(InlineNode, InlineNode)> = a.iter().zip(b.iter()).rev().collect();
+    while let Some((na, nb)) = stack.pop() {
+        if na.range() != nb.range()
+            || na.kind() != nb.kind()
+            || na.code_span_content_range() != nb.code_span_content_range()
+            || na.link_label_range() != nb.link_label_range()
+            || na.link_ref_label_range() != nb.link_ref_label_range()
+            || na.child_count() != nb.child_count()
+        {
+            return false;
+        }
+        for i in (0..na.child_count()).rev() {
+            stack.push((na.child(i).unwrap(), nb.child(i).unwrap()));
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -749,13 +829,10 @@ mod tests {
             [k]: https://example.com \"title\"\n";
 
         let tree = DocumentTree::from_str(doc, Options::extended());
-        let expected = crate::parse(doc, Options::extended());
-        let actual = tree.to_syntax_tree();
-        assert_eq!(actual, expected);
-
         let fm = tree.frontmatter().expect("frontmatter");
         assert_eq!(fm.open_fence.slice(doc), "---");
-        assert_eq!(tree.block_count(), expected.blocks.len());
+        assert_eq!(tree.block_count(), 11);
+        assert!(tree.structural_eq(&DocumentTree::from_str(doc, Options::extended())));
         assert!(
             tree.root().content_flags().contains(
                 ContentFlags::FRONTMATTER
@@ -958,11 +1035,10 @@ mod tests {
         assert_eq!(x_inl.range().slice(&deep_quotes), "x");
         assert!(x_inl.ancestors().count() >= 100);
 
-        // Iterative materialization matches full legacy parse without stack
-        // overflow.
-        let materialized = tree.to_syntax_tree();
-        let expected = crate::parse(&deep_quotes, Options::extended());
-        assert_eq!(materialized, expected);
+        // Iterative walk and structural_eq succeed without stack overflow.
+        let expected = DocumentTree::from_str(&deep_quotes, Options::extended());
+        assert!(tree.structural_eq(&expected));
+        assert!(tree.root().walk().count() >= 64);
 
         drop(x_inl);
         drop(inlines);
@@ -1404,8 +1480,8 @@ mod tests {
         }
 
         // 2. Adversarial unbalanced, cross-leaf, split-delimiter, heading-attr,
-        //    and table-cell cases match full analyze_html bit-for-bit on every
-        //    viewport slice (exercising the cold CrossBlockIndex path).
+        //    and table-cell cases match full `html_document()` bit-for-bit on
+        //    every viewport slice (exercising the cold CrossBlockIndex path).
         let adversarial = [
             "Hello <code>open `</code>`\n\nstill code\n\n</code>\n",
             "<div><p></div></p>\n\nafter\n",
@@ -1713,10 +1789,9 @@ mod tests {
         );
 
         // `blockquote_marker_ranges_in_range`, `plain_text`, and
-        // `heading_anchor` match the legacy full-parse helpers.
+        // `heading_anchor` compute exact slices and slugs.
         let bq_doc = "> # Hello **World** &amp; `code`\n> line 2\n> line 3\n";
         let bq_tree = DocumentTree::from_str(bq_doc, options);
-        let bq_full = crate::parse(bq_doc, options);
         let bq_node = bq_tree.root().child(0).unwrap();
         let line2_start = bq_doc.find("> line 2").unwrap();
         let markers = bq_node
@@ -1725,19 +1800,10 @@ mod tests {
         assert_eq!(markers.len(), 2);
         assert_eq!(markers[0].start(), line2_start);
         let h_node = bq_node.child(0).unwrap();
-        let crate::BlockKind::BlockQuote { children, .. } = &bq_full.blocks[0].kind else {
-            unreachable!()
-        };
-        let crate::BlockKind::Heading { inlines, .. } = &children[0].kind else {
-            unreachable!()
-        };
-        assert_eq!(
-            h_node.plain_text().as_deref(),
-            Some(crate::plain_text(bq_doc, inlines).as_str())
-        );
+        assert_eq!(h_node.plain_text().as_deref(), Some("Hello World & code"));
         assert_eq!(
             h_node.heading_anchor().as_deref(),
-            Some(crate::heading_anchor(bq_doc, inlines).as_str())
+            Some("hello-world--code")
         );
     }
 
@@ -1870,16 +1936,14 @@ mod tests {
         let para = tree.root().child(0).unwrap();
         let inlines = para.inlines().unwrap();
         let before = inlines.get(0).unwrap();
-        assert!(before.children_list().to_inlines().is_empty());
+        assert!(before.children_list().is_empty());
 
         let em = inlines.get(1).unwrap();
         let em_children = em.children_list();
         assert_eq!(em_children.len(), 2);
         assert_eq!(em_children.plain_text(src), "text inner");
-        let materialized = em_children.to_inlines();
-        assert_eq!(materialized.len(), 2);
-        assert_eq!(materialized[0].range.slice(src), "text ");
-        assert_eq!(materialized[1].range.slice(src), "**inner**");
+        assert_eq!(em_children.get(0).unwrap().range().slice(src), "text ");
+        assert_eq!(em_children.get(1).unwrap().range().slice(src), "**inner**");
 
         let walked_kinds: Vec<SyntaxKind> = tree.root().walk().map(|n| n.kind()).collect();
         assert_eq!(
@@ -1914,5 +1978,141 @@ mod tests {
             restored_inlines.get(2).unwrap().kind(),
             InlineNodeKind::FootnoteReference { label } if label.as_ref() == "fn"
         ));
+    }
+
+    #[test]
+    fn tree_helpers_extract_text_anchors_fallback_defs_and_block_content() {
+        let src = "# Formula $x^2$ &amp; `code`!\n\n> - Item with **bold** and ![alt](img.png)\n";
+        let tree = DocumentTree::from_str(src, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+
+        let h0 = tree.root().child(0).unwrap();
+        assert_eq!(h0.plain_text().as_deref(), Some("Formula x^2 & code!"));
+        assert_eq!(h0.heading_anchor().as_deref(), Some("formula-x2--code"));
+
+        let walked: Vec<SyntaxKind> = tree.root().walk().map(|n| n.kind()).collect();
+        // Document, Heading, BlockQuote, List, ListItem, Paragraph.
+        assert_eq!(walked.len(), 6);
+
+        let inlines = h0.inlines().unwrap();
+        assert!(
+            inlines
+                .walk()
+                .any(|inl| matches!(inl.kind(), InlineNodeKind::CodeSpan { .. }))
+        );
+
+        // Literal NUL bytes normalize to U+FFFD in rendered plain text while
+        // preserving exact source ranges.
+        let nul_src = "a\0b";
+        let nul_tree = DocumentTree::from_str(nul_src, Options::commonmark());
+        let nul_p = nul_tree.root().child(0).unwrap();
+        assert_eq!(
+            nul_p.inlines().unwrap().get(0).unwrap().range(),
+            TextRange::new(0, 3)
+        );
+        assert_eq!(nul_p.plain_text().as_deref(), Some("a\u{FFFD}b"));
+
+        // Decomposed Unicode combining marks are preserved in heading anchors.
+        let accented = "# Cafe\u{0301}\n";
+        let accented_tree = DocumentTree::from_str(accented, Options::gfm());
+        assert_eq!(
+            accented_tree
+                .root()
+                .child(0)
+                .unwrap()
+                .heading_anchor()
+                .as_deref(),
+            Some("cafe\u{0301}")
+        );
+
+        // Fallback definitions do not override local definitions and are not
+        // copied into the snippet's own link_defs/footnote_defs.
+        let doc = DocumentTree::from_str(
+            "[ext]: https://example.com/ext\n[shared]: https://example.com/outer\n\n[^fn1]: note\n",
+            Options::extended(),
+        );
+        let snippet = "[ext] [shared][^fn1]\n\n[shared]: https://example.com/local\n";
+        let stree = DocumentTree::from_str_with_defs(
+            snippet,
+            Options::extended(),
+            doc.link_defs(),
+            doc.footnote_defs_arc(),
+        );
+        assert_eq!(stree.link_defs().len(), 1);
+        assert!(stree.footnote_defs().is_empty());
+        let mut urls = Vec::new();
+        let mut footnotes = Vec::new();
+        for inl in stree.root().child(0).unwrap().inlines().unwrap().walk() {
+            match inl.kind() {
+                InlineNodeKind::Link { destination, .. } => {
+                    urls.push(destination.as_ref().to_owned());
+                }
+                InlineNodeKind::FootnoteReference { label } => {
+                    footnotes.push(label.as_ref().to_owned());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/ext".to_owned(),
+                "https://example.com/local".to_owned(),
+            ]
+        );
+        assert_eq!(footnotes, vec!["fn1".to_owned()]);
+
+        // Block detectors and content extractors (`slice_in_lines`,
+        // `code_block_content`, `html_block_content`).
+        assert!(crate::starts_atx_heading("## Heading"));
+        assert!(crate::starts_atx_heading("   #"));
+        assert!(!crate::starts_atx_heading("    # indented"));
+        assert!(!crate::starts_atx_heading("#nospace"));
+        assert_eq!(crate::thematic_break_marker("---"), Some('-'));
+        assert_eq!(crate::thematic_break_marker("  * * *  "), Some('*'));
+        assert_eq!(crate::thematic_break_marker("___"), Some('_'));
+        assert_eq!(crate::thematic_break_marker("--"), None);
+        assert_eq!(
+            crate::setext_underline_level("==="),
+            Some(crate::HeadingLevel::H1)
+        );
+        assert_eq!(
+            crate::setext_underline_level("-"),
+            Some(crate::HeadingLevel::H2)
+        );
+        assert_eq!(crate::setext_underline_level("- -"), None);
+        assert!(crate::starts_footnote_def("[^note]: body"));
+        assert!(crate::starts_footnote_def(r"[^a\]b]: body"));
+        assert!(!crate::starts_footnote_def("    [^note]: indented"));
+        assert!(!crate::starts_footnote_def("[^a b]: spaces"));
+
+        let c_src = "> line one\n> `a\n> b`\n\n    indented\n\n\n<div>\r\n  hi\r\n</div>\r\n";
+        let c_tree = DocumentTree::from_str(c_src, Options::extended());
+        let p = c_tree.root().child(0).unwrap().child(0).unwrap();
+        let code_range = p
+            .inlines()
+            .unwrap()
+            .iter()
+            .find(|i| matches!(i.kind(), InlineNodeKind::CodeSpan { .. }))
+            .unwrap()
+            .range();
+        assert_eq!(
+            crate::slice_in_lines(c_src, &p.text_lines().unwrap(), code_range),
+            "`a\nb`"
+        );
+        let cb = c_tree.root().child(1).unwrap();
+        assert_eq!(
+            crate::code_block_content(
+                c_src,
+                &cb.code_block_kind().unwrap(),
+                &cb.code_lines().unwrap()
+            ),
+            "indented\n"
+        );
+        let hb = c_tree.root().child(2).unwrap();
+        assert_eq!(
+            crate::html_block_content(c_src, &hb.html_lines().unwrap()),
+            "<div>\n  hi\n</div>"
+        );
     }
 }

@@ -1,7 +1,7 @@
-//! Incremental GitHub Flavored Markdown parser with on-demand syntax trees.
+//! Incremental GitHub Flavored Markdown parser with persistent Green-Red
+//! syntax trees.
 
 pub mod ast;
-mod ast_ops;
 pub mod block;
 pub mod doc_tree;
 pub mod html;
@@ -11,13 +11,10 @@ pub mod source;
 pub mod span;
 pub(crate) mod sum_tree;
 pub mod text;
-pub mod tree;
 
 pub use ast::Alert;
 pub use ast::AlertKind;
 pub use ast::Alignment;
-pub use ast::Block;
-pub use ast::BlockKind;
 pub use ast::CodeBlockKind;
 pub use ast::CodeLine;
 pub use ast::CodeLines;
@@ -29,21 +26,12 @@ pub use ast::HeadingLevel;
 pub use ast::HeadingStyle;
 pub use ast::HtmlBlockKind;
 pub use ast::HtmlLine;
-pub use ast::Inline;
-pub use ast::InlineKind;
 pub use ast::LinkDef;
 pub use ast::LinkKind;
-pub use ast::ListItem;
 pub use ast::ListKind;
-pub use ast::SyntaxTree;
-pub use ast::TableCell;
-pub use ast::TableRow;
 pub use ast::TaskMarker;
 pub use ast::TaskState;
 pub use ast::TextLine;
-pub use ast_ops::shift_block;
-pub use ast_ops::shift_inlines;
-pub use ast_ops::shift_link_def;
 pub use block::LeadingListItem;
 pub use block::LineContainer;
 pub use block::LineContainerChain;
@@ -88,14 +76,8 @@ pub use source::TextSource;
 pub use span::TextEdit;
 pub use span::TextRange;
 pub use text::LabelKey;
+pub use text::code_block_content;
+pub use text::heading_anchor_from_text;
+pub use text::html_block_content;
+pub use text::slice_in_lines;
 pub use text::unescape_table_pipes;
-pub use tree::code_block_content;
-pub use tree::heading_anchor;
-pub use tree::heading_anchor_from_text;
-pub use tree::html_block_content;
-pub use tree::parse;
-pub use tree::parse_with_defs;
-pub use tree::plain_text;
-pub use tree::slice_in_lines;
-pub use tree::walk_blocks;
-pub use tree::walk_inlines;

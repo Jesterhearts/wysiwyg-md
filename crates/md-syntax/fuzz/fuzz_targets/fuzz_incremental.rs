@@ -8,7 +8,6 @@ use md_syntax::DocumentTree;
 use md_syntax::Options;
 use md_syntax::TextEdit;
 use md_syntax::TextRange;
-use md_syntax::parse;
 
 /// Bit-packed `Options` flags (2 bytes instead of 15) so short fuzz runs
 /// starting from an empty corpus decode valid inputs immediately.
@@ -69,10 +68,6 @@ fuzz_target!(|input: IncrementalInput| {
     let mut doc = input.initial;
     let mut tree = DocumentTree::from_str(&doc, options);
 
-    let full = parse(&doc, options);
-    assert_eq!(tree.to_syntax_tree(), full);
-    assert_eq!(tree.block_count(), full.blocks.len());
-
     for edit in input.edits.into_iter().take(32) {
         let len = doc.len();
         let start = if len == 0 {
@@ -89,14 +84,14 @@ fuzz_target!(|input: IncrementalInput| {
         );
         tree = next_tree;
 
-        let full = parse(&doc, options);
-        assert_eq!(tree.to_syntax_tree(), full);
-        assert_eq!(tree.block_count(), full.blocks.len());
-        for (idx, block) in full.blocks.iter().enumerate() {
-            assert_eq!(tree.block_range(idx), Some(block.range));
+        let full = DocumentTree::from_str(&doc, options);
+        assert!(tree.structural_eq(&full));
+        assert_eq!(tree.block_count(), full.block_count());
+        for idx in 0..full.block_count() {
+            assert_eq!(tree.block_range(idx), full.block_range(idx));
         }
-        assert_eq!(tree.link_defs(), full.link_defs);
-        assert_eq!(*tree.footnote_defs(), *full.footnote_defs);
+        assert_eq!(tree.link_defs(), full.link_defs());
+        assert_eq!(tree.footnote_defs(), full.footnote_defs());
 
         let new_len = doc.len();
         let win_start = if new_len == 0 {
@@ -117,14 +112,15 @@ fuzz_target!(|input: IncrementalInput| {
             .map(|n| n.range())
             .collect();
         let expected_overlapping: Vec<TextRange> = full
-            .blocks
-            .iter()
-            .filter(|b| b.range.overlaps(win))
-            .map(|b| b.range)
+            .root()
+            .children()
+            .into_iter()
+            .filter(|b| b.range().overlaps(win))
+            .map(|b| b.range())
             .collect();
         assert_eq!(overlapping, expected_overlapping);
 
-        let full_html = DocumentTree::from_str(&doc, options).html_document();
+        let full_html = full.html_document();
         assert_eq!(*tree.html_document(), *full_html);
         let win_html = tree.html_in_range(win);
         let expected_win_imgs: Vec<_> = full_html

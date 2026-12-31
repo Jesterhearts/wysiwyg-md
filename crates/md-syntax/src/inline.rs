@@ -15,10 +15,10 @@ mod segment;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use arena::InlineArena;
 use arena::NodePayload;
-use autolink::expand_extended_autolinks;
 use autolink::has_extended_autolink_trigger;
 use delimiter::DelimiterStack;
 use delimiter::classify_delimiter_run;
@@ -36,30 +36,18 @@ use raw::scan_inline_html;
 use raw::scan_math_span;
 use segment::SegmentInput;
 
-use crate::ast::Block;
-use crate::ast::BlockKind;
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::LinkDef;
 use crate::ast::TextLine;
+use crate::doc_tree::green::GreenInlineSpans;
+use crate::doc_tree::green::GreenInlines;
+use crate::doc_tree::green::InlineNodeKind;
 use crate::options::Options;
 use crate::span::TextRange;
 use crate::text::LabelKey;
 
-/// Parses inline elements for a paragraph or heading from its `TextLine`
-/// segments.
-pub fn parse_inlines(
-    source: &str,
-    lines: &[TextLine],
-    link_defs: &BTreeMap<LabelKey, LinkDef>,
-    footnote_defs: &BTreeSet<LabelKey>,
-    options: Options,
-) -> Vec<Inline> {
-    parse_inlines_with_extra_defs(source, lines, link_defs, footnote_defs, None, None, options)
-}
-
-/// Parses inline elements for a paragraph or heading with optional fallback
-/// reference and footnote definitions from an enclosing document.
+/// Parses inline elements for a paragraph or heading directly into a flat BFS
+/// [`GreenInlines`] arena with optional fallback reference and footnote
+/// definitions from an enclosing document.
 pub(crate) fn parse_inlines_with_extra_defs(
     source: &str,
     lines: &[TextLine],
@@ -68,7 +56,7 @@ pub(crate) fn parse_inlines_with_extra_defs(
     extra_link_defs: Option<&BTreeMap<LabelKey, LinkDef>>,
     extra_footnote_defs: Option<&BTreeSet<LabelKey>>,
     options: Options,
-) -> Vec<Inline> {
+) -> GreenInlines {
     let input = SegmentInput::from_lines(source, lines);
     let link_ctx = LinkContext {
         link_defs,
@@ -77,32 +65,13 @@ pub(crate) fn parse_inlines_with_extra_defs(
         extra_footnote_defs,
         options,
     };
-    parse_segment(&input, link_ctx)
+    parse_segment(&input, Some(lines), link_ctx)
 }
 
-/// Parses inline elements for a single GFM table cell content range, applying
-/// GFM Section 4.10 escaped pipe (`\|`) normalization before inline
-/// recognition while preserving lossless source spans.
-pub fn parse_table_cell_inlines(
-    source: &str,
-    content: TextRange,
-    link_defs: &BTreeMap<LabelKey, LinkDef>,
-    footnote_defs: &BTreeSet<LabelKey>,
-    options: Options,
-) -> Vec<Inline> {
-    parse_table_cell_inlines_with_extra_defs(
-        source,
-        content,
-        link_defs,
-        footnote_defs,
-        None,
-        None,
-        options,
-    )
-}
-
-/// Parses inline elements for a single GFM table cell with optional fallback
-/// reference and footnote definitions from an enclosing document.
+/// Parses inline elements for a single GFM table cell directly into a flat BFS
+/// [`GreenInlines`] arena, applying GFM Section 4.10 escaped pipe (`\|`)
+/// normalization before inline recognition while preserving lossless source
+/// spans.
 pub(crate) fn parse_table_cell_inlines_with_extra_defs(
     source: &str,
     content: TextRange,
@@ -111,7 +80,7 @@ pub(crate) fn parse_table_cell_inlines_with_extra_defs(
     extra_link_defs: Option<&BTreeMap<LabelKey, LinkDef>>,
     extra_footnote_defs: Option<&BTreeSet<LabelKey>>,
     options: Options,
-) -> Vec<Inline> {
+) -> GreenInlines {
     let input = SegmentInput::from_table_cell(source, content);
     let link_ctx = LinkContext {
         link_defs,
@@ -120,100 +89,17 @@ pub(crate) fn parse_table_cell_inlines_with_extra_defs(
         extra_footnote_defs,
         options,
     };
-    parse_segment(&input, link_ctx)
-}
-
-/// Populates inline syntax trees for all paragraphs, headings, and table cells
-/// inside `blocks` iteratively (without call-stack recursion).
-pub fn populate_block_inlines(
-    source: &str,
-    blocks: &mut [Block],
-    link_defs: &BTreeMap<LabelKey, LinkDef>,
-    footnote_defs: &BTreeSet<LabelKey>,
-    options: Options,
-) {
-    let link_ctx = LinkContext {
-        link_defs,
-        footnote_defs,
-        extra_link_defs: None,
-        extra_footnote_defs: None,
-        options,
-    };
-    populate_block_inlines_with_ctx(source, blocks, link_ctx);
-}
-
-pub(crate) fn populate_block_inlines_with_fallback(
-    source: &str,
-    blocks: &mut [Block],
-    link_defs: &BTreeMap<LabelKey, LinkDef>,
-    footnote_defs: &BTreeSet<LabelKey>,
-    extra_link_defs: &BTreeMap<LabelKey, LinkDef>,
-    extra_footnote_defs: &BTreeSet<LabelKey>,
-    options: Options,
-) {
-    let link_ctx = LinkContext {
-        link_defs,
-        footnote_defs,
-        extra_link_defs: (!extra_link_defs.is_empty()).then_some(extra_link_defs),
-        extra_footnote_defs: (!extra_footnote_defs.is_empty()).then_some(extra_footnote_defs),
-        options,
-    };
-    populate_block_inlines_with_ctx(source, blocks, link_ctx);
-}
-
-fn populate_block_inlines_with_ctx(
-    source: &str,
-    blocks: &mut [Block],
-    link_ctx: LinkContext<'_>,
-) {
-    let mut stack: Vec<&mut Block> = blocks.iter_mut().rev().collect();
-    while let Some(block) = stack.pop() {
-        match &mut block.kind {
-            BlockKind::Paragraph { lines, inlines } => {
-                let input = SegmentInput::from_lines(source, lines);
-                *inlines = parse_segment(&input, link_ctx);
-            }
-            BlockKind::Heading { lines, inlines, .. } => {
-                let input = SegmentInput::from_lines(source, lines);
-                *inlines = parse_segment(&input, link_ctx);
-            }
-            BlockKind::Table { header, rows, .. } => {
-                for cell in &mut header.cells {
-                    let input = SegmentInput::from_table_cell(source, cell.content);
-                    cell.inlines = parse_segment(&input, link_ctx);
-                }
-                for row in rows {
-                    for cell in &mut row.cells {
-                        let input = SegmentInput::from_table_cell(source, cell.content);
-                        cell.inlines = parse_segment(&input, link_ctx);
-                    }
-                }
-            }
-            BlockKind::BlockQuote { children, .. }
-            | BlockKind::FootnoteDefinition { children, .. } => {
-                stack.extend(children.iter_mut().rev());
-            }
-            BlockKind::List { items, .. } => {
-                for item in items.iter_mut().rev() {
-                    stack.extend(item.children.iter_mut().rev());
-                }
-            }
-            BlockKind::Frontmatter { .. }
-            | BlockKind::CodeBlock { .. }
-            | BlockKind::HtmlBlock { .. }
-            | BlockKind::LinkDefinition(_)
-            | BlockKind::ThematicBreak { .. } => {}
-        }
-    }
+    parse_segment(&input, None, link_ctx)
 }
 
 fn parse_segment(
     input: &SegmentInput<'_>,
+    lines: Option<&[TextLine]>,
     link_ctx: LinkContext<'_>,
-) -> Vec<Inline> {
+) -> GreenInlines {
     let buf = input.as_str();
     if buf.is_empty() {
-        return Vec::new();
+        return GreenInlines::empty();
     }
 
     let options = link_ctx.options;
@@ -243,14 +129,16 @@ fn parse_segment(
                 let (ticks, matched) = scan_code_span(input, pos, &mut caches);
                 if let Some(cs) = matched {
                     let range = input.map_range(pos, cs.end_pos);
-                    arena.push_leaf(
+                    arena.push_leaf_with_spans(
                         range,
                         pos,
                         cs.end_pos,
-                        InlineKind::CodeSpan {
+                        InlineNodeKind::CodeSpan {
                             ticks: cs.ticks,
+                            value: Arc::from(cs.value),
+                        },
+                        GreenInlineSpans::CodeSpan {
                             content_range: cs.content_range,
-                            value: cs.value,
                         },
                     );
                     discount_closes(bytes, pos, cs.end_pos, &mut remaining_closes);
@@ -279,7 +167,9 @@ fn parse_segment(
                         input.map_range(pos, end_pos),
                         pos,
                         end_pos,
-                        InlineKind::Entity { decoded },
+                        InlineNodeKind::Entity {
+                            decoded: Arc::from(decoded),
+                        },
                     );
                     pos = end_pos;
                 } else {
@@ -288,8 +178,16 @@ fn parse_segment(
                 }
             }
             b'<' => {
-                if let Some((kind, end_pos)) = scan_angle_autolink(input, pos, &mut caches) {
-                    arena.push_leaf(input.map_range(pos, end_pos), pos, end_pos, kind);
+                if let Some(autolink) = scan_angle_autolink(input, pos, &mut caches) {
+                    let end_pos = autolink.end_pos;
+                    arena.push_autolink(
+                        input.map_range(pos, end_pos),
+                        pos,
+                        end_pos,
+                        autolink.kind,
+                        autolink.spans,
+                        autolink.children,
+                    );
                     // CommonMark 6.3: angle autolinks are links and prevent
                     // enclosing `[` openers from creating nested links.
                     brackets.deactivate_links();
@@ -300,7 +198,7 @@ fn parse_segment(
                         input.map_range(pos, end_pos),
                         pos,
                         end_pos,
-                        InlineKind::InlineHtml,
+                        InlineNodeKind::InlineHtml,
                     );
                     discount_closes(bytes, pos, end_pos, &mut remaining_closes);
                     pos = end_pos;
@@ -322,7 +220,9 @@ fn parse_segment(
                         input.map_range(pos, end_pos),
                         pos,
                         end_pos,
-                        InlineKind::FootnoteReference { label },
+                        InlineNodeKind::FootnoteReference {
+                            label: Arc::from(label),
+                        },
                     );
                     // Footnote references act as clickable navigation links
                     // and prevent enclosing `[` openers from creating nested
@@ -362,7 +262,9 @@ fn parse_segment(
                         input.map_range(pos + 1, end_pos),
                         pos + 1,
                         end_pos,
-                        InlineKind::FootnoteReference { label },
+                        InlineNodeKind::FootnoteReference {
+                            label: Arc::from(label),
+                        },
                     );
                     brackets.deactivate_links();
                     discount_closes(bytes, pos + 1, end_pos, &mut remaining_closes);
@@ -429,7 +331,7 @@ fn parse_segment(
                 text_pieces.clear();
                 input.split_text_pieces(start, pos, &mut text_pieces);
                 for (range, p_start, p_end, kind) in text_pieces.drain(..) {
-                    if matches!(kind, InlineKind::Text) {
+                    if matches!(kind, InlineNodeKind::Text) {
                         arena.push_text(range, p_start, p_end);
                     } else {
                         arena.push_leaf(range, p_start, p_end, kind);
@@ -440,15 +342,8 @@ fn parse_segment(
     }
 
     process_emphasis(&mut arena, &mut delims, input, None, options);
-    let mut inlines = arena.materialize();
-
-    // Expand all GFM Section 6.9 extended autolinks (`http://`, `https://`,
-    // `www.`, `mailto:`, `xmpp:`, bare emails) strictly AFTER emphasis and
-    // bracket resolution in a single O(N) post-pass.
-    if options.autolinks && has_extended_autolink_trigger(buf) {
-        expand_extended_autolinks(input.source(), &mut inlines);
-    }
-    inlines
+    let expand_autolinks = options.autolinks && has_extended_autolink_trigger(buf);
+    arena.materialize_green(input.source(), lines, expand_autolinks)
 }
 
 fn discount_closes(
@@ -498,7 +393,7 @@ fn handle_backslash(
                 range,
                 pos,
                 pos + 2,
-                InlineKind::HardBreak { backslash: true },
+                InlineNodeKind::HardBreak { backslash: true },
             );
             return next_pos;
         }
@@ -508,7 +403,7 @@ fn handle_backslash(
                 input.map_range(pos, end),
                 pos,
                 end,
-                InlineKind::Escape { ch: next as char },
+                InlineNodeKind::Escape { ch: next as char },
             );
             return end;
         }
@@ -533,7 +428,10 @@ fn handle_newline(
     if let Some(tail_idx) = arena.tail
         && matches!(
             arena.nodes[tail_idx].payload,
-            NodePayload::Leaf(InlineKind::Text)
+            NodePayload::Leaf {
+                kind: InlineNodeKind::Text,
+                ..
+            }
         )
         && arena.nodes[tail_idx].buf_end == pos
     {
@@ -561,9 +459,9 @@ fn handle_newline(
     }
 
     let kind = if trailing_spaces >= 2 {
-        InlineKind::HardBreak { backslash: false }
+        InlineNodeKind::HardBreak { backslash: false }
     } else {
-        InlineKind::SoftBreak
+        InlineNodeKind::SoftBreak
     };
     let range = input.map_range(break_buf_start, pos + 1);
     arena.push_leaf(range, break_buf_start, pos + 1, kind);
@@ -576,42 +474,74 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use super::parse_inlines;
-    use super::parse_table_cell_inlines;
-    use super::populate_block_inlines;
-    use crate::ast::BlockKind;
-    use crate::ast::Inline;
-    use crate::ast::InlineKind;
+    use super::parse_inlines_with_extra_defs;
+    use super::parse_table_cell_inlines_with_extra_defs;
+    use crate::ast::LinkDef;
     use crate::ast::LinkKind;
     use crate::ast::TextLine;
-    use crate::block::parse_blocks;
+    use crate::doc_tree::DocumentTree;
+    use crate::doc_tree::InlineList;
+    use crate::doc_tree::InlineNode;
+    use crate::doc_tree::InlineNodeKind;
     use crate::options::Options;
     use crate::span::TextRange;
+    use crate::text::LabelKey;
 
-    fn parse_doc(
-        src: &str,
+    fn parse_inlines(
+        source: &str,
+        lines: &[TextLine],
+        link_defs: &BTreeMap<LabelKey, LinkDef>,
+        footnote_defs: &BTreeSet<LabelKey>,
         options: Options,
-    ) -> Vec<crate::ast::Block> {
-        let mut doc = parse_blocks(src, options);
-        populate_block_inlines(
-            src,
-            &mut doc.blocks,
-            &doc.link_defs,
-            &doc.footnote_defs,
+    ) -> InlineList {
+        let green = parse_inlines_with_extra_defs(
+            source,
+            lines,
+            link_defs,
+            footnote_defs,
+            None,
+            None,
             options,
         );
-        doc.blocks
+        InlineList::new_root(Arc::new(green), 0)
+    }
+
+    fn parse_table_cell_inlines(
+        source: &str,
+        content: TextRange,
+        link_defs: &BTreeMap<LabelKey, LinkDef>,
+        footnote_defs: &BTreeSet<LabelKey>,
+        options: Options,
+    ) -> InlineList {
+        let green = parse_table_cell_inlines_with_extra_defs(
+            source,
+            content,
+            link_defs,
+            footnote_defs,
+            None,
+            None,
+            options,
+        );
+        InlineList::new_root(Arc::new(green), 0)
     }
 
     fn first_para_inlines(
         src: &str,
         options: Options,
-    ) -> Vec<Inline> {
-        let mut blocks = parse_doc(src, options);
-        match &mut blocks[0].kind {
-            BlockKind::Paragraph { inlines, .. } => std::mem::take(inlines),
-            other => panic!("expected paragraph, got {other:?}"),
-        }
+    ) -> InlineList {
+        DocumentTree::from_str(src, options)
+            .root()
+            .child(0)
+            .expect("first block")
+            .inlines()
+            .expect("paragraph inlines")
+    }
+
+    fn at(
+        list: &InlineList,
+        idx: usize,
+    ) -> InlineNode {
+        list.get(idx).expect("inline in bounds")
     }
 
     #[test]
@@ -619,61 +549,65 @@ mod tests {
         let inlines =
             first_para_inlines("*a* **b** ***c*** foo_bar_baz a*b*c", Options::commonmark());
         assert!(matches!(
-            inlines[0].kind,
-            InlineKind::Emphasis { marker: b'*', .. }
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Emphasis { marker: b'*' }
         ));
         assert!(matches!(
-            inlines[2].kind,
-            InlineKind::Strong { marker: b'*', .. }
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Strong { marker: b'*' }
         ));
         // `***c***` nests Strong inside Emphasis.
-        let InlineKind::Emphasis {
-            marker: b'*',
-            children,
-        } = &inlines[4].kind
-        else {
-            panic!("expected emphasis wrapping strong");
-        };
+        let em = at(&inlines, 4);
         assert!(matches!(
-            children[0].kind,
-            InlineKind::Strong { marker: b'*', .. }
+            em.kind(),
+            InlineNodeKind::Emphasis { marker: b'*' }
+        ));
+        assert!(matches!(
+            em.child(0).unwrap().kind(),
+            InlineNodeKind::Strong { marker: b'*' }
         ));
         // `foo_bar_baz` stays plain text while `a*b*c` has intraword emphasis.
-        assert!(matches!(inlines[5].kind, InlineKind::Text));
+        assert!(matches!(at(&inlines, 5).kind(), InlineNodeKind::Text));
         assert!(matches!(
-            inlines[6].kind,
-            InlineKind::Emphasis { marker: b'*', .. }
+            at(&inlines, 6).kind(),
+            InlineNodeKind::Emphasis { marker: b'*' }
         ));
     }
 
     #[test]
     fn parses_code_spans_entities_escapes_and_line_breaks() {
         let src = "> `a\n>   b` &amp; \\*x  \n> y\\\n> z\n";
-        let blocks = parse_doc(src, Options::commonmark());
-        let BlockKind::BlockQuote { children, .. } = &blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
-            panic!("expected paragraph");
-        };
+        let tree = DocumentTree::from_str(src, Options::commonmark());
+        let inlines = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .inlines()
+            .unwrap();
         // Code span preserves continuation indentation (`a   b`).
-        let InlineKind::CodeSpan { ticks, value, .. } = &inlines[0].kind else {
-            panic!("expected code span, got {:?}", inlines[0]);
+        let n0 = at(&inlines, 0);
+        let InlineNodeKind::CodeSpan { ticks, value } = n0.kind() else {
+            panic!("expected code span, got {n0:?}");
         };
         assert_eq!(*ticks, 1);
-        assert_eq!(value, "a   b");
+        assert_eq!(value.as_ref(), "a   b");
         assert!(matches!(
-            &inlines[2].kind,
-            InlineKind::Entity { decoded } if decoded == "&"
-        ));
-        assert!(matches!(inlines[4].kind, InlineKind::Escape { ch: '*' }));
-        assert!(matches!(
-            inlines[6].kind,
-            InlineKind::HardBreak { backslash: false }
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == "&"
         ));
         assert!(matches!(
-            inlines[8].kind,
-            InlineKind::HardBreak { backslash: true }
+            at(&inlines, 4).kind(),
+            InlineNodeKind::Escape { ch: '*' }
+        ));
+        assert!(matches!(
+            at(&inlines, 6).kind(),
+            InlineNodeKind::HardBreak { backslash: false }
+        ));
+        assert!(matches!(
+            at(&inlines, 8).kind(),
+            InlineNodeKind::HardBreak { backslash: true }
         ));
     }
 
@@ -686,27 +620,23 @@ mod tests {
             "[ref]: https://ref.test 'title'\n",
             "[^fn1]: footnote\n",
         );
-        let blocks = parse_doc(src, Options::extended());
-        let BlockKind::Paragraph { inlines, .. } = &blocks[0].kind else {
-            panic!("expected paragraph");
-        };
+        let inlines = first_para_inlines(src, Options::extended());
         let mut kinds = Vec::new();
-        for node in inlines {
-            match &node.kind {
-                InlineKind::Link {
+        for node in inlines.iter() {
+            match node.kind() {
+                InlineNodeKind::Link {
                     kind,
                     destination,
                     title,
-                    ..
                 } => kinds.push((
                     *kind,
                     destination.to_string(),
                     title.as_deref().map(str::to_owned),
                 )),
-                InlineKind::Image {
+                InlineNodeKind::Image {
                     kind, destination, ..
                 } => kinds.push((*kind, format!("IMG:{destination}"), None)),
-                InlineKind::FootnoteReference { label } => {
+                InlineNodeKind::FootnoteReference { label } => {
                     kinds.push((LinkKind::ShortcutReference, format!("FN:{label}"), None))
                 }
                 _ => {}
@@ -743,8 +673,8 @@ mod tests {
         // Unresolved `[^a&amp;b]` preserves its decoded entity instead of being
         // discarded as a footnote reference.
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Entity { decoded } if decoded == "&"
+            n.kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == "&"
         )));
     }
 
@@ -752,34 +682,33 @@ mod tests {
     fn forbids_links_inside_links_including_angle_autolinks_but_allows_images() {
         let nested_link = "[[inner](a)](b)";
         let inlines = first_para_inlines(nested_link, Options::commonmark());
-        assert!(matches!(inlines[0].kind, InlineKind::Text));
+        assert!(matches!(at(&inlines, 0).kind(), InlineNodeKind::Text));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "a"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "a"
         ));
 
         let nested_autolink = "[<https://example.com>](outer)";
         let inlines = first_para_inlines(nested_autolink, Options::commonmark());
-        assert!(matches!(inlines[0].kind, InlineKind::Text));
+        assert!(matches!(at(&inlines, 0).kind(), InlineNodeKind::Text));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Link {
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::Autolink,
                 destination,
                 ..
             } if destination.as_ref() == "https://example.com"
         ));
-        assert!(matches!(inlines[2].kind, InlineKind::Text));
+        assert!(matches!(at(&inlines, 2).kind(), InlineNodeKind::Text));
 
         let img_with_autolink = "![<https://example.com>](img.png)";
         let inlines = first_para_inlines(img_with_autolink, Options::commonmark());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Image { children, .. } = &inlines[0].kind else {
-            panic!("expected image wrapping autolink");
-        };
+        let n0 = at(&inlines, 0);
+        assert!(matches!(n0.kind(), InlineNodeKind::Image { .. }));
         assert!(matches!(
-            children[0].kind,
-            InlineKind::Link {
+            n0.child(0).unwrap().kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::Autolink,
                 ..
             }
@@ -788,16 +717,15 @@ mod tests {
         let img_in_link = "[![pic](p.png)](https://ex.com)";
         let inlines = first_para_inlines(img_in_link, Options::commonmark());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Link {
-            destination,
-            children,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected outer link");
-        };
-        assert_eq!(destination.as_ref(), "https://ex.com");
-        assert!(matches!(children[0].kind, InlineKind::Image { .. }));
+        let n0 = at(&inlines, 0);
+        assert!(matches!(
+            n0.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://ex.com"
+        ));
+        assert!(matches!(
+            n0.child(0).unwrap().kind(),
+            InlineNodeKind::Image { .. }
+        ));
     }
 
     #[test]
@@ -805,14 +733,14 @@ mod tests {
         // GFM mode: both `~` and `~~` are strikethrough.
         let gfm = first_para_inlines("~one~ ~~two~~ ~~~three~~~", Options::gfm());
         assert!(matches!(
-            gfm[0].kind,
-            InlineKind::Strikethrough { marker_len: 1, .. }
+            at(&gfm, 0).kind(),
+            InlineNodeKind::Strikethrough { marker_len: 1 }
         ));
         assert!(matches!(
-            gfm[2].kind,
-            InlineKind::Strikethrough { marker_len: 2, .. }
+            at(&gfm, 2).kind(),
+            InlineNodeKind::Strikethrough { marker_len: 2 }
         ));
-        assert!(matches!(gfm[3].kind, InlineKind::Text));
+        assert!(matches!(at(&gfm, 3).kind(), InlineNodeKind::Text));
 
         // Extended mode: `~` is subscript, `~~` is strikethrough, plus `^`,
         // `++`, `==`, `$`, and `$$`.
@@ -822,35 +750,35 @@ mod tests {
         );
         assert!(
             ext.iter()
-                .any(|n| matches!(n.kind, InlineKind::Subscript { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Subscript))
         );
         assert!(
             ext.iter()
-                .any(|n| matches!(n.kind, InlineKind::Superscript { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Superscript))
         );
         assert!(
             ext.iter()
-                .any(|n| matches!(n.kind, InlineKind::Strikethrough { marker_len: 2, .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Strikethrough { marker_len: 2 }))
         );
         assert!(
             ext.iter()
-                .any(|n| matches!(n.kind, InlineKind::Insert { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Insert))
         );
         assert!(
             ext.iter()
-                .any(|n| matches!(n.kind, InlineKind::Highlight { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Highlight))
         );
-        let inline_maths: Vec<&str> = ext
+        let inline_maths: Vec<String> = ext
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::InlineMath { latex } => Some(latex.as_str()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::InlineMath { latex } => Some(latex.to_string()),
                 _ => None,
             })
             .collect();
         assert_eq!(inline_maths, vec!["a+b", "x"]);
         assert!(ext.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::DisplayMath { latex } if latex == "c^2"
+            n.kind(),
+            InlineNodeKind::DisplayMath { latex } if latex.as_ref() == "c^2"
         )));
 
         // Adjacent math spans can share a `$` run (the closer consumes its
@@ -858,26 +786,26 @@ mod tests {
         // opener).
         let adj = "$x$$y$ and $$z$$ plus $$a$$$$b$$ and $p$$$q$$ and $$r$$$s$";
         let adj_inlines = first_para_inlines(adj, Options::extended());
-        let math_nodes: Vec<(bool, &str)> = adj_inlines
+        let math_nodes: Vec<(bool, String)> = adj_inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::InlineMath { latex } => Some((false, latex.as_str())),
-                InlineKind::DisplayMath { latex } => Some((true, latex.as_str())),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::InlineMath { latex } => Some((false, latex.to_string())),
+                InlineNodeKind::DisplayMath { latex } => Some((true, latex.to_string())),
                 _ => None,
             })
             .collect();
         assert_eq!(
             math_nodes,
             vec![
-                (false, "x"),
-                (false, "y"),
-                (true, "z"),
-                (true, "a"),
-                (true, "b"),
-                (false, "p"),
-                (true, "q"),
-                (true, "r"),
-                (false, "s"),
+                (false, "x".to_owned()),
+                (false, "y".to_owned()),
+                (true, "z".to_owned()),
+                (true, "a".to_owned()),
+                (true, "b".to_owned()),
+                (false, "p".to_owned()),
+                (true, "q".to_owned()),
+                (true, "r".to_owned()),
+                (false, "s".to_owned()),
             ]
         );
 
@@ -885,8 +813,8 @@ mod tests {
         let adj_fn = "See [^$id](a)$$y$\n\n[^$id]: def\n";
         let adj_fn_inlines = first_para_inlines(adj_fn, Options::extended());
         assert!(adj_fn_inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::FootnoteReference { label } if label == "$id"
+            n.kind(),
+            InlineNodeKind::FootnoteReference { label } if label.as_ref() == "$id"
         )));
     }
 
@@ -915,14 +843,14 @@ mod tests {
         );
         let inlines = first_para_inlines(src, Options::gfm());
         let mut links: Vec<(LinkKind, String)> = Vec::new();
-        let mut stack: Vec<&Inline> = inlines.iter().rev().collect();
+        let mut stack: Vec<InlineNode> = inlines.iter().rev().collect();
         while let Some(node) = stack.pop() {
-            match &node.kind {
-                InlineKind::Link {
+            match node.kind() {
+                InlineNodeKind::Link {
                     kind, destination, ..
                 } => links.push((*kind, destination.to_string())),
-                InlineKind::Emphasis { children, .. } | InlineKind::Strong { children, .. } => {
-                    stack.extend(children.iter().rev());
+                InlineNodeKind::Emphasis { .. } | InlineNodeKind::Strong { .. } => {
+                    stack.extend(node.children().rev());
                 }
                 _ => {}
             }
@@ -994,35 +922,36 @@ mod tests {
         assert!(
             inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::InlineHtml))
+                .any(|n| matches!(n.kind(), InlineNodeKind::InlineHtml))
         );
-        assert!(
-            inlines.iter().any(
-                |n| matches!(&n.kind, InlineKind::Entity { decoded } if decoded == "\u{00A9}")
-            )
-        );
+        assert!(inlines.iter().any(
+            |n| matches!(n.kind(), InlineNodeKind::Entity { decoded } if decoded.as_ref() == "\u{00A9}")
+        ));
 
         // Table-cell escaped pipe `\|` inside an extended URL autolink decodes
         // to `|` in the destination while preserving the `Escape` child span.
         let table = "| https://example.com/a\\|b |\n| --- |\n";
-        let blocks = parse_doc(table, Options::gfm());
-        let BlockKind::Table { header, .. } = &blocks[0].kind else {
-            panic!("expected table");
-        };
-        let InlineKind::Link {
-            kind: LinkKind::ExtendedAutolink,
-            destination,
-            children,
-            ..
-        } = &header.cells[0].inlines[0].kind
-        else {
-            panic!("expected extended autolink in table cell");
-        };
-        assert_eq!(destination.as_ref(), "https://example.com/a|b");
+        let tree = DocumentTree::from_str(table, Options::gfm());
+        let cell_inlines = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .table_header()
+            .unwrap()
+            .table_cell_inlines(0)
+            .unwrap();
+        let link = at(&cell_inlines, 0);
+        assert!(matches!(
+            link.kind(),
+            InlineNodeKind::Link {
+                kind: LinkKind::ExtendedAutolink,
+                destination,
+                ..
+            } if destination.as_ref() == "https://example.com/a|b"
+        ));
         assert!(
-            children
-                .iter()
-                .any(|c| matches!(c.kind, InlineKind::Escape { ch: '|' }))
+            link.children()
+                .any(|c| matches!(c.kind(), InlineNodeKind::Escape { ch: '|' }))
         );
     }
 
@@ -1031,19 +960,21 @@ mod tests {
         // Repeated reference links share the underlying `Arc<str>` allocation.
         let shared = "[r] [r]\n\n[r]: https://example.com/very-long \"Shared\"\n";
         let inlines = first_para_inlines(shared, Options::commonmark());
-        let InlineKind::Link {
+        let n0 = at(&inlines, 0);
+        let InlineNodeKind::Link {
             destination: d1,
             title: t1,
             ..
-        } = &inlines[0].kind
+        } = n0.kind()
         else {
             panic!("expected first link");
         };
-        let InlineKind::Link {
+        let n2 = at(&inlines, 2);
+        let InlineNodeKind::Link {
             destination: d2,
             title: t2,
             ..
-        } = &inlines[2].kind
+        } = n2.kind()
         else {
             panic!("expected second link");
         };
@@ -1058,23 +989,22 @@ mod tests {
             "| --- | --- | --- | --- | --- | --- |\n\n",
             "[a|b]: /pipe\n",
         );
-        let blocks = parse_doc(table, Options::gfm());
-        let BlockKind::Table { header, .. } = &blocks[0].kind else {
-            panic!("expected table");
-        };
-        for cell in &header.cells[0..3] {
+        let tree = DocumentTree::from_str(table, Options::gfm());
+        let header = tree.root().child(0).unwrap().table_header().unwrap();
+        for ci in 0..3 {
+            let cell = header.table_cell_inlines(ci).unwrap();
             assert!(matches!(
-                &cell.inlines[0].kind,
-                InlineKind::Link { destination, .. } if destination.as_ref() == "/pipe"
+                at(&cell, 0).kind(),
+                InlineNodeKind::Link { destination, .. } if destination.as_ref() == "/pipe"
             ));
         }
         assert!(matches!(
-            &header.cells[3].inlines[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "a|b"
+            at(&header.table_cell_inlines(3).unwrap(), 0).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "a|b"
         ));
         assert!(matches!(
-            &header.cells[4].inlines[0].kind,
-            InlineKind::Link {
+            at(&header.table_cell_inlines(4).unwrap(), 0).kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::EmailAutolink,
                 destination,
                 ..
@@ -1082,19 +1012,21 @@ mod tests {
         ));
         // Plain `a\|b` in table cell keeps lossless `Text` + `Escape('|')` +
         // `Text`.
-        assert_eq!(header.cells[5].inlines.len(), 3);
-        assert_eq!(header.cells[5].inlines[0].range.slice(table), "a");
+        let c5 = header.table_cell_inlines(5).unwrap();
+        assert_eq!(c5.len(), 3);
+        assert_eq!(at(&c5, 0).range().slice(table), "a");
         assert!(matches!(
-            header.cells[5].inlines[1].kind,
-            InlineKind::Escape { ch: '|' }
+            at(&c5, 1).kind(),
+            InlineNodeKind::Escape { ch: '|' }
         ));
-        assert_eq!(header.cells[5].inlines[1].range.slice(table), "\\|");
-        assert_eq!(header.cells[5].inlines[2].range.slice(table), "b");
+        assert_eq!(at(&c5, 1).range().slice(table), "\\|");
+        assert_eq!(at(&c5, 2).range().slice(table), "b");
 
         // Multiline inline link title strips continuation indentation.
         let inline_title = "[a](/url \"first\n    second\")\n";
         let inlines = first_para_inlines(inline_title, Options::commonmark());
-        let InlineKind::Link { title, .. } = &inlines[0].kind else {
+        let n0 = at(&inlines, 0);
+        let InlineNodeKind::Link { title, .. } = n0.kind() else {
             panic!("expected link");
         };
         assert_eq!(title.as_deref(), Some("first\nsecond"));
@@ -1103,44 +1035,40 @@ mod tests {
         // autolinks and delimiter flanking classification.
         let nul_links = "<https://a.test/x\0y> https://b.test/x\0y";
         let inlines = first_para_inlines(nul_links, Options::gfm());
-        let InlineKind::Link {
-            kind: LinkKind::Autolink,
-            destination: d_angle,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected angle autolink with NUL");
-        };
-        assert_eq!(d_angle.as_ref(), "https://a.test/x\u{FFFD}y");
-        let InlineKind::Link {
-            kind: LinkKind::ExtendedAutolink,
-            destination: d_ext,
-            ..
-        } = &inlines[2].kind
-        else {
-            panic!("expected extended autolink with NUL");
-        };
-        assert_eq!(d_ext.as_ref(), "https://b.test/x\u{FFFD}y");
+        assert!(matches!(
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link {
+                kind: LinkKind::Autolink,
+                destination,
+                ..
+            } if destination.as_ref() == "https://a.test/x\u{FFFD}y"
+        ));
+        assert!(matches!(
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Link {
+                kind: LinkKind::ExtendedAutolink,
+                destination,
+                ..
+            } if destination.as_ref() == "https://b.test/x\u{FFFD}y"
+        ));
 
         let nul_flank = first_para_inlines("foo*\0bar*", Options::commonmark());
         assert_eq!(nul_flank.len(), 1);
-        assert!(matches!(nul_flank[0].kind, InlineKind::Text));
+        assert!(matches!(at(&nul_flank, 0).kind(), InlineNodeKind::Text));
     }
 
     #[test]
     fn handles_pathological_table_brackets_malformed_domains_and_deep_nesting_linearly() {
         let table = "| `f\\|oo` | $a\\|b$ |\n| --- | --- |\n";
-        let blocks = parse_doc(table, Options::extended());
-        let BlockKind::Table { header, .. } = &blocks[0].kind else {
-            panic!("expected table");
-        };
+        let tree = DocumentTree::from_str(table, Options::extended());
+        let header = tree.root().child(0).unwrap().table_header().unwrap();
         assert!(matches!(
-            &header.cells[0].inlines[0].kind,
-            InlineKind::CodeSpan { value, .. } if value == "f|oo"
+            at(&header.table_cell_inlines(0).unwrap(), 0).kind(),
+            InlineNodeKind::CodeSpan { value, .. } if value.as_ref() == "f|oo"
         ));
         assert!(matches!(
-            &header.cells[1].inlines[0].kind,
-            InlineKind::InlineMath { latex } if latex == "a|b"
+            at(&header.table_cell_inlines(1).unwrap(), 0).kind(),
+            InlineNodeKind::InlineMath { latex } if latex.as_ref() == "a|b"
         ));
 
         // Nested table cell brackets around escaped pipes parse in linear time.
@@ -1170,7 +1098,7 @@ mod tests {
         assert!(
             !domain_inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
 
         // Deeply nested emphasis parses iteratively without stack overflow.
@@ -1195,13 +1123,13 @@ mod tests {
         let adj = "[see https://a.test]x[(https://b.test)]";
         let inlines = first_para_inlines(adj, Options::gfm());
         let mut prev_end = 0usize;
-        for node in &inlines {
-            assert!(node.range.start() >= prev_end);
-            prev_end = node.range.end();
+        for node in inlines.iter() {
+            assert!(node.range().start() >= prev_end);
+            prev_end = node.range().end();
         }
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link {
+            n.kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::ExtendedAutolink,
                 ..
             }
@@ -1214,8 +1142,8 @@ mod tests {
         let inlines = first_para_inlines(deferred_param, Options::gfm());
         let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.to_string()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -1228,8 +1156,8 @@ mod tests {
         let links_of = |s: &str| -> Vec<String> {
             first_para_inlines(s, Options::gfm())
                 .iter()
-                .filter_map(|n| match &n.kind {
-                    InlineKind::Link { destination, .. } => Some(destination.to_string()),
+                .filter_map(|n| match n.kind() {
+                    InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                     _ => None,
                 })
                 .collect()
@@ -1240,8 +1168,8 @@ mod tests {
         let repeated_images = format!("[ {}[ok](u)", "https://a.b/![]( [a) ".repeat(2000));
         let rep_inlines = first_para_inlines(&repeated_images, Options::gfm());
         assert!(rep_inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "u"
+            n.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "u"
         )));
 
         // An unmatched inner bracket inside a valid outer link keeps the outer
@@ -1249,20 +1177,18 @@ mod tests {
         let nested_unmatched = "[outer [unmatched] https://example.com](https://other.com)";
         let inlines = first_para_inlines(nested_unmatched, Options::gfm());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Link {
-            kind: LinkKind::Inline,
-            destination,
-            children,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected single outer link");
-        };
-        assert_eq!(destination.as_ref(), "https://other.com");
+        let n0 = at(&inlines, 0);
+        assert!(matches!(
+            n0.kind(),
+            InlineNodeKind::Link {
+                kind: LinkKind::Inline,
+                destination,
+                ..
+            } if destination.as_ref() == "https://other.com"
+        ));
         assert!(
-            !children
-                .iter()
-                .any(|c| matches!(c.kind, InlineKind::Link { .. }))
+            !n0.children()
+                .any(|c| matches!(c.kind(), InlineNodeKind::Link { .. }))
         );
     }
 
@@ -1276,7 +1202,7 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
 
         // Defined footnote labels containing `$`, backticks, or angle
@@ -1290,18 +1216,18 @@ mod tests {
             ("See [^`id](a) and [^`id].\n\n[^`id]: definition\n", "`id"),
         ] {
             let inlines = first_para_inlines(src, Options::extended());
-            let fn_labels: Vec<&str> = inlines
+            let fn_labels: Vec<String> = inlines
                 .iter()
-                .filter_map(|n| match &n.kind {
-                    InlineKind::FootnoteReference { label } => Some(label.as_str()),
+                .filter_map(|n| match n.kind() {
+                    InlineNodeKind::FootnoteReference { label } => Some(label.to_string()),
                     _ => None,
                 })
                 .collect();
             assert_eq!(fn_labels, vec![expected_label, expected_label], "{src}");
             assert!(
                 !inlines.iter().any(|n| matches!(
-                    n.kind,
-                    InlineKind::InlineMath { .. } | InlineKind::CodeSpan { .. }
+                    n.kind(),
+                    InlineNodeKind::InlineMath { .. } | InlineNodeKind::CodeSpan { .. }
                 )),
                 "{src}"
             );
@@ -1310,29 +1236,29 @@ mod tests {
         let fn_angle_non_link = "See [^<http://a>](b).\n\n[^<http://a>]: def\n";
         let inlines = first_para_inlines(fn_angle_non_link, Options::extended());
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::FootnoteReference { label } if label == "<http://a>"
+            n.kind(),
+            InlineNodeKind::FootnoteReference { label } if label.as_ref() == "<http://a>"
         )));
 
         let img_with_angle = "See ![^<http://a>](b).\n\n[^<http://a>]: def\n";
         let inlines = first_para_inlines(img_with_angle, Options::extended());
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Image { destination, .. } if destination.as_ref() == "b"
+            n.kind(),
+            InlineNodeKind::Image { destination, .. } if destination.as_ref() == "b"
         )));
 
         let viable_math_link = "See [^$id$](a).\n\n[^$id$]: def\n";
         let inlines = first_para_inlines(viable_math_link, Options::extended());
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "a"
+            n.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "a"
         )));
 
         let shortcut_before_nonviable_fn = "[ref][^$id](a) and [^$id].\n\n[ref]: /r\n[^$id]: def\n";
         let inlines = first_para_inlines(shortcut_before_nonviable_fn, Options::extended());
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link {
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::ShortcutReference,
                 destination,
                 ..
@@ -1340,7 +1266,7 @@ mod tests {
         ));
         let fn_count = inlines
             .iter()
-            .filter(|n| matches!(n.kind, InlineKind::FootnoteReference { .. }))
+            .filter(|n| matches!(n.kind(), InlineNodeKind::FootnoteReference { .. }))
             .count();
         assert_eq!(fn_count, 2);
 
@@ -1351,16 +1277,16 @@ mod tests {
         let inlines = first_para_inlines(shortcut_precedence_before_fn, Options::gfm());
         assert_eq!(inlines.len(), 2);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link {
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::ShortcutReference,
                 destination,
                 ..
             } if destination.as_ref() == "/url"
         ));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::FootnoteReference { label } if label == "b"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::FootnoteReference { label } if label.as_ref() == "b"
         ));
 
         // Speculative HTML comment/PI probing on a following footnote
@@ -1387,8 +1313,8 @@ mod tests {
             let inlines = first_para_inlines(src, Options::gfm());
             assert!(
                 matches!(
-                    &inlines[0].kind,
-                    InlineKind::Link {
+                    at(&inlines, 0).kind(),
+                    InlineNodeKind::Link {
                         kind: LinkKind::ShortcutReference,
                         destination,
                         ..
@@ -1398,8 +1324,8 @@ mod tests {
             );
             assert!(
                 matches!(
-                    &inlines[1].kind,
-                    InlineKind::FootnoteReference { label } if label == expected_fn
+                    at(&inlines, 1).kind(),
+                    InlineNodeKind::FootnoteReference { label } if label.as_ref() == expected_fn
                 ),
                 "{src}"
             );
@@ -1410,8 +1336,8 @@ mod tests {
                                /a\n[^<!--a-->]: note A\n[^<!--\u{4e2d}<aa:>]: note B\n";
         let inlines = first_para_inlines(none_after_utf8, Options::gfm());
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link {
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::ShortcutReference,
                 destination,
                 ..
@@ -1421,7 +1347,7 @@ mod tests {
         // Long chains of adjacent defined footnotes stay O(N) with O(1) stack
         // depth (never recursing across adjacent footnotes).
         let mut fn_defs = BTreeSet::new();
-        fn_defs.insert(crate::LabelKey::new("f"));
+        fn_defs.insert(LabelKey::new("f"));
         let fn_chain = "[^f]".repeat(20_000);
         let lines = vec![TextLine {
             range: TextRange::new(0, fn_chain.len()),
@@ -1435,27 +1361,24 @@ mod tests {
             Options::gfm(),
         );
         assert_eq!(inlines.len(), 20_000);
-        assert!(
-            inlines.iter().all(
-                |n| matches!(&n.kind, InlineKind::FootnoteReference { label } if label == "f")
-            )
-        );
+        assert!(inlines.iter().all(
+            |n| matches!(n.kind(), InlineNodeKind::FootnoteReference { label } if label.as_ref() == "f")
+        ));
 
         // Trailing entity after `_https://example.org_&nbsp;` does not prevent
         // stripping the closing emphasis delimiter from the domain.
         let entity_url = "_https://example.org_&nbsp;";
         let inlines = first_para_inlines(entity_url, Options::gfm());
         assert_eq!(inlines.len(), 2);
-        let InlineKind::Emphasis { children, .. } = &inlines[0].kind else {
-            panic!("expected emphasis around url, got {inlines:?}");
-        };
+        let em = at(&inlines, 0);
+        assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
         assert!(matches!(
-            &children[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            em.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Entity { decoded } if decoded == "\u{00A0}"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == "\u{00A0}"
         ));
 
         // XMPP resource characters are restricted to ASCII alnum, `@`, and `.`.
@@ -1463,11 +1386,11 @@ mod tests {
         let inlines = first_para_inlines(xmpp, Options::gfm());
         assert_eq!(inlines.len(), 2);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link { destination, .. }
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link { destination, .. }
                 if destination.as_ref() == "xmpp:alice@example.org/chat"
         ));
-        assert_eq!(inlines[1].range.slice(xmpp), "+work");
+        assert_eq!(at(&inlines, 1).range().slice(xmpp), "+work");
 
         // Long runs of unmatched punctuation coalesce in place in the arena.
         let bangs = "!".repeat(100_000);
@@ -1483,7 +1406,7 @@ mod tests {
             Options::extended(),
         );
         assert_eq!(inlines.len(), 1);
-        assert_eq!(inlines[0].range, TextRange::new(0, 100_000));
+        assert_eq!(at(&inlines, 0).range(), TextRange::new(0, 100_000));
     }
 
     #[test]
@@ -1493,65 +1416,57 @@ mod tests {
         let hl = "==See https://example.org==";
         let inlines = first_para_inlines(hl, Options::extended());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Highlight { children } = &inlines[0].kind else {
-            panic!("expected Highlight, got {inlines:?}");
-        };
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].range.slice(hl), "See ");
+        let n0 = at(&inlines, 0);
+        assert!(matches!(n0.kind(), InlineNodeKind::Highlight));
+        assert_eq!(n0.child_count(), 2);
+        assert_eq!(n0.child(0).unwrap().range().slice(hl), "See ");
         assert!(matches!(
-            &children[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            n0.child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
 
         let ins = "++See www.example.org++";
         let inlines = first_para_inlines(ins, Options::extended());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Insert { children } = &inlines[0].kind else {
-            panic!("expected Insert, got {inlines:?}");
-        };
+        let n0 = at(&inlines, 0);
+        assert!(matches!(n0.kind(), InlineNodeKind::Insert));
         assert!(matches!(
-            &children[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "http://www.example.org"
+            n0.child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "http://www.example.org"
         ));
 
         let sup = "x^at https://example.org^";
         let inlines = first_para_inlines(sup, Options::extended());
         assert_eq!(inlines.len(), 2);
-        let InlineKind::Superscript { children } = &inlines[1].kind else {
-            panic!("expected Superscript, got {inlines:?}");
-        };
+        let n1 = at(&inlines, 1);
+        assert!(matches!(n1.kind(), InlineNodeKind::Superscript));
         assert!(matches!(
-            &children[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            n1.child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
 
         let direct = "==https://example.org==";
         let inlines = first_para_inlines(direct, Options::extended());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Highlight { children } = &inlines[0].kind else {
-            panic!("expected Highlight, got {inlines:?}");
-        };
-        assert_eq!(children.len(), 1);
+        let n0 = at(&inlines, 0);
+        assert!(matches!(n0.kind(), InlineNodeKind::Highlight));
+        assert_eq!(n0.child_count(), 1);
         assert!(matches!(
-            &children[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            n0.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
 
         // Nested formatting wrapped around URLs closes cleanly.
         let nested_ext = "==_https://example.org_==";
         let inlines = first_para_inlines(nested_ext, Options::extended());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Highlight { children } = &inlines[0].kind else {
-            panic!("expected Highlight, got {inlines:?}");
-        };
+        let n0 = at(&inlines, 0);
+        assert!(matches!(n0.kind(), InlineNodeKind::Highlight));
+        let em = n0.child(0).unwrap();
+        assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
         assert!(matches!(
-            &children[0].kind,
-            InlineKind::Emphasis { children: em, .. }
-                if matches!(
-                    &em[0].kind,
-                    InlineKind::Link { destination, .. }
-                        if destination.as_ref() == "https://example.org"
-                )
+            em.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
 
         // Extension wrappers protect URL interiors directly after `==`, `++`,
@@ -1559,90 +1474,80 @@ mod tests {
         let hl_semi = "==https://example.org==;";
         let inlines = first_para_inlines(hl_semi, Options::extended());
         assert_eq!(inlines.len(), 2);
+        assert!(matches!(at(&inlines, 0).kind(), InlineNodeKind::Highlight));
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Highlight { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
-                )
+            at(&inlines, 0).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
-        assert_eq!(inlines[1].range.slice(hl_semi), ";");
+        assert_eq!(at(&inlines, 1).range().slice(hl_semi), ";");
 
         let ins_semi = "++https://example.org++;";
         let inlines = first_para_inlines(ins_semi, Options::extended());
         assert_eq!(inlines.len(), 2);
+        assert!(matches!(at(&inlines, 0).kind(), InlineNodeKind::Insert));
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Insert { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
-                )
+            at(&inlines, 0).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
 
         let sup_adj = "x^https://a.b^y";
         let inlines = first_para_inlines(sup_adj, Options::extended());
         assert_eq!(inlines.len(), 3);
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Superscript { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
-                )
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Superscript
         ));
-        assert_eq!(inlines[2].range.slice(sup_adj), "y");
+        assert!(matches!(
+            at(&inlines, 1).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
+        ));
+        assert_eq!(at(&inlines, 2).range().slice(sup_adj), "y");
 
         let ext_wrapped_url = "==https://example.org/foo_bar== ++https://example.org/foo_bar++ \
              ^https://example.org/foo_bar^ x^at https://a.b^y x~at https://a.b~y";
         let inlines = first_para_inlines(ext_wrapped_url, Options::extended());
+        assert!(matches!(at(&inlines, 0).kind(), InlineNodeKind::Highlight));
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Highlight { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. }
-                        if destination.as_ref() == "https://example.org/foo_bar"
-                )
+            at(&inlines, 0).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. }
+                if destination.as_ref() == "https://example.org/foo_bar"
+        ));
+        assert!(matches!(at(&inlines, 2).kind(), InlineNodeKind::Insert));
+        assert!(matches!(
+            at(&inlines, 2).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. }
+                if destination.as_ref() == "https://example.org/foo_bar"
         ));
         assert!(matches!(
-            &inlines[2].kind,
-            InlineKind::Insert { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. }
-                        if destination.as_ref() == "https://example.org/foo_bar"
-                )
+            at(&inlines, 4).kind(),
+            InlineNodeKind::Superscript
         ));
         assert!(matches!(
-            &inlines[4].kind,
-            InlineKind::Superscript { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. }
-                        if destination.as_ref() == "https://example.org/foo_bar"
-                )
+            at(&inlines, 4).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. }
+                if destination.as_ref() == "https://example.org/foo_bar"
         ));
+        let sup_node = at(&inlines, 6);
+        assert!(matches!(sup_node.kind(), InlineNodeKind::Superscript));
+        assert_eq!(
+            sup_node.child(0).unwrap().range().slice(ext_wrapped_url),
+            "at "
+        );
         assert!(matches!(
-            &inlines[6].kind,
-            InlineKind::Superscript { children }
-                if children[0].range.slice(ext_wrapped_url) == "at "
-                    && matches!(
-                        &children[1].kind,
-                        InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
-                    )
+            sup_node.child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
         ));
+        let sub_node = at(&inlines, 8);
+        assert!(matches!(sub_node.kind(), InlineNodeKind::Subscript));
+        assert_eq!(
+            sub_node.child(0).unwrap().range().slice(ext_wrapped_url),
+            "at "
+        );
         assert!(matches!(
-            &inlines[8].kind,
-            InlineKind::Subscript { children }
-                if children[0].range.slice(ext_wrapped_url) == "at "
-                    && matches!(
-                        &children[1].kind,
-                        InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
-                    )
+            sub_node.child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
         ));
-        assert_eq!(inlines[9].range.slice(ext_wrapped_url), "y");
+        assert_eq!(at(&inlines, 9).range().slice(ext_wrapped_url), "y");
 
         // Without an active opener (including openers invalidated by an
         // enclosing emphasis span), trailing `==`, `^2`, and mid-URL `==` stay
@@ -1650,10 +1555,10 @@ mod tests {
         let no_open = "See https://example.org== and ==a== https://example.org== and \
                        https://example.org/?i=x^2 and *a==b* https://example.org/?token=eA==";
         let inlines = first_para_inlines(no_open, Options::extended());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -1671,13 +1576,20 @@ mod tests {
         let inlines = first_para_inlines(invalidated_mid_url, Options::extended());
         assert_eq!(inlines.len(), 3);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Emphasis { children, .. }
-                if children[0].range.slice(invalidated_mid_url) == "a==b"
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Emphasis { .. }
         ));
+        assert_eq!(
+            at(&inlines, 0)
+                .child(0)
+                .unwrap()
+                .range()
+                .slice(invalidated_mid_url),
+            "a==b"
+        );
         assert!(matches!(
-            &inlines[2].kind,
-            InlineKind::Link { destination, .. }
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Link { destination, .. }
                 if destination.as_ref() == "https://example.org/?key=x==&type=foo_bar&q=1"
         ));
 
@@ -1686,53 +1598,50 @@ mod tests {
         // around URLs resolve uniformly.
         let unmatched_before_matched = "==https://a.b/**bold**/text ==ok==";
         let inlines = first_para_inlines(unmatched_before_matched, Options::extended());
-        assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Strong { children, .. }
-                if children[0].range.slice(unmatched_before_matched) == "bold"
-        )));
-        assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Highlight { children }
-                if children[0].range.slice(unmatched_before_matched) == "ok"
-        )));
+        assert!(inlines.iter().any(|n| {
+            matches!(n.kind(), InlineNodeKind::Strong { .. })
+                && n.child(0).unwrap().range().slice(unmatched_before_matched) == "bold"
+        }));
+        assert!(inlines.iter().any(|n| {
+            matches!(n.kind(), InlineNodeKind::Highlight)
+                && n.child(0).unwrap().range().slice(unmatched_before_matched) == "ok"
+        }));
 
         let nested_ext_urls = "==https://a.b/ and ++https://c.d/foo_bar/more++==";
         let inlines = first_para_inlines(nested_ext_urls, Options::extended());
         assert_eq!(inlines.len(), 1);
+        let hl_node = at(&inlines, 0);
+        assert!(matches!(hl_node.kind(), InlineNodeKind::Highlight));
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Highlight { children }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b/"
-                ) && matches!(
-                    &children[2].kind,
-                    InlineKind::Insert { children: inner }
-                        if matches!(
-                            &inner[0].kind,
-                            InlineKind::Link { destination, .. }
-                                if destination.as_ref() == "https://c.d/foo_bar/more"
-                        )
-                )
+            hl_node.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b/"
+        ));
+        let ins_node = hl_node.child(2).unwrap();
+        assert!(matches!(ins_node.kind(), InlineNodeKind::Insert));
+        assert!(matches!(
+            ins_node.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. }
+                if destination.as_ref() == "https://c.d/foo_bar/more"
         ));
 
         let multi_url_hl = "==https://a.b/foo_bar/page and https://c.d==";
         let inlines = first_para_inlines(multi_url_hl, Options::extended());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Highlight { children } = &inlines[0].kind else {
-            panic!("expected Highlight, got {inlines:?}");
-        };
-        assert_eq!(children.len(), 3);
+        let hl_node = at(&inlines, 0);
+        assert!(matches!(hl_node.kind(), InlineNodeKind::Highlight));
+        assert_eq!(hl_node.child_count(), 3);
         assert!(matches!(
-            &children[0].kind,
-            InlineKind::Link { destination, .. }
+            hl_node.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. }
                 if destination.as_ref() == "https://a.b/foo_bar/page"
         ));
-        assert_eq!(children[1].range.slice(multi_url_hl), " and ");
+        assert_eq!(
+            hl_node.child(1).unwrap().range().slice(multi_url_hl),
+            " and "
+        );
         assert!(matches!(
-            &children[2].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://c.d"
+            hl_node.child(2).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://c.d"
         ));
     }
 
@@ -1743,25 +1652,22 @@ mod tests {
         let mixed = "(_https://example.org_!)";
         let inlines = first_para_inlines(mixed, Options::gfm());
         assert_eq!(inlines.len(), 3);
-        assert_eq!(inlines[0].range.slice(mixed), "(");
-        let InlineKind::Emphasis { children, .. } = &inlines[1].kind else {
-            panic!("expected Emphasis, got {inlines:?}");
-        };
+        assert_eq!(at(&inlines, 0).range().slice(mixed), "(");
+        let em = at(&inlines, 1);
+        assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
         assert!(matches!(
-            &children[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            em.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
-        assert_eq!(inlines[2].range.slice(mixed), "!)");
+        assert_eq!(at(&inlines, 2).range().slice(mixed), "!)");
 
         let mixed_entity = "(_https://example.org_&nbsp;!)";
         let inlines = first_para_inlines(mixed_entity, Options::gfm());
+        let em = at(&inlines, 1);
+        assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Emphasis { children, .. }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
-                )
+            em.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
 
         // Standalone trailing `;` strips cleanly so surrounding emphasis
@@ -1770,63 +1676,65 @@ mod tests {
         let strong_semi = "**See https://example.org**; and **https://example.org**; 2*3=6";
         let inlines = first_para_inlines(strong_semi, Options::gfm());
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Strong { children, .. }
-                if matches!(
-                    &children[1].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
-                )
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Strong { .. }
         ));
         assert!(matches!(
-            &inlines[2].kind,
-            InlineKind::Strong { children, .. }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
-                )
+            at(&inlines, 0).child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         ));
-        assert_eq!(inlines[3].range.slice(strong_semi), "; 2*3=6");
+        assert!(matches!(
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Strong { .. }
+        ));
+        assert!(matches!(
+            at(&inlines, 2).child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+        ));
+        assert_eq!(at(&inlines, 3).range().slice(strong_semi), "; 2*3=6");
 
         let encoded_amp_flag = "https://example.com/?a=1&amp;debug;";
         let inlines = first_para_inlines(encoded_amp_flag, Options::gfm());
         assert_eq!(inlines.len(), 2);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link { destination, .. }
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link { destination, .. }
                 if destination.as_ref() == "https://example.com/?a=1&debug"
         ));
-        assert_eq!(inlines[1].range.slice(encoded_amp_flag), ";");
+        assert_eq!(at(&inlines, 1).range().slice(encoded_amp_flag), ";");
 
         // Trailing single and double quotes are excluded from bare URL
         // destinations so quoted URLs and quoted emphasis close cleanly.
         let quoted_url = "He said \"Visit https://example.org\".";
         let inlines = first_para_inlines(quoted_url, Options::gfm());
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            n.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         )));
-        assert_eq!(inlines.last().unwrap().range.slice(quoted_url), "\".");
+        assert_eq!(inlines.last().unwrap().range().slice(quoted_url), "\".");
 
         let quoted_em_url = "He said \"*Visit https://example.org*\".";
         let inlines = first_para_inlines(quoted_em_url, Options::gfm());
-        assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Emphasis { children, .. }
-                if matches!(
-                    &children[1].kind,
-                    InlineKind::Link { destination, .. }
+        assert!(inlines.iter().any(|n| {
+            matches!(n.kind(), InlineNodeKind::Emphasis { .. })
+                && matches!(
+                    n.child(1).unwrap().kind(),
+                    InlineNodeKind::Link { destination, .. }
                         if destination.as_ref() == "https://example.org"
                 )
-        )));
-        assert_eq!(inlines.last().unwrap().range.slice(quoted_em_url), "\".");
+        }));
+        assert_eq!(inlines.last().unwrap().range().slice(quoted_em_url), "\".");
 
         let single_quoted_url = "See 'Visit https://example.org'.";
         let inlines = first_para_inlines(single_quoted_url, Options::gfm());
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
+            n.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org"
         )));
-        assert_eq!(inlines.last().unwrap().range.slice(single_quoted_url), "'.");
+        assert_eq!(
+            inlines.last().unwrap().range().slice(single_quoted_url),
+            "'."
+        );
 
         // Stripping a trailing named entity that decodes to `)` updates
         // bracket balance so balanced parentheses stay inside the URL.
@@ -1834,12 +1742,12 @@ mod tests {
         let inlines = first_para_inlines(rpar_url, Options::gfm());
         assert_eq!(inlines.len(), 4);
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b/(foo)"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b/(foo)"
         ));
         assert!(matches!(
-            &inlines[2].kind,
-            InlineKind::Entity { decoded } if decoded == ")"
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == ")"
         ));
 
         // Decoded entity boundaries allow URLs after NBSP and stop URLs before
@@ -1848,60 +1756,61 @@ mod tests {
         let inlines = first_para_inlines(nbsp_before, Options::gfm());
         assert_eq!(inlines.len(), 2);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Entity { decoded } if decoded == "\u{00A0}"
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == "\u{00A0}"
         ));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b/a_b/index"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b/a_b/index"
         ));
 
         let nbsp_after = "https://a.b&nbsp;**Important**";
         let inlines = first_para_inlines(nbsp_after, Options::gfm());
         assert_eq!(inlines.len(), 3);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://a.b"
         ));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::Entity { decoded } if decoded == "\u{00A0}"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == "\u{00A0}"
         ));
         assert!(matches!(
-            &inlines[2].kind,
-            InlineKind::Strong { children, .. }
-                if children[0].range.slice(nbsp_after) == "Important"
+            at(&inlines, 2).kind(),
+            InlineNodeKind::Strong { .. }
         ));
+        assert_eq!(
+            at(&inlines, 2).child(0).unwrap().range().slice(nbsp_after),
+            "Important"
+        );
 
         // Escaped punctuation inside bare URLs stays part of the destination
         // while preserving lossless `Escape` child spans.
         let escaped_url = "https://example.org/docs\\_v2/page";
         let inlines = first_para_inlines(escaped_url, Options::gfm());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Link {
-            kind: LinkKind::ExtendedAutolink,
-            destination,
-            children,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected extended autolink with escaped underscore");
-        };
-        assert_eq!(destination.as_ref(), "https://example.org/docs_v2/page");
+        let n0 = at(&inlines, 0);
+        assert!(matches!(
+            n0.kind(),
+            InlineNodeKind::Link {
+                kind: LinkKind::ExtendedAutolink,
+                destination,
+                ..
+            } if destination.as_ref() == "https://example.org/docs_v2/page"
+        ));
         assert!(
-            children
-                .iter()
-                .any(|c| matches!(c.kind, InlineKind::Escape { ch: '_' }))
+            n0.children()
+                .any(|c| matches!(c.kind(), InlineNodeKind::Escape { ch: '_' }))
         );
 
         // Unmatched trailing `]` is excluded from bare URLs while balanced
         // brackets inside URL query parameters are preserved.
         let bracketed = "See [help at https://example.org] and [https://example.org/q?a[0]]";
         let inlines = first_para_inlines(bracketed, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -1910,10 +1819,10 @@ mod tests {
         let balanced_trailing_bracket =
             "See [go https://example.org/q?a[0]] and https://example.org/q?a[0]";
         let inlines = first_para_inlines(balanced_trailing_bracket, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -1929,29 +1838,32 @@ mod tests {
              HTTP\\://example.org/b and ftp://files.example.org/a.zip. and \
              FTP\\://files.example.org/b.zip";
         let inlines = first_para_inlines(mixed_case_urls, Options::gfm());
-        let urls: Vec<(&str, &str)> = inlines
+        let urls: Vec<(String, &str)> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link {
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link {
                     kind: LinkKind::ExtendedAutolink,
                     destination,
                     ..
-                } => Some((destination.as_ref(), n.range.slice(mixed_case_urls))),
+                } => Some((destination.to_string(), n.range().slice(mixed_case_urls))),
                 _ => None,
             })
             .collect();
         assert_eq!(
             urls,
             vec![
-                ("HTTPS://example.org/Path", "HTTPS://example.org/Path"),
-                ("Http://example.org/a", "Http://example.org/a"),
-                ("HTTP://example.org/b", "HTTP\\://example.org/b"),
                 (
-                    "ftp://files.example.org/a.zip",
+                    "HTTPS://example.org/Path".to_owned(),
+                    "HTTPS://example.org/Path"
+                ),
+                ("Http://example.org/a".to_owned(), "Http://example.org/a"),
+                ("HTTP://example.org/b".to_owned(), "HTTP\\://example.org/b"),
+                (
+                    "ftp://files.example.org/a.zip".to_owned(),
                     "ftp://files.example.org/a.zip"
                 ),
                 (
-                    "FTP://files.example.org/b.zip",
+                    "FTP://files.example.org/b.zip".to_owned(),
                     "FTP\\://files.example.org/b.zip"
                 ),
             ]
@@ -1967,17 +1879,17 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
 
         let decoded_bracket_host =
             "https://a.&eacute;&lpar;) https://a.&eacute;() https://a.&eacute;&#40;) https://a.b..) \
              https://a.b/(x)&rpar;)";
         let inlines = first_para_inlines(decoded_bracket_host, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -1999,10 +1911,10 @@ mod tests {
                                  https://example.com/?a=1&debug&semi; \
                                  https://example.com/?a=1&debu&#103;;";
         let inlines = first_para_inlines(non_literal_semis, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -2021,19 +1933,19 @@ mod tests {
         let angle_entity = "<https://example.org/?a=1&amp;b=\\*>";
         let inlines = first_para_inlines(angle_entity, Options::commonmark());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Link {
-            kind: LinkKind::Autolink,
-            destination,
-            children,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected angle autolink, got {inlines:?}");
-        };
-        assert_eq!(destination.as_ref(), "https://example.org/?a=1&b=\\*");
-        assert!(children.iter().any(|c| matches!(
-            &c.kind,
-            InlineKind::Entity { decoded } if decoded == "&" && c.range.slice(angle_entity) == "&amp;"
+        let n0 = at(&inlines, 0);
+        assert!(matches!(
+            n0.kind(),
+            InlineNodeKind::Link {
+                kind: LinkKind::Autolink,
+                destination,
+                ..
+            } if destination.as_ref() == "https://example.org/?a=1&b=\\*"
+        ));
+        assert!(n0.children().any(|c| matches!(
+            c.kind(),
+            InlineNodeKind::Entity { decoded }
+                if decoded.as_ref() == "&" && c.range().slice(angle_entity) == "&amp;"
         )));
     }
 
@@ -2046,17 +1958,17 @@ mod tests {
             "_dev@example.org and https://example.org/foo_bar/index and <https://example.org/_docs_/index>";
         let inlines = first_para_inlines(leading_under_and_url, Options::gfm());
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "mailto:_dev@example.org"
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "mailto:_dev@example.org"
         ));
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link { destination, .. }
+            n.kind(),
+            InlineNodeKind::Link { destination, .. }
                 if destination.as_ref() == "https://example.org/foo_bar/index"
         )));
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link {
+            n.kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::Autolink,
                 destination,
                 ..
@@ -2065,31 +1977,30 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Emphasis { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Emphasis { .. }))
         );
 
         let em_url = "*Visit https://example.org/foo_bar*";
         let inlines = first_para_inlines(em_url, Options::gfm());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Emphasis { children, .. } = &inlines[0].kind else {
-            panic!("expected Emphasis, got {inlines:?}");
-        };
-        assert_eq!(children[0].range.slice(em_url), "Visit ");
+        let em = at(&inlines, 0);
+        assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
+        assert_eq!(em.child(0).unwrap().range().slice(em_url), "Visit ");
         assert!(matches!(
-            &children[1].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "https://example.org/foo_bar"
+            em.child(1).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.org/foo_bar"
         ));
 
         let angle_fragments = "<https://a.test/#:~:text=foo> and <https://b.test/#:~:text=bar>";
         let inlines = first_para_inlines(angle_fragments, Options::gfm());
-        let angle_urls: Vec<&str> = inlines
+        let angle_urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link {
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link {
                     kind: LinkKind::Autolink,
                     destination,
                     ..
-                } => Some(destination.as_ref()),
+                } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -2102,26 +2013,25 @@ mod tests {
         // precedence over extended URL autolinks.
         let code_bracket = "[ https://a.test/` [` https://b.test/";
         let inlines = first_para_inlines(code_bracket, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
         assert_eq!(urls, vec!["https://a.test/", "https://b.test/"]);
-        assert!(
-            inlines
-                .iter()
-                .any(|n| matches!(&n.kind, InlineKind::CodeSpan { value, .. } if value == " ["))
-        );
+        assert!(inlines.iter().any(|n| matches!(
+            n.kind(),
+            InlineNodeKind::CodeSpan { value, .. } if value.as_ref() == " ["
+        )));
 
         let exposed_title = "[ https://a.test/[x](url \"a [b\") https://b.test/ [in](u)";
         let inlines = first_para_inlines(exposed_title, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -2131,27 +2041,26 @@ mod tests {
             let link_strong = "[**https://example.org**](dest)";
             let inlines = first_para_inlines(link_strong, opts);
             assert_eq!(inlines.len(), 1);
-            let InlineKind::Link {
-                destination,
-                children,
-                ..
-            } = &inlines[0].kind
-            else {
-                panic!("expected Link, got {inlines:?}");
-            };
-            assert_eq!(destination.as_ref(), "dest");
+            let n0 = at(&inlines, 0);
             assert!(matches!(
-                &children[0].kind,
-                InlineKind::Strong { children: inner, .. }
-                    if inner.len() == 1 && inner[0].range.slice(link_strong) == "https://example.org"
+                n0.kind(),
+                InlineNodeKind::Link { destination, .. } if destination.as_ref() == "dest"
             ));
+            let strong = n0.child(0).unwrap();
+            assert!(matches!(strong.kind(), InlineNodeKind::Strong { .. }));
+            assert_eq!(strong.child_count(), 1);
+            assert_eq!(
+                strong.child(0).unwrap().range().slice(link_strong),
+                "https://example.org"
+            );
 
             let img_strong = "![**https://example.org**](img.png)";
             let inlines = first_para_inlines(img_strong, opts);
+            let i0 = at(&inlines, 0);
+            assert!(matches!(i0.kind(), InlineNodeKind::Image { .. }));
             assert!(matches!(
-                &inlines[0].kind,
-                InlineKind::Image { children, .. }
-                    if matches!(&children[0].kind, InlineKind::Strong { .. })
+                i0.child(0).unwrap().kind(),
+                InlineNodeKind::Strong { .. }
             ));
         }
 
@@ -2162,11 +2071,11 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
         let fn_count = inlines
             .iter()
-            .filter(|n| matches!(n.kind, InlineKind::FootnoteReference { .. }))
+            .filter(|n| matches!(n.kind(), InlineNodeKind::FootnoteReference { .. }))
             .count();
         assert_eq!(fn_count, 2);
 
@@ -2174,46 +2083,42 @@ mod tests {
             "[ref][^1] and ![img][^1]\n\n[ref]: /ref\n[img]: /img.png\n[^1]: note\n";
         let inlines = first_para_inlines(shortcut_then_fn, Options::gfm());
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link {
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link {
                 kind: LinkKind::ShortcutReference,
                 destination,
                 ..
             } if destination.as_ref() == "/ref"
         ));
         assert!(matches!(
-            &inlines[1].kind,
-            InlineKind::FootnoteReference { label } if label == "1"
+            at(&inlines, 1).kind(),
+            InlineNodeKind::FootnoteReference { label } if label.as_ref() == "1"
         ));
         assert!(matches!(
-            &inlines[3].kind,
-            InlineKind::Image {
+            at(&inlines, 3).kind(),
+            InlineNodeKind::Image {
                 kind: LinkKind::ShortcutReference,
                 destination,
                 ..
             } if destination.as_ref() == "/img.png"
         ));
         assert!(matches!(
-            &inlines[4].kind,
-            InlineKind::FootnoteReference { label } if label == "1"
+            at(&inlines, 4).kind(),
+            InlineNodeKind::FootnoteReference { label } if label.as_ref() == "1"
         ));
 
         // Emphasized and nested-formatted emails resolve cleanly post-emphasis.
         let nested_email = "__++dev@example.org++__";
         let inlines = first_para_inlines(nested_email, Options::extended());
         assert_eq!(inlines.len(), 1);
+        let s = at(&inlines, 0);
+        assert!(matches!(s.kind(), InlineNodeKind::Strong { .. }));
+        let ins = s.child(0).unwrap();
+        assert!(matches!(ins.kind(), InlineNodeKind::Insert));
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Strong { children, .. }
-                if matches!(
-                    &children[0].kind,
-                    InlineKind::Insert { children: inner }
-                        if matches!(
-                            &inner[0].kind,
-                            InlineKind::Link { destination, .. }
-                                if destination.as_ref() == "mailto:dev@example.org"
-                        )
-                )
+            ins.child(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. }
+                if destination.as_ref() == "mailto:dev@example.org"
         ));
 
         for (src, punct) in [
@@ -2222,16 +2127,14 @@ mod tests {
         ] {
             let inlines = first_para_inlines(src, Options::gfm());
             assert_eq!(inlines.len(), 2);
+            let em = at(&inlines, 0);
+            assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
             assert!(matches!(
-                &inlines[0].kind,
-                InlineKind::Emphasis { children, .. }
-                    if matches!(
-                        &children[0].kind,
-                        InlineKind::Link { destination, .. }
-                            if destination.as_ref() == "mailto:first_last@example.org"
-                    )
+                em.child(0).unwrap().kind(),
+                InlineNodeKind::Link { destination, .. }
+                    if destination.as_ref() == "mailto:first_last@example.org"
             ));
-            assert_eq!(inlines[1].range.slice(src), punct);
+            assert_eq!(at(&inlines, 1).range().slice(src), punct);
         }
     }
 
@@ -2242,20 +2145,15 @@ mod tests {
         let encoded_tld = "alice@host.co&#109;";
         let inlines = first_para_inlines(encoded_tld, Options::gfm());
         assert_eq!(inlines.len(), 1);
-        let InlineKind::Link {
-            destination,
-            children,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected entity-decoded email link, got {inlines:?}");
-        };
-        assert_eq!(destination.as_ref(), "mailto:alice@host.com");
-        assert!(
-            children
-                .iter()
-                .any(|c| matches!(&c.kind, InlineKind::Entity { decoded } if decoded == "m"))
-        );
+        let n0 = at(&inlines, 0);
+        assert!(matches!(
+            n0.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "mailto:alice@host.com"
+        ));
+        assert!(n0.children().any(|c| matches!(
+            c.kind(),
+            InlineNodeKind::Entity { decoded } if decoded.as_ref() == "m"
+        )));
 
         let encoded_idn = "alice@ex.caf&eacute;.example alice@shop.cafe&#x301;.example \
                            mailto:alice@shop.cafe&#x301;.example alice@shop.cafe\u{301}.example \
@@ -2265,17 +2163,17 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
 
         let zwsp_email = "alice@example.org\u{200B}";
         let inlines = first_para_inlines(zwsp_email, Options::gfm());
         assert_eq!(inlines.len(), 2);
         assert!(matches!(
-            &inlines[0].kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "mailto:alice@example.org"
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "mailto:alice@example.org"
         ));
-        assert_eq!(inlines[1].range.slice(zwsp_email), "\u{200B}");
+        assert_eq!(at(&inlines, 1).range().slice(zwsp_email), "\u{200B}");
 
         // Truncated email candidates followed by a second `@` are rejected for
         // bare emails, `mailto:`, and `xmpp:`.
@@ -2285,17 +2183,17 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
 
         // Bare email autolinks do not restart after an intraword underscore
         // when the email's real local-part start failed the boundary check.
         let partial_emails = "alice@example.com,sales_team@example.org o'brien_smith@example.org";
         let inlines = first_para_inlines(partial_emails, Options::gfm());
-        let urls: Vec<&str> = inlines
+        let urls: Vec<String> = inlines
             .iter()
-            .filter_map(|n| match &n.kind {
-                InlineKind::Link { destination, .. } => Some(destination.as_ref()),
+            .filter_map(|n| match n.kind() {
+                InlineNodeKind::Link { destination, .. } => Some(destination.to_string()),
                 _ => None,
             })
             .collect();
@@ -2317,14 +2215,13 @@ mod tests {
             let inlines = first_para_inlines(src, Options::gfm());
             assert_eq!(inlines.len(), 3);
             assert!(matches!(
-                &inlines[0].kind,
-                InlineKind::Link { destination, .. } if destination.as_ref() == expected_dest
+                at(&inlines, 0).kind(),
+                InlineNodeKind::Link { destination, .. } if destination.as_ref() == expected_dest
             ));
-            assert_eq!(inlines[1].range.slice(src), ":");
-            assert!(matches!(
-                &inlines[2].kind,
-                InlineKind::Emphasis { children, .. } if children[0].range.slice(src) == "now"
-            ));
+            assert_eq!(at(&inlines, 1).range().slice(src), ":");
+            let em = at(&inlines, 2);
+            assert!(matches!(em.kind(), InlineNodeKind::Emphasis { .. }));
+            assert_eq!(em.child(0).unwrap().range().slice(src), "now");
         }
 
         // Unicode whitespace (such as U+00A0 NBSP) obeys the same inline math
@@ -2334,7 +2231,7 @@ mod tests {
         assert!(
             !inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::InlineMath { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::InlineMath { .. }))
         );
     }
 
@@ -2358,8 +2255,8 @@ mod tests {
             .iter()
             .filter(|n| {
                 matches!(
-                    &n.kind,
-                    InlineKind::Link { destination, .. }
+                    n.kind(),
+                    InlineNodeKind::Link { destination, .. }
                         if destination.as_ref() == "https://a.test/?a=1&b=2"
                 )
             })
@@ -2381,8 +2278,8 @@ mod tests {
             Options::gfm(),
         );
         assert!(inlines.iter().any(|n| matches!(
-            &n.kind,
-            InlineKind::Link { destination, .. } if destination.as_ref() == "http://www.foo"
+            n.kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "http://www.foo"
         )));
 
         // Adjacent emails separated by delimiters parse in linear time.
@@ -2401,7 +2298,7 @@ mod tests {
         assert!(
             inlines
                 .iter()
-                .any(|n| matches!(n.kind, InlineKind::Link { .. }))
+                .any(|n| matches!(n.kind(), InlineNodeKind::Link { .. }))
         );
 
         // Adjacent formatted URLs without whitespace parse in linear time
@@ -2420,7 +2317,7 @@ mod tests {
         );
         let hl_count = inlines
             .iter()
-            .filter(|n| matches!(n.kind, InlineKind::Highlight { .. }))
+            .filter(|n| matches!(n.kind(), InlineNodeKind::Highlight))
             .count();
         assert_eq!(hl_count, 8000);
 
@@ -2441,7 +2338,7 @@ mod tests {
         );
         let hl_count = inlines
             .iter()
-            .filter(|n| matches!(n.kind, InlineKind::Highlight { .. }))
+            .filter(|n| matches!(n.kind(), InlineNodeKind::Highlight))
             .count();
         assert_eq!(hl_count, 8000);
 
@@ -2463,8 +2360,8 @@ mod tests {
             .iter()
             .filter(|n| {
                 matches!(
-                    &n.kind,
-                    InlineKind::Link { destination, .. }
+                    n.kind(),
+                    InlineNodeKind::Link { destination, .. }
                         if destination.as_ref() == "https://a.test/?a=1&debug"
                 )
             })
@@ -2487,7 +2384,7 @@ mod tests {
         );
         let bounded_hl_count = inlines
             .iter()
-            .filter(|n| matches!(n.kind, InlineKind::Highlight { .. }))
+            .filter(|n| matches!(n.kind(), InlineNodeKind::Highlight))
             .count();
         assert_eq!(bounded_hl_count, 8000);
 
@@ -2506,7 +2403,10 @@ mod tests {
             Options::extended(),
         );
         assert_eq!(inlines.len(), 1);
-        assert!(matches!(inlines[0].kind, InlineKind::Superscript { .. }));
+        assert!(matches!(
+            at(&inlines, 0).kind(),
+            InlineNodeKind::Superscript
+        ));
 
         // Repeated nested `(www.` candidates followed by `)` resolve trailing
         // paren stops in O(1) per candidate via direct balance indexing.
@@ -2523,7 +2423,10 @@ mod tests {
             Options::gfm(),
         );
         assert_eq!(inlines.len(), 1);
-        assert_eq!(inlines[0].range, TextRange::new(0, nested_www_parens.len()));
+        assert_eq!(
+            at(&inlines, 0).range(),
+            TextRange::new(0, nested_www_parens.len())
+        );
 
         // Long runs of unmatched `[`, `![`, `[]`, and `[` after code spans
         // containing `]` evict/unpin openers and coalesce directly in the
@@ -2546,7 +2449,10 @@ mod tests {
                 Options::extended(),
             );
             assert_eq!(inlines.len(), 1);
-            assert_eq!(inlines[0].range, TextRange::new(0, open_brackets.len()));
+            assert_eq!(
+                at(&inlines, 0).range(),
+                TextRange::new(0, open_brackets.len())
+            );
         }
 
         let code_closes = format!("`{}`{}]", "]".repeat(100_000), "[".repeat(100_000));
@@ -2562,65 +2468,64 @@ mod tests {
             Options::extended(),
         );
         assert_eq!(inlines.len(), 2);
-        assert!(matches!(inlines[0].kind, InlineKind::CodeSpan { .. }));
-        assert!(matches!(inlines[1].kind, InlineKind::Text));
+        assert!(matches!(
+            at(&inlines, 0).kind(),
+            InlineNodeKind::CodeSpan { .. }
+        ));
+        assert!(matches!(at(&inlines, 1).kind(), InlineNodeKind::Text));
     }
 
     #[test]
     fn multiline_container_links_and_table_autolinks_preserve_exact_bracket_spans() {
-        use crate::tree::parse;
-
         let quoted = "> [hello\n> ](https://example.com)\n\n> [\n> ](https://empty.test)\n";
-        let tree = parse(quoted, Options::extended());
-        assert_eq!(tree.blocks.len(), 2);
+        let tree = DocumentTree::from_str(quoted, Options::extended());
+        assert_eq!(tree.block_count(), 2);
         for (idx, expected_label) in [(0, "hello\n> "), (1, "\n> ")] {
-            let BlockKind::BlockQuote { children, .. } = &tree.blocks[idx].kind else {
-                panic!("expected blockquote");
-            };
-            let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
-                panic!("expected paragraph");
-            };
-            let InlineKind::Link { label_range, .. } = &inlines[0].kind else {
-                panic!("expected link");
-            };
-            let label = label_range.expect("label range");
+            let inlines = tree
+                .root()
+                .child(idx)
+                .unwrap()
+                .child(0)
+                .unwrap()
+                .inlines()
+                .unwrap();
+            let label = at(&inlines, 0).link_label_range().expect("label range");
             assert_eq!(label.slice(quoted), expected_label);
             assert_eq!(quoted.as_bytes()[label.start() - 1], b'[');
             assert_eq!(quoted.as_bytes()[label.end()], b']');
         }
 
         let full_ref = "> [label\n> ][ref\n> ]\n\n[ref]: https://ref.test\n";
-        let tree = parse(full_ref, Options::extended());
-        let BlockKind::BlockQuote { children, .. } = &tree.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::Paragraph { inlines, .. } = &children[0].kind else {
-            panic!("expected paragraph");
-        };
-        let InlineKind::Link {
-            label_range,
-            ref_label_range,
-            ..
-        } = &inlines[0].kind
-        else {
-            panic!("expected full ref link");
-        };
-        let label = label_range.expect("label range");
-        let rlabel = ref_label_range.expect("ref label range");
+        let tree = DocumentTree::from_str(full_ref, Options::extended());
+        let inlines = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .inlines()
+            .unwrap();
+        let link = at(&inlines, 0);
+        let label = link.link_label_range().expect("label range");
+        let rlabel = link.link_ref_label_range().expect("ref label range");
         assert_eq!(label.slice(full_ref), "label\n> ");
         assert_eq!(rlabel.slice(full_ref), "ref\n> ");
         assert_eq!(full_ref.as_bytes()[rlabel.start() - 1], b'[');
         assert_eq!(full_ref.as_bytes()[rlabel.end()], b']');
 
         let table = "| <https://a.test/\\|b> |\n| --- |\n";
-        let tree = parse(table, Options::extended());
-        let BlockKind::Table { header, .. } = &tree.blocks[0].kind else {
-            panic!("expected table");
-        };
-        let InlineKind::Link { label_range, .. } = &header.cells[0].inlines[0].kind else {
-            panic!("expected angle autolink");
-        };
-        let label = label_range.expect("autolink label range");
+        let tree = DocumentTree::from_str(table, Options::extended());
+        let cell = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .table_header()
+            .unwrap()
+            .table_cell_inlines(0)
+            .unwrap();
+        let label = at(&cell, 0)
+            .link_label_range()
+            .expect("autolink label range");
         assert_eq!(label.slice(table), "https://a.test/\\|b");
         assert_eq!(table.as_bytes()[label.start() - 1], b'<');
         assert_eq!(table.as_bytes()[label.end()], b'>');

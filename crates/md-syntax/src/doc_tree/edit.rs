@@ -37,8 +37,6 @@ use super::green::SlotBoundary;
 use super::green::SlotMeta;
 use super::green::TopLevelListItemMeta;
 use super::green::TreeContext;
-use super::green::build_table_row_green;
-use super::green::build_top_level_slots;
 use super::green::collect_document_defs;
 use super::green::compute_slot_boundary;
 use super::green::find_clean_root_in_gap;
@@ -47,15 +45,13 @@ use super::green::gap_has_blank_line;
 use super::green::has_bare_cr_in_bytes;
 use super::green::rebuild_top_level_list_green;
 use super::green::table_row_bare_cr_meta;
-use crate::ast::Block;
-use crate::ast::BlockKind;
 use crate::ast::LinkDef;
 use crate::ast::ListKind;
 use crate::block::BlockParseOutput;
 use crate::block::UnclosedFrontmatter;
 use crate::block::is_frontmatter_close_line;
-use crate::block::parse_blocks;
 use crate::block::parse_blocks_from_lines_with_status;
+use crate::block::parse_blocks_to_slots;
 use crate::source::TextSource;
 use crate::span::TextEdit;
 use crate::span::TextRange;
@@ -452,48 +448,51 @@ fn try_splice_table_rows(
     let prefix_len = synthetic.len();
     synthetic.push_str(&dirty_slice);
 
-    let parsed = parse_blocks(&synthetic, old_tree.options());
-    if parsed.blocks.len() != 1 {
+    let syn_lines = split_lines(&synthetic);
+    let parsed_slots = parse_blocks_to_slots(&synthetic, &syn_lines, old_tree.options());
+    if parsed_slots.len() != 1 {
         return None;
     }
-    let mut first_block = parsed.blocks.into_iter().next()?;
-    let raw_kind = std::mem::replace(
-        &mut first_block.kind,
-        BlockKind::ThematicBreak {
-            marker: TextRange::empty(0),
-        },
-    );
-    let BlockKind::Table {
-        alignments, rows, ..
-    } = raw_kind
-    else {
+    let parsed_table_slot = &parsed_slots[0];
+    let GreenKind::Table(parsed_table) = &parsed_table_slot.node.kind else {
         return None;
     };
-    if alignments.as_slice() != table.alignments.as_ref() || rows.is_empty() {
+    if parsed_table.alignments.as_ref() != table.alignments.as_ref() || parsed_table.rows.len() <= 1
+    {
         return None;
     }
-    let first_row_rel = rows[0].range.start().checked_sub(prefix_len)?;
+    let syn_table_base = parsed_table_slot.lead_gap;
+    let body_count = parsed_table.rows.len() - 1;
+    let (first_body_prefix, first_body_slot) = parsed_table.rows.get_with_prefix(1)?;
+    let first_body_start = syn_table_base + first_body_prefix.byte_len + first_body_slot.lead_gap;
+    let first_row_rel = first_body_start.checked_sub(prefix_len)?;
     if dirty_slice[..first_row_rel].contains(['\n', '\r']) {
         return None;
     }
-    if rows.last()?.range.end() != synthetic.len() {
+    let (last_body_prefix, last_body_slot) = parsed_table.rows.get_with_prefix(body_count)?;
+    let last_body_end = syn_table_base
+        + last_body_prefix.byte_len
+        + last_body_slot.lead_gap
+        + last_body_slot.node.byte_len;
+    if last_body_end != synthetic.len() {
         return None;
     }
 
-    let mut new_row_slots = Vec::with_capacity(rows.len() + 1);
+    let mut new_row_slots = Vec::with_capacity(body_count + 1);
     let mut cursor = prev_row_end;
-    for row in rows {
-        let abs_start = dirty_line_start + (row.range.start() - prefix_len);
-        let abs_end = dirty_line_start + (row.range.end() - prefix_len);
+    for (_, prefix, row_slot) in parsed_table.rows.iter_range(1..parsed_table.rows.len()) {
+        let syn_start = syn_table_base + prefix.byte_len + row_slot.lead_gap;
+        let syn_end = syn_start + row_slot.node.byte_len;
+        let abs_start = dirty_line_start + (syn_start - prefix_len);
+        let abs_end = dirty_line_start + (syn_end - prefix_len);
         let lead_gap = abs_start.checked_sub(cursor)?;
         let gap_slice = new_source.slice_range(TextRange::new(cursor, abs_start));
         let body_slice = new_source.slice_range(TextRange::new(abs_start, abs_end));
         let meta = table_row_bare_cr_meta(gap_slice.as_bytes(), body_slice.as_bytes());
         cursor = abs_end;
-        let node = build_table_row_green(&synthetic, row, false);
         new_row_slots.push(ChildSlot::with_meta(
             lead_gap,
-            node,
+            Arc::clone(&row_slot.node),
             SlotBoundary::default(),
             meta,
         ));
@@ -827,8 +826,8 @@ fn reparse_until_resync(
 
         if let Some(end_anchor) = end_anchor {
             let rel_sync = end_anchor.replaced_end() - reparse_start;
-            let truncated = match truncate_blocks_at(output.doc.blocks, rel_sync) {
-                Some(blocks) => blocks,
+            let parsed_slots = match truncate_slots_at(output.slots, rel_sync) {
+                Some(slots) => slots,
                 None => {
                     if window_end >= dirty.new_len {
                         return None;
@@ -848,25 +847,17 @@ fn reparse_until_resync(
                     GreenKind::List { kind, .. } => *kind,
                     _ => return None,
                 };
-                let first_block = truncated.first()?;
-                let BlockKind::List { kind, .. } = first_block.kind else {
+                let first_slot = parsed_slots.first()?;
+                let GreenKind::List { kind, .. } = first_slot.node.kind else {
                     return None;
                 };
                 if !list_kinds_compatible(old_list_kind, kind)
-                    || reparse_start + first_block.range.start() != lo_abs_start
+                    || reparse_start + first_slot.lead_gap != lo_abs_start
                 {
                     return None;
                 }
             }
 
-            let parsed_slots = build_top_level_slots(
-                &slice,
-                &lines,
-                truncated,
-                &output.root_clean_offsets,
-                &output.top_list_item_meta,
-                options,
-            );
             let unclosed_frontmatter = if allow_frontmatter {
                 if matches!(
                     end_anchor,
@@ -1272,30 +1263,46 @@ fn find_blank_gap_resync(
     is_physical_line_start(new_source, abs_sync).then_some((min_suffix_idx, abs_sync))
 }
 
-/// Truncates `blocks` strictly before `rel_sync`, splitting a trailing
-/// `BlockKind::List` that continues past `rel_sync` into only the items ending
-/// at or before `rel_sync`.
-fn truncate_blocks_at(
-    blocks: Vec<Block>,
+/// Truncates top-level `slots` strictly before `rel_sync`, splitting a
+/// trailing `GreenKind::List` that continues past `rel_sync` into only the
+/// items ending at or before `rel_sync`.
+fn truncate_slots_at(
+    slots: Vec<ChildSlot>,
     rel_sync: usize,
-) -> Option<Vec<Block>> {
+) -> Option<Vec<ChildSlot>> {
     let mut out = Vec::new();
-    for mut block in blocks {
-        if block.range.start() >= rel_sync {
+    let mut cursor = 0usize;
+    for mut slot in slots {
+        let start = cursor + slot.lead_gap;
+        let end = start + slot.node.byte_len;
+        cursor = end;
+        if start >= rel_sync {
             break;
         }
-        if block.range.end() <= rel_sync {
-            out.push(block);
+        if end <= rel_sync {
+            out.push(slot);
             continue;
         }
-        if let BlockKind::List { items, .. } = &mut block.kind {
-            items.retain(|it| it.range.start() < rel_sync);
-            if items.iter().any(|it| it.range.end() > rel_sync) {
-                return None;
-            }
-            if let (Some(first), Some(last)) = (items.first(), items.last()) {
-                block.range = TextRange::new(first.range.start(), last.range.end());
-                out.push(block);
+        if let GreenKind::List { items, .. } = &slot.node.kind {
+            let rel_limit = rel_sync - start;
+            let (idx, prefix) = items.partition_point(|s| s.byte_len < rel_limit);
+            let keep = if let Some(item_slot) = items.get(idx) {
+                let item_start = prefix.byte_len + item_slot.lead_gap;
+                let item_end = item_start + item_slot.node.byte_len;
+                if item_start >= rel_limit {
+                    idx
+                } else if item_end == rel_limit {
+                    idx + 1
+                } else {
+                    return None;
+                }
+            } else {
+                items.len()
+            };
+            if keep > 0 {
+                let (kept_items, _) = items.clone().split_at(keep);
+                slot.node = rebuild_top_level_list_green(kept_items);
+                out.push(slot);
             }
             break;
         }

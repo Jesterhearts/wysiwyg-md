@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::LinkKind;
+use crate::doc_tree::green::GreenInlineSpans;
+use crate::doc_tree::green::InlineNodeKind;
+use crate::inline::arena::FlatChildren;
+use crate::inline::arena::FlatInline;
 use crate::span::TextRange;
 use crate::text::is_unicode_mark;
 use crate::text::is_unicode_whitespace;
@@ -482,55 +484,13 @@ fn record_non_literal_entity_bytes(
     }
 }
 
-/// Expands all GFM Section 6.9 extended autolinks (`http://`, `https://`,
-/// `www.`, `mailto:`, `xmpp:`, and bare emails) across `inlines` strictly
-/// AFTER CommonMark link, code span, math span, and emphasis/extension
-/// delimiter resolution completes.
-///
-/// Explicit links and images are never descended into, and runtime stays
-/// strictly O(N).
-pub(crate) fn expand_extended_autolinks(
-    source: &str,
-    inlines: &mut Vec<Inline>,
-) {
-    let mut work: Vec<&mut Vec<Inline>> = vec![inlines];
-    while let Some(list) = work.pop() {
-        rewrite_autolink_list(source, list);
-        for item in list.iter_mut().rev() {
-            match &mut item.kind {
-                InlineKind::Emphasis { children, .. }
-                | InlineKind::Strong { children, .. }
-                | InlineKind::Strikethrough { children, .. }
-                | InlineKind::Superscript { children }
-                | InlineKind::Subscript { children }
-                | InlineKind::Insert { children }
-                | InlineKind::Highlight { children } => {
-                    work.push(children);
-                }
-                InlineKind::Link { .. }
-                | InlineKind::Image { .. }
-                | InlineKind::Text
-                | InlineKind::Escape { .. }
-                | InlineKind::Entity { .. }
-                | InlineKind::SoftBreak
-                | InlineKind::HardBreak { .. }
-                | InlineKind::CodeSpan { .. }
-                | InlineKind::FootnoteReference { .. }
-                | InlineKind::InlineHtml
-                | InlineKind::InlineMath { .. }
-                | InlineKind::DisplayMath { .. } => {}
-            }
-        }
-    }
-}
-
-fn is_joinable_item(item: &Inline) -> bool {
+fn is_joinable_item(item: &FlatInline) -> bool {
     match &item.kind {
-        InlineKind::Text => true,
-        InlineKind::Entity { decoded } => !decoded
+        InlineNodeKind::Text => true,
+        InlineNodeKind::Entity { decoded } => !decoded
             .chars()
             .any(|ch| is_unicode_whitespace(ch) || ch == '<'),
-        InlineKind::Escape { ch } => *ch != '<',
+        InlineNodeKind::Escape { ch } => *ch != '<',
         _ => false,
     }
 }
@@ -545,13 +505,15 @@ fn is_named_entity_raw(raw: &str) -> bool {
             .all(u8::is_ascii_alphanumeric)
 }
 
-fn rewrite_autolink_list(
+/// Expands GFM Section 6.9 extended autolinks (`http://`, `https://`, `www.`,
+/// `mailto:`, `xmpp:`, and bare emails) across one sibling list in O(N) time.
+pub(crate) fn rewrite_autolink_list(
     source: &str,
-    list: &mut Vec<Inline>,
+    list: &mut Vec<FlatInline>,
 ) {
     let has_trigger = list.iter().any(|item| match &item.kind {
-        InlineKind::Text => has_extended_autolink_trigger(item.range.slice(source)),
-        InlineKind::Escape { .. } | InlineKind::Entity { .. } => true,
+        InlineNodeKind::Text => has_extended_autolink_trigger(item.range.slice(source)),
+        InlineNodeKind::Escape { .. } | InlineNodeKind::Entity { .. } => true,
         _ => false,
     });
     if !has_trigger {
@@ -560,7 +522,7 @@ fn rewrite_autolink_list(
 
     let old = std::mem::take(list);
     let mut out = Vec::with_capacity(old.len());
-    let mut run: Vec<Inline> = Vec::new();
+    let mut run: Vec<FlatInline> = Vec::new();
     let mut run_start_allows = true;
     let mut prev_allows = true;
 
@@ -578,17 +540,17 @@ fn rewrite_autolink_list(
         }
 
         prev_allows = match &item.kind {
-            InlineKind::SoftBreak
-            | InlineKind::HardBreak { .. }
-            | InlineKind::Emphasis { .. }
-            | InlineKind::Strong { .. }
-            | InlineKind::Strikethrough { .. }
-            | InlineKind::Subscript { .. } => true,
-            InlineKind::Entity { decoded } => decoded
+            InlineNodeKind::SoftBreak
+            | InlineNodeKind::HardBreak { .. }
+            | InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Subscript => true,
+            InlineNodeKind::Entity { decoded } => decoded
                 .chars()
                 .next_back()
                 .is_some_and(is_url_boundary_char),
-            InlineKind::Escape { ch } => is_url_boundary_char(*ch),
+            InlineNodeKind::Escape { ch } => is_url_boundary_char(*ch),
             _ => false,
         };
         out.push(item);
@@ -614,12 +576,12 @@ struct AutolinkMatch {
 
 fn flush_autolink_run(
     source: &str,
-    run: &mut Vec<Inline>,
+    run: &mut Vec<FlatInline>,
     start_allows: bool,
-    out: &mut Vec<Inline>,
+    out: &mut Vec<FlatInline>,
 ) {
     // Fast path: single plain `Text` node (zero buffer allocation).
-    if run.len() == 1 && matches!(run[0].kind, InlineKind::Text) {
+    if run.len() == 1 && matches!(run[0].kind, InlineNodeKind::Text) {
         let item = run.pop().expect("run len is 1");
         let text = item.range.slice(source);
         if !has_decoded_autolink_trigger(text) {
@@ -636,9 +598,11 @@ fn flush_autolink_run(
         let mut emitted = 0usize;
         for m in matches {
             if m.start > emitted {
-                out.push(Inline {
+                out.push(FlatInline {
                     range: TextRange::new(base + emitted, base + m.start),
-                    kind: InlineKind::Text,
+                    kind: InlineNodeKind::Text,
+                    spans: GreenInlineSpans::None,
+                    children: FlatChildren::None,
                 });
             }
             let dest = match m.kind {
@@ -653,26 +617,27 @@ fn flush_autolink_run(
                 AutolinkMatchKind::Direct(d) => d,
             };
             let link_range = TextRange::new(base + m.start, base + m.end);
-            out.push(Inline {
+            out.push(FlatInline {
                 range: link_range,
-                kind: InlineKind::Link {
+                kind: InlineNodeKind::Link {
                     kind: LinkKind::ExtendedAutolink,
-                    label_range: None,
-                    ref_label_range: None,
                     destination: Arc::from(dest),
                     title: None,
-                    children: vec![Inline {
-                        range: link_range,
-                        kind: InlineKind::Text,
-                    }],
                 },
+                spans: GreenInlineSpans::LinkLike {
+                    label_range: None,
+                    ref_label_range: None,
+                },
+                children: FlatChildren::Leaves(vec![(link_range, InlineNodeKind::Text)]),
             });
             emitted = m.end;
         }
         if emitted < text.len() {
-            out.push(Inline {
+            out.push(FlatInline {
                 range: TextRange::new(base + emitted, base + text.len()),
-                kind: InlineKind::Text,
+                kind: InlineNodeKind::Text,
+                spans: GreenInlineSpans::None,
+                children: FlatChildren::None,
             });
         }
         return;
@@ -689,17 +654,17 @@ fn flush_autolink_run(
     for item in run.iter() {
         let start = buf.len();
         match &item.kind {
-            InlineKind::Text => {
+            InlineNodeKind::Text => {
                 buf.push_str(item.range.slice(source));
             }
-            InlineKind::Entity { decoded } => {
+            InlineNodeKind::Entity { decoded } => {
                 record_non_literal_entity_bytes(decoded, start, &mut non_literal);
                 buf.push_str(decoded);
                 if is_named_entity_raw(item.range.slice(source)) {
                     named_entities.push((start, buf.len()));
                 }
             }
-            InlineKind::Escape { ch } => {
+            InlineNodeKind::Escape { ch } => {
                 if *ch == '&' || *ch == ';' {
                     non_literal.set(start);
                 }
@@ -728,21 +693,13 @@ fn flush_autolink_run(
             continue;
         }
         if m.start > emitted {
-            slice_run_items(run, &offsets, &mut cursor, emitted, m.start, out);
+            slice_run_flat(run, &offsets, &mut cursor, emitted, m.start, out);
         }
         let mut children = Vec::new();
-        slice_run_items(run, &offsets, &mut cursor, m.start, m.end, &mut children);
+        slice_run_leaves(run, &offsets, &mut cursor, m.start, m.end, &mut children);
         let link_range = TextRange::new(
-            children
-                .first()
-                .expect("non-empty link children")
-                .range
-                .start(),
-            children
-                .last()
-                .expect("non-empty link children")
-                .range
-                .end(),
+            children.first().expect("non-empty link children").0.start(),
+            children.last().expect("non-empty link children").0.end(),
         );
         let dest = match m.kind {
             AutolinkMatchKind::Url { prepend_http } => {
@@ -755,21 +712,23 @@ fn flush_autolink_run(
             }
             AutolinkMatchKind::Direct(d) => d,
         };
-        out.push(Inline {
+        out.push(FlatInline {
             range: link_range,
-            kind: InlineKind::Link {
+            kind: InlineNodeKind::Link {
                 kind: LinkKind::ExtendedAutolink,
-                label_range: None,
-                ref_label_range: None,
                 destination: Arc::from(dest),
                 title: None,
-                children,
             },
+            spans: GreenInlineSpans::LinkLike {
+                label_range: None,
+                ref_label_range: None,
+            },
+            children: FlatChildren::Leaves(children),
         });
         emitted = m.end;
     }
     if emitted < buf.len() {
-        slice_run_items(run, &offsets, &mut cursor, emitted, buf.len(), out);
+        slice_run_flat(run, &offsets, &mut cursor, emitted, buf.len(), out);
     }
     run.clear();
 }
@@ -777,7 +736,7 @@ fn flush_autolink_run(
 /// Returns true if `start` or `end` falls strictly inside an indivisible
 /// multi-byte `Entity` item so we never emit a half-entity child node.
 fn splits_atomic_item(
-    run: &[Inline],
+    run: &[FlatInline],
     offsets: &[(usize, usize)],
     mut cursor: usize,
     start: usize,
@@ -786,7 +745,7 @@ fn splits_atomic_item(
     advance_cursor(offsets, &mut cursor, start);
     if cursor < run.len() {
         let (s, e) = offsets[cursor];
-        if start > s && start < e && !matches!(run[cursor].kind, InlineKind::Text) {
+        if start > s && start < e && !matches!(run[cursor].kind, InlineNodeKind::Text) {
             return true;
         }
     }
@@ -795,7 +754,7 @@ fn splits_atomic_item(
     }
     if cursor < run.len() {
         let (s, e) = offsets[cursor];
-        if end > s && end < e && !matches!(run[cursor].kind, InlineKind::Text) {
+        if end > s && end < e && !matches!(run[cursor].kind, InlineNodeKind::Text) {
             return true;
         }
     }
@@ -816,16 +775,38 @@ fn advance_cursor(
     }
 }
 
-/// Appends the slice `[slice_start, slice_end)` of `run` into `out` in O(1)
-/// amortized time per item using a monotonic `cursor`, coalescing immediately
-/// adjacent `Text` nodes whose source ranges touch.
-fn slice_run_items(
-    run: &[Inline],
+/// Appends the slice `[slice_start, slice_end)` of `run` into `out` as flat
+/// leaf items in O(1) amortized time per item, coalescing adjacent `Text`.
+fn slice_run_flat(
+    run: &[FlatInline],
     offsets: &[(usize, usize)],
     cursor: &mut usize,
     slice_start: usize,
     slice_end: usize,
-    out: &mut Vec<Inline>,
+    out: &mut Vec<FlatInline>,
+) {
+    let mut leaves = Vec::new();
+    slice_run_leaves(run, offsets, cursor, slice_start, slice_end, &mut leaves);
+    for (range, kind) in leaves {
+        out.push(FlatInline {
+            range,
+            kind,
+            spans: GreenInlineSpans::None,
+            children: FlatChildren::None,
+        });
+    }
+}
+
+/// Appends the slice `[slice_start, slice_end)` of `run` into `out` in O(1)
+/// amortized time per item using a monotonic `cursor`, coalescing immediately
+/// adjacent `Text` nodes whose source ranges touch.
+fn slice_run_leaves(
+    run: &[FlatInline],
+    offsets: &[(usize, usize)],
+    cursor: &mut usize,
+    slice_start: usize,
+    slice_end: usize,
+    out: &mut Vec<(TextRange, InlineNodeKind)>,
 ) {
     advance_cursor(offsets, cursor, slice_start);
     let mut idx = *cursor;
@@ -839,25 +820,22 @@ fn slice_run_items(
         if lo < hi {
             let item = &run[idx];
             match &item.kind {
-                InlineKind::Text => {
+                InlineNodeKind::Text => {
                     let rel_lo = lo - item_start;
                     let rel_hi = hi - item_start;
                     let range =
                         TextRange::new(item.range.start() + rel_lo, item.range.start() + rel_hi);
-                    if let Some(last) = out.last_mut()
-                        && matches!(last.kind, InlineKind::Text)
-                        && last.range.end() == range.start()
+                    if let Some((last_range, last_kind)) = out.last_mut()
+                        && matches!(last_kind, InlineNodeKind::Text)
+                        && last_range.end() == range.start()
                     {
-                        last.range = TextRange::new(last.range.start(), range.end());
+                        *last_range = TextRange::new(last_range.start(), range.end());
                     } else {
-                        out.push(Inline {
-                            range,
-                            kind: InlineKind::Text,
-                        });
+                        out.push((range, InlineNodeKind::Text));
                     }
                 }
-                InlineKind::Entity { .. } | InlineKind::Escape { .. } => {
-                    out.push(item.clone());
+                InlineNodeKind::Entity { .. } | InlineNodeKind::Escape { .. } => {
+                    out.push((item.range, item.kind.clone()));
                 }
                 _ => unreachable!("non-joinable item in autolink run"),
             }

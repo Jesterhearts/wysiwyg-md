@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::TextLine;
+use crate::doc_tree::green::InlineNodeKind;
 use crate::span::TextRange;
 use crate::text::unescape_and_decode;
 
@@ -259,20 +258,21 @@ impl<'a> SegmentInput<'a> {
     }
 
     /// Splits a plain text slice `buf[start..end]` into exact lossless
-    /// `(TextRange, buf_start, buf_end, InlineKind)` pieces, emitting
-    /// `InlineKind::Escape { ch: '|' }` for any table-escaped `\|` boundary so
-    /// every `InlineKind::Text` node stays an exact source substring.
+    /// `(TextRange, buf_start, buf_end, InlineNodeKind)` pieces, emitting
+    /// `InlineNodeKind::Escape { ch: '|' }` for any table-escaped `\|`
+    /// boundary so every `InlineNodeKind::Text` node stays an exact source
+    /// substring.
     pub(crate) fn split_text_pieces(
         &self,
         start: usize,
         end: usize,
-        out: &mut Vec<(TextRange, usize, usize, InlineKind)>,
+        out: &mut Vec<(TextRange, usize, usize, InlineNodeKind)>,
     ) {
         if start >= end {
             return;
         }
         if !self.has_escaped_pipes {
-            out.push((self.map_range(start, end), start, end, InlineKind::Text));
+            out.push((self.map_range(start, end), start, end, InlineNodeKind::Text));
             return;
         }
 
@@ -293,7 +293,7 @@ impl<'a> SegmentInput<'a> {
                     TextRange::new(seg.src_start - 1, seg.src_start + 1),
                     cursor,
                     cursor + 1,
-                    InlineKind::Escape { ch: '|' },
+                    InlineNodeKind::Escape { ch: '|' },
                 ));
                 cursor += 1;
                 if cursor >= seg_end {
@@ -308,7 +308,7 @@ impl<'a> SegmentInput<'a> {
                 TextRange::new(seg.src_start + rel_start, seg.src_start + rel_end),
                 cursor,
                 piece_end,
-                InlineKind::Text,
+                InlineNodeKind::Text,
             ));
             cursor = piece_end;
             if cursor >= seg_end {
@@ -317,18 +317,17 @@ impl<'a> SegmentInput<'a> {
         }
     }
 
-    /// Builds lossless `Inline` children for an autolink slice
-    /// `buf[start..end]`.
+    /// Builds lossless leaf children for an autolink slice `buf[start..end]`.
     pub(crate) fn build_autolink_children(
         &self,
         start: usize,
         end: usize,
-    ) -> Vec<Inline> {
+    ) -> Vec<(TextRange, InlineNodeKind)> {
         let mut pieces = Vec::new();
         self.split_text_pieces(start, end, &mut pieces);
         pieces
             .into_iter()
-            .map(|(range, _, _, kind)| Inline { range, kind })
+            .map(|(range, _, _, kind)| (range, kind))
             .collect()
     }
 

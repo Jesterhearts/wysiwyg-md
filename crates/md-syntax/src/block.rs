@@ -10,8 +10,8 @@ mod leaf;
 pub(crate) mod line_chain;
 mod table;
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 pub use container::LeadingListItem;
 pub use container::LineContainerPrefix;
@@ -63,8 +63,6 @@ use table::try_parse_table_row;
 
 use crate::ast::Alert;
 use crate::ast::Alignment;
-use crate::ast::Block;
-use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
 use crate::ast::CodeLine;
 use crate::ast::CodeLines;
@@ -73,16 +71,38 @@ use crate::ast::HeadingStyle;
 use crate::ast::HtmlBlockKind;
 use crate::ast::HtmlLine;
 use crate::ast::LinkDef;
-use crate::ast::ListItem;
 use crate::ast::ListKind;
-use crate::ast::TableRow;
+use crate::ast::TaskMarker;
 use crate::ast::TextLine;
+use crate::doc_tree::green::ChildSlot;
+use crate::doc_tree::green::ContentFlags;
+use crate::doc_tree::green::GreenCodeBlock;
+use crate::doc_tree::green::GreenFootnoteDef;
+use crate::doc_tree::green::GreenHeading;
+use crate::doc_tree::green::GreenKind;
+use crate::doc_tree::green::GreenListItem;
+use crate::doc_tree::green::GreenNode;
+use crate::doc_tree::green::GreenTable;
+use crate::doc_tree::green::NodeId;
+use crate::doc_tree::green::ParsedSlot;
+use crate::doc_tree::green::SlotBoundary;
+use crate::doc_tree::green::SlotMeta;
+use crate::doc_tree::green::build_child_sum_tree;
+use crate::doc_tree::green::build_paragraph_slot;
+use crate::doc_tree::green::compute_slot_boundary;
+use crate::doc_tree::green::compute_top_level_list_item_meta;
+use crate::doc_tree::green::compute_top_level_list_item_slot_meta;
+use crate::doc_tree::green::has_bare_cr_in_bytes;
+use crate::doc_tree::green::line_start_for_offset;
+use crate::doc_tree::green::rel_range;
+use crate::doc_tree::green::scan_html_flags;
+use crate::doc_tree::green::scan_suppression_close_flags;
+use crate::doc_tree::green::table_row_bare_cr_meta;
 use crate::options::Options;
 use crate::span::TextRange;
-use crate::text::LabelKey;
+use crate::sum_tree::SumTree;
 use crate::text::LineSpan;
 use crate::text::advance_columns;
-use crate::text::split_lines;
 
 /// Maximum container nesting depth (blockquotes, lists, footnotes) to prevent
 /// pathological nesting blowups.
@@ -170,15 +190,6 @@ pub fn is_html_block_terminated(
     }
 }
 
-/// Output of Phase 1 block parsing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlockDocument {
-    pub blocks: Vec<Block>,
-    pub link_defs: BTreeMap<LabelKey, LinkDef>,
-    /// Document-wide defined footnote labels (normalized via `LabelKey`).
-    pub footnote_defs: BTreeSet<LabelKey>,
-}
-
 /// Parser-stack boundary state for checking whether an untouched top-level
 /// list item can close preceding open blocks and open as a top-level item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,40 +205,17 @@ pub(crate) enum ListBoundary {
     Open { indent_limit: u8 },
 }
 
-/// Per-item block metadata recorded for every finalized top-level `ListItem`
-/// so [`crate::DocumentTree`] can splice individual `ListItem` slots while
-/// deriving list tightness and `ListKind::Ordered::start` exactly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TopListItemMeta {
-    /// Byte offset of `ListItem::marker.start()`.
-    pub marker_start: usize,
-    /// The item's own parsed marker kind (including its own `start` number for
-    /// ordered markers, so deleting earlier items preserves the exact `start`).
-    pub item_kind: ListKind,
-    /// True iff two structural children inside this item were separated by a
-    /// blank line (`saw_blank_between_children`).
-    pub has_internal_blank: bool,
-    /// Earliest blank line start offset that left `saw_blank_line` active on
-    /// this item (either directly or propagated from a nested child), or `None`
-    /// if the item did not end with a blank line. `build_chunks` compares this
-    /// offset against the item chunk's end to distinguish internal trailing
-    /// blanks (such as CommonMark 317 or nested lists with trailing link defs)
-    /// from external `BlankChunk`s following the item.
-    pub trailing_blank_start: Option<usize>,
-}
-
-/// Output of Phase 1 block parsing with exact root and top-level list boundary
-/// metadata used by [`crate::DocumentTree`] for provable resynchronization.
+/// Output of Phase 1 block parsing directly into top-level `ChildSlot`s along
+/// with exact root and top-level list boundary metadata used by
+/// [`crate::DocumentTree`] for provable resynchronization.
 pub(crate) struct BlockParseOutput {
-    pub doc: BlockDocument,
+    pub slots: Vec<ChildSlot>,
     /// Sorted byte offsets (line starts, plus `source.len()` when clean at end)
     /// where `BlockParser` was at root (`stack.len() == 1`, zero open blocks).
     pub root_clean_offsets: Vec<usize>,
     /// Sorted `(offset, boundary)` pairs for non-root line boundaries (plus
     /// `source.len()`) where a top-level list item may resynchronize.
     pub list_boundaries: Vec<(usize, ListBoundary)>,
-    /// Document-order metadata for every top-level `ListItem` in `doc.blocks`.
-    pub top_list_item_meta: Vec<TopListItemMeta>,
     /// Present iff `allow_frontmatter` was enabled, line 0 matched a
     /// frontmatter opening fence (and line 1 was not blank for YAML), and no
     /// closing fence appeared in the slice.
@@ -261,19 +249,20 @@ impl BlockParseOutput {
     }
 }
 
-/// Parses `source` into its block structure and link reference definitions
-/// (leaving inline vectors empty for Phase 2 / on-demand inline parsing).
-pub fn parse_blocks(
+/// Parses a slice of pre-split lines directly into top-level `ChildSlot`s
+/// without collecting resynchronization boundaries (used by synthetic
+/// single-table incremental row splices).
+pub(crate) fn parse_blocks_to_slots(
     source: &str,
+    lines: &[LineSpan],
     options: Options,
-) -> BlockDocument {
-    let lines = split_lines(source);
-    parse_blocks_internal(source, &lines, options, true, false).doc
+) -> Vec<ChildSlot> {
+    parse_blocks_internal(source, lines, options, false, false).slots
 }
 
-/// Internal entry point that allows incremental callers to parse a slice of
-/// pre-split lines with optional leading frontmatter recognition and exact
-/// root-boundary status.
+/// Internal entry point that allows `DocumentTree` and incremental editing to
+/// parse a slice of pre-split lines directly into green `ChildSlot`s with
+/// optional leading frontmatter recognition and exact root-boundary status.
 pub(crate) fn parse_blocks_from_lines_with_status(
     source: &str,
     lines: &[LineSpan],
@@ -290,7 +279,7 @@ fn parse_blocks_internal(
     allow_frontmatter: bool,
     collect_boundaries: bool,
 ) -> BlockParseOutput {
-    let mut state = BlockParser::new(source, options, collect_boundaries);
+    let mut state = BlockParser::new(source, lines, options, collect_boundaries);
     let mut root_clean_offsets = Vec::new();
     let mut list_boundaries = Vec::new();
     let mut start_idx = 0;
@@ -299,8 +288,8 @@ fn parse_blocks_internal(
 
     if allow_frontmatter {
         match parse_leading_frontmatter(source, lines, options) {
-            FrontmatterMatch::Closed { block, next_line } => {
-                state.push_block_to_tip(*block, None);
+            FrontmatterMatch::Closed { slot, next_line } => {
+                state.push_slot_to_tip(slot, None);
                 start_idx = next_line;
             }
             FrontmatterMatch::UnclosedOpener(fm) => {
@@ -338,12 +327,11 @@ fn parse_blocks_internal(
             }
         }
     }
-    let (doc, top_list_item_meta) = state.finish();
+    let slots = state.finish(&root_clean_offsets);
     BlockParseOutput {
-        doc,
+        slots,
         root_clean_offsets,
         list_boundaries,
-        top_list_item_meta,
         unclosed_frontmatter,
     }
 }
@@ -357,9 +345,16 @@ enum AlertContinuation {
     AwaitingLazyBody,
 }
 
+struct PendingListItem {
+    slot: ParsedSlot,
+    item_kind: ListKind,
+    has_internal_blank: bool,
+    trailing_blank_start: Option<usize>,
+}
+
 enum OpenBlock {
     Document {
-        children: Vec<Block>,
+        children: Vec<ParsedSlot>,
     },
     BlockQuote {
         start: usize,
@@ -367,7 +362,7 @@ enum OpenBlock {
         marker_ranges: Vec<TextRange>,
         alert: Option<Alert>,
         alert_continuation: AlertContinuation,
-        children: Vec<Block>,
+        children: Vec<ParsedSlot>,
     },
     List {
         start: usize,
@@ -376,7 +371,7 @@ enum OpenBlock {
         tight: bool,
         all_after_first_are_one: bool,
         saw_blank_between_items: Option<usize>,
-        items: Vec<ListItem>,
+        items: Vec<PendingListItem>,
     },
     ListItem {
         start: usize,
@@ -393,7 +388,7 @@ enum OpenBlock {
         saw_blank_line: Option<usize>,
         ended_by_blank_on_empty: bool,
         saw_blank_between_children: bool,
-        children: Vec<Block>,
+        children: Vec<ParsedSlot>,
     },
     FootnoteDef {
         start: usize,
@@ -404,7 +399,7 @@ enum OpenBlock {
         /// Required indentation relative to the enclosing container.
         indent_cols: usize,
         ended_with_blank: Option<usize>,
-        children: Vec<Block>,
+        children: Vec<ParsedSlot>,
     },
     Paragraph {
         lines: Vec<ParagraphLine>,
@@ -436,9 +431,9 @@ enum OpenBlock {
     Table {
         start: usize,
         alignments: Vec<Alignment>,
-        header: TableRow,
+        header: ParsedSlot,
         delimiter_range: TextRange,
-        rows: Vec<TableRow>,
+        rows: Vec<ParsedSlot>,
     },
 }
 
@@ -457,12 +452,10 @@ impl OpenBlock {
 
 struct BlockParser<'a> {
     source: &'a str,
+    lines: &'a [LineSpan],
     options: Options,
     collect_boundaries: bool,
     stack: Vec<OpenBlock>,
-    link_defs: BTreeMap<LabelKey, LinkDef>,
-    footnote_defs: BTreeSet<LabelKey>,
-    top_list_item_meta: Vec<TopListItemMeta>,
 }
 
 #[derive(Clone, Copy)]
@@ -481,19 +474,18 @@ enum OpenBlocksOutcome {
 impl<'a> BlockParser<'a> {
     fn new(
         source: &'a str,
+        lines: &'a [LineSpan],
         options: Options,
         collect_boundaries: bool,
     ) -> Self {
         Self {
             source,
+            lines,
             options,
             collect_boundaries,
             stack: vec![OpenBlock::Document {
                 children: Vec::new(),
             }],
-            link_defs: BTreeMap::new(),
-            footnote_defs: BTreeSet::new(),
-            top_list_item_meta: Vec::new(),
         }
     }
 
@@ -870,28 +862,42 @@ impl<'a> BlockParser<'a> {
                 if !closed_unmatched {
                     self.close_unmatched_for_block(matched.matched_count, false);
                 }
-                let lines = if atx.content.is_empty() {
+                let start = atx.marker.start();
+                let end = atx.end;
+                let byte_len = end - start;
+                let rel_lines: Vec<TextLine> = if atx.content.is_empty() {
                     Vec::new()
                 } else {
                     vec![TextLine {
-                        range: atx.content,
+                        range: rel_range(atx.content, start),
                         synthesized_spaces: 0,
                     }]
                 };
-                let block = Block {
-                    range: TextRange::new(atx.marker.start(), atx.end),
-                    kind: BlockKind::Heading {
-                        level: atx.level,
-                        style: HeadingStyle::Atx,
-                        marker: atx.marker,
-                        content: atx.content,
-                        lines,
-                        closing_marker: atx.closing_marker,
-                        attributes: atx.attributes,
-                        inlines: Vec::new(),
-                    },
+                let rel_attrs = atx.attributes.map(|mut a| {
+                    a.range = rel_range(a.range, start);
+                    a
+                });
+                let raw_bytes = &self.source.as_bytes()[start..end];
+                let slot = ParsedSlot {
+                    start,
+                    node: Arc::new(GreenNode {
+                        id: NodeId::fresh(),
+                        byte_len,
+                        flags: ContentFlags::HEADING.union(scan_html_flags(raw_bytes, false)),
+                        kind: GreenKind::Heading(Box::new(GreenHeading {
+                            level: atx.level,
+                            style: HeadingStyle::Atx,
+                            has_bare_cr: false,
+                            marker: rel_range(atx.marker, start),
+                            content: rel_range(atx.content, start),
+                            lines: Arc::from(rel_lines),
+                            closing_marker: atx.closing_marker.map(|r| rel_range(r, start)),
+                            attributes: rel_attrs,
+                            inlines: Mutex::new(None),
+                        })),
+                    }),
                 };
-                self.push_block_to_tip(block, None);
+                self.push_slot_to_tip(slot, None);
                 return OpenBlocksOutcome::Handled;
             }
 
@@ -949,11 +955,20 @@ impl<'a> BlockParser<'a> {
                 if !closed_unmatched {
                     self.close_unmatched_for_block(matched.matched_count, false);
                 }
-                let block = Block {
-                    range: TextRange::new(marker.start(), cursor.content_end.max(marker.end())),
-                    kind: BlockKind::ThematicBreak { marker },
+                let start = marker.start();
+                let end = cursor.content_end.max(marker.end());
+                let slot = ParsedSlot {
+                    start,
+                    node: Arc::new(GreenNode {
+                        id: NodeId::fresh(),
+                        byte_len: end - start,
+                        flags: ContentFlags::THEMATIC_BREAK,
+                        kind: GreenKind::ThematicBreak {
+                            marker: rel_range(marker, start),
+                        },
+                    }),
                 };
-                self.push_block_to_tip(block, None);
+                self.push_slot_to_tip(slot, None);
                 return OpenBlocksOutcome::Handled;
             }
 
@@ -1205,7 +1220,8 @@ impl<'a> BlockParser<'a> {
                 OpenBlock::Table { alignments, .. } => alignments.len(),
                 _ => return false,
             };
-            if let Some(row) = try_parse_table_row(cursor.rest(), cursor.byte, expected_cols) {
+            if let Some(row) = try_parse_table_row(cursor.rest(), cursor.byte, expected_cols, false)
+            {
                 if let OpenBlock::Table { rows, .. } = &mut self.stack[tip_idx] {
                     rows.push(row);
                 }
@@ -1281,6 +1297,7 @@ impl<'a> BlockParser<'a> {
             &self.source[header_start..header_end],
             header_start,
             alignments.len(),
+            true,
         ) else {
             return false;
         };
@@ -1327,20 +1344,44 @@ impl<'a> BlockParser<'a> {
         }
         let content_start = heading_lines.first().expect("non-empty").range.start();
         let content_end = heading_lines.last().expect("non-empty").range.end();
-        let heading = Block {
-            range: TextRange::new(content_start, underline_line_end.max(underline.end())),
-            kind: BlockKind::Heading {
-                level,
-                style: HeadingStyle::Setext,
-                marker: underline,
-                content: TextRange::new(content_start, content_end.max(content_start)),
-                lines: heading_lines,
-                closing_marker: None,
-                attributes: None,
-                inlines: Vec::new(),
-            },
+        let end = underline_line_end.max(underline.end());
+        let byte_len = end - content_start;
+        let raw_bytes = &self.source.as_bytes()[content_start..end];
+        let b_end = underline
+            .end()
+            .saturating_sub(content_start)
+            .min(raw_bytes.len());
+        let has_bare_cr = b_end > 0 && has_bare_cr_in_bytes(&raw_bytes[..b_end]);
+        let rel_lines: Vec<TextLine> = heading_lines
+            .into_iter()
+            .map(|l| TextLine {
+                range: rel_range(l.range, content_start),
+                synthesized_spaces: l.synthesized_spaces,
+            })
+            .collect();
+        let slot = ParsedSlot {
+            start: content_start,
+            node: Arc::new(GreenNode {
+                id: NodeId::fresh(),
+                byte_len,
+                flags: ContentFlags::HEADING.union(scan_html_flags(raw_bytes, false)),
+                kind: GreenKind::Heading(Box::new(GreenHeading {
+                    level,
+                    style: HeadingStyle::Setext,
+                    has_bare_cr,
+                    marker: rel_range(underline, content_start),
+                    content: rel_range(
+                        TextRange::new(content_start, content_end.max(content_start)),
+                        content_start,
+                    ),
+                    lines: Arc::from(rel_lines),
+                    closing_marker: None,
+                    attributes: None,
+                    inlines: Mutex::new(None),
+                })),
+            }),
         };
-        self.push_block_to_tip(heading, None);
+        self.push_slot_to_tip(slot, None);
         true
     }
 
@@ -1353,18 +1394,9 @@ impl<'a> BlockParser<'a> {
         }
         let lines = build_text_lines(self.source, raw_lines);
         let p_start = lines.first().expect("non-empty").range.start();
-        let p_end = lines.last().expect("non-empty").range.end();
-        let range = TextRange::new(p_start, p_end.max(p_start));
-        self.push_block_to_tip(
-            Block {
-                range,
-                kind: BlockKind::Paragraph {
-                    lines,
-                    inlines: Vec::new(),
-                },
-            },
-            None,
-        );
+        let p_end = lines.last().expect("non-empty").range.end().max(p_start);
+        let slot = build_paragraph_slot(self.source, p_start, p_end, &lines);
+        self.push_slot_to_tip(slot, None);
     }
 
     fn ensure_compatible_list(
@@ -1446,33 +1478,44 @@ impl<'a> BlockParser<'a> {
 
     fn register_link_def(
         &mut self,
-        def: LinkDef,
+        mut def: LinkDef,
     ) {
-        self.link_defs
-            .entry(def.normalized_label.clone())
-            .or_insert_with(|| def.clone());
-        self.push_block_to_tip(
-            Block {
-                range: def.range,
-                kind: BlockKind::LinkDefinition(def),
-            },
-            None,
-        );
+        let start = def.range.start();
+        let end = def.range.end();
+        let byte_len = end - start;
+        let raw_bytes = &self.source.as_bytes()[start..end];
+        if start != 0 {
+            let delta = isize::try_from(start)
+                .expect("link def start fits in isize")
+                .checked_neg()
+                .expect("negated link def start fits in isize");
+            def.shift(delta);
+        }
+        let slot = ParsedSlot {
+            start,
+            node: Arc::new(GreenNode {
+                id: NodeId::fresh(),
+                byte_len,
+                flags: ContentFlags::LINK_DEF.union(scan_suppression_close_flags(raw_bytes)),
+                kind: GreenKind::LinkDefinition(Box::new(def)),
+            }),
+        };
+        self.push_slot_to_tip(slot, None);
     }
 
-    fn push_block_to_tip(
+    fn push_slot_to_tip(
         &mut self,
-        block: Block,
+        slot: ParsedSlot,
         ended_with_blank: Option<usize>,
     ) {
-        let block_end = block.range.end();
+        let block_end = slot.end();
         match self.stack.last_mut().expect("document on stack") {
-            OpenBlock::Document { children } => children.push(block),
+            OpenBlock::Document { children } => children.push(slot),
             OpenBlock::BlockQuote {
                 children, last_end, ..
             } => {
                 *last_end = (*last_end).max(block_end);
-                children.push(block);
+                children.push(slot);
             }
             OpenBlock::ListItem {
                 children,
@@ -1485,7 +1528,7 @@ impl<'a> BlockParser<'a> {
                 // Link reference definitions are non-structural metadata; keep
                 // `saw_blank_line` and `has_structural_child` unchanged across
                 // them per CommonMark 4.7 and 5.3 (example 317).
-                if !matches!(block.kind, BlockKind::LinkDefinition(_)) {
+                if !matches!(slot.node.kind, GreenKind::LinkDefinition(_)) {
                     if saw_blank_line.is_some() && *has_structural_child {
                         *saw_blank_between_children = true;
                     }
@@ -1493,7 +1536,7 @@ impl<'a> BlockParser<'a> {
                     *saw_blank_line = ended_with_blank;
                 }
                 *last_end = (*last_end).max(block_end);
-                children.push(block);
+                children.push(slot);
             }
             OpenBlock::FootnoteDef {
                 children,
@@ -1503,11 +1546,11 @@ impl<'a> BlockParser<'a> {
             } => {
                 *last_end = (*last_end).max(block_end);
                 *fn_blank = ended_with_blank;
-                children.push(block);
+                children.push(slot);
             }
             OpenBlock::List { .. } => {
                 self.close_to(self.stack.len() - 1);
-                self.push_block_to_tip(block, ended_with_blank);
+                self.push_slot_to_tip(slot, ended_with_blank);
                 return;
             }
             _ => unreachable!("blocks are only pushed onto containers"),
@@ -1548,21 +1591,40 @@ impl<'a> BlockParser<'a> {
             } => {
                 let end = children
                     .last()
-                    .map(|c| c.range.end())
+                    .map(ParsedSlot::end)
                     .into_iter()
                     .chain(marker_ranges.last().map(|m| m.end()))
                     .chain(alert.map(|a| a.marker.end()))
                     .chain(std::iter::once(last_end))
                     .max()
-                    .unwrap_or(start);
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end.max(start)),
-                        kind: BlockKind::BlockQuote {
-                            marker_ranges,
-                            alert,
-                            children,
-                        },
+                    .unwrap_or(start)
+                    .max(start);
+                let rel_markers: Vec<TextRange> = marker_ranges
+                    .into_iter()
+                    .map(|r| rel_range(r, start))
+                    .collect();
+                let rel_alert = alert.map(|a| Alert {
+                    kind: a.kind,
+                    marker: rel_range(a.marker, start),
+                });
+                let child_tree = build_child_sum_tree(start, children);
+                let mut flags = ContentFlags::BLOCKQUOTE.union(child_tree.summary().flags);
+                if rel_alert.is_some() {
+                    flags = flags.union(ContentFlags::ALERT);
+                }
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags,
+                            kind: GreenKind::BlockQuote {
+                                marker_ranges: Arc::from(rel_markers),
+                                alert: rel_alert,
+                                children: child_tree,
+                            },
+                        }),
                     },
                     None,
                 );
@@ -1593,32 +1655,53 @@ impl<'a> BlockParser<'a> {
                 };
                 let end = children
                     .last()
-                    .map(|c| c.range.end())
+                    .map(ParsedSlot::end)
                     .into_iter()
                     .chain(task.map(|t| t.range.end()))
                     .chain(std::iter::once(marker.end()))
                     .chain(std::iter::once(last_end))
                     .max()
-                    .unwrap_or(start);
-                let item = ListItem {
-                    range: TextRange::new(start, end.max(start)),
-                    marker,
-                    content_col,
-                    indent_cols,
-                    marker_width,
-                    has_marker_ws,
-                    has_same_line_container,
-                    task,
-                    children,
-                };
-                if self.collect_boundaries && self.stack.len() == 2 {
-                    self.top_list_item_meta.push(TopListItemMeta {
-                        marker_start: marker.start(),
+                    .unwrap_or(start)
+                    .max(start);
+                let top_meta = (self.collect_boundaries && self.stack.len() == 2).then(|| {
+                    compute_top_level_list_item_meta(
+                        self.source,
+                        self.lines,
+                        start,
+                        end,
+                        marker,
                         item_kind,
-                        has_internal_blank: saw_blank_between_children,
-                        trailing_blank_start: saw_blank_line,
-                    });
+                        self.options,
+                    )
+                });
+                let rel_task = task.map(|t| TaskMarker {
+                    range: rel_range(t.range, start),
+                    state: t.state,
+                });
+                let child_tree = build_child_sum_tree(start, children);
+                let mut flags = child_tree.summary().flags;
+                if rel_task.is_some() {
+                    flags = flags.union(ContentFlags::TASK_ITEM);
                 }
+                let item_slot = ParsedSlot {
+                    start,
+                    node: Arc::new(GreenNode {
+                        id: NodeId::fresh(),
+                        byte_len: end - start,
+                        flags,
+                        kind: GreenKind::ListItem(Box::new(GreenListItem {
+                            marker: rel_range(marker, start),
+                            content_col,
+                            indent_cols,
+                            marker_width,
+                            has_marker_ws,
+                            has_same_line_container,
+                            task: rel_task,
+                            top_meta,
+                            children: child_tree,
+                        })),
+                    }),
+                };
                 if let Some(OpenBlock::List {
                     items,
                     tight,
@@ -1638,8 +1721,13 @@ impl<'a> BlockParser<'a> {
                     {
                         *all_after_first_are_one = false;
                     }
-                    *list_end = (*list_end).max(item.range.end());
-                    items.push(item);
+                    *list_end = (*list_end).max(end);
+                    items.push(PendingListItem {
+                        slot: item_slot,
+                        item_kind,
+                        has_internal_blank: saw_blank_between_children,
+                        trailing_blank_start: saw_blank_line,
+                    });
                 }
             }
             OpenBlock::List {
@@ -1653,7 +1741,7 @@ impl<'a> BlockParser<'a> {
             } => {
                 let end = items
                     .last()
-                    .map(|i| i.range.end())
+                    .map(|i| i.slot.end())
                     .unwrap_or(last_end)
                     .max(start);
                 let auto_numbered = matches!(
@@ -1665,15 +1753,58 @@ impl<'a> BlockParser<'a> {
                             || all_after_first_are_one,
                         )
                 );
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end),
-                        kind: BlockKind::List {
-                            kind,
-                            tight,
-                            auto_numbered,
-                            items,
-                        },
+                let is_top_level = self.collect_boundaries && self.stack.len() == 1;
+                let mut item_slots = Vec::with_capacity(items.len());
+                let mut cursor = start;
+                for item_index in 0..items.len() {
+                    let item_start = items[item_index].slot.start;
+                    let item_end = items[item_index].slot.end();
+                    let lead_gap = item_start
+                        .checked_sub(cursor)
+                        .expect("list item starts before previous sibling or list start");
+                    let slot_meta = if is_top_level {
+                        let next_item_line_start = items
+                            .get(item_index + 1)
+                            .map(|next| line_start_for_offset(self.lines, next.slot.start))
+                            .unwrap_or(self.source.len());
+                        compute_top_level_list_item_slot_meta(
+                            self.lines,
+                            item_start,
+                            item_end,
+                            items[item_index].item_kind,
+                            item_index,
+                            cursor,
+                            next_item_line_start,
+                            items[item_index].has_internal_blank,
+                            items[item_index].trailing_blank_start,
+                        )
+                    } else {
+                        SlotMeta::EMPTY
+                    };
+                    cursor = item_end;
+                    item_slots.push(ChildSlot::with_meta(
+                        lead_gap,
+                        Arc::clone(&items[item_index].slot.node),
+                        SlotBoundary::default(),
+                        slot_meta,
+                    ));
+                }
+                let items_tree = SumTree::from_items(item_slots);
+                let flags = ContentFlags::LIST.union(items_tree.summary().flags);
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags,
+                            kind: GreenKind::List {
+                                kind,
+                                tight,
+                                auto_numbered,
+                                items: items_tree,
+                            },
+                        }),
                     },
                     saw_blank_between_items,
                 );
@@ -1688,24 +1819,31 @@ impl<'a> BlockParser<'a> {
                 children,
                 ..
             } => {
-                self.footnote_defs.insert(LabelKey::new(&label));
                 let end = children
                     .last()
-                    .map(|c| c.range.end())
+                    .map(ParsedSlot::end)
                     .into_iter()
                     .chain(std::iter::once(marker_range.end()))
                     .chain(std::iter::once(last_end))
                     .max()
-                    .unwrap_or(start);
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end.max(start)),
-                        kind: BlockKind::FootnoteDefinition {
-                            label,
-                            label_range,
-                            marker_range,
-                            children,
-                        },
+                    .unwrap_or(start)
+                    .max(start);
+                let child_tree = build_child_sum_tree(start, children);
+                let flags = ContentFlags::FOOTNOTE_DEF.union(child_tree.summary().flags);
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags,
+                            kind: GreenKind::FootnoteDefinition(Box::new(GreenFootnoteDef {
+                                label: Arc::from(label),
+                                label_range: rel_range(label_range, start),
+                                marker_range: rel_range(marker_range, start),
+                                children: child_tree,
+                            })),
+                        }),
                     },
                     ended_with_blank,
                 );
@@ -1727,21 +1865,36 @@ impl<'a> BlockParser<'a> {
                     .or_else(|| lines.last().map(|l| l.range.end()))
                     .unwrap_or(open_fence.end())
                     .max(start);
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end),
-                        kind: BlockKind::CodeBlock {
-                            kind: CodeBlockKind::Fenced {
-                                fence_char,
-                                fence_len,
-                                open_fence,
-                                info,
-                                info_range,
-                                language,
-                                close_fence,
-                            },
-                            lines: CodeLines::new(lines),
-                        },
+                let mut code_lines = CodeLines::new(lines);
+                if start != 0 {
+                    let delta = isize::try_from(start)
+                        .expect("block start fits in isize")
+                        .checked_neg()
+                        .expect("negated block start fits in isize");
+                    code_lines.shift(delta);
+                }
+                let raw_bytes = &self.source.as_bytes()[start..end];
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags: ContentFlags::CODE_BLOCK
+                                .union(scan_suppression_close_flags(raw_bytes)),
+                            kind: GreenKind::CodeBlock(Box::new(GreenCodeBlock {
+                                kind: CodeBlockKind::Fenced {
+                                    fence_char,
+                                    fence_len,
+                                    open_fence: rel_range(open_fence, start),
+                                    info,
+                                    info_range: info_range.map(|r| rel_range(r, start)),
+                                    language,
+                                    close_fence: close_fence.map(|r| rel_range(r, start)),
+                                },
+                                lines: code_lines,
+                            })),
+                        }),
                     },
                     None,
                 );
@@ -1753,13 +1906,28 @@ impl<'a> BlockParser<'a> {
                 ..
             } => {
                 let end = lines.last().map_or(start, |l| l.range.end()).max(start);
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end),
-                        kind: BlockKind::CodeBlock {
-                            kind: CodeBlockKind::Indented,
-                            lines: CodeLines::new(lines),
-                        },
+                let mut code_lines = CodeLines::new(lines);
+                if start != 0 {
+                    let delta = isize::try_from(start)
+                        .expect("block start fits in isize")
+                        .checked_neg()
+                        .expect("negated block start fits in isize");
+                    code_lines.shift(delta);
+                }
+                let raw_bytes = &self.source.as_bytes()[start..end];
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags: ContentFlags::CODE_BLOCK
+                                .union(scan_suppression_close_flags(raw_bytes)),
+                            kind: GreenKind::CodeBlock(Box::new(GreenCodeBlock {
+                                kind: CodeBlockKind::Indented,
+                                lines: code_lines,
+                            })),
+                        }),
                     },
                     first_trailing_blank_start,
                 );
@@ -1771,10 +1939,26 @@ impl<'a> BlockParser<'a> {
                 last_line_blank,
             } => {
                 let end = lines.last().map_or(start, |l| l.range.end()).max(start);
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end),
-                        kind: BlockKind::HtmlBlock { kind, lines },
+                let rel_lines: Vec<HtmlLine> = lines
+                    .into_iter()
+                    .map(|l| HtmlLine {
+                        range: rel_range(l.range, start),
+                        synthesized_spaces: l.synthesized_spaces,
+                    })
+                    .collect();
+                let raw_bytes = &self.source.as_bytes()[start..end];
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags: ContentFlags::HTML_BLOCK.union(scan_html_flags(raw_bytes, true)),
+                            kind: GreenKind::HtmlBlock {
+                                kind,
+                                lines: Arc::from(rel_lines),
+                            },
+                        }),
                     },
                     last_line_blank,
                 );
@@ -1788,18 +1972,64 @@ impl<'a> BlockParser<'a> {
             } => {
                 let end = rows
                     .last()
-                    .map(|r| r.range.end())
+                    .map(ParsedSlot::end)
                     .unwrap_or(delimiter_range.end())
                     .max(start);
-                self.push_block_to_tip(
-                    Block {
-                        range: TextRange::new(start, end),
-                        kind: BlockKind::Table {
-                            alignments,
-                            header,
-                            delimiter_range,
-                            rows,
-                        },
+                let src_bytes = self.source.as_bytes();
+                let mut row_slots = Vec::with_capacity(1 + rows.len());
+                let mut cursor = start;
+
+                let h_start = header.start;
+                let h_end = header.end();
+                let h_gap = h_start
+                    .checked_sub(cursor)
+                    .expect("table header starts before table start");
+                let h_meta =
+                    table_row_bare_cr_meta(&src_bytes[cursor..h_start], &src_bytes[h_start..h_end]);
+                cursor = h_end;
+                row_slots.push(ChildSlot::with_meta(
+                    h_gap,
+                    header.node,
+                    SlotBoundary::default(),
+                    h_meta,
+                ));
+
+                for row in rows {
+                    let r_start = row.start;
+                    let r_end = row.end();
+                    let r_gap = r_start
+                        .checked_sub(cursor)
+                        .expect("table row starts before previous row");
+                    let r_meta = table_row_bare_cr_meta(
+                        &src_bytes[cursor..r_start],
+                        &src_bytes[r_start..r_end],
+                    );
+                    cursor = r_end;
+                    row_slots.push(ChildSlot::with_meta(
+                        r_gap,
+                        row.node,
+                        SlotBoundary::default(),
+                        r_meta,
+                    ));
+                }
+
+                let tail_has_bare_cr = has_bare_cr_in_bytes(&src_bytes[cursor..end]);
+                let rows_tree = SumTree::from_items(row_slots);
+                let flags = ContentFlags::TABLE.union(rows_tree.summary().flags);
+                self.push_slot_to_tip(
+                    ParsedSlot {
+                        start,
+                        node: Arc::new(GreenNode {
+                            id: NodeId::fresh(),
+                            byte_len: end - start,
+                            flags,
+                            kind: GreenKind::Table(Box::new(GreenTable {
+                                alignments: Arc::from(alignments),
+                                delimiter_range: rel_range(delimiter_range, start),
+                                tail_has_bare_cr,
+                                rows: rows_tree,
+                            })),
+                        }),
                     },
                     None,
                 );
@@ -1807,19 +2037,35 @@ impl<'a> BlockParser<'a> {
         }
     }
 
-    fn finish(mut self) -> (BlockDocument, Vec<TopListItemMeta>) {
+    fn finish(
+        mut self,
+        root_clean_offsets: &[usize],
+    ) -> Vec<ChildSlot> {
         self.close_to(1);
         let Some(OpenBlock::Document { children }) = self.stack.pop() else {
             unreachable!("document frame missing");
         };
-        (
-            BlockDocument {
-                blocks: children,
-                link_defs: self.link_defs,
-                footnote_defs: self.footnote_defs,
-            },
-            self.top_list_item_meta,
-        )
+        let mut cursor = 0usize;
+        let mut slots = Vec::with_capacity(children.len());
+        for child in children {
+            let lead_gap = child
+                .start
+                .checked_sub(cursor)
+                .expect("top-level block starts before previous sibling");
+            let boundary = if self.collect_boundaries {
+                compute_slot_boundary(self.lines, root_clean_offsets, cursor, child.start)
+            } else {
+                SlotBoundary::default()
+            };
+            let meta = if matches!(child.node.kind, GreenKind::List { .. }) {
+                SlotMeta::IS_TOP_LEVEL_LIST
+            } else {
+                SlotMeta::EMPTY
+            };
+            cursor = child.end();
+            slots.push(ChildSlot::with_meta(lead_gap, child.node, boundary, meta));
+        }
+        slots
     }
 }
 
@@ -1875,15 +2121,12 @@ fn build_text_lines(
 mod tests {
     use super::frontmatter_end;
     use super::leading_frontmatter;
-    use super::parse_blocks;
     use super::parse_leading_list_item;
     use super::parse_list_marker;
     use super::parse_task_marker;
     use super::strip_list_container_prefix;
     use crate::ast::AlertKind;
     use crate::ast::Alignment;
-    use crate::ast::Block;
-    use crate::ast::BlockKind;
     use crate::ast::CodeBlockKind;
     use crate::ast::FrontmatterKind;
     use crate::ast::HeadingLevel;
@@ -1891,59 +2134,51 @@ mod tests {
     use crate::ast::HtmlBlockKind;
     use crate::ast::ListKind;
     use crate::ast::TaskState;
+    use crate::doc_tree::DocumentTree;
+    use crate::doc_tree::SyntaxKind;
     use crate::options::Options;
     use crate::span::TextRange;
     use crate::text::LabelKey;
     use crate::text::split_lines;
 
+    fn parse_tree(
+        src: &str,
+        options: Options,
+    ) -> DocumentTree {
+        DocumentTree::from_str(src, options)
+    }
+
     #[test]
     fn parses_yaml_and_toml_frontmatter() {
         let yaml = "---\ntitle: Hello\n---\n\n# Body\n";
-        let doc = parse_blocks(yaml, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        let BlockKind::Frontmatter {
-            kind,
-            open_fence,
-            body,
-            close_fence,
-            full_range,
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected yaml frontmatter");
-        };
-        assert_eq!(*kind, FrontmatterKind::Yaml);
-        assert_eq!(open_fence.slice(yaml), "---");
-        assert_eq!(body.slice(yaml), "title: Hello\n");
-        assert_eq!(close_fence.slice(yaml), "---");
-        assert_eq!(full_range.slice(yaml), "---\ntitle: Hello\n---\n");
+        let tree = parse_tree(yaml, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        let fm = tree.root().child(0).unwrap().as_frontmatter().unwrap();
+        assert_eq!(fm.kind, FrontmatterKind::Yaml);
+        assert_eq!(fm.open_fence.slice(yaml), "---");
+        assert_eq!(fm.body.slice(yaml), "title: Hello\n");
+        assert_eq!(fm.close_fence.slice(yaml), "---");
+        assert_eq!(fm.full_range.slice(yaml), "---\ntitle: Hello\n---\n");
 
         let toml = "+++\ntitle = \"Hello\"\n+++\n\nParagraph\n";
-        let doc = parse_blocks(toml, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        let BlockKind::Frontmatter {
-            kind,
-            open_fence,
-            body,
-            close_fence,
-            full_range,
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected toml frontmatter");
-        };
-        assert_eq!(*kind, FrontmatterKind::Toml);
-        assert_eq!(open_fence.slice(toml), "+++");
-        assert_eq!(body.slice(toml), "title = \"Hello\"\n");
-        assert_eq!(close_fence.slice(toml), "+++");
-        assert_eq!(full_range.slice(toml), "+++\ntitle = \"Hello\"\n+++\n");
+        let tree = parse_tree(toml, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        let fm = tree.root().child(0).unwrap().as_frontmatter().unwrap();
+        assert_eq!(fm.kind, FrontmatterKind::Toml);
+        assert_eq!(fm.open_fence.slice(toml), "+++");
+        assert_eq!(fm.body.slice(toml), "title = \"Hello\"\n");
+        assert_eq!(fm.close_fence.slice(toml), "+++");
+        assert_eq!(fm.full_range.slice(toml), "+++\ntitle = \"Hello\"\n+++\n");
 
         let crlf_eof = "---\r\na: 1\r\n---";
-        let doc = parse_blocks(crlf_eof, Options::extended());
-        let fm = doc.blocks[0].as_frontmatter().expect("frontmatter span");
+        let tree = parse_tree(crlf_eof, Options::extended());
+        let fm = tree.frontmatter().expect("frontmatter span");
         assert_eq!(fm.range, TextRange::new(0, crlf_eof.len()));
         assert_eq!(fm.full_range, TextRange::new(0, crlf_eof.len()));
 
         // Streaming `leading_frontmatter` and `frontmatter_end` match
-        // `parse_blocks` across YAML, TOML, CRLF/CR/EOF, and rejections.
+        // `DocumentTree::frontmatter` across YAML, TOML, CRLF/CR/EOF, and
+        // rejections.
         for (src, opts) in [
             (yaml, Options::extended()),
             (toml, Options::extended()),
@@ -1955,10 +2190,7 @@ mod tests {
             ("", Options::extended()),
             ("---\nunclosed\n", Options::extended()),
         ] {
-            let parsed_fm = parse_blocks(src, opts)
-                .blocks
-                .first()
-                .and_then(Block::as_frontmatter);
+            let parsed_fm = parse_tree(src, opts).frontmatter();
             assert_eq!(leading_frontmatter(src, opts), parsed_fm, "src={src:?}");
             assert_eq!(
                 frontmatter_end(src, opts),
@@ -1968,87 +2200,60 @@ mod tests {
         }
 
         let rules = "---\n\n---\n";
-        let doc = parse_blocks(rules, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(
-            doc.blocks[0].kind,
-            BlockKind::ThematicBreak { .. }
-        ));
-        assert!(matches!(
-            doc.blocks[1].kind,
-            BlockKind::ThematicBreak { .. }
-        ));
+        let tree = parse_tree(rules, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        assert_eq!(
+            tree.root().child(0).unwrap().kind(),
+            SyntaxKind::ThematicBreak
+        );
+        assert_eq!(
+            tree.root().child(1).unwrap().kind(),
+            SyntaxKind::ThematicBreak
+        );
     }
 
     #[test]
     fn parses_atx_headings_with_attributes_and_setext_headings() {
         let src = "## Title {#sec .big data-x=\"1\"} ##\n\n## After ## {#end}\n\nSetext  \n===\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 3);
-        let BlockKind::Heading {
-            level,
-            style,
-            content,
-            closing_marker,
-            attributes,
-            ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected atx heading");
-        };
-        assert_eq!(*level, HeadingLevel::H2);
-        assert_eq!(*style, HeadingStyle::Atx);
-        assert_eq!(content.slice(src), "Title");
-        assert_eq!(closing_marker.unwrap().slice(src), "##");
-        let attr = attributes.as_ref().expect("attributes");
+        let tree = parse_tree(src, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 3);
+
+        let h0 = blocks[0].heading_info().expect("atx heading");
+        assert_eq!(h0.level, HeadingLevel::H2);
+        assert_eq!(h0.style, HeadingStyle::Atx);
+        assert_eq!(h0.content.slice(src), "Title");
+        assert_eq!(h0.closing_marker.unwrap().slice(src), "##");
+        let attr = h0.attributes.as_ref().expect("attributes");
         assert_eq!(attr.id.as_deref(), Some("sec"));
         assert_eq!(attr.classes, vec!["big"]);
         assert_eq!(attr.attrs, vec![("data-x".into(), Some("1".into()))]);
 
-        let BlockKind::Heading {
-            content,
-            closing_marker,
-            attributes,
-            ..
-        } = &doc.blocks[1].kind
-        else {
-            panic!("expected second atx heading");
-        };
-        assert_eq!(content.slice(src), "After");
-        assert_eq!(closing_marker.unwrap().slice(src), "##");
-        assert_eq!(attributes.as_ref().unwrap().id.as_deref(), Some("end"));
+        let h1 = blocks[1].heading_info().expect("second atx heading");
+        assert_eq!(h1.content.slice(src), "After");
+        assert_eq!(h1.closing_marker.unwrap().slice(src), "##");
+        assert_eq!(h1.attributes.as_ref().unwrap().id.as_deref(), Some("end"));
 
-        let BlockKind::Heading {
-            level,
-            style,
-            content,
-            lines,
-            marker,
-            ..
-        } = &doc.blocks[2].kind
-        else {
-            panic!("expected setext heading");
-        };
-        assert_eq!(*level, HeadingLevel::H1);
-        assert_eq!(*style, HeadingStyle::Setext);
-        assert_eq!(content.slice(src), "Setext");
+        let h2 = blocks[2].heading_info().expect("setext heading");
+        let lines = blocks[2].text_lines().unwrap();
+        assert_eq!(h2.level, HeadingLevel::H1);
+        assert_eq!(h2.style, HeadingStyle::Setext);
+        assert_eq!(h2.content.slice(src), "Setext");
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].range, *content);
-        assert_eq!(marker.slice(src), "===");
+        assert_eq!(lines[0].range, h2.content);
+        assert_eq!(h2.marker.slice(src), "===");
     }
 
     #[test]
     fn parses_multiline_setext_inside_blockquote_without_quote_markers_in_lines() {
         let src = "> Line 1  \n> Line 2  \n> ===\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 1);
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::Heading { lines, style, .. } = &children[0].kind else {
-            panic!("expected setext heading");
-        };
-        assert_eq!(*style, HeadingStyle::Setext);
+        let tree = parse_tree(src, Options::extended());
+        assert_eq!(tree.block_count(), 1);
+        let bq = tree.root().child(0).unwrap();
+        assert_eq!(bq.kind(), SyntaxKind::BlockQuote);
+        let h = bq.child(0).unwrap();
+        assert_eq!(h.heading_info().unwrap().style, HeadingStyle::Setext);
+        let lines = h.text_lines().unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].range.slice(src), "Line 1  ");
         assert_eq!(lines[1].range.slice(src), "Line 2");
@@ -2057,34 +2262,32 @@ mod tests {
     #[test]
     fn parses_fenced_and_indented_code_blocks() {
         let src = "```rust title\nfn main() {}\n```\n\n    indented\n\n    line2\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        let BlockKind::CodeBlock { kind, lines } = &doc.blocks[0].kind else {
-            panic!("expected fenced code");
-        };
-        let CodeBlockKind::Fenced {
+        let tree = parse_tree(src, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 2);
+
+        let Some(CodeBlockKind::Fenced {
             fence_char,
             fence_len,
             info,
             language,
             close_fence,
             ..
-        } = kind
+        }) = blocks[0].code_block_kind()
         else {
-            panic!("expected fenced");
+            panic!("expected fenced code");
         };
-        assert_eq!(*fence_char, b'`');
-        assert_eq!(*fence_len, 3);
+        let lines = blocks[0].code_lines().unwrap();
+        assert_eq!(fence_char, b'`');
+        assert_eq!(fence_len, 3);
         assert_eq!(info, "rust title");
         assert_eq!(language.as_deref(), Some("rust"));
         assert!(close_fence.is_some());
         assert_eq!(lines.len(), 1);
         assert_eq!(lines.get(0).unwrap().range.slice(src), "fn main() {}\n");
 
-        let BlockKind::CodeBlock { kind, lines } = &doc.blocks[1].kind else {
-            panic!("expected indented code");
-        };
-        assert_eq!(*kind, CodeBlockKind::Indented);
+        assert_eq!(blocks[1].code_block_kind(), Some(CodeBlockKind::Indented));
+        let lines = blocks[1].code_lines().unwrap();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines.get(0).unwrap().range.slice(src), "indented\n");
         assert_eq!(lines.get(2).unwrap().range.slice(src), "line2\n");
@@ -2094,88 +2297,81 @@ mod tests {
     fn parses_blockquotes_alerts_lists_tasks_and_footnotes() {
         let src = "> [!WARNING]\n> Watch out\n\n- [ ] Todo\n- [\t] Tab\n- [x] Done\n- [ ]\n- \
                    [x]\n  next\n\n[^n1]:Note\n    second para\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 3);
+        let tree = parse_tree(src, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 3);
 
-        let BlockKind::BlockQuote {
-            marker_ranges,
-            alert,
-            children,
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected blockquote");
-        };
-        assert_eq!(marker_ranges.len(), 2);
-        let alert = alert.expect("alert");
+        assert_eq!(blocks[0].blockquote_marker_ranges().unwrap().len(), 2);
+        let alert = blocks[0].blockquote_alert().expect("alert");
         assert_eq!(alert.kind, AlertKind::Warning);
         assert_eq!(alert.marker.slice(src), "[!WARNING]");
-        assert_eq!(children.len(), 1);
+        assert_eq!(blocks[0].child_count(), 1);
 
-        let BlockKind::List {
-            kind, tight, items, ..
-        } = &doc.blocks[1].kind
-        else {
-            panic!("expected list");
-        };
-        assert_eq!(*kind, ListKind::Bullet { marker: b'-' });
-        assert!(*tight);
+        let list = blocks[1].list_info().expect("list");
+        assert_eq!(list.kind, ListKind::Bullet { marker: b'-' });
+        assert!(list.tight);
+        let items = blocks[1].children();
         assert_eq!(items.len(), 5);
-        assert_eq!(items[0].task.unwrap().state, TaskState::Unchecked);
-        assert_eq!(items[1].task.unwrap().state, TaskState::Unchecked);
-        assert_eq!(items[1].task.unwrap().range.slice(src), "[\t]");
-        assert_eq!(items[2].task.unwrap().state, TaskState::Checked);
-        assert_eq!(items[3].task.unwrap().state, TaskState::Unchecked);
-        assert!(items[3].children.is_empty());
-        assert_eq!(items[4].task.unwrap().state, TaskState::Checked);
-        assert_eq!(items[4].children.len(), 1);
+        assert_eq!(
+            items[0].list_item_info().unwrap().task.unwrap().state,
+            TaskState::Unchecked
+        );
+        assert_eq!(
+            items[1].list_item_info().unwrap().task.unwrap().state,
+            TaskState::Unchecked
+        );
+        assert_eq!(
+            items[1]
+                .list_item_info()
+                .unwrap()
+                .task
+                .unwrap()
+                .range
+                .slice(src),
+            "[\t]"
+        );
+        assert_eq!(
+            items[2].list_item_info().unwrap().task.unwrap().state,
+            TaskState::Checked
+        );
+        assert_eq!(
+            items[3].list_item_info().unwrap().task.unwrap().state,
+            TaskState::Unchecked
+        );
+        assert_eq!(items[3].child_count(), 0);
+        assert_eq!(
+            items[4].list_item_info().unwrap().task.unwrap().state,
+            TaskState::Checked
+        );
+        assert_eq!(items[4].child_count(), 1);
 
-        let BlockKind::FootnoteDefinition {
-            label,
-            marker_range,
-            children,
-            ..
-        } = &doc.blocks[2].kind
-        else {
-            panic!("expected footnote def");
-        };
-        assert_eq!(label, "n1");
-        assert_eq!(marker_range.slice(src), "[^n1]:");
-        assert_eq!(children.len(), 1);
+        let fn_info = blocks[2].footnote_def_info().expect("footnote def");
+        assert_eq!(fn_info.label.as_ref(), "n1");
+        assert_eq!(fn_info.marker_range.slice(src), "[^n1]:");
+        assert_eq!(blocks[2].child_count(), 1);
     }
 
     #[test]
     fn alerts_parse_immediately_before_quote_body_blocks() {
         let src = "> [!NOTE]\n> Title\n> ---\n\n> [!TIP]\n> [foo]: /bar\n> [foo]\n\n>\n> \
                    [!NOTE]\n> plain\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 3);
+        let tree = parse_tree(src, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 3);
 
-        let BlockKind::BlockQuote {
-            alert, children, ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected alert blockquote");
-        };
-        assert_eq!(alert.unwrap().kind, AlertKind::Note);
-        let BlockKind::Heading {
-            level,
-            style,
-            content,
-            ..
-        } = &children[0].kind
-        else {
-            panic!("expected setext heading inside alert");
-        };
-        assert_eq!(*level, HeadingLevel::H2);
-        assert_eq!(*style, HeadingStyle::Setext);
-        assert_eq!(content.slice(src), "Title");
+        assert_eq!(blocks[0].blockquote_alert().unwrap().kind, AlertKind::Note);
+        let h = blocks[0]
+            .child(0)
+            .unwrap()
+            .heading_info()
+            .expect("setext heading inside alert");
+        assert_eq!(h.level, HeadingLevel::H2);
+        assert_eq!(h.style, HeadingStyle::Setext);
+        assert_eq!(h.content.slice(src), "Title");
 
-        let BlockKind::BlockQuote { alert, .. } = &doc.blocks[1].kind else {
-            panic!("expected tip alert");
-        };
-        assert_eq!(alert.unwrap().kind, AlertKind::Tip);
+        assert_eq!(blocks[1].blockquote_alert().unwrap().kind, AlertKind::Tip);
         assert_eq!(
-            doc.link_defs
+            tree.link_defs()
                 .get(&LabelKey::new("foo"))
                 .unwrap()
                 .destination
@@ -2184,10 +2380,8 @@ mod tests {
         );
 
         // Alert tag after an empty leading quote line is ordinary prose.
-        let BlockKind::BlockQuote { alert, .. } = &doc.blocks[2].kind else {
-            panic!("expected plain quote");
-        };
-        assert!(alert.is_none());
+        assert_eq!(blocks[2].kind(), SyntaxKind::BlockQuote);
+        assert!(blocks[2].blockquote_alert().is_none());
     }
 
     #[test]
@@ -2195,171 +2389,148 @@ mod tests {
         // CommonMark example 302: changing ordered list delimiter starts a new
         // ordered list even when starting number != 1.
         let changed = "1. foo\n2. bar\n3) baz\n";
-        let doc = parse_blocks(changed, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        let BlockKind::List { kind, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected first list");
-        };
+        let tree = parse_tree(changed, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 2);
+        let l0 = blocks[0].list_info().expect("first list");
         assert_eq!(
-            *kind,
+            l0.kind,
             ListKind::Ordered {
                 start: 1,
                 delimiter: b'.'
             }
         );
-        assert_eq!(items.len(), 2);
-        let BlockKind::List { kind, items, .. } = &doc.blocks[1].kind else {
-            panic!("expected second list");
-        };
+        assert_eq!(l0.item_count, 2);
+        let l1 = blocks[1].list_info().expect("second list");
         assert_eq!(
-            *kind,
+            l1.kind,
             ListKind::Ordered {
                 start: 3,
                 delimiter: b')'
             }
         );
-        assert_eq!(items.len(), 1);
+        assert_eq!(l1.item_count, 1);
 
         let empty_middle = "- a\n-\n- b\n";
-        let doc = parse_blocks(empty_middle, Options::extended());
-        assert_eq!(doc.blocks.len(), 1);
-        let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
-            panic!("expected bullet list");
-        };
+        let tree = parse_tree(empty_middle, Options::extended());
+        assert_eq!(tree.block_count(), 1);
+        let items = tree.root().child(0).unwrap().children();
         assert_eq!(items.len(), 3);
-        assert!(items[1].children.is_empty());
+        assert_eq!(items[1].child_count(), 0);
 
         let quoted_siblings = "> - a\n  > - b\n";
-        let doc = parse_blocks(quoted_siblings, Options::extended());
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::List { items, .. } = &children[0].kind else {
-            panic!("expected list inside quote");
-        };
-        assert_eq!(items.len(), 2);
+        let tree = parse_tree(quoted_siblings, Options::extended());
+        let list = tree.root().child(0).unwrap().child(0).unwrap();
+        assert_eq!(list.list_info().unwrap().item_count, 2);
     }
 
     #[test]
     fn list_tightness_handles_nested_sublists_empty_items_and_quote_blanks() {
         let loose_nested = "- outer 1\n  - inner 1\n\n- outer 2\n";
-        let doc = parse_blocks(loose_nested, Options::extended());
-        let BlockKind::List { tight, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected outer list");
-        };
-        assert!(!*tight);
-        assert_eq!(items.len(), 2);
+        let tree = parse_tree(loose_nested, Options::extended());
+        let info = tree.root().child(0).unwrap().list_info().unwrap();
+        assert!(!info.tight);
+        assert_eq!(info.item_count, 2);
 
         let inner_only = "- outer\n  - a\n\n  - b\n- next\n";
-        let doc = parse_blocks(inner_only, Options::extended());
-        let BlockKind::List { tight, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected outer list");
-        };
-        assert!(*tight);
-        let BlockKind::List {
-            tight: inner_tight, ..
-        } = &items[0].children[1].kind
-        else {
-            panic!("expected inner list");
-        };
-        assert!(!*inner_tight);
+        let tree = parse_tree(inner_only, Options::extended());
+        let outer = tree.root().child(0).unwrap();
+        assert!(outer.list_info().unwrap().tight);
+        let inner = outer.child(0).unwrap().child(1).unwrap();
+        assert!(!inner.list_info().unwrap().tight);
 
         let quote_blank = "* a\n  > b\n  >\n* c\n";
-        let doc = parse_blocks(quote_blank, Options::extended());
-        let BlockKind::List { tight, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(*tight);
-        assert_eq!(items.len(), 2);
+        let tree = parse_tree(quote_blank, Options::extended());
+        let info = tree.root().child(0).unwrap().list_info().unwrap();
+        assert!(info.tight);
+        assert_eq!(info.item_count, 2);
 
         let empty_loose = "-\n\n- item\n";
-        let doc = parse_blocks(empty_loose, Options::extended());
-        let BlockKind::List { tight, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
-        assert_eq!(items.len(), 2);
+        let tree = parse_tree(empty_loose, Options::extended());
+        let info = tree.root().child(0).unwrap().list_info().unwrap();
+        assert!(!info.tight);
+        assert_eq!(info.item_count, 2);
     }
 
     #[test]
     fn parses_gfm_tables_with_escaped_pipes_block_interruptions_and_list_transitions() {
         // Table directly after a list followed by a heading must not panic.
         let list_then_table = "- a\n\n| h |\n| - |\n# next\n";
-        let doc = parse_blocks(list_then_table, Options::extended());
-        assert_eq!(doc.blocks.len(), 3);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::List { .. }));
-        assert!(matches!(doc.blocks[1].kind, BlockKind::Table { .. }));
-        assert!(matches!(doc.blocks[2].kind, BlockKind::Heading { .. }));
+        let tree = parse_tree(list_then_table, Options::extended());
+        let kinds: Vec<SyntaxKind> = tree.root().children().iter().map(|n| n.kind()).collect();
+        assert_eq!(
+            kinds,
+            vec![SyntaxKind::List, SyntaxKind::Table, SyntaxKind::Heading]
+        );
 
         // Indented code, HTML complete tag, lone pipe, and non-1 list end
         // tables.
         let interrupted = "a|b\n-|-\n    code\nnext\n\na|b\n-|-\n<span>\n\na|b\n-|-\n|\nafter\n";
-        let doc = parse_blocks(interrupted, Options::extended());
-        assert_eq!(doc.blocks.len(), 7);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::Table { .. }));
-        assert!(matches!(
-            doc.blocks[1].kind,
-            BlockKind::CodeBlock {
-                kind: CodeBlockKind::Indented,
-                ..
-            }
-        ));
-        assert!(matches!(doc.blocks[2].kind, BlockKind::Paragraph { .. }));
-        assert!(matches!(doc.blocks[3].kind, BlockKind::Table { .. }));
-        assert!(matches!(doc.blocks[4].kind, BlockKind::HtmlBlock { .. }));
-        assert!(matches!(doc.blocks[5].kind, BlockKind::Table { .. }));
-        assert!(matches!(doc.blocks[6].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(interrupted, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 7);
+        assert_eq!(blocks[0].kind(), SyntaxKind::Table);
+        assert_eq!(blocks[1].code_block_kind(), Some(CodeBlockKind::Indented));
+        assert_eq!(blocks[2].kind(), SyntaxKind::Paragraph);
+        assert_eq!(blocks[3].kind(), SyntaxKind::Table);
+        assert_eq!(blocks[4].kind(), SyntaxKind::HtmlBlock);
+        assert_eq!(blocks[5].kind(), SyntaxKind::Table);
+        assert_eq!(blocks[6].kind(), SyntaxKind::Paragraph);
 
         // Escaped pipe `\\|` counts as escaped during GFM cell splitting.
         let escaped_pipe = "| a\\\\|b |\n|---|\n";
-        let doc = parse_blocks(escaped_pipe, Options::extended());
-        assert_eq!(doc.blocks.len(), 1);
-        let BlockKind::Table { header, .. } = &doc.blocks[0].kind else {
-            panic!("expected single-column table");
-        };
-        assert_eq!(header.cells.len(), 1);
+        let tree = parse_tree(escaped_pipe, Options::extended());
+        assert_eq!(tree.block_count(), 1);
+        let header = tree.root().child(0).unwrap().table_header().unwrap();
+        assert_eq!(header.table_row_info().unwrap().cell_count, 1);
 
         let src = "Intro\n| A | B |\n| :--- | ---: |\n| 1 |\n2. next\n\n||\n|---|\n|hi|\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 4);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(src, Options::extended());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].kind(), SyntaxKind::Paragraph);
 
-        let BlockKind::Table {
-            alignments,
-            header,
-            rows,
-            ..
-        } = &doc.blocks[1].kind
-        else {
-            panic!("expected table after paragraph");
-        };
-        assert_eq!(*alignments, vec![Alignment::Left, Alignment::Right]);
-        assert_eq!(header.cells[0].content.slice(src), "A");
-        assert_eq!(header.cells[1].content.slice(src), "B");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].cells.len(), 1);
-        assert_eq!(rows[0].cells[0].content.slice(src), "1");
+        assert_eq!(
+            blocks[1].table_alignments().unwrap().as_ref(),
+            &[Alignment::Left, Alignment::Right]
+        );
+        let header_cells = blocks[1].table_header().unwrap().table_cells().unwrap();
+        assert_eq!(header_cells[0].content.slice(src), "A");
+        assert_eq!(header_cells[1].content.slice(src), "B");
+        assert_eq!(blocks[1].child_count(), 2);
+        let row0_cells = blocks[1].child(1).unwrap().table_cells().unwrap();
+        assert_eq!(row0_cells.len(), 1);
+        assert_eq!(row0_cells[0].content.slice(src), "1");
 
-        assert!(matches!(doc.blocks[2].kind, BlockKind::List { .. }));
+        assert_eq!(blocks[2].kind(), SyntaxKind::List);
 
-        let BlockKind::Table { header, rows, .. } = &doc.blocks[3].kind else {
-            panic!("expected empty-header table");
-        };
-        assert_eq!(header.cells.len(), 1);
-        assert!(header.cells[0].content.is_empty());
-        assert_eq!(rows[0].cells[0].content.slice(src), "hi");
+        let eh_cells = blocks[3].table_header().unwrap().table_cells().unwrap();
+        assert_eq!(eh_cells.len(), 1);
+        assert!(eh_cells[0].content.is_empty());
+        assert_eq!(
+            blocks[3]
+                .child(1)
+                .unwrap()
+                .table_cell(0)
+                .unwrap()
+                .content
+                .slice(src),
+            "hi"
+        );
     }
 
     #[test]
     fn preserves_partial_tab_spaces_in_quoted_html_blocks() {
         let src = "> <pre>\n>\tx\n> </pre>\n";
-        let doc = parse_blocks(src, Options::extended());
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::HtmlBlock { lines, .. } = &children[0].kind else {
-            panic!("expected html block");
-        };
+        let tree = parse_tree(src, Options::extended());
+        let lines = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .html_lines()
+            .unwrap();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[1].range.slice(src), "x");
         assert_eq!(lines[1].synthesized_spaces, 2);
@@ -2368,15 +2539,18 @@ mod tests {
     #[test]
     fn link_definition_before_dashes_produces_thematic_break_not_setext() {
         let src = "[a]: /url\n---\n";
-        let doc = parse_blocks(src, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::LinkDefinition(_)));
-        assert!(matches!(
-            doc.blocks[1].kind,
-            BlockKind::ThematicBreak { .. }
-        ));
+        let tree = parse_tree(src, Options::extended());
+        assert_eq!(tree.block_count(), 2);
         assert_eq!(
-            doc.link_defs
+            tree.root().child(0).unwrap().kind(),
+            SyntaxKind::LinkDefinition
+        );
+        assert_eq!(
+            tree.root().child(1).unwrap().kind(),
+            SyntaxKind::ThematicBreak
+        );
+        assert_eq!(
+            tree.link_defs()
                 .get(&LabelKey::new("a"))
                 .unwrap()
                 .destination
@@ -2388,23 +2562,23 @@ mod tests {
     #[test]
     fn deeply_nested_blockquotes_cap_depth_and_allow_following_root_blocks() {
         let src = format!("{}hi\n- root\n", "> ".repeat(128));
-        let doc = parse_blocks(&src, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::BlockQuote { .. }));
-        assert!(matches!(doc.blocks[1].kind, BlockKind::List { .. }));
+        let tree = parse_tree(&src, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        assert_eq!(tree.root().child(0).unwrap().kind(), SyntaxKind::BlockQuote);
+        assert_eq!(tree.root().child(1).unwrap().kind(), SyntaxKind::List);
     }
 
     #[test]
     fn enforces_commonmark_paragraph_interruption_and_html_block_types() {
         let no_interrupt = "para\n2. not list\n";
-        let doc = parse_blocks(no_interrupt, Options::extended());
-        assert_eq!(doc.blocks.len(), 1);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(no_interrupt, Options::extended());
+        assert_eq!(tree.block_count(), 1);
+        assert_eq!(tree.root().child(0).unwrap().kind(), SyntaxKind::Paragraph);
 
         let yes_interrupt = "para\n1. list item\n";
-        let doc = parse_blocks(yes_interrupt, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(doc.blocks[1].kind, BlockKind::List { .. }));
+        let tree = parse_tree(yes_interrupt, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        assert_eq!(tree.root().child(1).unwrap().kind(), SyntaxKind::List);
 
         let html_doc = concat!(
             "<pre>\nline\n</pre>\n\n",
@@ -2415,14 +2589,12 @@ mod tests {
             "<div>\nhello\n</div>\n\n",
             "<span class=\"x\">\n",
         );
-        let doc = parse_blocks(html_doc, Options::extended());
-        let kinds: Vec<HtmlBlockKind> = doc
-            .blocks
+        let tree = parse_tree(html_doc, Options::extended());
+        let kinds: Vec<HtmlBlockKind> = tree
+            .root()
+            .children()
             .iter()
-            .map(|b| match b.kind {
-                BlockKind::HtmlBlock { kind, .. } => kind,
-                _ => panic!("expected html block, got {:?}", b.kind),
-            })
+            .map(|b| b.html_block_kind().expect("html block"))
             .collect();
         assert_eq!(
             kinds,
@@ -2441,26 +2613,17 @@ mod tests {
     #[test]
     fn empty_list_item_ends_on_blank_line_and_lazy_quote_keeps_literal_gt() {
         let empty_item = "-\n\n  para\n";
-        let doc = parse_blocks(empty_item, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::List { .. }));
-        assert!(matches!(doc.blocks[1].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(empty_item, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        assert_eq!(tree.root().child(0).unwrap().kind(), SyntaxKind::List);
+        assert_eq!(tree.root().child(1).unwrap().kind(), SyntaxKind::Paragraph);
 
         let lazy_quote = "> paragraph\n    > literal\n";
-        let doc = parse_blocks(lazy_quote, Options::extended());
-        assert_eq!(doc.blocks.len(), 1);
-        let BlockKind::BlockQuote {
-            marker_ranges,
-            children,
-            ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected blockquote");
-        };
-        assert_eq!(marker_ranges.len(), 1);
-        let BlockKind::Paragraph { lines, .. } = &children[0].kind else {
-            panic!("expected paragraph");
-        };
+        let tree = parse_tree(lazy_quote, Options::extended());
+        assert_eq!(tree.block_count(), 1);
+        let bq = tree.root().child(0).unwrap();
+        assert_eq!(bq.blockquote_marker_ranges().unwrap().len(), 1);
+        let lines = bq.child(0).unwrap().text_lines().unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1].range.slice(lazy_quote), "    > literal");
     }
@@ -2468,135 +2631,131 @@ mod tests {
     #[test]
     fn table_keeps_short_rows_linear_and_truncates_extra_cells() {
         let src = "| A | B |\n| - | - |\n| only |\n| 1 | 2 | 3 |\n";
-        let doc = parse_blocks(src, Options::extended());
-        let BlockKind::Table { rows, .. } = &doc.blocks[0].kind else {
-            panic!("expected table");
-        };
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].cells.len(), 1);
-        assert_eq!(rows[0].cells[0].content.slice(src), "only");
-        assert_eq!(rows[1].cells.len(), 2);
-        assert_eq!(rows[1].cells[0].content.slice(src), "1");
-        assert_eq!(rows[1].cells[1].content.slice(src), "2");
+        let tree = parse_tree(src, Options::extended());
+        let tbl = tree.root().child(0).unwrap();
+        assert_eq!(tbl.child_count(), 3); // header + 2 body rows
+        let r0 = tbl.child(1).unwrap().table_cells().unwrap();
+        assert_eq!(r0.len(), 1);
+        assert_eq!(r0[0].content.slice(src), "only");
+        let r1 = tbl.child(2).unwrap().table_cells().unwrap();
+        assert_eq!(r1.len(), 2);
+        assert_eq!(r1[0].content.slice(src), "1");
+        assert_eq!(r1[1].content.slice(src), "2");
     }
 
     #[test]
     fn code_ranges_enclose_lines_and_preserve_fence_indentation() {
         // Unclosed fenced code containing a blank line covers the blank line.
         let unclosed = "~~~\n\n";
-        let doc = parse_blocks(unclosed, Options::extended());
-        assert_eq!(doc.blocks[0].range.end(), 5);
-        let BlockKind::CodeBlock { lines, .. } = &doc.blocks[0].kind else {
-            panic!("expected fenced code");
-        };
-        assert_eq!(lines.get(0).unwrap().range.end(), 5);
+        let tree = parse_tree(unclosed, Options::extended());
+        let cb = tree.root().child(0).unwrap();
+        assert_eq!(cb.range().end(), 5);
+        assert_eq!(cb.code_lines().unwrap().get(0).unwrap().range.end(), 5);
 
         // Indented fenced code preserves leading indent in block and fence
         // spans.
         let indented_fence = "  ~~~\n  a\n  ~~~\n";
-        let doc = parse_blocks(indented_fence, Options::extended());
-        assert_eq!(doc.blocks[0].range.start(), 0);
-        let BlockKind::CodeBlock {
-            kind:
-                CodeBlockKind::Fenced {
-                    open_fence,
-                    close_fence,
-                    ..
-                },
-            lines,
-        } = &doc.blocks[0].kind
+        let tree = parse_tree(indented_fence, Options::extended());
+        let cb = tree.root().child(0).unwrap();
+        assert_eq!(cb.range().start(), 0);
+        let Some(CodeBlockKind::Fenced {
+            open_fence,
+            close_fence,
+            ..
+        }) = cb.code_block_kind()
         else {
             panic!("expected fenced code");
         };
         assert_eq!(open_fence.slice(indented_fence), "  ~~~");
         assert_eq!(close_fence.unwrap().slice(indented_fence), "  ~~~");
-        assert_eq!(lines.get(0).unwrap().range.slice(indented_fence), "a\n");
+        assert_eq!(
+            cb.code_lines()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .range
+                .slice(indented_fence),
+            "a\n"
+        );
 
         // Indented code block range covers its last line including newline.
         let indented = "    a\r\n";
-        let doc = parse_blocks(indented, Options::extended());
-        assert_eq!(doc.blocks[0].range.end(), 7);
+        let tree = parse_tree(indented, Options::extended());
+        assert_eq!(tree.root().child(0).unwrap().range().end(), 7);
     }
 
     #[test]
     fn handles_footnote_blanks_escaped_attrs_task_contract_setext_fallback_raw_tags_and_nul() {
         // Trailing blank line in footnote loosens enclosing list.
         let fn_loose = "- first[^n]\n  [^n]: note\n\n- second\n";
-        let doc = parse_blocks(fn_loose, Options::extended());
-        let BlockKind::List { tight, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
-        assert_eq!(items.len(), 2);
+        let tree = parse_tree(fn_loose, Options::extended());
+        let info = tree.root().child(0).unwrap().list_info().unwrap();
+        assert!(!info.tight);
+        assert_eq!(info.item_count, 2);
 
         // Escaped closing brace is not treated as heading attributes.
         let esc_attr = "# Title {.foo\\}\n";
-        let doc = parse_blocks(esc_attr, Options::extended());
-        let BlockKind::Heading {
-            content,
-            attributes,
-            ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected heading");
-        };
-        assert!(attributes.is_none());
-        assert_eq!(content.slice(esc_attr), "Title {.foo\\}");
+        let tree = parse_tree(esc_attr, Options::extended());
+        let h = tree.root().child(0).unwrap().heading_info().unwrap();
+        assert!(h.attributes.is_none());
+        assert_eq!(h.content.slice(esc_attr), "Title {.foo\\}");
 
         // Multibyte Unicode whitespace is rejected so TaskMarker stays 3 bytes.
         let nbsp_task = "- [\u{00A0}] todo\n";
-        let doc = parse_blocks(nbsp_task, Options::extended());
-        let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(items[0].task.is_none());
+        let tree = parse_tree(nbsp_task, Options::extended());
+        assert!(
+            tree.root()
+                .child(0)
+                .unwrap()
+                .child(0)
+                .unwrap()
+                .list_item_info()
+                .unwrap()
+                .task
+                .is_none()
+        );
 
         // Failed Setext after link definitions keeps paragraph interruption
         // rules.
         let def_dash = "[r]: /url\n-\n  next\n";
-        let doc = parse_blocks(def_dash, Options::extended());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::LinkDefinition(_)));
-        assert!(matches!(doc.blocks[1].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(def_dash, Options::extended());
+        assert_eq!(tree.block_count(), 2);
+        assert_eq!(
+            tree.root().child(0).unwrap().kind(),
+            SyntaxKind::LinkDefinition
+        );
+        assert_eq!(tree.root().child(1).unwrap().kind(), SyntaxKind::Paragraph);
 
         // 127 blockquotes + sibling list items keep both items in the same
         // list.
         let prefix = "> ".repeat(127);
         let deep_siblings = format!("{prefix}- a\n{prefix}- b\n");
-        let doc = parse_blocks(&deep_siblings, Options::extended());
-        let mut cursor = &doc.blocks[0];
+        let tree = parse_tree(&deep_siblings, Options::extended());
+        let mut cursor = tree.root().child(0).unwrap();
         for _ in 0..127 {
-            let BlockKind::BlockQuote { children, .. } = &cursor.kind else {
-                panic!("expected blockquote");
-            };
-            cursor = &children[0];
+            assert_eq!(cursor.kind(), SyntaxKind::BlockQuote);
+            cursor = cursor.child(0).unwrap();
         }
-        let BlockKind::List { items, .. } = &cursor.kind else {
-            panic!("expected list at depth 128");
-        };
-        assert_eq!(items.len(), 2);
+        assert_eq!(cursor.list_info().unwrap().item_count, 2);
 
         // `<pre/>` is excluded from Type 7 HTML block openers.
         let pre_self = "<pre/>\n# heading\n";
-        let doc = parse_blocks(pre_self, Options::commonmark());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
-        assert!(matches!(doc.blocks[1].kind, BlockKind::Heading { .. }));
+        let tree = parse_tree(pre_self, Options::commonmark());
+        assert_eq!(tree.block_count(), 2);
+        assert_eq!(tree.root().child(0).unwrap().kind(), SyntaxKind::Paragraph);
+        assert_eq!(tree.root().child(1).unwrap().kind(), SyntaxKind::Heading);
 
         // U+0000 is replaced with U+FFFD in link definitions without rejecting
         // bare URLs.
         let nul_defs = "[a\0b]: path\0name\n[c]: <angle\0url>\n";
-        let doc = parse_blocks(nul_defs, Options::extended());
-        let d1 = doc
-            .link_defs
+        let tree = parse_tree(nul_defs, Options::extended());
+        let defs = tree.link_defs();
+        let d1 = defs
             .get(&LabelKey::new("a\u{FFFD}b"))
             .expect("bare nul def");
         assert_eq!(d1.destination.as_ref(), "path\u{FFFD}name");
         assert_eq!(d1.label, "a\u{FFFD}b");
-        let d2 = doc
-            .link_defs
-            .get(&LabelKey::new("c"))
-            .expect("angle nul def");
+        let d2 = defs.get(&LabelKey::new("c")).expect("angle nul def");
         assert_eq!(d2.destination.as_ref(), "angle\u{FFFD}url");
     }
 
@@ -2604,84 +2763,56 @@ mod tests {
     fn handles_quoted_heading_attrs_lazy_alerts_empty_footnote_blanks_and_ascii_task_ws() {
         // Braces and escaped quotes inside quoted heading attribute values.
         let quoted_braces = "# Title {title=\"Use { and } here\"}\n";
-        let doc = parse_blocks(quoted_braces, Options::extended());
-        let BlockKind::Heading {
-            content,
-            attributes,
-            ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected heading");
-        };
-        assert_eq!(content.slice(quoted_braces), "Title");
-        let attrs = attributes.as_ref().expect("attributes");
+        let tree = parse_tree(quoted_braces, Options::extended());
+        let h = tree.root().child(0).unwrap().heading_info().unwrap();
+        assert_eq!(h.content.slice(quoted_braces), "Title");
         assert_eq!(
-            attrs.attrs,
+            h.attributes.unwrap().attrs,
             vec![("title".into(), Some("Use { and } here".into()))]
         );
 
         let escaped_quotes = "# Title {title=\"foo \\\"bar\\\" baz\"}\n";
-        let doc = parse_blocks(escaped_quotes, Options::extended());
-        let BlockKind::Heading {
-            content,
-            attributes,
-            ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected heading");
-        };
-        assert_eq!(content.slice(escaped_quotes), "Title");
-        let attrs = attributes.as_ref().expect("attributes");
+        let tree = parse_tree(escaped_quotes, Options::extended());
+        let h = tree.root().child(0).unwrap().heading_info().unwrap();
+        assert_eq!(h.content.slice(escaped_quotes), "Title");
         assert_eq!(
-            attrs.attrs,
+            h.attributes.unwrap().attrs,
             vec![("title".into(), Some("foo \"bar\" baz".into()))]
         );
 
         // Lazy continuation after a GitHub alert header.
         let lazy_alert = "> [!NOTE]\nbody\n\n> [!NOTE]\n# outside\n";
-        let doc = parse_blocks(lazy_alert, Options::gfm());
-        assert_eq!(doc.blocks.len(), 3);
-        let BlockKind::BlockQuote {
-            alert, children, ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected lazy alert");
-        };
-        assert_eq!(alert.unwrap().kind, AlertKind::Note);
-        assert_eq!(children.len(), 1);
-        assert!(matches!(children[0].kind, BlockKind::Paragraph { .. }));
-        let BlockKind::BlockQuote {
-            alert, children, ..
-        } = &doc.blocks[1].kind
-        else {
-            panic!("expected empty alert before heading");
-        };
-        assert_eq!(alert.unwrap().kind, AlertKind::Note);
-        assert!(children.is_empty());
-        assert!(matches!(doc.blocks[2].kind, BlockKind::Heading { .. }));
+        let tree = parse_tree(lazy_alert, Options::gfm());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].blockquote_alert().unwrap().kind, AlertKind::Note);
+        assert_eq!(blocks[0].child_count(), 1);
+        assert_eq!(blocks[0].child(0).unwrap().kind(), SyntaxKind::Paragraph);
+        assert_eq!(blocks[1].blockquote_alert().unwrap().kind, AlertKind::Note);
+        assert_eq!(blocks[1].child_count(), 0);
+        assert_eq!(blocks[2].kind(), SyntaxKind::Heading);
 
         // Blank line after an empty footnote definition loosens enclosing list.
         let empty_fn = "- first[^n]\n  [^n]:\n\n- second\n";
-        let doc = parse_blocks(empty_fn, Options::extended());
-        let BlockKind::List { tight, items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
-        assert_eq!(items.len(), 2);
+        let tree = parse_tree(empty_fn, Options::extended());
+        let info = tree.root().child(0).unwrap().list_info().unwrap();
+        assert!(!info.tight);
+        assert_eq!(info.item_count, 2);
 
         // Form feed and vertical tab in and after GFM task list markers.
         let ws_tasks = "- [x]\x0Cdone\n- [\x0C] formfeed\n- [\x0B] vtab\n";
-        let doc = parse_blocks(ws_tasks, Options::gfm());
-        let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
-            panic!("expected task list");
-        };
+        let tree = parse_tree(ws_tasks, Options::gfm());
+        let items = tree.root().child(0).unwrap().children();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0].task.unwrap().state, TaskState::Checked);
-        assert_eq!(items[0].task.unwrap().range.len(), 3);
-        assert_eq!(items[1].task.unwrap().state, TaskState::Unchecked);
-        assert_eq!(items[1].task.unwrap().range.len(), 3);
-        assert_eq!(items[2].task.unwrap().state, TaskState::Unchecked);
-        assert_eq!(items[2].task.unwrap().range.len(), 3);
+        let t0 = items[0].list_item_info().unwrap().task.unwrap();
+        assert_eq!(t0.state, TaskState::Checked);
+        assert_eq!(t0.range.len(), 3);
+        let t1 = items[1].list_item_info().unwrap().task.unwrap();
+        assert_eq!(t1.state, TaskState::Unchecked);
+        assert_eq!(t1.range.len(), 3);
+        let t2 = items[2].list_item_info().unwrap().task.unwrap();
+        assert_eq!(t2.state, TaskState::Unchecked);
+        assert_eq!(t2.range.len(), 3);
     }
 
     #[test]
@@ -2689,36 +2820,39 @@ mod tests {
         // CommonMark 4.7: a 4-space-indented line after a link definition does
         // not define a second link target.
         let indented_def = "[a]: /one\n    [b]: /two\n\n[b]\n";
-        let doc = parse_blocks(indented_def, Options::extended());
-        assert!(doc.link_defs.contains_key(&LabelKey::new("a")));
-        assert!(!doc.link_defs.contains_key(&LabelKey::new("b")));
+        let tree = parse_tree(indented_def, Options::extended());
+        let defs = tree.link_defs();
+        assert!(defs.contains_key(&LabelKey::new("a")));
+        assert!(!defs.contains_key(&LabelKey::new("b")));
 
         // Inside 128 nested blockquotes, container openers are capped so
         // `- item | cell` continues the table as a body row.
         let prefix = "> ".repeat(128);
         let deep_table = format!("{prefix}a | b\n{prefix}- | -\n{prefix}- item | cell\n");
-        let doc = parse_blocks(&deep_table, Options::gfm());
-        let mut cursor = &doc.blocks[0];
+        let tree = parse_tree(&deep_table, Options::gfm());
+        let mut cursor = tree.root().child(0).unwrap();
         for _ in 0..128 {
-            let BlockKind::BlockQuote { children, .. } = &cursor.kind else {
-                panic!("expected blockquote");
-            };
-            cursor = &children[0];
+            assert_eq!(cursor.kind(), SyntaxKind::BlockQuote);
+            cursor = cursor.child(0).unwrap();
         }
-        let BlockKind::Table { rows, .. } = &cursor.kind else {
-            panic!("expected table at max depth");
-        };
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].cells[0].content.slice(&deep_table), "- item");
-        assert_eq!(rows[0].cells[1].content.slice(&deep_table), "cell");
+        assert_eq!(cursor.kind(), SyntaxKind::Table);
+        assert_eq!(cursor.child_count(), 2);
+        let r0 = cursor.child(1).unwrap().table_cells().unwrap();
+        assert_eq!(r0[0].content.slice(&deep_table), "- item");
+        assert_eq!(r0[1].content.slice(&deep_table), "cell");
 
         // Malformed repeated heading attribute prefixes parse in linear time.
         let malformed = format!("# T {}}}\n", "{a=\" #x\" b=\" ".repeat(1500));
-        let doc = parse_blocks(&malformed, Options::extended());
-        let BlockKind::Heading { attributes, .. } = &doc.blocks[0].kind else {
-            panic!("expected heading");
-        };
-        assert!(attributes.is_none());
+        let tree = parse_tree(&malformed, Options::extended());
+        assert!(
+            tree.root()
+                .child(0)
+                .unwrap()
+                .heading_info()
+                .unwrap()
+                .attributes
+                .is_none()
+        );
     }
 
     #[test]
@@ -2726,47 +2860,37 @@ mod tests {
         // Indented footnote inside another footnote closes the first as a
         // sibling.
         let sibling_fn = "[^a]: first\n\n    [^b]: second\n\n    continuation\n";
-        let doc = parse_blocks(sibling_fn, Options::gfm());
-        assert_eq!(doc.blocks.len(), 2);
-        let BlockKind::FootnoteDefinition {
-            label: a_label,
-            children: a_children,
-            ..
-        } = &doc.blocks[0].kind
-        else {
-            panic!("expected first footnote");
-        };
-        assert_eq!(a_label, "a");
-        assert_eq!(a_children.len(), 1);
-        let BlockKind::FootnoteDefinition {
-            label: b_label,
-            children: b_children,
-            ..
-        } = &doc.blocks[1].kind
-        else {
-            panic!("expected second sibling footnote");
-        };
-        assert_eq!(b_label, "b");
-        assert_eq!(b_children.len(), 2);
+        let tree = parse_tree(sibling_fn, Options::gfm());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].footnote_def_info().unwrap().label.as_ref(), "a");
+        assert_eq!(blocks[0].child_count(), 1);
+        assert_eq!(blocks[1].footnote_def_info().unwrap().label.as_ref(), "b");
+        assert_eq!(blocks[1].child_count(), 2);
 
         // Task marker following a leading link reference definition inside a
         // list item.
         let task_after_def = "- [ref]: /url\n  [x] Read [ref]\n";
-        let doc = parse_blocks(task_after_def, Options::gfm());
-        let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert_eq!(items[0].task.unwrap().state, TaskState::Checked);
-        assert_eq!(items[0].task.unwrap().range.slice(task_after_def), "[x]");
+        let tree = parse_tree(task_after_def, Options::gfm());
+        let task = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .list_item_info()
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(task.state, TaskState::Checked);
+        assert_eq!(task.range.slice(task_after_def), "[x]");
 
         // Raw multiline link reference label preserves line endings and
         // indentation.
         let multiline_label = "[One\r\n  Two]: /url\n";
-        let doc = parse_blocks(multiline_label, Options::extended());
-        let def = doc
-            .link_defs
-            .get(&LabelKey::new("one two"))
-            .expect("multiline def");
+        let tree = parse_tree(multiline_label, Options::extended());
+        let defs = tree.link_defs();
+        let def = defs.get(&LabelKey::new("one two")).expect("multiline def");
         assert_eq!(def.label, "One\r\n  Two");
         assert_eq!(def.label_range.slice(multiline_label), "One\r\n  Two");
     }
@@ -2776,37 +2900,44 @@ mod tests {
         // Sibling footnote definitions must have disjoint source ranges, both
         // across lines and when nested on the same line.
         let across_lines = "[^a]: one\n    [^b]: two\n";
-        let doc = parse_blocks(across_lines, Options::gfm());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(doc.blocks[0].range.end() <= doc.blocks[1].range.start());
-        assert_eq!(doc.blocks[0].range.slice(across_lines), "[^a]: one");
-        assert_eq!(doc.blocks[1].range.slice(across_lines), "[^b]: two");
+        let tree = parse_tree(across_lines, Options::gfm());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].range().end() <= blocks[1].range().start());
+        assert_eq!(blocks[0].range().slice(across_lines), "[^a]: one");
+        assert_eq!(blocks[1].range().slice(across_lines), "[^b]: two");
 
         let same_line = "[^a]: [^b]: two\n";
-        let doc = parse_blocks(same_line, Options::gfm());
-        assert_eq!(doc.blocks.len(), 2);
-        assert!(doc.blocks[0].range.end() <= doc.blocks[1].range.start());
-        assert_eq!(doc.blocks[0].range.slice(same_line), "[^a]:");
-        assert_eq!(doc.blocks[1].range.slice(same_line), "[^b]: two");
+        let tree = parse_tree(same_line, Options::gfm());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].range().end() <= blocks[1].range().start());
+        assert_eq!(blocks[0].range().slice(same_line), "[^a]:");
+        assert_eq!(blocks[1].range().slice(same_line), "[^b]: two");
 
         // Indentation before a closing bracket on a continuation line is
         // preserved in the raw label and counted toward the 999-char limit.
         let indented_close = "[abc\n  ]: /x\n";
-        let doc = parse_blocks(indented_close, Options::extended());
-        let def = doc
-            .link_defs
+        let tree = parse_tree(indented_close, Options::extended());
+        let defs = tree.link_defs();
+        let def = defs
             .get(&LabelKey::new("abc"))
             .expect("indented close label");
         assert_eq!(def.label, "abc\n  ");
         assert_eq!(def.label_range.slice(indented_close), "abc\n  ");
 
         let at_limit = format!("[{}\n  yy]: /a\n", "x".repeat(994));
-        let doc = parse_blocks(&at_limit, Options::extended());
-        assert_eq!(doc.link_defs.len(), 1);
+        assert_eq!(
+            parse_tree(&at_limit, Options::extended()).link_defs().len(),
+            1
+        );
 
         let over_limit = format!("[{}\n  yy]: /a\n", "x".repeat(995));
-        let doc = parse_blocks(&over_limit, Options::extended());
-        assert!(doc.link_defs.is_empty());
+        assert!(
+            parse_tree(&over_limit, Options::extended())
+                .link_defs()
+                .is_empty()
+        );
 
         // At MAX_CONTAINER_DEPTH (127 quotes + 1 footnote = 128), a sibling
         // footnote still interrupts a table because it closes the current
@@ -2814,36 +2945,18 @@ mod tests {
         let prefix = "> ".repeat(127);
         let deep_fn_table =
             format!("{prefix}[^a]: a | b\n{prefix}    - | -\n{prefix}    [^b]: hi\n");
-        let doc = parse_blocks(&deep_fn_table, Options::gfm());
-        let mut cursor = &doc.blocks[0];
+        let tree = parse_tree(&deep_fn_table, Options::gfm());
+        let mut cursor = tree.root().child(0).unwrap();
         for _ in 0..126 {
-            let BlockKind::BlockQuote { children, .. } = &cursor.kind else {
-                panic!("expected blockquote");
-            };
-            cursor = &children[0];
+            assert_eq!(cursor.kind(), SyntaxKind::BlockQuote);
+            cursor = cursor.child(0).unwrap();
         }
-        let BlockKind::BlockQuote { children, .. } = &cursor.kind else {
-            panic!("expected innermost blockquote");
-        };
+        assert_eq!(cursor.kind(), SyntaxKind::BlockQuote);
+        let children = cursor.children();
         assert_eq!(children.len(), 2);
-        let BlockKind::FootnoteDefinition {
-            label: first_label,
-            children: first_children,
-            ..
-        } = &children[0].kind
-        else {
-            panic!("expected first footnote");
-        };
-        assert_eq!(first_label, "a");
-        assert!(matches!(first_children[0].kind, BlockKind::Table { .. }));
-        let BlockKind::FootnoteDefinition {
-            label: second_label,
-            ..
-        } = &children[1].kind
-        else {
-            panic!("expected sibling footnote");
-        };
-        assert_eq!(second_label, "b");
+        assert_eq!(children[0].footnote_def_info().unwrap().label.as_ref(), "a");
+        assert_eq!(children[0].child(0).unwrap().kind(), SyntaxKind::Table);
+        assert_eq!(children[1].footnote_def_info().unwrap().label.as_ref(), "b");
     }
 
     #[test]
@@ -2854,69 +2967,69 @@ mod tests {
             "hello\n:--\nworld\n",
             "hello\n--:\nworld\n",
         ] {
-            let doc = parse_blocks(sample, Options::gfm());
-            assert_eq!(doc.blocks.len(), 1);
-            assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
+            let tree = parse_tree(sample, Options::gfm());
+            assert_eq!(tree.block_count(), 1);
+            assert_eq!(tree.root().child(0).unwrap().kind(), SyntaxKind::Paragraph);
         }
 
         // Indented paragraph continuations (> 3 columns) must not be split off
         // as a table header.
         let indented_hdr = "Intro\n    | a | b |\n| --- | --- |\n";
-        let doc = parse_blocks(indented_hdr, Options::gfm());
-        assert_eq!(doc.blocks.len(), 1);
-        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(indented_hdr, Options::gfm());
+        assert_eq!(tree.block_count(), 1);
+        assert_eq!(tree.root().child(0).unwrap().kind(), SyntaxKind::Paragraph);
 
         // Footnote definition labels respect backslash escapes.
         let escaped_fn = "[^a\\]b]: ok\n[^a\\\\]: also ok\n\n[^a\\]: not a def\n";
-        let doc = parse_blocks(escaped_fn, Options::gfm());
-        assert_eq!(doc.blocks.len(), 3);
-        let BlockKind::FootnoteDefinition { label: l1, .. } = &doc.blocks[0].kind else {
-            panic!("expected escaped-bracket footnote");
-        };
-        assert_eq!(l1, "a\\]b");
-        let BlockKind::FootnoteDefinition { label: l2, .. } = &doc.blocks[1].kind else {
-            panic!("expected escaped-backslash footnote");
-        };
-        assert_eq!(l2, "a\\\\");
-        assert!(matches!(doc.blocks[2].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(escaped_fn, Options::gfm());
+        let blocks = tree.root().children();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            blocks[0].footnote_def_info().unwrap().label.as_ref(),
+            "a\\]b"
+        );
+        assert_eq!(
+            blocks[1].footnote_def_info().unwrap().label.as_ref(),
+            "a\\\\"
+        );
+        assert_eq!(blocks[2].kind(), SyntaxKind::Paragraph);
 
         // Multiline link reference titles strip continuation indentation while
         // keeping exact original `title_range` bytes.
         let multiline_title = "[r]: /url \"first\n    second\"\n[s]: /url \"a\n  b\n\"\n";
-        let doc = parse_blocks(multiline_title, Options::extended());
-        let def_r = doc.link_defs.get(&LabelKey::new("r")).expect("r def");
+        let tree = parse_tree(multiline_title, Options::extended());
+        let defs = tree.link_defs();
+        let def_r = defs.get(&LabelKey::new("r")).expect("r def");
         assert_eq!(def_r.title.as_deref(), Some("first\nsecond"));
         assert_eq!(
             def_r.title_range.unwrap().slice(multiline_title),
             "\"first\n    second\""
         );
-        let def_s = doc.link_defs.get(&LabelKey::new("s")).expect("s def");
+        let def_s = defs.get(&LabelKey::new("s")).expect("s def");
         assert_eq!(def_s.title.as_deref(), Some("a\nb\n"));
 
         // Partial tabs after a blockquote marker contribute virtual spaces to
         // multiline link labels and the 999-character limit without shifting
         // source offsets.
         let partial_tab = "> [a\n>\tb]: /url\n";
-        let doc = parse_blocks(partial_tab, Options::extended());
-        let def = doc
-            .link_defs
-            .get(&LabelKey::new("a b"))
-            .expect("partial-tab label");
+        let tree = parse_tree(partial_tab, Options::extended());
+        let defs = tree.link_defs();
+        let def = defs.get(&LabelKey::new("a b")).expect("partial-tab label");
         assert_eq!(def.label, "a\n  b");
         assert_eq!(def.label_range.slice(partial_tab), "a\n>\tb");
         assert_eq!(def.destination_range.slice(partial_tab), "/url");
 
         let tab_at_limit = format!("> [{}\n>\tyy]: /a\n", "x".repeat(994));
         assert_eq!(
-            parse_blocks(&tab_at_limit, Options::extended())
-                .link_defs
+            parse_tree(&tab_at_limit, Options::extended())
+                .link_defs()
                 .len(),
             1
         );
         let tab_over_limit = format!("> [{}\n>\tyy]: /a\n", "x".repeat(995));
         assert!(
-            parse_blocks(&tab_over_limit, Options::extended())
-                .link_defs
+            parse_tree(&tab_over_limit, Options::extended())
+                .link_defs()
                 .is_empty()
         );
     }
@@ -2926,26 +3039,30 @@ mod tests {
         // Continuation spaces and partial tabs in Setext headings and
         // paragraphs are preserved for inline code spans.
         let quoted_setext = "> `a\n>   b`\n> ---\n";
-        let doc = parse_blocks(quoted_setext, Options::extended());
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::Heading { lines, .. } = &children[0].kind else {
-            panic!("expected setext heading");
-        };
+        let tree = parse_tree(quoted_setext, Options::extended());
+        let lines = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .text_lines()
+            .unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].range.slice(quoted_setext), "`a");
         assert_eq!(lines[1].range.slice(quoted_setext), "  b`");
         assert_eq!(lines[1].synthesized_spaces, 0);
 
         let quoted_tab_para = "> `a\n>\tb`\n";
-        let doc = parse_blocks(quoted_tab_para, Options::extended());
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let BlockKind::Paragraph { lines, .. } = &children[0].kind else {
-            panic!("expected paragraph");
-        };
+        let tree = parse_tree(quoted_tab_para, Options::extended());
+        let lines = tree
+            .root()
+            .child(0)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .text_lines()
+            .unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1].range.slice(quoted_tab_para), "b`");
         assert_eq!(lines[1].synthesized_spaces, 2);
@@ -2953,62 +3070,90 @@ mod tests {
         // Link definitions do not count as structural blocks for list
         // tightness.
         let leading_def = "- [id]: /url\n\n  text\n- next\n";
-        let doc = parse_blocks(leading_def, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(*tight);
+        assert!(
+            parse_tree(leading_def, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
 
         // A blank line before a link def followed by a second paragraph still
         // loosens the list because two structural paragraphs are separated.
         let def_between_paras = "- text\n\n  [id]: /url\n  more\n- next\n";
-        let doc = parse_blocks(def_between_paras, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
+        assert!(
+            !parse_tree(def_between_paras, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
 
         // A link def followed by a heading after a blank line still separates
         // two structural blocks (`a` and `# heading`), loosening the list.
         let def_before_heading = "- a\n\n  [r]: /url\n  # heading\n- b\n";
-        let doc = parse_blocks(def_before_heading, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
+        assert!(
+            !parse_tree(def_before_heading, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
 
         // CommonMark example 317: a blank line before a trailing link def
         // leaves the list loose.
         let trailing_def = "- text\n\n  [id]: /url\n- next\n";
-        let doc = parse_blocks(trailing_def, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
+        assert!(
+            !parse_tree(trailing_def, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
 
         // Blank line after a link-def-only item separates list items (loose).
         let def_only_blank = "- [id]: /url\n\n- next\n";
-        let doc = parse_blocks(def_only_blank, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
+        assert!(
+            !parse_tree(def_only_blank, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
 
         // Unclosed HTML block ending with a blank line loosens enclosing list;
         // an internal blank line followed by more HTML content does not.
         let unclosed_html_loose = "- <pre>\n  content\n\n- next\n";
-        let doc = parse_blocks(unclosed_html_loose, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(!*tight);
+        assert!(
+            !parse_tree(unclosed_html_loose, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
 
         let closed_html_tight = "- <pre>\n  content\n\n  more\n  </pre>\n- next\n";
-        let doc = parse_blocks(closed_html_tight, Options::extended());
-        let BlockKind::List { tight, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert!(*tight);
+        assert!(
+            parse_tree(closed_html_tight, Options::extended())
+                .root()
+                .child(0)
+                .unwrap()
+                .list_info()
+                .unwrap()
+                .tight
+        );
     }
 
     #[test]
@@ -3016,49 +3161,40 @@ mod tests {
         // Lazy continuation inside a blockquote or list item must not be
         // promoted into a nested table header.
         let lazy_quote_table = "> intro\n| A | B |\n> | --- | --- |\n";
-        let doc = parse_blocks(lazy_quote_table, Options::gfm());
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        assert_eq!(children.len(), 1);
-        assert!(matches!(children[0].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(lazy_quote_table, Options::gfm());
+        let bq = tree.root().child(0).unwrap();
+        assert_eq!(bq.child_count(), 1);
+        assert_eq!(bq.child(0).unwrap().kind(), SyntaxKind::Paragraph);
 
         let lazy_list_table = "- intro\n| A | B |\n  | --- | --- |\n";
-        let doc = parse_blocks(lazy_list_table, Options::gfm());
-        let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
-            panic!("expected list");
-        };
-        assert_eq!(items[0].children.len(), 1);
-        assert!(matches!(
-            items[0].children[0].kind,
-            BlockKind::Paragraph { .. }
-        ));
+        let tree = parse_tree(lazy_list_table, Options::gfm());
+        let item = tree.root().child(0).unwrap().child(0).unwrap();
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).unwrap().kind(), SyntaxKind::Paragraph);
 
         let lazy_alert_table = "> [!TIP]\n| A | B |\n> | --- | --- |\n";
-        let doc = parse_blocks(lazy_alert_table, Options::gfm());
-        let BlockKind::BlockQuote { children, .. } = &doc.blocks[0].kind else {
-            panic!("expected alert blockquote");
-        };
-        assert_eq!(children.len(), 1);
-        assert!(matches!(children[0].kind, BlockKind::Paragraph { .. }));
+        let tree = parse_tree(lazy_alert_table, Options::gfm());
+        let bq = tree.root().child(0).unwrap();
+        assert_eq!(bq.child_count(), 1);
+        assert_eq!(bq.child(0).unwrap().kind(), SyntaxKind::Paragraph);
 
         // Raw table cell ranges retain leading and trailing whitespace when
         // outer pipes are absent, matching body rows while `content` stays
         // trimmed.
         let open_cells = "  A | B  \n  --- | ---\n  1 | 2  \n";
-        let doc = parse_blocks(open_cells, Options::gfm());
-        assert_eq!(doc.blocks[0].range.start(), 0);
-        let BlockKind::Table { header, rows, .. } = &doc.blocks[0].kind else {
-            panic!("expected table");
-        };
-        assert_eq!(header.cells[0].range.slice(open_cells), "  A ");
-        assert_eq!(header.cells[0].content.slice(open_cells), "A");
-        assert_eq!(header.cells[1].range.slice(open_cells), " B  ");
-        assert_eq!(header.cells[1].content.slice(open_cells), "B");
-        assert_eq!(rows[0].cells[0].range.slice(open_cells), "  1 ");
-        assert_eq!(rows[0].cells[0].content.slice(open_cells), "1");
-        assert_eq!(rows[0].cells[1].range.slice(open_cells), " 2  ");
-        assert_eq!(rows[0].cells[1].content.slice(open_cells), "2");
+        let tree = parse_tree(open_cells, Options::gfm());
+        let tbl = tree.root().child(0).unwrap();
+        assert_eq!(tbl.range().start(), 0);
+        let hc = tbl.table_header().unwrap().table_cells().unwrap();
+        assert_eq!(hc[0].range.slice(open_cells), "  A ");
+        assert_eq!(hc[0].content.slice(open_cells), "A");
+        assert_eq!(hc[1].range.slice(open_cells), " B  ");
+        assert_eq!(hc[1].content.slice(open_cells), "B");
+        let rc = tbl.child(1).unwrap().table_cells().unwrap();
+        assert_eq!(rc[0].range.slice(open_cells), "  1 ");
+        assert_eq!(rc[0].content.slice(open_cells), "1");
+        assert_eq!(rc[1].range.slice(open_cells), " 2  ");
+        assert_eq!(rc[1].content.slice(open_cells), "2");
     }
 
     #[test]
@@ -3079,7 +3215,7 @@ mod tests {
         ];
 
         for &(src, line_idx, exp_rest, exp_col, exp_quotes) in cases {
-            let tree = crate::DocumentTree::from_str(src, Options::extended());
+            let tree = parse_tree(src, Options::extended());
             let lines = split_lines(src);
             let line = lines[line_idx];
             let pfx = tree.line_continuation_prefix(line.full);
@@ -3101,7 +3237,7 @@ mod tests {
         // Partial tab inside an indented code line of a list item preserves
         // remaining `virtual_spaces`.
         let tab_code = "-\t  code\n";
-        let tab_tree = crate::DocumentTree::from_str(tab_code, Options::extended());
+        let tab_tree = parse_tree(tab_code, Options::extended());
         let line = split_lines(tab_code)[0];
         let pfx = tab_tree.line_continuation_prefix(line.content);
         assert_eq!(&tab_code[pfx.content_start..line.content.end()], "  code");
@@ -3111,14 +3247,14 @@ mod tests {
         // `line_continuation_prefix` resolves trailing blank lines continuing
         // into open list items and footnotes (respecting CommonMark 5.2).
         let ended_list = "-     x\n  \nout\n";
-        let tree = crate::DocumentTree::from_str(ended_list, Options::extended());
+        let tree = parse_tree(ended_list, Options::extended());
         let blank_line = split_lines(ended_list)[1].full;
         let cont_pfx = tree.line_continuation_prefix(blank_line);
         assert_eq!(cont_pfx.content_start, blank_line.start() + 2);
         assert_eq!(cont_pfx.content_col, 2);
 
         let quote_list_blank = "> - item\n>   \n";
-        let qtree = crate::DocumentTree::from_str(quote_list_blank, Options::extended());
+        let qtree = parse_tree(quote_list_blank, Options::extended());
         let qline = split_lines(quote_list_blank)[1].full;
         let qpfx = qtree.line_continuation_prefix(qline);
         assert_eq!(qpfx.quote_depth, 1);
@@ -3127,12 +3263,12 @@ mod tests {
         // Empty list item allows continuation on the immediately following
         // line, but not after an intervening blank line (CommonMark 5.2).
         let empty_ok = "-\n  \n";
-        let eok_tree = crate::DocumentTree::from_str(empty_ok, Options::extended());
+        let eok_tree = parse_tree(empty_ok, Options::extended());
         let eok_line = split_lines(empty_ok)[1].full;
         assert_eq!(eok_tree.line_continuation_prefix(eok_line).content_col, 2);
 
         let empty_stopped = "-\n\n  \n";
-        let est_tree = crate::DocumentTree::from_str(empty_stopped, Options::extended());
+        let est_tree = parse_tree(empty_stopped, Options::extended());
         let est_line = split_lines(empty_stopped)[2].full;
         assert_eq!(est_tree.line_continuation_prefix(est_line).content_col, 0);
 
@@ -3140,12 +3276,12 @@ mod tests {
         // `extract_task_marker` consumes their first paragraph, so they still
         // continue after a blank line.
         let task_only = "- [x]\n\n  \n";
-        let task_tree = crate::DocumentTree::from_str(task_only, Options::extended());
+        let task_tree = parse_tree(task_only, Options::extended());
         let task_line = split_lines(task_only)[2].full;
         assert_eq!(task_tree.line_continuation_prefix(task_line).content_col, 2);
 
         let footnote_blank = "[^a]: body\n    \n";
-        let ftree = crate::DocumentTree::from_str(footnote_blank, Options::extended());
+        let ftree = parse_tree(footnote_blank, Options::extended());
         let fline = split_lines(footnote_blank)[1].full;
         assert_eq!(ftree.line_continuation_prefix(fline).content_col, 4);
     }
@@ -3218,12 +3354,22 @@ mod tests {
         assert!(parse_task_marker("[-]tight", true).is_none());
         assert!(parse_task_marker("[-]: /url", true).is_none());
 
-        let tbl = parse_blocks("| a | b |\n| - | - |\nc | d\n", Options::gfm());
-        let BlockKind::Table { header, rows, .. } = &tbl.blocks[0].kind else {
-            panic!("expected table");
-        };
-        assert!(header.has_leading_pipe);
-        assert!(!rows[0].has_leading_pipe);
+        let tbl = parse_tree("| a | b |\n| - | - |\nc | d\n", Options::gfm());
+        let t = tbl.root().child(0).unwrap();
+        assert!(
+            t.table_header()
+                .unwrap()
+                .table_row_info()
+                .unwrap()
+                .has_leading_pipe
+        );
+        assert!(
+            !t.child(1)
+                .unwrap()
+                .table_row_info()
+                .unwrap()
+                .has_leading_pipe
+        );
     }
 
     #[test]
@@ -3295,7 +3441,7 @@ mod tests {
         // `LineContainerChain` exposes list container prefixes, pending empty
         // list markers after paragraphs, and paragraph-interruption status.
         let nested_src = "> - parent\n>   - first\n>   - ";
-        let nested_tree = crate::DocumentTree::from_str(nested_src, Options::extended());
+        let nested_tree = parse_tree(nested_src, Options::extended());
         let nested_line = TextRange::new(23, nested_src.len());
         let nested_chain = nested_tree.line_containers(nested_line);
         let nested_prefix = nested_chain
@@ -3307,7 +3453,7 @@ mod tests {
         assert!(!nested_chain.interrupts_paragraph);
 
         let tight_quote_src = "> para\n>- ";
-        let tight_quote_tree = crate::DocumentTree::from_str(tight_quote_src, Options::extended());
+        let tight_quote_tree = parse_tree(tight_quote_src, Options::extended());
         let tight_quote_line = TextRange::new(7, tight_quote_src.len());
         let tight_quote_chain = tight_quote_tree.line_containers(tight_quote_line);
         let tight_pending = tight_quote_chain
@@ -3318,15 +3464,14 @@ mod tests {
         assert_eq!(tight_pending.container_prefix.blank, ">");
 
         let pending_nested_src = "> - parent\n>   - ";
-        let pending_nested_tree =
-            crate::DocumentTree::from_str(pending_nested_src, Options::extended());
+        let pending_nested_tree = parse_tree(pending_nested_src, Options::extended());
         let pending_nested_line = TextRange::new(11, pending_nested_src.len());
         let pending_nested_chain = pending_nested_tree.line_containers(pending_nested_line);
         assert!(pending_nested_chain.pending_empty_list_item.is_some());
         assert!(pending_nested_chain.interrupts_paragraph);
 
         let pending_src = "paragraph\n- ";
-        let pending_tree = crate::DocumentTree::from_str(pending_src, Options::extended());
+        let pending_tree = parse_tree(pending_src, Options::extended());
         let pending_line = TextRange::new(10, pending_src.len());
         let pending_chain = pending_tree.line_containers(pending_line);
         let pending = pending_chain
@@ -3338,8 +3483,7 @@ mod tests {
         assert!(pending_chain.interrupts_paragraph);
 
         let task_pending_src = "1. parent\n   2. [ ] ";
-        let task_pending_tree =
-            crate::DocumentTree::from_str(task_pending_src, Options::extended());
+        let task_pending_tree = parse_tree(task_pending_src, Options::extended());
         let task_pending_line = TextRange::new(10, task_pending_src.len());
         let task_pending_chain = task_pending_tree.line_containers(task_pending_line);
         let task_pending = task_pending_chain
@@ -3357,21 +3501,21 @@ mod tests {
         // Pending task marker detection respects parser task-list options.
         let ext_task_src = "para\n2. [~] ";
         let ext_task_line = TextRange::new(5, ext_task_src.len());
-        let cm_tree = crate::DocumentTree::from_str(ext_task_src, Options::commonmark());
+        let cm_tree = parse_tree(ext_task_src, Options::commonmark());
         assert!(
             cm_tree
                 .line_containers(ext_task_line)
                 .pending_empty_list_item
                 .is_none()
         );
-        let gfm_tree = crate::DocumentTree::from_str(ext_task_src, Options::gfm());
+        let gfm_tree = parse_tree(ext_task_src, Options::gfm());
         assert!(
             gfm_tree
                 .line_containers(ext_task_line)
                 .pending_empty_list_item
                 .is_none()
         );
-        let ext_tree = crate::DocumentTree::from_str(ext_task_src, Options::extended());
+        let ext_tree = parse_tree(ext_task_src, Options::extended());
         assert!(
             ext_tree
                 .line_containers(ext_task_line)
@@ -3380,14 +3524,14 @@ mod tests {
         );
         let gfm_task_src = "para\n2. [ ] ";
         let gfm_task_line = TextRange::new(5, gfm_task_src.len());
-        let cm_gfm_tree = crate::DocumentTree::from_str(gfm_task_src, Options::commonmark());
+        let cm_gfm_tree = parse_tree(gfm_task_src, Options::commonmark());
         assert!(
             cm_gfm_tree
                 .line_containers(gfm_task_line)
                 .pending_empty_list_item
                 .is_none()
         );
-        let gfm_std_tree = crate::DocumentTree::from_str(gfm_task_src, Options::gfm());
+        let gfm_std_tree = parse_tree(gfm_task_src, Options::gfm());
         assert!(
             gfm_std_tree
                 .line_containers(gfm_task_line)
@@ -3417,7 +3561,7 @@ mod tests {
             "para\n2. [ ] has text",
             "para\n2.     [ ]",
         ] {
-            let tree = crate::DocumentTree::from_str(non_pending, Options::extended());
+            let tree = parse_tree(non_pending, Options::extended());
             let line = TextRange::new(5, non_pending.len());
             assert!(
                 tree.line_containers(line).pending_empty_list_item.is_none(),
@@ -3428,7 +3572,7 @@ mod tests {
         // Leading blank lines before a list item must not report
         // `interrupts_paragraph`.
         let leading_blank = "\n- ";
-        let lb_tree = crate::DocumentTree::from_str(leading_blank, Options::extended());
+        let lb_tree = parse_tree(leading_blank, Options::extended());
         let lb_chain = lb_tree.line_containers(TextRange::new(1, 3));
         assert!(!lb_chain.interrupts_paragraph);
     }

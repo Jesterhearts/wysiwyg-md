@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::ast::Inline;
-use crate::ast::InlineKind;
 use crate::ast::LinkKind;
+use crate::doc_tree::green::GreenInlineSpans;
+use crate::doc_tree::green::InlineNodeKind;
 use crate::inline::segment::SegmentInput;
 use crate::options::Options;
 use crate::span::TextRange;
@@ -473,7 +473,7 @@ pub(crate) fn scan_math_span(
     input: &SegmentInput<'_>,
     pos: usize,
     caches: &mut RawCaches,
-) -> (usize, Option<(InlineKind, usize)>) {
+) -> (usize, Option<(InlineNodeKind, usize)>) {
     let buf = input.as_str();
     let bytes = buf.as_bytes();
     let mut end = pos;
@@ -490,10 +490,10 @@ pub(crate) fn scan_math_span(
         if raw.is_empty() {
             return (run_len, None);
         }
-        let latex = replace_nul(raw);
+        let latex = Arc::from(replace_nul(raw));
         return (
             run_len,
-            Some((InlineKind::DisplayMath { latex }, close_start + 2)),
+            Some((InlineNodeKind::DisplayMath { latex }, close_start + 2)),
         );
     }
 
@@ -510,10 +510,10 @@ pub(crate) fn scan_math_span(
         if raw.is_empty() {
             return (run_len, None);
         }
-        let latex = replace_nul(raw);
+        let latex = Arc::from(replace_nul(raw));
         return (
             run_len,
-            Some((InlineKind::InlineMath { latex }, close_start + 1)),
+            Some((InlineNodeKind::InlineMath { latex }, close_start + 1)),
         );
     }
 
@@ -530,13 +530,21 @@ pub(crate) fn scan_entity(
     Some((decoded, pos + len))
 }
 
+/// Parsed CommonMark 6.5 angle-bracket URI or email autolink.
+pub(crate) struct AngleAutolinkMatch {
+    pub kind: InlineNodeKind,
+    pub spans: GreenInlineSpans,
+    pub children: Vec<(TextRange, InlineNodeKind)>,
+    pub end_pos: usize,
+}
+
 /// Attempts to parse a CommonMark 6.5 angle-bracket URI or email autolink
 /// starting at `pos` (where `buf[pos] == '<'`).
 pub(crate) fn scan_angle_autolink(
     input: &SegmentInput<'_>,
     pos: usize,
     caches: &mut RawCaches,
-) -> Option<(InlineKind, usize)> {
+) -> Option<AngleAutolinkMatch> {
     if pos >= caches.no_gt_after {
         return None;
     }
@@ -570,31 +578,35 @@ pub(crate) fn scan_angle_autolink(
 
     if is_valid_uri_autolink(inner) {
         let (destination, children) = decode_uri_autolink(input, pos + 1, i);
-        return Some((
-            InlineKind::Link {
+        return Some(AngleAutolinkMatch {
+            kind: InlineNodeKind::Link {
                 kind: LinkKind::Autolink,
-                label_range: Some(inner_range),
-                ref_label_range: None,
                 destination: Arc::from(destination),
                 title: None,
-                children,
             },
-            i + 1,
-        ));
+            spans: GreenInlineSpans::LinkLike {
+                label_range: Some(inner_range),
+                ref_label_range: None,
+            },
+            children,
+            end_pos: i + 1,
+        });
     }
 
     if is_valid_email_autolink(inner) {
-        return Some((
-            InlineKind::Link {
+        return Some(AngleAutolinkMatch {
+            kind: InlineNodeKind::Link {
                 kind: LinkKind::EmailAutolink,
-                label_range: Some(inner_range),
-                ref_label_range: None,
                 destination: Arc::from(format!("mailto:{inner}")),
                 title: None,
-                children: input.build_autolink_children(pos + 1, i),
             },
-            i + 1,
-        ));
+            spans: GreenInlineSpans::LinkLike {
+                label_range: Some(inner_range),
+                ref_label_range: None,
+            },
+            children: input.build_autolink_children(pos + 1, i),
+            end_pos: i + 1,
+        });
     }
 
     None
@@ -607,7 +619,7 @@ fn decode_uri_autolink(
     input: &SegmentInput<'_>,
     start: usize,
     end: usize,
-) -> (String, Vec<Inline>) {
+) -> (String, Vec<(TextRange, InlineNodeKind)>) {
     let buf = input.as_str();
     let inner = &buf[start..end];
     if !inner.contains('&') {
@@ -635,10 +647,12 @@ fn decode_uri_autolink(
                 children.extend(input.build_autolink_children(text_start, amp_pos));
             }
             dest.push_str(&decoded);
-            children.push(Inline {
-                range: input.map_range(amp_pos, entity_end),
-                kind: InlineKind::Entity { decoded },
-            });
+            children.push((
+                input.map_range(amp_pos, entity_end),
+                InlineNodeKind::Entity {
+                    decoded: Arc::from(decoded),
+                },
+            ));
             text_start = entity_end;
             cursor = entity_end;
         } else {

@@ -1,7 +1,13 @@
-use crate::ast::Block;
-use crate::ast::BlockKind;
+use std::sync::Arc;
+
 use crate::ast::FrontmatterKind;
 use crate::ast::FrontmatterSpan;
+use crate::doc_tree::green::ContentFlags;
+use crate::doc_tree::green::GreenFrontmatter;
+use crate::doc_tree::green::GreenKind;
+use crate::doc_tree::green::GreenNode;
+use crate::doc_tree::green::NodeId;
+use crate::doc_tree::green::ParsedSlot;
 use crate::options::Options;
 use crate::span::TextRange;
 use crate::text::LineSpan;
@@ -117,7 +123,7 @@ pub(crate) struct UnclosedFrontmatter {
 /// frontmatter.
 pub(crate) enum FrontmatterMatch {
     /// A complete closed frontmatter block covering lines `0..next_line`.
-    Closed { block: Box<Block>, next_line: usize },
+    Closed { slot: ParsedSlot, next_line: usize },
     /// Line 0 is a valid YAML or TOML opening fence (not followed immediately
     /// by a blank line in YAML) with no closing fence before the end of the
     /// inspected slice.
@@ -184,18 +190,23 @@ pub(crate) fn parse_leading_frontmatter(
     let body_start = second.full.start();
     for (idx, line) in lines.iter().enumerate().skip(1) {
         if is_frontmatter_close_line(line.content.slice(source), kind) {
-            let block = Block {
-                range: TextRange::new(0, line.content.end()),
-                kind: BlockKind::Frontmatter {
-                    kind,
-                    open_fence: first.content,
-                    body: TextRange::new(body_start, line.full.start()),
-                    close_fence: line.content,
-                    full_range: TextRange::new(0, line.full.end()),
-                },
+            let slot = ParsedSlot {
+                start: 0,
+                node: Arc::new(GreenNode {
+                    id: NodeId::fresh(),
+                    byte_len: line.content.end(),
+                    flags: ContentFlags::FRONTMATTER,
+                    kind: GreenKind::Frontmatter(Box::new(GreenFrontmatter {
+                        kind,
+                        open_fence: first.content,
+                        body: TextRange::new(body_start, line.full.start()),
+                        close_fence: line.content,
+                        full_range: TextRange::new(0, line.full.end()),
+                    })),
+                }),
             };
             return FrontmatterMatch::Closed {
-                block: Box::new(block),
+                slot,
                 next_line: idx + 1,
             };
         }
