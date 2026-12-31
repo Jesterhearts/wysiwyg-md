@@ -7,30 +7,12 @@ use crate::layout;
 use crate::tabs::Tab;
 
 impl Editor {
-    pub(crate) fn apply_pending_open_error(&mut self) {
-        if self.is_dragging() {
-            return;
-        }
-        // Keep active modal footers and foreground status messages (such as a
-        // save failure) visible instead of consuming a deferred background
-        // image error before the user sees them.
-        if self.conflict.is_none()
-            && self.confirm.is_none()
-            && !self.has_modal_overlay()
-            && self.message.is_empty()
-            && let Some(err) = self.images.take_open_error()
-        {
-            self.message = format!(" Cannot open image: {err}");
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn poll_async_image_updates(&mut self) {
         if self.is_dragging() {
             return;
         }
         self.images.poll_finished();
-        self.apply_pending_open_error();
     }
 }
 
@@ -1026,79 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn async_image_open_error_preserves_active_save_conflict_prompt() {
-        use crate::terminal::event::Event;
-        use crate::terminal::event::KeyEvent;
-
-        let dir = tempfile::tempdir().unwrap();
-        let note = dir.path().join("note.md");
-        std::fs::write(&note, "original").unwrap();
-
-        let corrupt_jpg = dir.path().join("corrupt.jpg");
-        let mut bad_jpeg = Vec::new();
-        bad_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08]);
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
-        std::fs::write(&corrupt_jpg, &bad_jpeg).unwrap();
-
-        let mut editor = crate::editor::Editor::new(
-            vec![Tab::new(note.clone(), Document::new("original".into()))],
-            true,
-        );
-        let now = Instant::now();
-        // Edit locally and overwrite on disk externally so Ctrl-S raises a
-        // conflict warning.
-        editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
-            80,
-            10,
-            now,
-        );
-        std::fs::write(&note, "external change").unwrap();
-        editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-            80,
-            10,
-            now,
-        );
-        assert!(editor.conflict.is_some());
-        assert!(editor.status().contains("Ctrl-O to overwrite"));
-
-        // Queue an async image open that fails validation on the background
-        // thread.
-        editor
-            .images
-            .request_open(crate::images::OpenTarget::Local(corrupt_jpg))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while editor.images.has_pending() {
-            assert!(Instant::now() < deadline, "async open timed out");
-            editor.poll_async_image_updates();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // The active save-conflict prompt must stay visible while conflict is
-        // armed.
-        assert!(editor.conflict.is_some());
-        assert!(
-            editor.status().contains("Ctrl-O to overwrite"),
-            "async image open error must not hide an active save conflict prompt"
-        );
-
-        // Once the user cancels the conflict with Esc, the deferred image open
-        // error is surfaced on the next update.
-        editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            80,
-            10,
-            now,
-        );
-        editor.poll_async_image_updates();
-        assert!(editor.conflict.is_none());
-        assert!(editor.status().contains("Cannot open image:"));
-    }
-
-    #[test]
     fn queued_terminal_input_is_processed_before_completed_image_redraw() {
         use crate::terminal::event::Event;
         use crate::terminal::event::MouseButton;
@@ -1180,16 +1089,11 @@ mod tests {
         // 1. Multiple queued input events (such as Esc followed by a mouse
         //    click) must drain before a failed background decode collapses a
         //    tall image, so the click targets the row shown on screen.
-        let tall_jpg = dir.path().join("tall.jpg");
-        let mut bad_tall_jpeg = Vec::new();
-        bad_tall_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08]);
-        bad_tall_jpeg.extend_from_slice(&120u16.to_be_bytes()); // height=120 -> tall multi-row preview
-        bad_tall_jpeg.extend_from_slice(&80u16.to_be_bytes()); // width=80
-        bad_tall_jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
-        std::fs::write(&tall_jpg, &bad_tall_jpeg).unwrap();
+        let tall_png = dir.path().join("tall.png");
+        crate::images::write_truncated_test_png(&tall_png, 80, 120);
 
         let note = dir.path().join("queued.md");
-        let source = "![tall](tall.jpg)\nTarget\nA\nB\nC";
+        let source = "![tall](tall.png)\nTarget\nA\nB\nC";
         let target_offset = source.find("Target").unwrap();
         let end_offset = source.len();
         let mut tab = Tab::new(note, Document::new(source.into()));
@@ -1385,95 +1289,9 @@ mod tests {
     }
 
     #[test]
-    fn open_error_deferred_during_find_and_save_as_and_html_entity_does_not_close_comment() {
-        use crate::terminal::event::Event;
-        use crate::terminal::event::KeyEvent;
-
-        let dir = tempfile::tempdir().unwrap();
-        let corrupt_jpg = dir.path().join("corrupt.jpg");
-        let mut bad_jpeg = Vec::new();
-        bad_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08]);
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
-        std::fs::write(&corrupt_jpg, &bad_jpeg).unwrap();
-
-        // 1a. Image-open errors arriving while Find is open stay deferred until
-        //     Find closes and the status footer becomes visible.
-        let note = dir.path().join("find.md");
-        std::fs::write(&note, "hello world").unwrap();
-        let mut editor = crate::editor::Editor::new(
-            vec![Tab::new(note, Document::new("hello world".into()))],
-            true,
-        );
-        let now = Instant::now();
-        editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
-            80,
-            10,
-            now,
-        );
-        assert!(editor.find.is_open());
-        editor
-            .images
-            .request_open(crate::images::OpenTarget::Local(corrupt_jpg.clone()))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while editor.images.has_pending() {
-            assert!(Instant::now() < deadline, "async open timed out");
-            editor.poll_async_image_updates();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            editor.message.is_empty(),
-            "open error must not be consumed into a hidden message while Find is open"
-        );
-        editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            80,
-            10,
-            now,
-        );
-        assert!(!editor.find.is_open());
-        editor.apply_pending_open_error();
-        assert!(editor.status().contains("Cannot open image:"));
-
-        // 1b. Image-open errors arriving while Save As is open also stay
-        // deferred     until Save As closes.
-        let mut untitled =
-            crate::editor::Editor::new(vec![Tab::from_stdin(Document::untitled())], true);
-        untitled.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-            80,
-            10,
-            now,
-        );
-        assert!(untitled.save_as.is_open());
-        untitled
-            .images
-            .request_open(crate::images::OpenTarget::Local(corrupt_jpg))
-            .unwrap();
-        while untitled.images.has_pending() {
-            assert!(Instant::now() < deadline, "async open timed out");
-            untitled.poll_async_image_updates();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            untitled.message.is_empty(),
-            "open error must not be consumed into a hidden message while Save As is open"
-        );
-        untitled.send(
-            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            80,
-            10,
-            now,
-        );
-        assert!(!untitled.save_as.is_open());
-        untitled.apply_pending_open_error();
-        assert!(untitled.status().contains("Cannot open image:"));
-
-        // 2. Character references like `--&gt;` in text or image alt text must
-        //    not prematurely close an open cross-block HTML comment.
+    fn html_entity_does_not_close_comment() {
+        // Character references like `--&gt;` in text or image alt text must
+        // not prematurely close an open cross-block HTML comment.
         let mut cache = crate::markdown::SyntaxCache::default();
         let doc = concat!(
             "<div>\n",
@@ -1491,8 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn save_failure_beats_deferred_open_error_queued_input_freezes_fs_and_multiline_collapse_anchors()
-     {
+    fn queued_input_freezes_fs_and_multiline_collapse_anchors() {
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
         use crate::terminal::event::MouseButton;
@@ -1503,92 +1320,7 @@ mod tests {
         let now = Instant::now();
         let term_size = crate::style::Size::new(80, 20);
 
-        // 1. If a background image-open error is pending during a save conflict
-        //    and Ctrl-O fails to save, the save failure message must be
-        //    displayed first rather than immediately overwritten by the
-        //    deferred open error.
-        let corrupt_jpg = dir.path().join("corrupt.jpg");
-        let mut bad_jpeg = Vec::new();
-        bad_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08]);
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
-        std::fs::write(&corrupt_jpg, &bad_jpeg).unwrap();
-
-        let note = dir.path().join("save_fail.md");
-        std::fs::write(&note, "original").unwrap();
-        let mut save_editor = crate::editor::Editor::new(
-            vec![Tab::new(note.clone(), Document::new("original".into()))],
-            true,
-        );
-        save_editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
-            80,
-            10,
-            now,
-        );
-        std::fs::write(&note, "external").unwrap();
-        save_editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-            80,
-            10,
-            now,
-        );
-        assert!(save_editor.conflict.is_some());
-
-        save_editor
-            .images
-            .request_open(crate::images::OpenTarget::Local(corrupt_jpg))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while save_editor.images.has_pending() {
-            assert!(Instant::now() < deadline, "async open timed out");
-            save_editor.poll_async_image_updates();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Replace the note path with a directory so overwriting with Ctrl-O
-        // fails.
-        std::fs::remove_file(&note).unwrap();
-        std::fs::create_dir(&note).unwrap();
-        save_editor.send(
-            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
-            80,
-            10,
-            now,
-        );
-        assert!(save_editor.conflict.is_none());
-        assert!(save_editor.status().contains("Save failed:"));
-
-        // Next step_editor frame must display the save failure instead of
-        // replacing it with the deferred open error.
-        let mut observed_status = String::new();
-        let esc_queue = std::cell::RefCell::new(std::collections::VecDeque::from([Event::Key(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        )]));
-        let _ = crate::editor::step_editor(
-            &mut save_editor,
-            term_size,
-            |ed, _page, _top, _w, _h, _bar| {
-                observed_status = ed.status();
-                Ok(())
-            },
-            |_timeout| Ok(!esc_queue.borrow().is_empty()),
-            || Ok(esc_queue.borrow_mut().pop_front().expect("esc")),
-            || now,
-        )
-        .unwrap();
-        assert!(
-            observed_status.contains("Save failed:"),
-            "deferred open error must not overwrite foreground save failure (got: \
-             {observed_status})"
-        );
-        // After the user presses Esc (clearing the save error), the deferred
-        // open error is surfaced on the next update.
-        save_editor.apply_pending_open_error();
-        assert!(save_editor.status().contains("Cannot open image:"));
-
-        // 2. Creating a previously missing image between drawing it and
+        // 1. Creating a previously missing image between drawing it and
         //    draining queued [Esc, MouseDown, MouseUp] must not expand the
         //    image before the queued click resolves.
         let fs_note = dir.path().join("fs_freeze.md");
@@ -1794,7 +1526,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_local_image_frozen_retry_deadline_and_indented_list_incomplete_preview() {
+    fn linked_local_image_open_and_indented_list_incomplete_preview() {
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
         use crate::terminal::event::MouseButton;
@@ -1830,16 +1562,10 @@ mod tests {
         );
 
         write_test_png(&dir.path().join("thumb.png"), 40, 40, [20, 120, 200, 255]);
-        // Use a corrupt JPEG as the linked local image so `request_open`
-        // validates it asynchronously and fails cleanly without spawning an
-        // external viewer.
+        // Use a corrupt JPEG as the linked local image so `open_detached`
+        // validates it and fails cleanly without spawning an external viewer.
         let corrupt_jpg = dir.path().join("big.jpg");
-        let mut bad_jpeg = Vec::new();
-        bad_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08]);
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&16u16.to_be_bytes());
-        bad_jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
-        std::fs::write(&corrupt_jpg, &bad_jpeg).unwrap();
+        std::fs::write(&corrupt_jpg, b"not a valid jpeg").unwrap();
 
         let link_note = dir.path().join("linked_img.md");
         let link_src = "See <a href=\"big.jpg\"><img src=\"thumb.png\"></a> end";
@@ -1883,85 +1609,12 @@ mod tests {
             "linked local image must not fail UTF-8 tab loading (got: {})",
             link_editor.message
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while link_editor.images.has_pending() {
-            assert!(Instant::now() < deadline, "linked image open timed out");
-            link_editor.poll_async_image_updates();
-            std::thread::sleep(Duration::from_millis(5));
-        }
         assert!(
             link_editor.status().contains("Cannot open image:"),
-            "linked local image must route through images::request_open"
+            "linked local image must route through local image open validation"
         );
 
-        // 2. A frozen layout pass caused by an ignored queued event (such as
-        //    MouseMoved) must preserve pending image retry deadlines so the
-        //    event loop still wakes to retry transient errors.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let locked = dir.path().join("locked.png");
-            write_test_png(&locked, 30, 30, [50, 90, 130, 255]);
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-            let retry_note = dir.path().join("retry.md");
-            let retry_src = "![locked](locked.png)\nBelow";
-            let mut retry_tab = Tab::new(retry_note, Document::new(retry_src.into()));
-            retry_tab.selection = Selection::at(retry_src.len());
-            let mut retry_editor = crate::editor::Editor::new(vec![retry_tab], true);
-            let term_size = crate::style::Size::new(80, 10);
-
-            // Initial frame probes locked.png and schedules a retry deadline
-            // (unless running as root where mode 000 is still readable).
-            let first_ev = std::cell::RefCell::new(std::collections::VecDeque::from([Event::Key(
-                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            )]));
-            let _ = crate::editor::step_editor(
-                &mut retry_editor,
-                term_size,
-                |_ed, _page, _top, _w, _h, _bar| Ok(()),
-                |_timeout| Ok(!first_ev.borrow().is_empty()),
-                || Ok(first_ev.borrow_mut().pop_front().expect("esc")),
-                || now,
-            )
-            .unwrap();
-            if let Some(initial_deadline) = retry_editor.images.next_retry_at() {
-                // Queue a MouseMoved (ignored) event followed by no other
-                // events: `step_editor` freezes geometry on entry, discards
-                // MouseMoved, and must preserve the retry deadline.
-                let moved = std::cell::RefCell::new(std::collections::VecDeque::from([
-                    Event::Mouse(MouseEvent {
-                        kind: MouseEventKind::Moved,
-                        column: 0,
-                        row: 0,
-                        modifiers: KeyModifiers::NONE,
-                    }),
-                    Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-                ]));
-                let mut deadline_during_frozen = None;
-                let _ = crate::editor::step_editor(
-                    &mut retry_editor,
-                    term_size,
-                    |ed, _page, _top, _w, _h, _bar| {
-                        deadline_during_frozen = ed.images.next_retry_at();
-                        Ok(())
-                    },
-                    |_timeout| Ok(!moved.borrow().is_empty()),
-                    || Ok(moved.borrow_mut().pop_front().expect("queued")),
-                    || now,
-                )
-                .unwrap();
-                assert_eq!(
-                    deadline_during_frozen,
-                    Some(initial_deadline),
-                    "frozen layout pass must preserve pending retry deadlines"
-                );
-            }
-            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644));
-        }
-
-        // 3. Editing an image inside an indented list item (`- item\n\n
+        // 2. Editing an image inside an indented list item (`- item\n\n
         //    ![alt](x.png)`) preserves its stable preview height when syntax
         //    becomes temporarily incomplete, whereas a real indented code block
         //    inside a list (6 spaces) does not.
@@ -2127,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_to_truncated_image_keeps_stable_preview_and_retry_wakes_during_pending_work() {
+    fn editing_to_truncated_image_keeps_stable_preview_during_pending_work() {
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 

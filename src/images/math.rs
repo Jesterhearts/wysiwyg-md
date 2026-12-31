@@ -241,7 +241,6 @@ pub(super) fn render_math_svg(
 pub(super) fn render_math_canvas(
     source: &MathDecodeSource,
     key: &DecodeKey,
-    max_alloc: u64,
 ) -> Result<Vec<u8>, DecodeError> {
     let font_size = f64::from(source.font_size_milli) / 1000.0;
     let padding = f64::from(source.padding_milli) / 1000.0;
@@ -252,12 +251,7 @@ pub(super) fn render_math_canvas(
         font_size,
         padding,
     )
-    .map_err(|message| DecodeError {
-        message,
-        is_io: false,
-        changed: false,
-        allow_open: false,
-    })?;
+    .map_err(DecodeError::Failed)?;
     render_svg_bytes_to_canvas(
         svg.as_bytes(),
         key.canvas_w,
@@ -265,7 +259,6 @@ pub(super) fn render_math_canvas(
         key.draw_w,
         key.draw_h,
         source.y_offset,
-        max_alloc,
     )
 }
 

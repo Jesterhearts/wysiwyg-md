@@ -1118,7 +1118,7 @@ impl Editor {
         if let markdown::Target::Url(ref url) = target
             && let Some(open_target) = images::local_image_open_target(url, base_dir)
         {
-            if let Err(e) = self.images.request_open(open_target) {
+            if let Err(e) = open_target.open_detached() {
                 self.message = format!(" Cannot open image: {e}");
             }
             return;
@@ -1293,10 +1293,6 @@ where
     // shift click targets before queued input drains.
     let freeze_images = editor.is_dragging() || queued;
     editor.images.set_gesture_frozen(freeze_images);
-    // Surface already-polled open errors without draining worker completions
-    // here: decode completions wait until queued terminal input has been
-    // drained inside `poll_next_event_from`.
-    editor.apply_pending_open_error();
     let bar = render::TabBar::new_with_theme(
         &editor.tabs,
         editor.active,

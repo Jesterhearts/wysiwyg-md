@@ -1619,7 +1619,7 @@ impl Editor {
                 self.follow_link(target, true);
             } else if let Some(target) = image_hit.and_then(|h| h.open_target.as_ref()) {
                 self.clicks.followed();
-                if let Err(e) = self.images.request_open(target.clone()) {
+                if let Err(e) = target.open_detached() {
                     self.message = format!(" Cannot open image: {e}");
                 }
             }
@@ -3182,11 +3182,7 @@ mod tests {
         //    starts as Pending while cursor sits on line 0; once the unedited
         //    initial decode fails, the editor must show the compact error
         //    fallback instead of retaining 10 empty loading rows.
-        let mut trunc_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-        trunc_png.extend_from_slice(&100u32.to_be_bytes());
-        trunc_png.extend_from_slice(&200u32.to_be_bytes());
-        trunc_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        std::fs::write(dir.path().join("trunc.png"), &trunc_png).unwrap();
+        crate::images::write_truncated_test_png(&dir.path().join("trunc.png"), 100, 200);
 
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new(

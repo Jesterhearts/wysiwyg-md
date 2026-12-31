@@ -97,6 +97,18 @@ Key invariants:
   (`Index::images`) on the fast path and query `has_image_range_in` when a multiline script extends
   beyond the queried viewport (assuming normal documents do not contain multi-thousand-line
   `<sup>`/`<sub>` or `^`/`~` spans).
+- **Trusted local images:** `md-edit` only loads local image files (never remote HTTP images) and
+  assumes referenced local images are trusted user files rather than adversarial codecs or
+  polyglots. Decode memory budgets and file, dimension, or pixel caps are intentionally omitted
+  (`Limits::no_limits()`), and JPEG decoding uses `image`'s default non-strict mode (complete local
+  JPEGs assumed rather than scanning for trailing EOI markers). Upfront dimension and EXIF
+  orientation probing is cached by `FileStamp` so images reserve their true height on first load:
+  PNG, JPEG, and GIF use lightweight header scans; SVG/SVGZ uses font-free `usvg::Tree::from_data`
+  (no system font scan on the UI thread, accepting full SVG DOM parsing for trusted local SVGs
+  instead of fragile root-tag heuristics); and WebP/BMP delegate to `image::ImageReader` with a
+  single `exif_metadata()` read and `Limits::no_limits()` (accepting `image-webp`'s animated chunk
+  scanning and unbounded EXIF metadata reads on trusted local files). Opening images runs header
+  validation and OS launcher handoff synchronously on click, matching URL links.
 
 ## Placing New Code
 

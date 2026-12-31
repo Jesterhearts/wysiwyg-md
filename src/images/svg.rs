@@ -10,15 +10,10 @@ use resvg::tiny_skia;
 use resvg::usvg;
 
 use super::DecodeKey;
-use super::MAX_IMAGE_DIM;
-use super::MAX_IMAGE_PIXELS;
 use super::decode::DecodeError;
-use super::probe::DecoderWorkBuffers;
 use super::probe::ProbeError;
 use super::probe::ProbedHeader;
 use super::probe::SupportedFormat;
-
-const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
 
 static SYSTEM_FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
 
@@ -43,28 +38,41 @@ fn no_external_images() -> usvg::ImageHrefResolver<'static> {
     }
 }
 
-fn read_svg_bytes(
-    file: &mut fs::File,
-    limit: u64,
-) -> Result<Vec<u8>, io::Error> {
+fn read_svg_bytes(file: &mut fs::File) -> Result<Vec<u8>, io::Error> {
     file.seek(SeekFrom::Start(0))?;
-    let capped = limit.min(MAX_SVG_BYTES);
     let mut buf = Vec::new();
-    file.take(capped.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() as u64 > capped {
-        return Err(io::Error::other("SVG file exceeds size limit"));
-    }
+    file.read_to_end(&mut buf)?;
     Ok(buf)
 }
 
+fn validate_svg_size(size: usvg::Size) -> Result<(u32, u32), &'static str> {
+    let raw_w = size.width();
+    let raw_h = size.height();
+    if !raw_w.is_finite()
+        || !raw_h.is_finite()
+        || raw_w <= 0.0
+        || raw_h <= 0.0
+        || raw_w > u32::MAX as f32
+        || raw_h > u32::MAX as f32
+    {
+        return Err("invalid SVG dimensions");
+    }
+    let width = raw_w.ceil() as u32;
+    let height = raw_h.ceil() as u32;
+    if width == 0 || height == 0 {
+        return Err("invalid SVG dimensions");
+    }
+    Ok((width, height))
+}
+
+/// Probes SVG or SVGZ dimensions with font-free `usvg::Tree::from_data`.
+///
+/// Assumes trusted local SVG files: parsing the full SVG DOM once (without
+/// scanning system fonts) matches `usvg` rendering on CSS rules, units,
+/// entities, gzip-compressed `.svgz`, and inferred child bounds without fragile
+/// root-tag heuristics.
 pub(super) fn probe_svg(file: &mut fs::File) -> Result<ProbedHeader, ProbeError> {
-    let bytes = read_svg_bytes(file, MAX_SVG_BYTES).map_err(|err| {
-        if err.kind() == io::ErrorKind::Other {
-            ProbeError::format(err.to_string())
-        } else {
-            ProbeError::io_err(err)
-        }
-    })?;
+    let bytes = read_svg_bytes(file).map_err(ProbeError::io_err)?;
     let opts = usvg::Options::default();
     // Default Resolvers uses NoFonts so header probing never scans system fonts
     // on the UI thread just to compute SVG viewport dimensions.
@@ -74,46 +82,20 @@ pub(super) fn probe_svg(file: &mut fs::File) -> Result<ProbedHeader, ProbeError>
     };
     let tree = usvg::Tree::from_data(&bytes, &opts, &resolvers)
         .map_err(|err| ProbeError::format(format!("invalid SVG: {err}")))?;
-    let size = tree.size();
-    let raw_w = size.width();
-    let raw_h = size.height();
-    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
-        return Err(ProbeError::format("invalid SVG dimensions"));
-    }
-    let width = raw_w.ceil() as u32;
-    let height = raw_h.ceil() as u32;
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_DIM
-        || height > MAX_IMAGE_DIM
-        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
-    {
-        return Err(ProbeError::format("image dimensions too large"));
-    }
+    let (width, height) = validate_svg_size(tree.size()).map_err(ProbeError::format)?;
     Ok(ProbedHeader {
         width,
         height,
         orientation: Orientation::NoTransforms,
         format: SupportedFormat::Svg,
-        decoder_buffers: DecoderWorkBuffers::None,
     })
 }
 
 pub(super) fn decode_svg_canvas(
     file: &mut fs::File,
     key: &DecodeKey,
-    max_alloc: u64,
-    max_file_bytes: u64,
 ) -> Result<Vec<u8>, DecodeError> {
-    let bytes = read_svg_bytes(file, max_file_bytes).map_err(|err| {
-        let is_limit = err.kind() == io::ErrorKind::Other;
-        DecodeError {
-            message: err.to_string(),
-            is_io: !is_limit,
-            changed: false,
-            allow_open: is_limit,
-        }
-    })?;
+    let bytes = read_svg_bytes(file).map_err(|err| DecodeError::Failed(err.to_string()))?;
     let y_offset = if key.center_y {
         key.canvas_h.saturating_sub(key.draw_h) / 2
     } else {
@@ -126,7 +108,6 @@ pub(super) fn decode_svg_canvas(
         key.draw_w,
         key.draw_h,
         y_offset,
-        max_alloc,
     )
 }
 
@@ -137,59 +118,22 @@ pub(super) fn render_svg_bytes_to_canvas(
     draw_w: u32,
     draw_h: u32,
     y_offset: u32,
-    max_alloc: u64,
 ) -> Result<Vec<u8>, DecodeError> {
-    let pixmap_bytes = u64::from(draw_w)
-        .saturating_mul(u64::from(draw_h))
-        .saturating_mul(4);
-    let canvas_bytes = u64::from(canvas_w)
-        .saturating_mul(u64::from(canvas_h))
-        .saturating_mul(4);
-    if pixmap_bytes.saturating_add(canvas_bytes) > max_alloc {
-        return Err(DecodeError {
-            message: "decoded image exceeds memory limit".into(),
-            is_io: false,
-            changed: false,
-            allow_open: true,
-        });
-    }
     let opts = usvg::Options::default();
     let resolvers = usvg::Resolvers {
         image_href: no_external_images(),
         font: &*SYSTEM_FONTS,
     };
-    let tree = usvg::Tree::from_data(bytes, &opts, &resolvers).map_err(|err| DecodeError {
-        message: format!("invalid SVG: {err}"),
-        is_io: false,
-        changed: false,
-        allow_open: false,
-    })?;
+    let tree = usvg::Tree::from_data(bytes, &opts, &resolvers)
+        .map_err(|err| DecodeError::Failed(format!("invalid SVG: {err}")))?;
     let tree_size = tree.size();
-    if !tree_size.width().is_finite()
-        || !tree_size.height().is_finite()
-        || tree_size.width() <= 0.0
-        || tree_size.height() <= 0.0
-    {
-        return Err(DecodeError {
-            message: "invalid SVG dimensions".into(),
-            is_io: false,
-            changed: false,
-            allow_open: false,
-        });
-    }
-    let mut pixmap = tiny_skia::Pixmap::new(draw_w, draw_h).ok_or_else(|| DecodeError {
-        message: "invalid SVG render size".into(),
-        is_io: false,
-        changed: false,
-        allow_open: false,
-    })?;
+    validate_svg_size(tree_size).map_err(|msg| DecodeError::Failed(msg.into()))?;
+    let mut pixmap = tiny_skia::Pixmap::new(draw_w, draw_h)
+        .ok_or_else(|| DecodeError::Failed("invalid SVG render size".into()))?;
     let sx = draw_w as f32 / tree_size.width();
     let sy = draw_h as f32 / tree_size.height();
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(sx, sy),
-        &mut pixmap.as_mut(),
-    );
+    let transform = tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     let canvas_w = canvas_w as usize;
     let canvas_h = canvas_h as usize;
@@ -394,5 +338,25 @@ mod tests {
         let fake_svg = dir.path().join("fake.svg");
         fs::copy(&secret_png, &fake_svg).unwrap();
         assert!(validate_local_open_target(&fake_svg).is_err());
+
+        // 7. Font-free `usvg` probing handles stylesheet overrides and child
+        //    bounding-box sizes accurately on first load.
+        let style_svg = dir.path().join("style_size.svg");
+        fs::write(
+            &style_svg,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10em\" height=\"5em\" \
+             font-size=\"0\"><style>svg { font-size: 16px; }</style></svg>",
+        )
+        .unwrap();
+        assert_eq!(probe_dimensions(&style_svg).unwrap(), (160, 80));
+
+        let no_vb_svg = dir.path().join("rect_only.svg");
+        fs::write(
+            &no_vb_svg,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"200\" height=\"50\" \
+             fill=\"#ff0000\"/></svg>",
+        )
+        .unwrap();
+        assert_eq!(probe_dimensions(&no_vb_svg).unwrap(), (200, 50));
     }
 }

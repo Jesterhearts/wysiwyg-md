@@ -1,32 +1,17 @@
 use std::fs;
 use std::io;
-use std::io::BufReader;
-use std::io::Seek;
-use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use image::DynamicImage;
-use image::ImageDecoder;
-use image::ImageError;
-use image::ImageReader;
-use image::Limits;
 use percent_encoding::percent_decode_str;
 
 use super::FallbackKind;
 use super::ImageMode;
-use super::MAX_DECODE_ALLOC;
-use super::MAX_FILE_BYTES;
-use super::MAX_IMAGE_DIM;
-use super::MAX_IMAGE_PIXELS;
 use super::OpenTarget;
 use super::ResolvedSource;
-use super::decode::LimitedFile;
-use super::decode::estimate_decode_peak;
 use super::probe::SupportedFormat;
 use super::probe::probe_header;
-use super::probe::verify_jpeg_complete;
 
 /// Filesystem metadata identity for cached headers and decoded images.
 /// Intentionally uses `std::fs::Metadata` only; in-place rewrites that preserve
@@ -94,8 +79,12 @@ pub(super) fn validate_local_open_target(path: &Path) -> io::Result<PathBuf> {
     let path_format = format_for_extension(path)
         .ok_or_else(|| io::Error::other("unsupported image file extension"))?;
     let stamp = file_stamp(path).map_err(|e| io::Error::other(e.message))?;
-    // Validate the canonical target's extension as well so a `.png` symlink
-    // pointing to an executable or script cannot invoke a non-image handler.
+    if is_network_path_buf(&stamp.path) {
+        return Err(io::Error::other("network paths are not supported"));
+    }
+    // Validate the canonical target's extension and probed format as well so a
+    // `.png` symlink pointing to an executable or script cannot invoke a
+    // non-image handler.
     let canonical_format = format_for_extension(&stamp.path)
         .ok_or_else(|| io::Error::other("unsupported image file extension"))?;
     let probed = probe_header(&stamp.path).map_err(|e| io::Error::other(e.message))?;
@@ -103,54 +92,6 @@ pub(super) fn validate_local_open_target(path: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other(
             "image extension does not match file contents",
         ));
-    }
-    if probed.format == SupportedFormat::Svg {
-        return Ok(stamp.path);
-    }
-    let mut file = fs::File::open(&stamp.path)?;
-    let file_len = file.metadata()?.len().min(MAX_FILE_BYTES);
-    if probed.format == SupportedFormat::Jpeg {
-        verify_jpeg_complete(&mut file, file_len).map_err(|e| io::Error::other(e.message))?;
-        file.seek(SeekFrom::Start(0))?;
-    }
-    let limited = BufReader::new(LimitedFile::new(file, MAX_FILE_BYTES));
-    let mut reader = ImageReader::new(limited).with_guessed_format()?;
-    if reader.format() != probed.format.to_image_format() {
-        return Err(io::Error::other("unrecognized image contents"));
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().map_err(io::Error::other)?;
-    let (dec_w, dec_h) = decoder.dimensions();
-    if dec_w == 0
-        || dec_h == 0
-        || dec_w > MAX_IMAGE_DIM
-        || dec_h > MAX_IMAGE_DIM
-        || u64::from(dec_w) * u64::from(dec_h) > MAX_IMAGE_PIXELS
-    {
-        return Err(io::Error::other("image dimensions too large"));
-    }
-    let total_bytes = decoder.total_bytes();
-    let decode_peak = estimate_decode_peak(
-        dec_w,
-        dec_h,
-        total_bytes,
-        decoder.color_type(),
-        stamp.len,
-        probed.decoder_buffers,
-    );
-    // Decode pixel data whenever it fits within our memory budget so truncated
-    // or corrupt streams are rejected before invoking an external viewer, while
-    // still allowing valid huge images that exceed preview memory limits.
-    if decode_peak <= MAX_DECODE_ALLOC && limits.reserve(total_bytes).is_ok() {
-        decoder.set_limits(limits).map_err(io::Error::other)?;
-        match DynamicImage::from_decoder(decoder) {
-            Ok(_) | Err(ImageError::Limits(_)) => {}
-            Err(err) => return Err(io::Error::other(err)),
-        }
     }
     Ok(stamp.path)
 }
@@ -332,42 +273,6 @@ fn join_base(
     }
 }
 
-fn path_has_trailing_separator(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        path.as_os_str().as_bytes().ends_with(b"/")
-    }
-    #[cfg(not(unix))]
-    {
-        path.to_string_lossy().ends_with(['/', '\\'])
-    }
-}
-
-pub(super) fn stable_path_key(path: &Path) -> PathBuf {
-    if let Ok(existing) = path.canonicalize() {
-        return existing;
-    }
-    let trailing_sep = path_has_trailing_separator(path);
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canon_dir) = dir.canonicalize() {
-            let mut key = canon_dir.join(name);
-            if trailing_sep {
-                let mut os = key.into_os_string();
-                os.push(std::path::MAIN_SEPARATOR_STR);
-                key = PathBuf::from(os);
-            }
-            return key;
-        }
-    }
-    path.to_owned()
-}
-
 pub(super) fn file_stamp_from_meta(
     canonical: PathBuf,
     meta: &fs::Metadata,
@@ -409,7 +314,6 @@ pub(super) fn file_stamp_from_meta(
 pub(super) struct StampError {
     pub(super) message: String,
     pub(super) kind: FallbackKind,
-    pub(super) transient_io: bool,
 }
 
 pub(super) fn file_stamp(path: &Path) -> Result<FileStamp, StampError> {
@@ -418,19 +322,11 @@ pub(super) fn file_stamp(path: &Path) -> Result<FileStamp, StampError> {
             StampError {
                 message: "not found".to_owned(),
                 kind: FallbackKind::Missing,
-                transient_io: false,
             }
         } else {
-            let permanent = matches!(
-                e.kind(),
-                io::ErrorKind::NotADirectory
-                    | io::ErrorKind::InvalidFilename
-                    | io::ErrorKind::InvalidInput
-            );
             StampError {
                 message: e.to_string(),
                 kind: FallbackKind::Error,
-                transient_io: !permanent,
             }
         }
     };
@@ -439,21 +335,12 @@ pub(super) fn file_stamp(path: &Path) -> Result<FileStamp, StampError> {
         return Err(StampError {
             message: "not a regular file".into(),
             kind: FallbackKind::Missing,
-            transient_io: false,
         });
     }
     if meta.len() == 0 {
         return Err(StampError {
             message: "empty file".into(),
             kind: FallbackKind::Missing,
-            transient_io: false,
-        });
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(StampError {
-            message: "file too large".into(),
-            kind: FallbackKind::Missing,
-            transient_io: false,
         });
     }
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -646,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_local_open_target_extensions_truncation_and_aliases() {
+    fn validates_local_open_target_extensions_symlinks_and_aliases() {
         let dir = tempfile::tempdir().unwrap();
 
         // Real PNG with `.png` extension passes; non-image extension or
@@ -676,39 +563,6 @@ mod tests {
             assert!(validate_local_open_target(&symlink_to_sh).is_err());
         }
 
-        // Truncated PNG, BMP, and GIF files are rejected.
-        let trunc_png = dir.path().join("trunc.png");
-        let full_png = fs::read(&good_png).unwrap();
-        fs::write(&trunc_png, &full_png[..full_png.len() / 2]).unwrap();
-        assert!(
-            validate_local_open_target(&trunc_png).is_err(),
-            "truncated PNG must be rejected before handing to external viewer"
-        );
-
-        let valid_bmp = dir.path().join("valid.bmp");
-        image::RgbImage::from_pixel(24, 24, image::Rgb([40, 120, 200]))
-            .save(&valid_bmp)
-            .unwrap();
-        let valid_bytes = fs::read(&valid_bmp).unwrap();
-        let trunc_bmp = dir.path().join("trunc.bmp");
-        fs::write(&trunc_bmp, &valid_bytes[..60]).unwrap();
-        assert!(
-            validate_local_open_target(&trunc_bmp).is_err(),
-            "truncated BMP must be rejected before handing to external viewer"
-        );
-
-        let valid_gif = dir.path().join("valid.gif");
-        image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 180, 90, 255]))
-            .save(&valid_gif)
-            .unwrap();
-        let full_gif = fs::read(&valid_gif).unwrap();
-        let trunc_gif = dir.path().join("trunc.gif");
-        fs::write(&trunc_gif, &full_gif[..full_gif.len() / 2]).unwrap();
-        assert!(
-            validate_local_open_target(&trunc_gif).is_err(),
-            "truncated GIF must be rejected before handing to external viewer"
-        );
-
         // Supported JPEG and PNG extension aliases (`.jfif`, `.apng`) match
         // their file formats, while mismatched content is rejected.
         let jfif_path = dir.path().join("photo.jfif");
@@ -734,47 +588,6 @@ mod tests {
         let spoofed_jfif = dir.path().join("spoof.jfif");
         fs::copy(&good_png, &spoofed_jfif).unwrap();
         assert!(validate_local_open_target(&spoofed_jfif).is_err());
-
-        // Truncated JPEG scans (including with an embedded APP1 thumbnail EOI)
-        // must be rejected.
-        let mut grad_rgb = image::RgbImage::new(128, 128);
-        for y in 0..128 {
-            for x in 0..128 {
-                grad_rgb.put_pixel(
-                    x,
-                    y,
-                    image::Rgb([(x * 2) as u8, (y * 2) as u8, (x ^ y) as u8]),
-                );
-            }
-        }
-        let full_jpg_path = dir.path().join("full128.jpg");
-        grad_rgb.save(&full_jpg_path).unwrap();
-        let full_jpg = fs::read(&full_jpg_path).unwrap();
-        assert!(validate_local_open_target(&full_jpg_path).is_ok());
-
-        let trunc_jpg_path = dir.path().join("trunc128.jpg");
-        fs::write(&trunc_jpg_path, &full_jpg[..full_jpg.len() / 2]).unwrap();
-        assert!(
-            validate_local_open_target(&trunc_jpg_path).is_err(),
-            "truncated JPEG scan must be rejected by validate_local_open_target"
-        );
-
-        let fake_thumb = [0xFFu8, 0xD8, 0x00, 0xFF, 0xD9];
-        let mut with_thumb = Vec::new();
-        with_thumb.extend_from_slice(&full_jpg[..2]);
-        with_thumb.extend_from_slice(&[0xFF, 0xE1]);
-        with_thumb.extend_from_slice(&((2 + fake_thumb.len()) as u16).to_be_bytes());
-        with_thumb.extend_from_slice(&fake_thumb);
-        with_thumb.extend_from_slice(&full_jpg[2..]);
-        let with_thumb_ok = dir.path().join("thumb_ok.jpg");
-        fs::write(&with_thumb_ok, &with_thumb).unwrap();
-        assert!(validate_local_open_target(&with_thumb_ok).is_ok());
-        let with_thumb_trunc = dir.path().join("thumb_trunc.jpg");
-        fs::write(&with_thumb_trunc, &with_thumb[..with_thumb.len() / 2]).unwrap();
-        assert!(
-            validate_local_open_target(&with_thumb_trunc).is_err(),
-            "embedded APP1 thumbnail EOI must not hide a truncated main scan"
-        );
     }
 
     #[cfg(unix)]

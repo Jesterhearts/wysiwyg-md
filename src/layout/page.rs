@@ -1117,14 +1117,14 @@ mod tests {
         use crop::Rope;
 
         let dir = tempfile::tempdir().unwrap();
-        // Valid 24-byte PNG header with corrupt pixel payload so header probing
+        // Valid PNG header with truncated pixel payload so header probing
         // succeeds and background pixel decoding fails.
-        let mut corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
-        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
-        corrupt_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         for i in 0..5 {
-            std::fs::write(dir.path().join(format!("bad{i}.png")), &corrupt_png).unwrap();
+            crate::images::write_truncated_test_png(
+                &dir.path().join(format!("bad{i}.png")),
+                20,
+                20,
+            );
         }
 
         let doc = "![b0](bad0.png)\n\n![b1](bad1.png)\n\n![b2](bad2.png)\n\n![b3](bad3.png)";
@@ -1278,13 +1278,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         // Valid 200x160 PNG header (produces multiple loading slice rows) with
-        // corrupt payload so background decode fails and collapses to 1 error
+        // truncated payload so background decode fails and collapses to 1 error
         // row.
-        let mut corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-        corrupt_png.extend_from_slice(&200u32.to_be_bytes());
-        corrupt_png.extend_from_slice(&160u32.to_be_bytes());
-        corrupt_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        std::fs::write(dir.path().join("bad.png"), &corrupt_png).unwrap();
+        crate::images::write_truncated_test_png(&dir.path().join("bad.png"), 200, 160);
 
         let doc = "![Bad](bad.png)\n\nLine 1\nLine 2\nLine 3\nLine 4\nLine 5\n";
         let preview = crate::markdown::test_tree(doc);
@@ -1591,14 +1587,10 @@ mod tests {
         use crop::Rope;
 
         let dir = tempfile::tempdir().unwrap();
-        // Valid 24-byte PNG header (20x20 px -> 2 cols) with corrupt payload
-        // so planning starts narrow at prose_margin = 35 and synchronous
+        // Valid PNG header (20x20 px -> 2 cols) with truncated payload so
+        // planning starts narrow at prose_margin = 35 and synchronous
         // admission turns the label into a wider error message.
-        let mut corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
-        corrupt_png.extend_from_slice(&20u32.to_be_bytes());
-        corrupt_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        std::fs::write(dir.path().join("bad.png"), &corrupt_png).unwrap();
+        crate::images::write_truncated_test_png(&dir.path().join("bad.png"), 20, 20);
 
         let view = crate::layout::View {
             width: 100,
@@ -1606,13 +1598,14 @@ mod tests {
             kitty: true,
             explicit_width: true,
             prose: crate::layout::ProseMode::Centered {
-                wrap_width: NonZeroU16::new(30).unwrap(),
+                wrap_width: NonZeroU16::new(34).unwrap(),
             },
         };
 
-        // 1. Corrupt block image: initially narrow (x = 35), then Failed label
-        //    grows past 64 cols and recenters instead of truncating at 99 - 35.
-        let img_doc = "Intro\n\n![bad_img_caption_12](bad.png)\n";
+        // 1. Corrupt block image: initially narrow (x = 33), then Failed label
+        //    grows past 67 cols and recenters instead of truncating at 100 -
+        //    33.
+        let img_doc = "Intro\n\n![bad_img_caption_1234567](bad.png)\n";
         let preview = crate::markdown::test_tree(img_doc);
         let rope = Rope::from(img_doc);
         let window = view.window(&rope, &preview, 0);
@@ -1643,7 +1636,7 @@ mod tests {
             .iter()
             .position(|r| matches!(r.block_image, Some(super::BlockImageRow::Label { .. })))
             .expect("image label row");
-        assert_eq!(page.rows[label_idx].x, 35);
+        assert_eq!(page.rows[label_idx].x, 33);
         page.prepare_visible_images(&mut store, 0, view.height);
 
         let label_row = &page.rows[label_idx];
@@ -1652,8 +1645,8 @@ mod tests {
         };
         assert_eq!(*kind, super::ImageLabelKind::Error);
         assert!(
-            text.len() > 64,
-            "expected error label wider than old 64-col budget, got {text:?}"
+            text.len() > 67,
+            "expected error label wider than old 67-col budget, got {text:?}"
         );
         assert!(
             !text.ends_with('\u{2026}'),

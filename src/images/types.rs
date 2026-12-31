@@ -2,22 +2,15 @@ use std::path::PathBuf;
 
 use image::metadata::Orientation;
 
-use super::probe::DecoderWorkBuffers;
+use super::probe::SupportedFormat;
 use super::source::FileStamp;
 use crate::terminal::event::WindowPixels;
 
-pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
-pub(super) const MAX_IMAGE_DIM: u32 = 16_384;
-pub(super) const MAX_IMAGE_PIXELS: u64 = 64_000_000;
-pub(super) const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 pub(super) const MAX_HEADER_ENTRIES: usize = 256;
 pub(super) const MAX_FAILED_ENTRIES: usize = 256;
 pub(super) const MAX_CACHED_IMAGES: usize = 64;
 pub(super) const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
-pub(super) const MAX_TRANSIENT_RETRIES: u8 = 3;
-pub(super) const TRANSIENT_RETRY_BASE_MS: u64 = 500;
 pub(super) const WORKER_RESPONSE_BOUND: usize = 4;
-pub(super) const MAX_PENDING_OPENS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellSize {
@@ -141,9 +134,8 @@ pub struct DisplayLayout {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileDecodeSource {
     pub(super) stamp: FileStamp,
-    pub(super) probed_dims: (u32, u32),
+    pub(super) format: SupportedFormat,
     pub(super) orientation: Orientation,
-    pub(super) decoder_buffers: DecoderWorkBuffers,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

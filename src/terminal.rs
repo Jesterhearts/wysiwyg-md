@@ -462,23 +462,7 @@ where
                 if images.poll_finished() {
                     return Ok(LoopEvent::ImageUpdate);
                 }
-                let retry_wait = if let Some(deadline) = images.next_retry_at() {
-                    let remaining = deadline.saturating_duration_since(now_fn());
-                    if remaining.is_zero() {
-                        return Ok(LoopEvent::ImageUpdate);
-                    }
-                    Some(remaining)
-                } else {
-                    None
-                };
-                let pending_wait = images.has_pending().then_some(Duration::from_millis(16));
-                let wait = match (pending_wait, retry_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-                if let Some(timeout) = wait
-                    && !source.poll(timeout)?
-                {
+                if images.has_pending() && !source.poll(Duration::from_millis(16))? {
                     continue;
                 }
             }
@@ -500,7 +484,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::time::Duration;
     use std::time::Instant;
 
     use super::CLEAR_TITLE;
@@ -702,31 +685,6 @@ mod tests {
         let restored_none = String::from_utf8(restored_none).unwrap();
         assert!(!restored_none.contains(CLEAR_TITLE));
         assert!(!restored_none.contains(POP_TITLE));
-    }
-
-    #[test]
-    fn poll_next_input_or_image_honors_expired_retry_deadline_while_pending() {
-        let mut store = ImageStore::with_pending_open_and_expired_retry(
-            Instant::now() - Duration::from_millis(10),
-        );
-        assert!(store.has_pending());
-        assert!(store.next_retry_at().is_some());
-        let mut observed_timeouts = Vec::new();
-        let woke = poll_next_input_or_image(
-            &mut store,
-            false,
-            |timeout| {
-                observed_timeouts.push(timeout);
-                Ok(false)
-            },
-            || panic!("read_fn must not run when retry deadline is already due"),
-        )
-        .unwrap();
-        assert_eq!(woke, None);
-        assert!(
-            observed_timeouts.iter().all(|d| d.is_zero()),
-            "expired retry deadline must wake immediately even while has_pending() is true"
-        );
     }
 
     #[test]
