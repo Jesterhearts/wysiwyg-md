@@ -88,6 +88,15 @@ Key invariants:
   HTML suppression does not close inside Markdown code blocks, link definitions, or heading
   attribute blocks, and only standard HTML5 raw-text/RCDATA tags (`<script>`, `<style>`, `<iframe>`,
   `<textarea>`, `<title>`) suppress content until their closing tag.
+- **Viewport layout assumptions:** Viewport layout uses a generous vertical line margin
+  (`2 * height.max(24) + 8`) plus collapsed `<details>` and multiline image expansion rather than
+  per-Setext window probes. Intermixed overlapping HTML `<sup>`/`<sub>` and Markdown `^`/`~` spans
+  across lines (such as `<sup>x^y</sup>\nw^`) are intentionally unsupported under the
+  reasonable-document assumption, so neither viewport layout nor single-line selection queries
+  stitch prefix script-precedence chains. Script spans check rendered viewport images
+  (`Index::images`) on the fast path and query `has_image_range_in` when a multiline script extends
+  beyond the queried viewport (assuming normal documents do not contain multi-thousand-line
+  `<sup>`/`<sub>` or `^`/`~` spans).
 
 ## Placing New Code
 

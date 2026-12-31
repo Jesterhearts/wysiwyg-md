@@ -540,9 +540,13 @@ impl View {
         stable_preview: Option<&StableBlockPreview>,
         details_open: &HashMap<usize, bool>,
     ) -> Window {
-        // Leave space on both sides for a wheel step and vertical movement.
-        // Include whole tables because column widths depend on every row.
-        let margin = usize::from(self.height) + 4;
+        // Leave generous vertical margin (at least 2x 24-row minimum screen
+        // height + 8 lines) so scrolling and back-to-back Setext headings stay
+        // covered without extra per-Setext window probes. Include whole tables
+        // because column widths depend on every row, and extend past collapsed
+        // `<details>` blocks and multi-line image/math spans so consecutive
+        // collapsed tags cannot underfill the viewport.
+        let margin = usize::from(self.height).max(24).saturating_mul(2) + 8;
         let center_table = markdown::table_at(tree, focus);
         let center_image = markdown::image_at(tree, focus);
         let center_details = markdown::details_at(tree, focus, details_open);
@@ -570,14 +574,13 @@ impl View {
         let max_line = text.line_len();
         let mut first = center_first.saturating_sub(margin);
         let mut last = (center_last + margin).min(max_line);
-        // Collapsed multi-line images and details blocks produce fewer
+        // Collapsed multi-line images and `<details>` blocks produce fewer
         // displayed rows than source lines. Extend the window incrementally so
         // each collapsed block is counted once.
         let mut extra_above = 0usize;
         let mut extra_below = 0usize;
         let mut scanned_above = center_start;
         let mut scanned_below = center_end;
-        let count_setext = row_scale(Some(1), self) == 1 || row_scale(Some(2), self) == 1;
         loop {
             let start_byte = text.byte_of_line(first);
             let end_byte = line_end_byte(text, last);
@@ -590,13 +593,6 @@ impl View {
                     start_byte..scanned_above,
                     details_open,
                 );
-                if count_setext {
-                    extra_above += markdown::extra_setext_lines_in(
-                        tree,
-                        start_byte..scanned_above,
-                        details_open,
-                    );
-                }
                 scanned_above = start_byte;
             }
             if end_byte > scanned_below {
@@ -608,13 +604,6 @@ impl View {
                     scanned_below..end_byte,
                     details_open,
                 );
-                if count_setext {
-                    extra_below += markdown::extra_setext_lines_in(
-                        tree,
-                        scanned_below..end_byte,
-                        details_open,
-                    );
-                }
                 scanned_below = end_byte;
             }
             let want_first = center_first.saturating_sub(margin + extra_above);

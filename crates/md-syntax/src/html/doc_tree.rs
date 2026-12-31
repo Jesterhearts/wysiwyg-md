@@ -473,9 +473,7 @@ fn visit_paragraph_node(
             heading.text = text;
         }
     }
-    let need_images =
-        scanner.doc.inline_styles.len() > styles_before || scanner.doc.links.len() > links_before;
-    let block_images = if need_images {
+    let block_images = if scanner.doc.links.len() > links_before {
         collect_inline_list_paragraph_images(
             scanner,
             &scanner.doc.images[images_before..],

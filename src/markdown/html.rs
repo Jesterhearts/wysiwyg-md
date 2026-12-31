@@ -75,7 +75,6 @@ fn apply_html_inline_styles(
                     kind: Script::Superscript,
                     is_multiline: style.inner_has_line_break,
                     tags_have_line_break: style.tags_have_line_break,
-                    contains_image: style.inner_has_image_or_math,
                 });
                 continue;
             }
@@ -87,7 +86,6 @@ fn apply_html_inline_styles(
                     kind: Script::Subscript,
                     is_multiline: style.inner_has_line_break,
                     tags_have_line_break: style.tags_have_line_break,
-                    contains_image: style.inner_has_image_or_math,
                 });
                 continue;
             }

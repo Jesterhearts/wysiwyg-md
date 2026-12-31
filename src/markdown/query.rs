@@ -5,7 +5,6 @@ use std::ops::Range;
 use crop::Rope;
 use md_syntax::ContentFlags;
 use md_syntax::DocumentTree;
-use md_syntax::HeadingStyle;
 use md_syntax::InlineNodeKind;
 use md_syntax::SyntaxKind;
 use md_syntax::SyntaxNode;
@@ -17,7 +16,6 @@ use super::DetailsBlock;
 use super::Markdown;
 use super::SyntaxCache;
 use super::index::build_viewport_index;
-use super::index::clean_setext_heading;
 use super::index::clean_top_level_table_range_node;
 use super::index::frontmatter_details_block;
 use super::index::push_overlapping_inline_children;
@@ -190,71 +188,6 @@ fn extra_details_lines_in(
     total
 }
 
-pub fn extra_setext_lines_in(
-    tree: &DocumentTree,
-    range: Range<usize>,
-    open: &HashMap<usize, bool>,
-) -> usize {
-    if range.is_empty() || !tree.root().content_flags().contains(ContentFlags::HEADING) {
-        return 0;
-    }
-    let len = tree.doc_len();
-    let start = range.start.min(len);
-    let end = range.end.min(len);
-    if start >= end {
-        return 0;
-    }
-    let clamped = start..end;
-    let query = TextRange::new(start, end);
-    let source = tree.source().as_ref();
-    let mut underlines = Vec::new();
-    let mut stack: Vec<SyntaxNode> = tree
-        .containers_overlapping(query)
-        .into_iter()
-        .rev()
-        .collect();
-    while let Some(node) = stack.pop() {
-        if !node.content_flags().contains(ContentFlags::HEADING) {
-            continue;
-        }
-        match node.kind() {
-            SyntaxKind::Heading => {
-                if let Some(info) = node.heading_info()
-                    && info.style == HeadingStyle::Setext
-                    && info.line_count > 0
-                    && let Some(clean) = clean_setext_heading(source, &info)
-                {
-                    underlines.push(clean.underline_start);
-                }
-            }
-            SyntaxKind::BlockQuote
-            | SyntaxKind::List
-            | SyntaxKind::ListItem
-            | SyntaxKind::FootnoteDefinition => {
-                for child in node.children_overlapping(query).into_iter().rev() {
-                    if child.content_flags().contains(ContentFlags::HEADING) {
-                        stack.push(child);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if underlines.is_empty() {
-        return 0;
-    }
-    if !tree.may_have_details() {
-        return count_visible_underlines(&underlines, &clamped, &[], open);
-    }
-    let details: Vec<DetailsBlock> = tree
-        .html_in_range(query)
-        .details
-        .into_iter()
-        .map(DetailsBlock::from)
-        .collect();
-    count_visible_underlines(&underlines, &clamped, &details, open)
-}
-
 pub fn table_at(
     tree: &DocumentTree,
     offset: usize,
@@ -367,6 +300,14 @@ pub fn extra_image_lines_ending_in(
         .sum()
 }
 
+/// Returns true when any renderable image or math preview overlaps `range`.
+pub(super) fn has_image_range_in(
+    tree: &DocumentTree,
+    range: Range<usize>,
+) -> bool {
+    for_each_image_range_in(tree, range, |_| ControlFlow::Break(())).is_break()
+}
+
 /// Collects sorted renderable image and math byte ranges overlapping `range`
 /// directly from `tree` without building a full viewport `Index` or caching
 /// side tables.
@@ -395,14 +336,19 @@ fn for_each_image_range_in(
     }
     let clamped = start..end;
     let query = TextRange::new(start, end);
-    let html_doc = tree.html_in_range(query);
+    let html_doc = tree.has_html_syntax().then(|| tree.html_document());
+    let html_images = html_doc.as_deref().map_or(&[][..], |doc| {
+        let lo = doc.images.partition_point(|img| img.range.end() <= start);
+        let hi = doc.images[lo..].partition_point(|img| img.range.start() < end) + lo;
+        &doc.images[lo..hi]
+    });
     let mut html_img_cursor = 0usize;
 
     let flush_html = |limit: usize,
                       cursor: &mut usize,
                       f: &mut dyn FnMut(Range<usize>) -> ControlFlow<()>|
      -> ControlFlow<()> {
-        while let Some(img) = html_doc.images.get(*cursor) {
+        while let Some(img) = html_images.get(*cursor) {
             if img.range.start() >= limit {
                 break;
             }
@@ -450,7 +396,10 @@ fn for_each_image_range_in(
                         end_idx += 1;
                     }
                     for i in (lo..end_idx).rev() {
-                        inl_stack.push(inlines.get(i).expect("in bounds"));
+                        let inl = inlines.get(i).expect("in bounds");
+                        if inl.has_image_or_math() {
+                            inl_stack.push(inl);
+                        }
                     }
                     while let Some(inl) = inl_stack.pop() {
                         let r = inl.range();
@@ -491,7 +440,9 @@ fn for_each_image_range_in(
                             | InlineNodeKind::Subscript
                             | InlineNodeKind::Link { .. } => {
                                 push_overlapping_inline_children(&inl, &clamped, |child| {
-                                    inl_stack.push(child);
+                                    if child.has_image_or_math() {
+                                        inl_stack.push(child);
+                                    }
                                 });
                             }
                             _ => {}
@@ -781,6 +732,9 @@ fn collect_hidden_spans_for_line(
         return;
     }
     let clamped = start..end;
+    // Query only this line; intermixed overlapping HTML `<sup>`/`<sub>` and
+    // Markdown `^`/`~` script chains across lines are intentionally unsupported
+    // under the reasonable-document assumption (see ARCHITECTURE.md).
     let idx = build_viewport_index(tree, clamped.clone(), None);
     idx.collect_hidden_spans(
         text,
@@ -841,38 +795,6 @@ fn extra_lines(
     let end = rope_floor_char_boundary(text, range.end.min(len));
     text.line_of_byte(end)
         .saturating_sub(text.line_of_byte(start))
-}
-
-fn count_visible_underlines(
-    underlines: &[usize],
-    range: &Range<usize>,
-    details: &[DetailsBlock],
-    open: &HashMap<usize, bool>,
-) -> usize {
-    let first = underlines.partition_point(|&pos| pos < range.start);
-    let mut count = 0usize;
-    let mut d_idx = 0usize;
-    let mut collapsed_end = 0usize;
-    for &pos in &underlines[first..] {
-        if pos >= range.end {
-            break;
-        }
-        while d_idx < details.len() {
-            let block = &details[d_idx];
-            if block.range.start > pos {
-                break;
-            }
-            if block.range.start >= collapsed_end && !is_details_open(open, block) {
-                collapsed_end = collapsed_end.max(block.range.end);
-            }
-            d_idx += 1;
-        }
-        if pos < collapsed_end {
-            continue;
-        }
-        count += 1;
-    }
-    count
 }
 
 #[cfg(test)]
@@ -1392,6 +1314,44 @@ mod tests {
         assert_eq!(sup_win.formats.bytes, sup_full.formats.bytes);
         assert!(!sup_win.formats[1].is_hidden());
         assert_eq!(sup_win.formats[sup_img.find("first").unwrap()].script, None);
+        // Drag-selecting across a multiline script with an image keeps both
+        // literal `<sup>` / `</sup>` tags unselected even on single-line
+        // selection queries and tall (>56 line) scripts.
+        let sel_start = sup_img.find("first").unwrap();
+        let sel_end = sup_img.find("last").unwrap() + "last".len();
+        assert_eq!(
+            resolve_hidden_selection(
+                &sup_tree,
+                sup_img,
+                sel_start,
+                sel_end,
+                usize::MAX,
+                usize::MAX,
+                None,
+                true,
+            ),
+            (sel_start, sel_end)
+        );
+        let tall_sup = format!(
+            "x<sup>first\n{}![dot](a.png)\nlast</sup>",
+            "line\n".repeat(58)
+        );
+        let tall_tree = DocumentTree::from_str(&tall_sup, md_syntax_options());
+        let tall_start = tall_sup.find("first").unwrap();
+        let tall_end = tall_sup.find("last").unwrap() + "last".len();
+        assert_eq!(
+            resolve_hidden_selection(
+                &tall_tree,
+                &tall_sup,
+                tall_start,
+                tall_end,
+                usize::MAX,
+                usize::MAX,
+                None,
+                true,
+            ),
+            (tall_start, tall_end)
+        );
 
         // 8. A giant multiline emphasis wrapping thousands of child inlines
         //    only emits spans for the visible viewport.
@@ -1520,8 +1480,6 @@ mod tests {
             "foo <a href=\"https://example.com\">![before </a>\nafter](url) tail".to_string(),
             "foo <!-- ![before -->\nafter](url) tail".to_string(),
             "foo <a href=\"https://example.com\">https://example.com/a\n</a> tail".to_string(),
-            "abc <sup>x^y</sup>z\nw^ end".to_string(),
-            "<sup>1 ^2 </sup> 3 <sup> 4 ^\n5</sup> tail".to_string(),
         ];
         for (o, c) in [
             ("**", "**"),

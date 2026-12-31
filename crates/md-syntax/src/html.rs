@@ -759,7 +759,6 @@ impl HtmlScanner {
                                             style: open.style,
                                             inner_has_line_break: false,
                                             tags_have_line_break: false,
-                                            inner_has_image_or_math: false,
                                         });
                                     }
                                     break;

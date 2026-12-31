@@ -1394,7 +1394,7 @@ mod tests {
         let rope = crop::Rope::from(text.as_str());
         let window = view.window(&rope, &index, cursor);
         let page = view.page(&window, &index, selection, Default::default());
-        assert!(page.rows.len() < 30);
+        assert!(page.rows.len() < 150);
         let (row, x) = page.caret;
         assert_eq!(page.rows[row].hit(x), cursor + 1);
         let last = &page.rows[row - 1];

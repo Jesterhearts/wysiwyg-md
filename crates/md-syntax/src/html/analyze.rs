@@ -55,10 +55,6 @@ pub struct HtmlInlineStyle {
     pub inner_has_line_break: bool,
     /// True when either `open_tag` or `close_tag` spans a line break.
     pub tags_have_line_break: bool,
-    /// True when the element's inner span contains a rendered HTML `<img>`,
-    /// Markdown image, or non-empty Markdown math span (outside headings and
-    /// tables).
-    pub inner_has_image_or_math: bool,
 }
 
 /// Common HTML block container tag recognized by
@@ -534,7 +530,6 @@ fn finalize_elements_in_lines(
         style.tags_have_line_break =
             range_has_line_break_in_lines(line_count, &line_at, style.open_tag)
                 || range_has_line_break_in_lines(line_count, &line_at, style.close_tag);
-        style.inner_has_image_or_math = collect_images && any_range_overlaps(block_images, inner);
     }
     for heading in headings {
         heading.is_multiline = range_has_line_break_in_lines(line_count, &line_at, heading.range);

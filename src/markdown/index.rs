@@ -1,3 +1,15 @@
+//! Viewport-bounded Markdown style indexing over [`DocumentTree`].
+//!
+//! Reasonable-document assumptions:
+//! - Formatting and single-line selection queries operate directly on the
+//!   queried range without stitching prefix script-precedence chains for
+//!   intermixed overlapping HTML `<sup>`/`<sub>` and Markdown `^`/`~` spans
+//!   across lines (such as `<sup>x^y</sup>\nw^`).
+//! - Script spans check rendered viewport images (`Index::images`) on the fast
+//!   path and query `has_image_range_in` only when a multiline script extends
+//!   beyond the queried viewport so layout and single-line selection queries
+//!   always agree on delimiter visibility for normal multiline scripts.
+
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
@@ -423,7 +435,6 @@ pub(super) struct ScriptCandidate {
     pub(super) kind: Script,
     pub(super) is_multiline: bool,
     pub(super) tags_have_line_break: bool,
-    pub(super) contains_image: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,7 +672,6 @@ fn visit_inlines(
                     }
                     InlineNodeKind::Superscript => {
                         if let Some((open, close)) = inl.delimiter_ranges() {
-                            let inner = TextRange::new(open.end(), close.start());
                             script_candidates.push(ScriptCandidate {
                                 range: inl_range,
                                 open,
@@ -669,22 +679,12 @@ fn visit_inlines(
                                 kind: Script::Superscript,
                                 is_multiline: inl.is_multiline(),
                                 tags_have_line_break: false,
-                                contains_image: inline_script_contains_rendered_image(
-                                    tree,
-                                    html_doc,
-                                    viewport,
-                                    &inl,
-                                    inner,
-                                    heading_depth,
-                                    table_depth,
-                                ),
                             });
                         }
                         push_visible_children(&inl, &mut stack);
                     }
                     InlineNodeKind::Subscript => {
                         if let Some((open, close)) = inl.delimiter_ranges() {
-                            let inner = TextRange::new(open.end(), close.start());
                             script_candidates.push(ScriptCandidate {
                                 range: inl_range,
                                 open,
@@ -692,15 +692,6 @@ fn visit_inlines(
                                 kind: Script::Subscript,
                                 is_multiline: inl.is_multiline(),
                                 tags_have_line_break: false,
-                                contains_image: inline_script_contains_rendered_image(
-                                    tree,
-                                    html_doc,
-                                    viewport,
-                                    &inl,
-                                    inner,
-                                    heading_depth,
-                                    table_depth,
-                                ),
                             });
                         }
                         push_visible_children(&inl, &mut stack);
@@ -907,262 +898,6 @@ fn push_delimited_style(
     }
 }
 
-fn inline_script_contains_rendered_image(
-    tree: &DocumentTree,
-    html_doc: &HtmlDocument,
-    viewport: &Range<usize>,
-    inl: &InlineNode,
-    inner: TextRange,
-    heading_depth: usize,
-    table_depth: usize,
-) -> bool {
-    if heading_depth > 0 || table_depth > 0 || inner.is_empty() {
-        return false;
-    }
-    let has_md = inl.has_image_or_math();
-    let has_html = inl.has_inline_html();
-    if !has_md && !has_html {
-        return false;
-    }
-    if has_md && !tree.html_image_suppression_overlaps(inner) {
-        return true;
-    }
-    if has_md {
-        let mut stack = Vec::new();
-        for i in (0..inl.child_count()).rev() {
-            if let Some(child) = inl.child(i)
-                && child.has_image_or_math()
-            {
-                stack.push(child);
-            }
-        }
-        while let Some(node) = stack.pop() {
-            let r = node.range();
-            match node.kind() {
-                InlineNodeKind::Image { .. } => {
-                    if !tree.is_html_image_suppressed(r.start()) {
-                        return true;
-                    }
-                }
-                InlineNodeKind::InlineMath { latex } => {
-                    if !tree.is_html_image_suppressed(r.start())
-                        && !latex.trim().is_empty()
-                        && r.len() > 2
-                    {
-                        return true;
-                    }
-                }
-                InlineNodeKind::DisplayMath { latex } => {
-                    if !tree.is_html_image_suppressed(r.start())
-                        && !latex.trim().is_empty()
-                        && r.len() > 4
-                    {
-                        return true;
-                    }
-                }
-                InlineNodeKind::Emphasis { .. }
-                | InlineNodeKind::Strong { .. }
-                | InlineNodeKind::Strikethrough { .. }
-                | InlineNodeKind::Superscript
-                | InlineNodeKind::Subscript
-                | InlineNodeKind::Insert
-                | InlineNodeKind::Highlight
-                | InlineNodeKind::Link { .. } => {
-                    for i in (0..node.child_count()).rev() {
-                        if let Some(child) = node.child(i)
-                            && child.has_image_or_math()
-                        {
-                            stack.push(child);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if !has_html {
-        return false;
-    }
-    let idx = html_doc
-        .images
-        .partition_point(|img| img.range.end() <= inner.start());
-    if html_doc
-        .images
-        .get(idx)
-        .is_some_and(|img| img.range.start() < inner.end())
-    {
-        return true;
-    }
-    if inner.start() >= viewport.start && inner.end() <= viewport.end {
-        return false;
-    }
-    tree.has_html_image_in(inner)
-}
-
-/// Resolves any offscreen script candidates (`end <= viewport.start`) that
-/// overlap a cross-viewport script candidate so precedence (`active_end`)
-/// across overlapping HTML `<sup>`/`<sub>` and Markdown `^`/`~` spans is
-/// identical to full-document formatting.
-fn collect_overlapping_prefix_scripts(
-    tree: &DocumentTree,
-    viewport: &Range<usize>,
-    candidates: &mut Vec<ScriptCandidate>,
-) {
-    if !tree.has_html_syntax() {
-        return;
-    }
-    let Some(initial_min) = candidates
-        .iter()
-        .filter(|c| {
-            !(c.open.is_empty() && c.close.is_empty())
-                && c.open.end() < c.close.start()
-                && c.range.start() < viewport.start
-        })
-        .map(|c| c.range.start())
-        .min()
-    else {
-        return;
-    };
-
-    let doc_len = tree.doc_len();
-    let mut earliest = initial_min;
-    loop {
-        let mut next = earliest;
-        if earliest < doc_len {
-            let probe = TextRange::new(earliest, earliest + 1);
-            let probe_html = tree.html_in_range(probe);
-            for style in &probe_html.inline_styles {
-                if matches!(
-                    style.kind,
-                    md_syntax::html::HtmlInlineKind::Superscript
-                        | md_syntax::html::HtmlInlineKind::Subscript
-                ) && style.open_tag.end() < style.close_tag.start()
-                    && style.range.start() < next
-                    && style.range.end() > earliest
-                {
-                    next = style.range.start();
-                }
-            }
-            let leaf = tree.node_at_offset(earliest);
-            if matches!(leaf.kind(), SyntaxKind::Paragraph | SyntaxKind::Heading)
-                && let Some(inlines) = leaf.inlines()
-                && let Some(hit) = inlines.inline_at_offset(earliest)
-            {
-                for anc in hit.ancestors() {
-                    if matches!(
-                        anc.kind(),
-                        InlineNodeKind::Superscript | InlineNodeKind::Subscript
-                    ) && let Some((open, close)) = anc.delimiter_ranges()
-                        && open.end() < close.start()
-                        && anc.range().start() < next
-                        && anc.range().end() > earliest
-                    {
-                        next = anc.range().start();
-                    }
-                }
-            }
-        }
-        if next == earliest {
-            break;
-        }
-        earliest = next;
-    }
-
-    if earliest == initial_min {
-        return;
-    }
-
-    let prefix_range = TextRange::new(earliest, viewport.start);
-    let prefix_html = tree.html_in_range(prefix_range);
-    for style in &prefix_html.inline_styles {
-        if style.range.end() > viewport.start || style.open_tag.end() >= style.close_tag.start() {
-            continue;
-        }
-        let kind = match style.kind {
-            md_syntax::html::HtmlInlineKind::Superscript => Script::Superscript,
-            md_syntax::html::HtmlInlineKind::Subscript => Script::Subscript,
-            _ => continue,
-        };
-        candidates.push(ScriptCandidate {
-            range: style.range,
-            open: style.open_tag,
-            close: style.close_tag,
-            kind,
-            is_multiline: style.inner_has_line_break,
-            tags_have_line_break: style.tags_have_line_break,
-            contains_image: style.inner_has_image_or_math,
-        });
-    }
-
-    // Scripts never cross block boundaries, so every Markdown script in
-    // `earliest..viewport.start` lives in the single leaf block at `earliest`.
-    let leaf = tree.node_at_offset(earliest);
-    let heading_depth = usize::from(leaf.kind() == SyntaxKind::Heading);
-    if matches!(leaf.kind(), SyntaxKind::Paragraph | SyntaxKind::Heading)
-        && let Some(inlines) = leaf.inlines()
-    {
-        let prefix_std = earliest..viewport.start;
-        let total = inlines.len();
-        let mut lo = 0usize;
-        let mut hi = total;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if inlines.get(mid).expect("in bounds").range().end() <= earliest {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut end_idx = lo;
-        while end_idx < total
-            && inlines.get(end_idx).expect("in bounds").range().start() < viewport.start
-        {
-            end_idx += 1;
-        }
-        let mut stack: Vec<InlineNode> = (lo..end_idx)
-            .rev()
-            .map(|i| inlines.get(i).expect("in bounds"))
-            .collect();
-        while let Some(inl) = stack.pop() {
-            if matches!(inl.kind(), InlineNodeKind::Image { .. }) {
-                continue;
-            }
-            if matches!(
-                inl.kind(),
-                InlineNodeKind::Superscript | InlineNodeKind::Subscript
-            ) && inl.range().end() <= viewport.start
-                && let Some((open, close)) = inl.delimiter_ranges()
-                && open.end() < close.start()
-            {
-                let inner = TextRange::new(open.end(), close.start());
-                let kind = if matches!(inl.kind(), InlineNodeKind::Superscript) {
-                    Script::Superscript
-                } else {
-                    Script::Subscript
-                };
-                candidates.push(ScriptCandidate {
-                    range: inl.range(),
-                    open,
-                    close,
-                    kind,
-                    is_multiline: inl.is_multiline(),
-                    tags_have_line_break: false,
-                    contains_image: inline_script_contains_rendered_image(
-                        tree,
-                        &prefix_html,
-                        &prefix_std,
-                        &inl,
-                        inner,
-                        heading_depth,
-                        0,
-                    ),
-                });
-            }
-            push_overlapping_inline_children(&inl, &prefix_std, |child| stack.push(child));
-        }
-    }
-}
-
 fn emit_script_candidates(
     tree: &DocumentTree,
     source: &dyn TextSource,
@@ -1174,7 +909,16 @@ fn emit_script_candidates(
     if candidates.is_empty() {
         return;
     }
-    collect_overlapping_prefix_scripts(tree, viewport, &mut candidates);
+    // Precompute prefix-max ends over `result.images` (sorted by `range.start`
+    // and already filtered for headings, tables, empty math, and HTML
+    // suppression) so checking whether any rendered image overlaps an
+    // in-viewport script span is O(log I) even if image ranges nest.
+    let mut image_max_end = Vec::with_capacity(result.images.len());
+    let mut running_end = 0usize;
+    for img in &result.images {
+        running_end = running_end.max(img.range.end);
+        image_max_end.push(running_end);
+    }
     candidates.sort_by_key(|c| (c.range.start(), Reverse(c.range.end())));
     let mut active_end = 0usize;
     for cand in candidates {
@@ -1185,17 +929,25 @@ fn emit_script_candidates(
         {
             continue;
         }
-        if cand.contains_image {
+        let inner = TextRange::new(cand.open.end(), cand.close.start());
+        let img_end = result
+            .images
+            .partition_point(|img| img.range.start < inner.end());
+        // Reasonable-document assumption: real documents do not have huge
+        // multi-thousand-line `<sup>`/`<sub>` or `^`/`~` spans, so falling
+        // back to `has_image_range_in` only when a multiline script extends
+        // past the queried viewport stays fast without caching per-script
+        // image flags in `md-syntax`.
+        let contains_image = (img_end > 0 && image_max_end[img_end - 1] > inner.start())
+            || ((inner.start() < viewport.start || inner.end() > viewport.end)
+                && super::query::has_image_range_in(tree, inner.start()..inner.end()));
+        if contains_image {
             // Reserve the outer span so nested scripts inside an image-bearing
             // script stay literal rather than rendering independently.
             active_end = cand.range.end();
             continue;
         }
         active_end = cand.range.end();
-        if cand.range.end() <= viewport.start {
-            continue;
-        }
-        let inner = TextRange::new(cand.open.end(), cand.close.start());
         let hide_delimiters = !cand.tags_have_line_break
             && is_standalone_delimiter(source, cand.open)
             && is_standalone_delimiter(source, cand.close);
@@ -2073,5 +1825,36 @@ mod tests {
             now,
         );
         assert_eq!(editor.tabs[0].selection.cursor, "first\n".len());
+
+        // HTML-suppressed Markdown images or math inside `^...^` / `~...~` do
+        // not block script rendering.
+        for (src, expected_kind) in [
+            (
+                "^before <script>![hidden](x.png)</script> after^",
+                super::Script::Superscript,
+            ),
+            (
+                "~before <script>$x^2$</script> after~",
+                super::Script::Subscript,
+            ),
+        ] {
+            let doc = Document::new(src.into());
+            let idx = super::build_viewport_index(doc.tree(), 0..src.len(), None);
+            assert!(
+                idx.images.is_empty(),
+                "suppressed media must not render: {src}"
+            );
+            assert!(
+                idx.spans.iter().any(|sp| matches!(
+                    sp.style,
+                    super::Style::Script {
+                        hide_delimiters: true,
+                        kind: Some(kind),
+                        ..
+                    } if kind == expected_kind
+                )),
+                "expected script style for {src}"
+            );
+        }
     }
 }

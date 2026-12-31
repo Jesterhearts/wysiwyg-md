@@ -525,29 +525,6 @@ impl DocumentTree {
             .map(|(r, href)| (*r, Arc::clone(href)))
     }
 
-    /// Returns true when any rendered HTML `<img>` overlaps `range`, reusing
-    /// the cached document-wide HTML index without re-reading the source or
-    /// building a sliced [`HtmlDocument`].
-    pub fn has_html_image_in(
-        &self,
-        range: TextRange,
-    ) -> bool {
-        assert!(
-            range.end() <= self.doc_len(),
-            "query range end ({}) exceeds document length ({})",
-            range.end(),
-            self.doc_len()
-        );
-        if range.is_empty() || !self.has_html_syntax() {
-            return false;
-        }
-        let images = &self.cached_html().doc.images;
-        let i = images.partition_point(|img| img.range.end() <= range.start());
-        images
-            .get(i)
-            .is_some_and(|img| img.range.start() < range.end())
-    }
-
     /// Resolves the active container chain, previous sibling list item,
     /// continuation prefixes, and indentation guides for `line` in
     /// `O(log N * depth + prefix_bytes)` without parsing inlines or cloning

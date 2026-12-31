@@ -2011,40 +2011,6 @@ mod tests {
                 win_page.rows.len()
             );
         }
-
-        // Setext headings inside a collapsed `<details>` block are not counted
-        // twice when sizing the viewport window, and bare-CR Setext headings
-        // return consistent counts.
-        let in_details = "<details><summary>S</summary>\n\nInner\n===\n\n</details>\n";
-        let details_prev = crate::markdown::test_tree(in_details);
-        assert_eq!(
-            crate::markdown::extra_setext_lines_in(
-                &details_prev,
-                0..in_details.len(),
-                &Default::default(),
-            ),
-            0
-        );
-        let bare_cr_setext = "Title\n===\r\n";
-        let cr_only_setext = "Title\n===\r";
-        let cr_prev = crate::markdown::test_tree(cr_only_setext);
-        assert_eq!(
-            crate::markdown::extra_setext_lines_in(
-                &cr_prev,
-                0..cr_only_setext.len(),
-                &Default::default(),
-            ),
-            0
-        );
-        let crlf_prev = crate::markdown::test_tree(bare_cr_setext);
-        assert_eq!(
-            crate::markdown::extra_setext_lines_in(
-                &crlf_prev,
-                0..bare_cr_setext.len(),
-                &Default::default(),
-            ),
-            1
-        );
     }
 
     #[test]

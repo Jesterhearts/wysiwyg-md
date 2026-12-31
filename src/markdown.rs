@@ -45,7 +45,6 @@ pub use query::extra_details_lines_ending_in;
 pub use query::extra_details_lines_starting_in;
 pub use query::extra_image_lines_ending_in;
 pub use query::extra_image_lines_starting_in;
-pub use query::extra_setext_lines_in;
 pub use query::image_at;
 pub use query::rendered_word_range;
 pub use query::resolve_hidden_selection;
