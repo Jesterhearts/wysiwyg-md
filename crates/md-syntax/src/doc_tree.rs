@@ -1,9 +1,9 @@
 //! Persistent Green-Red Markdown syntax tree backed by nested `SumTree`s.
 //!
 //! [`DocumentTree`] stores immutable, 0-based relative-offset green nodes
-//! inside persistent `Arc`-backed [`crate::sum_tree::SumTree`]s at the
-//! document root and inside every nested container (`BlockQuote`, `List`,
-//! `ListItem`, `FootnoteDefinition`, `Table`).
+//! inside persistent `Arc`-backed `SumTree`s at the document root and inside
+//! every nested container (`BlockQuote`, `List`, `ListItem`,
+//! `FootnoteDefinition`, `Table`).
 //!
 //! Each [`DocumentTree`] binds its immutable [`TextSource`] snapshot and
 //! document-wide reference definitions into a shared context. Queries return
@@ -18,7 +18,10 @@ pub(crate) mod red;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 pub use green::ContentFlags;
 pub use green::InlineNodeKind;
@@ -45,6 +48,12 @@ use crate::ast::FrontmatterSpan;
 use crate::ast::LinkDef;
 use crate::ast::SyntaxTree;
 use crate::block::parse_blocks;
+use crate::html::HtmlDetailsBlock;
+use crate::html::HtmlDocument;
+use crate::html::doc_tree::IndexedHtml;
+use crate::html::doc_tree::analyze_tree_html;
+use crate::html::doc_tree::analyze_tree_html_in_range;
+use crate::html::doc_tree::build_cross_block_index;
 use crate::options::Options;
 use crate::source::TextSource;
 use crate::span::TextRange;
@@ -79,13 +88,13 @@ impl DocumentTree {
         options: Options,
     ) -> Self {
         let doc_len = source.byte_len();
-        let blocks = if doc_len == 0 {
-            Vec::new()
+        let root = if doc_len == 0 {
+            build_document_green("", Vec::new(), 0)
         } else {
             let slice = source.slice_range(TextRange::new(0, doc_len));
-            parse_blocks(&slice, options).blocks
+            let blocks = parse_blocks(&slice, options).blocks;
+            build_document_green(&slice, blocks, doc_len)
         };
-        let root = build_document_green(blocks, doc_len);
         let (link_defs, footnote_defs) = collect_document_defs(&root);
         let ctx = Arc::new(TreeContext {
             defs_key: fresh_defs_key(),
@@ -93,6 +102,9 @@ impl DocumentTree {
             source,
             link_defs: Arc::new(link_defs),
             footnote_defs: Arc::new(footnote_defs),
+            html_doc: OnceLock::new(),
+            cross_block_index: OnceLock::new(),
+            large_local_html_blocks: Mutex::new(HashMap::new()),
         });
         Self { root, ctx }
     }
@@ -213,6 +225,92 @@ impl DocumentTree {
         &self.ctx.footnote_defs
     }
 
+    /// Returns true when any block or table row in the document may contain
+    /// HTML syntax (`O(1)` via the root `SumTree` summary).
+    #[inline]
+    pub fn has_html_syntax(&self) -> bool {
+        self.root.flags.contains(ContentFlags::MAY_HAVE_HTML)
+    }
+
+    /// Returns true when any block or table row in the document contains a
+    /// candidate cross-block HTML opener or closer (`O(1)` via the root
+    /// `SumTree` summary).
+    #[inline]
+    pub fn may_have_cross_block_html(&self) -> bool {
+        self.root
+            .flags
+            .contains(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML)
+    }
+
+    /// Returns true when any block or table row in the document contains a
+    /// `<details` or `</details` tag candidate (`O(1)` via the root `SumTree`
+    /// summary).
+    #[inline]
+    pub fn may_have_details(&self) -> bool {
+        self.root.flags.contains(ContentFlags::MAY_HAVE_DETAILS)
+    }
+
+    /// Returns the lazily cached document-wide [`HtmlDocument`].
+    ///
+    /// Returns an empty [`HtmlDocument`] in `O(1)` without reading the source
+    /// when [`Self::has_html_syntax`] is false, and skips non-HTML subtrees in
+    /// `O(log N)` using `SumTree` capability flags. Once populated, subsequent
+    /// calls to [`Self::details_blocks`] and [`Self::html_in_range`] reuse this
+    /// cached index with zero source reads.
+    pub fn html_document(&self) -> Arc<HtmlDocument> {
+        let indexed = self.ctx.html_doc.get_or_init(|| {
+            if !self.has_html_syntax() {
+                Arc::new(IndexedHtml::new(HtmlDocument::default()))
+            } else {
+                Arc::new(analyze_tree_html(&self.root()))
+            }
+        });
+        Arc::clone(&indexed.doc)
+    }
+
+    /// Returns the lazily cached document-wide collapsible HTML `<details>`
+    /// blocks ordered outer-before-inner.
+    ///
+    /// Returns an empty slice in `O(1)` without reading the source when
+    /// [`Self::may_have_details`] is false. Reuses an already-cached
+    /// [`Self::html_document`] or the internal cross-block HTML index,
+    /// returning a shared `Arc` slice without copying on repeated calls.
+    pub fn details_blocks(&self) -> Arc<[HtmlDetailsBlock]> {
+        if !self.may_have_details() {
+            return Arc::from([]);
+        }
+        if let Some(full) = self.ctx.html_doc.get() {
+            return Arc::clone(&full.details);
+        }
+        let idx = self
+            .ctx
+            .cross_block_index
+            .get_or_init(|| Arc::new(build_cross_block_index(&self.root())));
+        Arc::clone(&idx.indexed.details)
+    }
+
+    /// Computes exact HTML analysis for `range`.
+    ///
+    /// Every element, `<details>` block, container, link wrapper, and
+    /// suppression interval overlapping `range` matches the corresponding
+    /// entry in [`Self::html_document`], including cross-block HTML opened
+    /// before `range.start()` or closed after `range.end()`.
+    ///
+    /// Warm queries over indexed cross-block HTML or large local `HtmlBlock`
+    /// leaves perform zero source reads and `O((K + 1) log M)` overlap lookups.
+    pub fn html_in_range(
+        &self,
+        range: TextRange,
+    ) -> HtmlDocument {
+        assert!(
+            range.end() <= self.doc_len(),
+            "query range end ({}) exceeds document length ({})",
+            range.end(),
+            self.doc_len()
+        );
+        analyze_tree_html_in_range(&self.root(), range)
+    }
+
     /// Materializes a complete legacy [`SyntaxTree`] from this `DocumentTree`
     /// iteratively without recursion.
     pub fn to_syntax_tree(&self) -> SyntaxTree {
@@ -248,6 +346,7 @@ mod tests {
     struct CountingSource {
         text: String,
         reads: Mutex<Vec<TextRange>>,
+        byte_at_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl CountingSource {
@@ -255,15 +354,23 @@ mod tests {
             Arc::new(Self {
                 text,
                 reads: Mutex::new(Vec::new()),
+                byte_at_calls: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
         fn reset_reads(&self) {
             self.reads.lock().unwrap().clear();
+            self.byte_at_calls
+                .store(0, std::sync::atomic::Ordering::Relaxed);
         }
 
         fn read_count(&self) -> usize {
             self.reads.lock().unwrap().len()
+        }
+
+        fn byte_at_count(&self) -> usize {
+            self.byte_at_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn total_bytes_read(&self) -> usize {
@@ -280,6 +387,8 @@ mod tests {
             &self,
             offset: usize,
         ) -> Option<u8> {
+            self.byte_at_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.text.as_bytes().get(offset).copied()
         }
 
@@ -623,5 +732,573 @@ mod tests {
         assert_eq!(both.len(), 2);
         assert_eq!(both[0].list_item_info().unwrap().item_index, 0);
         assert_eq!(both[1].list_item_info().unwrap().item_index, 1);
+    }
+
+    #[test]
+    fn html_document_details_and_viewport_match_legacy_analyze_html_exactly() {
+        let docs = [
+            // 1. Rich cross-block HTML: comments, CDATA, raw-text, details,
+            //    quoted details, links, code wrappers, containers, headings,
+            //    rules, breaks, entities, tables, lists, processing instruction.
+            "\n\n<div align=\"center\">\n\n\
+            Intro with <b>bold</b>, <img src=\"a.png\" alt=\"a\">, and <br> break.\n\n\
+            <details open>\n\
+            <!-- header comment -->\n\
+            <summary><b>Summary</b> *title* &amp; `code`</summary>\n\n\
+            Body inside details with <a href=\"https://example.com\">\n\n\
+            ![pic](b.png)\n\n\
+            </a> and <code>spell\n\n\
+            suppressed</code>.\n\n\
+            > <details>\n\
+            > <summary>Quoted\n\
+            > summary</summary>\n\
+            >\n\
+            > > nested body\n\
+            > </details>\n\n\
+            </details>\n\n\
+            <!-- comment start\n\n\
+            plain skipped paragraph\n\n\
+            ```\nclosed inside fence -->\n```\n\n\
+            <![CDATA[ cdata start\n\n\
+            middle\n\n\
+            end ]]>\n\n\
+            <?xml version=\"1.0\"?>\n\n\
+            <script>\n\n\
+            var x = 1;\n\n\
+            </script>\n\n\
+            - <div>item one\n\
+            - plain item two\n\
+            - item three</div>\n\n\
+            | H1 | H2 |\n\
+            | - | - |\n\
+            | <em>cell</em> | <b>two</b> |\n\n\
+            <h1>Block &amp; Heading</h1>\n\n\
+            <hr>\n\n\
+            </div>\n\n",
+            // 2. Unclosed comment + trailing blank lines.
+            "\n<!-- unclosed comment\n\nstill suppressed\n\n\n",
+            // 3. Plaintext raw-text tag through EOF.
+            "before <b>ok</b>\n\n<plaintext>\n\nignored <img>\n\n</plaintext>\n\nstill ignored\n",
+            // 4. Nested details with rejected summary and table inside summary.
+            "<details>\n<summary>\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n</summary>\nbody\n</details>\n\
+            <details>text before summary<summary>ignored</summary></details>\n",
+        ];
+
+        for (doc_idx, doc) in docs.iter().enumerate() {
+            let tree = DocumentTree::from_str(doc, Options::extended());
+            let legacy_tree = tree.to_syntax_tree();
+            let expected = crate::html::analyze_html(tree.source().as_ref(), &legacy_tree.blocks);
+            let actual = tree.html_document();
+            assert_eq!(
+                *actual, expected,
+                "full html_document mismatch on doc {doc_idx}"
+            );
+
+            // Cold tree: exercise CrossBlockIndex path directly (without
+            // warming html_doc first).
+            let fresh = DocumentTree::from_str(doc, Options::extended());
+            let details = fresh.details_blocks();
+            assert_eq!(
+                details.as_ref(),
+                expected.details.as_slice(),
+                "details_blocks mismatch on doc {doc_idx}"
+            );
+
+            let len = doc.len();
+            let step = (len / 11).max(1);
+            let mut start = 0;
+            while start < len {
+                for width in [1, 17, 64, 180] {
+                    let end = (start + width).min(len);
+                    let vp = TextRange::new(start, end);
+                    let got = fresh.html_in_range(vp);
+                    assert_eq!(
+                        got.images,
+                        expected
+                            .images
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "images mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.details,
+                        expected
+                            .details
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "details mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.inline_styles,
+                        expected
+                            .inline_styles
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "inline_styles mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.containers,
+                        expected
+                            .containers
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "containers mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.breaks,
+                        expected
+                            .breaks
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "breaks mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.links,
+                        expected
+                            .links
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "links mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.headings,
+                        expected
+                            .headings
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "headings mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.rules,
+                        expected
+                            .rules
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "rules mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.entities,
+                        expected
+                            .entities
+                            .iter()
+                            .filter(|x| x.range.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "entities mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.summary_text,
+                        expected
+                            .summary_text
+                            .iter()
+                            .copied()
+                            .filter(|r| r.overlaps(vp))
+                            .collect::<Vec<_>>(),
+                        "summary_text mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.suppressed_images,
+                        expected
+                            .suppressed_images
+                            .iter()
+                            .copied()
+                            .filter(|r| r.overlaps(vp))
+                            .collect::<Vec<_>>(),
+                        "suppressed_images mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.suppressed_spell,
+                        expected
+                            .suppressed_spell
+                            .iter()
+                            .copied()
+                            .filter(|r| r.overlaps(vp))
+                            .collect::<Vec<_>>(),
+                        "suppressed_spell mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                    assert_eq!(
+                        got.link_wraps,
+                        expected
+                            .link_wraps
+                            .iter()
+                            .filter(|(r, _)| r.overlaps(vp))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "link_wraps mismatch on doc {doc_idx} vp {vp:?}"
+                    );
+                }
+                start += step;
+            }
+        }
+    }
+
+    #[test]
+    fn html_sum_tree_flags_and_caches_keep_queries_local_with_zero_warm_reads() {
+        // 1. Pure Markdown performs zero slice_range and zero byte_at calls.
+        let mut plain = String::new();
+        for i in 0..500 {
+            plain.push_str(&format!("Paragraph number {i} with **bold** text.\n\n"));
+        }
+        let plain_src = CountingSource::new(plain);
+        let plain_tree = DocumentTree::from_arc(Arc::clone(&plain_src) as _, Options::extended());
+        plain_src.reset_reads();
+        assert!(!plain_tree.has_html_syntax());
+        assert!(!plain_tree.may_have_cross_block_html());
+        assert!(!plain_tree.may_have_details());
+        assert!(plain_tree.details_blocks().is_empty());
+        assert!(plain_tree.html_document().images.is_empty());
+        assert!(
+            plain_tree
+                .html_in_range(TextRange::new(0, plain_tree.doc_len()))
+                .images
+                .is_empty()
+        );
+        assert_eq!(plain_src.read_count(), 0);
+        assert_eq!(plain_src.byte_at_count(), 0);
+
+        // 2. Local-only HTML (<b>, <img>) skips details in O(1) and scans only
+        //    the visible paragraph in html_in_range.
+        let mut local_html = String::new();
+        for i in 0..500 {
+            local_html.push_str(&format!("Item {i} with <b>bold {i}</b>.\n\n"));
+        }
+        let target = local_html.find("Item 320").unwrap();
+        let vp = TextRange::new(target, target + 25);
+        let local_src = CountingSource::new(local_html.clone());
+        let local_tree = DocumentTree::from_arc(Arc::clone(&local_src) as _, Options::extended());
+        local_src.reset_reads();
+        assert!(local_tree.has_html_syntax());
+        assert!(!local_tree.may_have_cross_block_html());
+        assert!(!local_tree.may_have_details());
+        assert!(local_tree.details_blocks().is_empty());
+        assert_eq!(local_src.read_count(), 0);
+        assert_eq!(local_src.byte_at_count(), 0);
+        let vp_html = local_tree.html_in_range(vp);
+        assert_eq!(vp_html.inline_styles.len(), 1);
+        assert!(
+            local_src.total_bytes_read() < 128,
+            "local html_in_range read {} bytes out of {}",
+            local_src.total_bytes_read(),
+            local_html.len()
+        );
+
+        // 3. Two <details> blocks inside 500 plain paragraphs skip all 500
+        //    plain paragraphs via SumTree capability flags.
+        let mut sparse_details = String::from("<details><summary>Top</summary>\n\n");
+        for i in 0..500 {
+            sparse_details.push_str(&format!("Plain paragraph {i} inside details.\n\n"));
+        }
+        sparse_details.push_str("</details>\n");
+        let det_src = CountingSource::new(sparse_details.clone());
+        let det_tree = DocumentTree::from_arc(Arc::clone(&det_src) as _, Options::extended());
+        det_src.reset_reads();
+        let details = det_tree.details_blocks();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].summary, "Top");
+        assert!(
+            det_src.total_bytes_read() < 512,
+            "sparse details scan read {} bytes out of {}",
+            det_src.total_bytes_read(),
+            sparse_details.len()
+        );
+
+        // 4. Cross-block comment opened in a Type 6 HTML block spanning 500
+        //    paragraphs skips all 500 intermediate paragraphs via
+        //    HAS_COMMENT_CLOSE.
+        let mut long_comment = String::from("<div><!-- open\n\n");
+        for i in 0..500 {
+            long_comment.push_str(&format!("Commented paragraph {i} with <b>tag</b>.\n\n"));
+        }
+        long_comment.push_str("close -->\n");
+        let com_src = CountingSource::new(long_comment.clone());
+        let com_tree = DocumentTree::from_arc(Arc::clone(&com_src) as _, Options::extended());
+        com_src.reset_reads();
+        let com_html = com_tree.html_document();
+        assert_eq!(com_html.suppressed_images.len(), 1);
+        assert!(com_html.inline_styles.is_empty());
+        assert!(
+            com_src.total_bytes_read() < 256,
+            "long comment scan read {} bytes out of {}",
+            com_src.total_bytes_read(),
+            long_comment.len()
+        );
+
+        // 5. After html_document() warms the cache, html_in_range() and
+        //    details_blocks() reuse it with zero slice_range and zero byte_at
+        //    calls.
+        com_src.reset_reads();
+        let mid_vp = TextRange::new(long_comment.len() / 2, long_comment.len() / 2 + 10);
+        let mid_html = com_tree.html_in_range(mid_vp);
+        assert_eq!(mid_html.suppressed_images.len(), 1);
+        assert_eq!(com_src.read_count(), 0);
+        assert_eq!(com_src.byte_at_count(), 0);
+    }
+
+    #[test]
+    fn partitioned_html_index_handles_adversarial_cases_and_zero_read_warm_queries() {
+        // 1. Viewport overlapping only the blockquote prefix, indentation, or
+        //    list-continuation indentation of a `<details>` block must include
+        //    that block.
+        let prefix_cases = [
+            ("> <details>\n> body\n> </details>\n", 0usize),
+            ("   <details>\n   body\n   </details>   \n", 0usize),
+            ("- item\n\n  <details>\n  body\n  </details>\n", 8usize),
+        ];
+        for (idx, (doc, prefix_offset)) in prefix_cases.iter().enumerate() {
+            let tree = DocumentTree::from_str(doc, Options::extended());
+            let expected =
+                crate::html::analyze_html(tree.source().as_ref(), &tree.to_syntax_tree().blocks);
+            assert_eq!(
+                expected.details.len(),
+                1,
+                "expected 1 details in case {idx}"
+            );
+            let vp_start = TextRange::new(*prefix_offset, *prefix_offset + 1);
+            assert_eq!(
+                tree.html_in_range(vp_start).details,
+                expected.details,
+                "prefix viewport missed details on case {idx}"
+            );
+            let close_end = expected.details[0].range.end();
+            let vp_end = TextRange::new(close_end - 1, close_end);
+            assert_eq!(
+                tree.html_in_range(vp_end).details,
+                expected.details,
+                "closing-line viewport missed details on case {idx}"
+            );
+        }
+
+        // 2. Adversarial unbalanced, cross-leaf, split-delimiter, heading-attr,
+        //    and table-cell cases match full analyze_html bit-for-bit on every
+        //    viewport slice (exercising the cold CrossBlockIndex path).
+        let adversarial = [
+            "Hello <code>open `</code>`\n\nstill code\n\n</code>\n",
+            "<div><p></div></p>\n\nafter\n",
+            "<div>\n\n<p>inner</div></p>\n\nafter\n",
+            "<code>open</code attr=1>\n\nstill code\n\n</code>\n",
+            "<a href=\"https://outer.test\">\n\nMid <a href=\"https://inner.test\">x</a>\n\nafter\n\n</a>\n",
+            "<div>\n\nclose</div><div>reopen\n\n</div>\n",
+            "> <div>\n>\n> hello\n>\n> </div>\n",
+            "> <code>\n>\n> hello\n>\n> </code>\n",
+            "- <div>\n\n  hello\n\n  </div>\n",
+            "a <code>\n\n# <code> {title=\"</code>\"}\n\nafter\n\n</code>\n",
+            "a <code>\n\n| H |\n| - |\n| <code> | </code> |\n\nafter\n\n</code>\n",
+            "<div><!--x-\n\n-> <img src=x> --> <img src=y>\n",
+            "<details><summary>\n\n<span>Summary in Set B HtmlBlock</span>\n\n</summary>\n\n<img src=pic.png>\n\n</details>\n",
+            "<a href=\"https://wrap.test\">\n\n<img src=linked.png>\n\n</a>\n",
+        ];
+        for (idx, doc) in adversarial.iter().enumerate() {
+            let tree = DocumentTree::from_str(doc, Options::extended());
+            let expected =
+                crate::html::analyze_html(tree.source().as_ref(), &tree.to_syntax_tree().blocks);
+            for start in (0..doc.len()).step_by(3) {
+                let vp = TextRange::new(start, (start + 7).min(doc.len()));
+                let got = tree.html_in_range(vp);
+                assert_eq!(
+                    got.images,
+                    expected
+                        .images
+                        .iter()
+                        .filter(|x| x.range.overlaps(vp))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    "adversarial images mismatch on case {idx} vp {vp:?}"
+                );
+                assert_eq!(
+                    got.summary_text,
+                    expected
+                        .summary_text
+                        .iter()
+                        .copied()
+                        .filter(|r| r.overlaps(vp))
+                        .collect::<Vec<_>>(),
+                    "adversarial summary_text mismatch on case {idx} vp {vp:?}"
+                );
+                assert_eq!(
+                    got.suppressed_spell,
+                    expected
+                        .suppressed_spell
+                        .iter()
+                        .copied()
+                        .filter(|r| r.overlaps(vp))
+                        .collect::<Vec<_>>(),
+                    "adversarial spell mismatch on case {idx} vp {vp:?}"
+                );
+                assert_eq!(
+                    got.link_wraps,
+                    expected
+                        .link_wraps
+                        .iter()
+                        .filter(|(r, _)| r.overlaps(vp))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    "adversarial link_wraps mismatch on case {idx} vp {vp:?}"
+                );
+                assert_eq!(
+                    got.containers,
+                    expected
+                        .containers
+                        .iter()
+                        .filter(|x| x.range.overlaps(vp))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    "adversarial containers mismatch on case {idx} vp {vp:?}"
+                );
+                assert_eq!(
+                    got.details,
+                    expected
+                        .details
+                        .iter()
+                        .filter(|x| x.range.overlaps(vp))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    "adversarial details mismatch on case {idx} vp {vp:?}"
+                );
+            }
+            // Full-range html_in_range preserves all status booleans too.
+            let full_vp = tree.html_in_range(TextRange::new(0, doc.len()));
+            assert_eq!(
+                full_vp, expected,
+                "full-range html_in_range mismatch on case {idx}"
+            );
+        }
+
+        // 3. Outer <div> wrapping 1,000 <details> blocks answers warm viewport
+        //    queries with zero reads on Set A and only the single visible Set B
+        //    paragraph.
+        let mut nested_details = String::from("<div align=\"center\">\n\n");
+        for i in 0..1_000 {
+            nested_details.push_str(&format!(
+                "<details><summary>S{i}</summary>\n\nBody {i} <b>hi</b>.\n\n</details>\n\n"
+            ));
+        }
+        nested_details.push_str("</div>\n");
+        let nd_src = CountingSource::new(nested_details.clone());
+        let nd_tree = DocumentTree::from_arc(Arc::clone(&nd_src) as _, Options::extended());
+        let b500 = nested_details.find("Body 500").unwrap();
+        let first_nd = nd_tree.html_in_range(TextRange::new(b500, b500 + 20));
+        assert_eq!(first_nd.containers.len(), 1);
+        assert_eq!(first_nd.details.len(), 1);
+        assert_eq!(first_nd.details[0].summary, "S500");
+
+        let b750 = nested_details.find("Body 750").unwrap();
+        nd_src.reset_reads();
+        let second_nd = nd_tree.html_in_range(TextRange::new(b750, b750 + 20));
+        assert_eq!(second_nd.containers.len(), 1);
+        assert_eq!(second_nd.details.len(), 1);
+        assert_eq!(second_nd.details[0].summary, "S750");
+        assert!(
+            nd_src.total_bytes_read() < 128,
+            "warm viewport inside outer <div> read {} bytes out of {}",
+            nd_src.total_bytes_read(),
+            nested_details.len()
+        );
+
+        // 4. Large single-line Set A HtmlBlock (with <div>) and large Set B
+        //    HtmlBlock (without cross-block tags) both answer repeated narrow
+        //    viewport queries with zero slice_range AND zero byte_at calls.
+        let mut big_set_a = String::from("<div>");
+        for i in 0..1_000 {
+            big_set_a.push_str(&format!("<span>line {i}</span> <br> "));
+        }
+        big_set_a.push_str("</div>\n");
+        let a_src = CountingSource::new(big_set_a.clone());
+        let a_tree = DocumentTree::from_arc(Arc::clone(&a_src) as _, Options::extended());
+        let a500 = big_set_a.find("line 500").unwrap();
+        let _ = a_tree.html_in_range(TextRange::new(a500, a500 + 10));
+        a_src.reset_reads();
+        let a800 = big_set_a.find("line 800").unwrap();
+        let aq = a_tree.html_in_range(TextRange::new(a800, a800 + 20));
+        assert_eq!(aq.containers.len(), 1);
+        assert_eq!(aq.breaks.len(), 1);
+        assert_eq!(a_src.read_count(), 0);
+        assert_eq!(a_src.byte_at_count(), 0);
+
+        let mut big_set_b = String::from("<table>\n");
+        for i in 0..500 {
+            big_set_b.push_str(&format!("<tr><td><b>row {i}</b><br></td></tr>\n"));
+        }
+        big_set_b.push_str("</table>\n");
+        let b_src = CountingSource::new(big_set_b.clone());
+        let b_tree = DocumentTree::from_arc(Arc::clone(&b_src) as _, Options::extended());
+        assert!(!b_tree.may_have_cross_block_html());
+        let r200 = big_set_b.find("row 200").unwrap();
+        let _ = b_tree.html_in_range(TextRange::new(r200, r200 + 16));
+        b_src.reset_reads();
+        let r400 = big_set_b.find("row 400").unwrap();
+        let bq = b_tree.html_in_range(TextRange::new(r400, r400 + 16));
+        assert_eq!(bq.inline_styles.len(), 1);
+        assert_eq!(bq.breaks.len(), 1);
+        assert_eq!(b_src.read_count(), 0);
+        assert_eq!(b_src.byte_at_count(), 0);
+
+        // 5. details_blocks() after html_document() shares one Arc slice.
+        let det_doc = "<details><summary>One</summary>\n\nbody\n\n</details>\n";
+        let det_tree = DocumentTree::from_str(det_doc, Options::extended());
+        let _ = det_tree.html_document();
+        let d1 = det_tree.details_blocks();
+        let d2 = det_tree.details_blocks();
+        assert!(Arc::ptr_eq(&d1, &d2));
+
+        // 6. Thousands of unclosed `<summary>` openers produce only 1
+        //    LocalEntryState transition (O(1) boundary memory).
+        let mut many_summaries = String::new();
+        for _ in 0..1_000 {
+            many_summaries.push_str("<summary>\n\n");
+        }
+        let ms_tree = DocumentTree::from_str(&many_summaries, Options::extended());
+        let ms_vp = ms_tree.html_in_range(TextRange::new(
+            many_summaries.len() - 12,
+            many_summaries.len(),
+        ));
+        assert!(ms_vp.has_cross_block_html);
+
+        // 7. Warm full-range queries over `<plaintext>` followed by thousands
+        //    of `<br>` paragraphs or thousands of `<code>` paragraphs prune
+        //    suppressed and Set A subtrees during traversal with zero source
+        //    reads.
+        let mut suppressed_brs = String::from("<plaintext>\n\n");
+        for i in 0..1_000 {
+            suppressed_brs.push_str(&format!("Item {i}<br>\n\n"));
+        }
+        let sb_src = CountingSource::new(suppressed_brs.clone());
+        let sb_tree = DocumentTree::from_arc(Arc::clone(&sb_src) as _, Options::extended());
+        let _ = sb_tree.html_in_range(TextRange::new(0, 12));
+        sb_src.reset_reads();
+        let sb_full = sb_tree.html_in_range(TextRange::new(0, suppressed_brs.len()));
+        assert_eq!(sb_full.suppressed_images.len(), 1);
+        assert!(sb_full.breaks.is_empty());
+        assert_eq!(sb_src.read_count(), 0);
+        assert_eq!(sb_src.byte_at_count(), 0);
+
+        let mut many_codes = String::new();
+        for i in 0..1_000 {
+            many_codes.push_str(&format!("Row {i} <code>c{i}</code>.\n\n"));
+        }
+        let mc_src = CountingSource::new(many_codes.clone());
+        let mc_tree = DocumentTree::from_arc(Arc::clone(&mc_src) as _, Options::extended());
+        let _ = mc_tree.html_in_range(TextRange::new(0, 20));
+        mc_src.reset_reads();
+        let last_row = many_codes.find("Row 999").unwrap();
+        let mc_q = mc_tree.html_in_range(TextRange::new(last_row, many_codes.len()));
+        assert_eq!(mc_q.inline_styles.len(), 1);
+        assert_eq!(mc_src.read_count(), 0);
+        assert_eq!(mc_src.byte_at_count(), 0);
     }
 }

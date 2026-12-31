@@ -240,7 +240,7 @@ impl SyntaxNode {
         }
     }
 
-    fn make_child(
+    pub(crate) fn make_child(
         &self,
         child_index: usize,
         base: usize,
@@ -255,6 +255,21 @@ impl SyntaxNode {
                 child_index,
             }),
         }
+    }
+
+    #[inline]
+    pub(crate) fn green(&self) -> &Arc<GreenNode> {
+        &self.inner.green
+    }
+
+    #[inline]
+    pub(crate) fn base(&self) -> usize {
+        self.inner.base
+    }
+
+    #[inline]
+    pub(crate) fn ctx(&self) -> &Arc<TreeContext> {
+        &self.inner.ctx
     }
 
     /// Stable identity of the underlying immutable green node.

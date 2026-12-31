@@ -69,11 +69,48 @@ struct OpenDetails {
     summary: SummaryState,
 }
 
+/// Tree abstraction used by [`build_details_blocks_in_bounds`] so both legacy
+/// `&[Block]` slices and persistent [`crate::doc_tree::SyntaxNode`] roots share
+/// one `<details>` / `<summary>` matcher.
+pub(super) trait DetailsTreeView {
+    fn leaf_line_content_start_on_line(
+        &self,
+        line_start: usize,
+        line_end: usize,
+    ) -> Option<usize>;
+
+    fn extract_summary_label(
+        &self,
+        source: &dyn TextSource,
+        suppressed: &[TextRange],
+        content_range: TextRange,
+    ) -> String;
+}
+
+impl DetailsTreeView for [Block] {
+    fn leaf_line_content_start_on_line(
+        &self,
+        line_start: usize,
+        line_end: usize,
+    ) -> Option<usize> {
+        leaf_line_content_start_on_line(self, line_start, line_end)
+    }
+
+    fn extract_summary_label(
+        &self,
+        source: &dyn TextSource,
+        suppressed: &[TextRange],
+        content_range: TextRange,
+    ) -> String {
+        extract_summary_label(source, self, suppressed, content_range)
+    }
+}
+
 /// Matches `<details>` and `<summary>` tags within `bounds`, returning
 /// collapsible [`HtmlDetailsBlock`] entries ordered outer-before-inner.
-pub(super) fn build_details_blocks_in_bounds(
+pub(super) fn build_details_blocks_in_bounds<T: DetailsTreeView + ?Sized>(
     source: &dyn TextSource,
-    blocks: &[Block],
+    tree: &T,
     tags: &[HtmlDetailsTag],
     suppressed: &[TextRange],
     comments: &[TextRange],
@@ -121,7 +158,7 @@ pub(super) fn build_details_blocks_in_bounds(
                                 && range.end() <= bounds.end()
                                 && is_ws_or_html_comments(
                                     source,
-                                    blocks,
+                                    tree,
                                     TextRange::new(open.open_tag.end(), range.start()),
                                     comments,
                                     open.quote_depth,
@@ -160,8 +197,7 @@ pub(super) fn build_details_blocks_in_bounds(
                 let Some(open) = stack.pop() else {
                     continue;
                 };
-                if let Some(block) =
-                    finish_block(source, blocks, suppressed, open, close_tag, bounds)
+                if let Some(block) = finish_block(source, tree, suppressed, open, close_tag, bounds)
                 {
                     out.push(block);
                 }
@@ -180,9 +216,9 @@ pub(super) fn build_details_blocks_in_bounds(
     out
 }
 
-fn finish_block(
+fn finish_block<T: DetailsTreeView + ?Sized>(
     source: &dyn TextSource,
-    blocks: &[Block],
+    tree: &T,
     suppressed: &[TextRange],
     open: OpenDetails,
     close_tag: TextRange,
@@ -196,7 +232,7 @@ fn finish_block(
     }
     let open_line_start = leading_ws_or_quote_line_start(
         source,
-        blocks,
+        tree,
         open.open_tag.start(),
         bounds.start(),
         open.quote_depth,
@@ -208,9 +244,8 @@ fn finish_block(
             open_tag: s_open,
             close_tag: s_close,
         } if s_open.end() <= s_close.start() && s_close.end() <= close_tag.start() => (
-            extract_summary_label(
+            tree.extract_summary_label(
                 source,
-                blocks,
                 suppressed,
                 TextRange::new(s_open.end(), s_close.start()),
             ),
@@ -226,7 +261,7 @@ fn finish_block(
     let footer_clean = close_line_start > header_line_end
         && leading_ws_or_quote_line_start(
             source,
-            blocks,
+            tree,
             close_tag.start(),
             bounds.start(),
             open.quote_depth,
@@ -242,9 +277,9 @@ fn finish_block(
     })
 }
 
-fn leading_ws_or_quote_line_start(
+fn leading_ws_or_quote_line_start<T: DetailsTreeView + ?Sized>(
     source: &dyn TextSource,
-    blocks: &[Block],
+    tree: &T,
     offset: usize,
     min_start: usize,
     max_quotes: usize,
@@ -272,7 +307,7 @@ fn leading_ws_or_quote_line_start(
     // Verify via the parsed AST that every `>` on this line belongs to an
     // enclosing blockquote container prefix (including blockquotes nested
     // inside indented list items) rather than literal content.
-    let content_start = leaf_line_content_start_on_line(blocks, start, end)?;
+    let content_start = tree.leaf_line_content_start_on_line(start, end)?;
     if content_start < start || content_start > end {
         return None;
     }
@@ -400,9 +435,9 @@ fn line_end(
 /// comments (present in `comments`), so raw-text elements, CDATA sections, and
 /// literal comments inside indented code blocks are never mistaken for HTML
 /// header comments.
-fn is_ws_or_html_comments(
+fn is_ws_or_html_comments<T: DetailsTreeView + ?Sized>(
     source: &dyn TextSource,
-    blocks: &[Block],
+    tree: &T,
     range: TextRange,
     comments: &[TextRange],
     max_quotes: usize,
@@ -425,7 +460,7 @@ fn is_ws_or_html_comments(
                 let abs_start = range.start() + i;
                 let abs_end = range.start() + line_rel_end;
                 let prefix_end = if let Some(content_start) =
-                    leaf_line_content_start_on_line(blocks, abs_start, abs_end)
+                    tree.leaf_line_content_start_on_line(abs_start, abs_end)
                 {
                     content_start.clamp(abs_start, abs_end) - range.start()
                 } else {
@@ -657,7 +692,7 @@ fn append_table_row_summary(
 /// `next_start` is covered by one suppressed HTML interval (for example a
 /// comment spanning a blank line mid-word), so no synthetic space should be
 /// inserted between the two blocks or cells.
-fn is_separator_suppressed(
+pub(super) fn is_separator_suppressed(
     suppressed: &[TextRange],
     prev_end: Option<usize>,
     next_start: usize,

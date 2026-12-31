@@ -616,7 +616,7 @@ fn visit_table_row(
 ///   text, clearing local inline/link/heading stacks whenever moving across
 ///   table cell groups or finishing the region.
 #[allow(clippy::too_many_arguments)]
-fn visit_inline_html_region(
+pub(super) fn visit_inline_html_region(
     full_text: &str,
     full_map: SourceMap<'_>,
     region_start: usize,
@@ -719,7 +719,7 @@ fn contains_offset(
     ranges.get(idx).is_some_and(|r| r.start() <= offset)
 }
 
-fn finalize_html_block_headings(
+pub(super) fn finalize_html_block_headings(
     source: &dyn TextSource,
     lines: &[HtmlLine],
     norm: &NormalizedHtml<'_>,
@@ -783,7 +783,7 @@ pub(super) fn standalone_html_line(
     standalone_line_in(source, line, range)
 }
 
-fn standalone_text_line(
+pub(super) fn standalone_text_line(
     source: &dyn TextSource,
     lines: &[TextLine],
     range: TextRange,

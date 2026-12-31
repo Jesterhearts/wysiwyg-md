@@ -9,9 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -37,6 +39,9 @@ use crate::ast::TableRow;
 use crate::ast::TaskMarker;
 use crate::ast::TextLine;
 use crate::ast_ops::shift_link_def;
+use crate::html::doc_tree::CrossBlockIndex;
+use crate::html::doc_tree::IndexedHtml;
+use crate::html::is_cross_block_tag_name;
 use crate::inline::parse_inlines;
 use crate::inline::parse_table_cell_inlines;
 use crate::options::Options;
@@ -83,10 +88,34 @@ impl ContentFlags {
     pub const EMPTY: Self = Self(0);
     pub const FOOTNOTE_DEF: Self = Self(1 << 12);
     pub const FRONTMATTER: Self = Self(1 << 0);
+    /// Subtree contains a leaf with `]]>` capable of closing an active
+    /// cross-block CDATA section.
+    pub const HAS_CDATA_CLOSE: Self = Self(1 << 17);
+    /// Subtree contains a leaf with `-->` or `--!>` capable of closing an
+    /// active cross-block HTML comment.
+    pub const HAS_COMMENT_CLOSE: Self = Self(1 << 16);
+    /// Subtree contains a purely local HTML leaf (`MAY_HAVE_HTML` without
+    /// `MAY_HAVE_CROSS_BLOCK_HTML`), allowing viewport queries backed by a
+    /// cross-block index to skip pure Set A subtrees in `O(1)`.
+    pub const HAS_LOCAL_ONLY_HTML: Self = Self(1 << 19);
+    /// Subtree contains a leaf with `</` capable of closing an active
+    /// cross-block raw-text element.
+    pub const HAS_RAW_TAG_CLOSE: Self = Self(1 << 18);
     pub const HEADING: Self = Self(1 << 1);
     pub const HTML_BLOCK: Self = Self(1 << 9);
     pub const LINK_DEF: Self = Self(1 << 10);
     pub const LIST: Self = Self(1 << 5);
+    /// Subtree contains an `HtmlBlock`, `Paragraph`, `Heading`, or `TableRow`
+    /// with a cross-block HTML opener/closer (`<!--`, `<![`, `<?`, raw-text
+    /// tags, `<code>`/`<kbd>`/`<pre>`, `<a>`, `<details>`/`<summary>`, or
+    /// block container tags).
+    pub const MAY_HAVE_CROSS_BLOCK_HTML: Self = Self(1 << 14);
+    /// Subtree contains an `HtmlBlock`, `Paragraph`, `Heading`, or `TableRow`
+    /// with a `<details` or `</details` tag candidate.
+    pub const MAY_HAVE_DETAILS: Self = Self(1 << 15);
+    /// Subtree contains an `HtmlBlock` or a `Paragraph`/`Heading`/`TableRow`
+    /// containing `<`.
+    pub const MAY_HAVE_HTML: Self = Self(1 << 13);
     pub const PARAGRAPH: Self = Self(1 << 2);
     pub const TABLE: Self = Self(1 << 11);
     pub const TASK_ITEM: Self = Self(1 << 6);
@@ -138,6 +167,9 @@ pub(crate) struct TreeContext {
     pub(crate) source: Arc<dyn TextSource + Send + Sync>,
     pub(crate) link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
     pub(crate) footnote_defs: Arc<BTreeSet<LabelKey>>,
+    pub(crate) html_doc: OnceLock<Arc<IndexedHtml>>,
+    pub(crate) cross_block_index: OnceLock<Arc<CrossBlockIndex>>,
+    pub(crate) large_local_html_blocks: Mutex<HashMap<NodeId, Arc<IndexedHtml>>>,
 }
 
 /// Summary monoid stored on every node of a `SumTree<ChildSlot>`.
@@ -878,6 +910,7 @@ pub(crate) fn resolve_table_row_inlines(
 /// Builds a uniform `Document` [`GreenNode`] iteratively from Phase-1
 /// [`Block`]s without recursion.
 pub(crate) fn build_document_green(
+    source: &str,
     blocks: Vec<Block>,
     doc_len: usize,
 ) -> Arc<GreenNode> {
@@ -990,7 +1023,7 @@ pub(crate) fn build_document_green(
                         });
                     }
                     leaf_kind => {
-                        let node = build_leaf_green(start, byte_len, leaf_kind);
+                        let node = build_leaf_green(source, start, byte_len, leaf_kind);
                         frame.slots.push(ChildSlot { lead_gap, node });
                     }
                 }
@@ -1186,10 +1219,12 @@ fn finish_frame(frame: BuildFrame) -> Arc<GreenNode> {
 }
 
 fn build_leaf_green(
+    source: &str,
     base: usize,
     byte_len: usize,
     kind: BlockKind,
 ) -> Arc<GreenNode> {
+    let raw_bytes = &source.as_bytes()[base..base + byte_len];
     match kind {
         BlockKind::Frontmatter {
             kind,
@@ -1233,7 +1268,7 @@ fn build_leaf_green(
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::HEADING,
+                flags: ContentFlags::HEADING.union(scan_html_flags(raw_bytes, false)),
                 kind: GreenKind::Heading(Box::new(GreenHeading {
                     level,
                     style,
@@ -1257,7 +1292,7 @@ fn build_leaf_green(
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::PARAGRAPH,
+                flags: ContentFlags::PARAGRAPH.union(scan_html_flags(raw_bytes, false)),
                 kind: GreenKind::Paragraph {
                     lines: Arc::from(rel_lines),
                     inlines: Mutex::new(None),
@@ -1295,7 +1330,7 @@ fn build_leaf_green(
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::CODE_BLOCK,
+                flags: ContentFlags::CODE_BLOCK.union(scan_suppression_close_flags(raw_bytes)),
                 kind: GreenKind::CodeBlock(Box::new(GreenCodeBlock {
                     kind: rel_kind,
                     lines,
@@ -1313,7 +1348,7 @@ fn build_leaf_green(
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::HTML_BLOCK,
+                flags: ContentFlags::HTML_BLOCK.union(scan_html_flags(raw_bytes, true)),
                 kind: GreenKind::HtmlBlock {
                     kind,
                     lines: Arc::from(rel_lines),
@@ -1337,7 +1372,7 @@ fn build_leaf_green(
             cursor = h_end;
             row_slots.push(ChildSlot {
                 lead_gap: h_gap,
-                node: build_table_row_green(header, true),
+                node: build_table_row_green(source, header, true),
             });
 
             for row in rows {
@@ -1349,18 +1384,20 @@ fn build_leaf_green(
                 cursor = r_end;
                 row_slots.push(ChildSlot {
                     lead_gap: r_gap,
-                    node: build_table_row_green(row, false),
+                    node: build_table_row_green(source, row, false),
                 });
             }
 
+            let rows_tree = SumTree::from_items(row_slots);
+            let flags = ContentFlags::TABLE.union(rows_tree.summary().flags);
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::TABLE,
+                flags,
                 kind: GreenKind::Table(Box::new(GreenTable {
                     alignments: Arc::from(alignments),
                     delimiter_range: rel_range(delimiter_range, base),
-                    rows: SumTree::from_items(row_slots),
+                    rows: rows_tree,
                 })),
             })
         }
@@ -1375,7 +1412,7 @@ fn build_leaf_green(
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::LINK_DEF,
+                flags: ContentFlags::LINK_DEF.union(scan_suppression_close_flags(raw_bytes)),
                 kind: GreenKind::LinkDefinition(Box::new(def)),
             })
         }
@@ -1396,11 +1433,13 @@ fn build_leaf_green(
 }
 
 fn build_table_row_green(
+    source: &str,
     row: TableRow,
     is_header: bool,
 ) -> Arc<GreenNode> {
     let base = row.range.start();
     let byte_len = row.range.len();
+    let raw_bytes = &source.as_bytes()[base..base + byte_len];
     let cells: Vec<GreenTableCell> = row
         .cells
         .into_iter()
@@ -1412,7 +1451,7 @@ fn build_table_row_green(
     Arc::new(GreenNode {
         id: NodeId::fresh(),
         byte_len,
-        flags: ContentFlags::EMPTY,
+        flags: scan_html_flags(raw_bytes, false),
         kind: GreenKind::TableRow {
             is_header,
             has_leading_pipe: row.has_leading_pipe,
@@ -1420,6 +1459,114 @@ fn build_table_row_green(
             cell_inlines: Mutex::new(None),
         },
     })
+}
+
+/// Scans `bytes` in a single linear pass for lexical HTML capability flags,
+/// delegating cross-block tag classification to
+/// [`crate::html::is_cross_block_tag_name`].
+pub(crate) fn scan_html_flags(
+    bytes: &[u8],
+    is_html_block: bool,
+) -> ContentFlags {
+    let mut flags = if is_html_block {
+        ContentFlags::MAY_HAVE_HTML
+    } else {
+        ContentFlags::EMPTY
+    };
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'<' => {
+                flags = flags.union(ContentFlags::MAY_HAVE_HTML);
+                let rest = &bytes[i + 1..];
+                if rest.starts_with(b"!--") || rest.starts_with(b"![") || rest.starts_with(b"?") {
+                    flags = flags.union(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML);
+                } else {
+                    let is_close = rest.first() == Some(&b'/');
+                    if is_close {
+                        flags = flags.union(ContentFlags::HAS_RAW_TAG_CLOSE);
+                    }
+                    let name_bytes = if is_close { &rest[1..] } else { rest };
+                    let name_len = name_bytes
+                        .iter()
+                        .take_while(|b| b.is_ascii_alphabetic())
+                        .count();
+                    if name_len > 0 {
+                        let boundary = name_bytes
+                            .get(name_len)
+                            .is_none_or(|&b| is_html_tag_name_boundary(b));
+                        if boundary {
+                            let tag = &name_bytes[..name_len];
+                            if is_cross_block_tag_name(tag) {
+                                flags = flags.union(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML);
+                                if tag.eq_ignore_ascii_case(b"details") {
+                                    flags = flags.union(ContentFlags::MAY_HAVE_DETAILS);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b'-' if i + 2 < len && bytes[i + 1] == b'-' => {
+                if bytes[i + 2] == b'>'
+                    || (i + 3 < len && bytes[i + 2] == b'!' && bytes[i + 3] == b'>')
+                {
+                    flags = flags.union(ContentFlags::HAS_COMMENT_CLOSE);
+                }
+            }
+            b']' if i + 2 < len && bytes[i + 1] == b']' && bytes[i + 2] == b'>' => {
+                flags = flags.union(ContentFlags::HAS_CDATA_CLOSE);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if flags.contains(ContentFlags::MAY_HAVE_HTML)
+        && !flags.contains(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML)
+    {
+        flags = flags.union(ContentFlags::HAS_LOCAL_ONLY_HTML);
+    }
+    flags
+}
+
+/// Scans `bytes` of a `CodeBlock` or `LinkDefinition` for closing delimiters
+/// that can end an already-open cross-block HTML comment, CDATA section, or
+/// raw-text element.
+pub(crate) fn scan_suppression_close_flags(bytes: &[u8]) -> ContentFlags {
+    let mut flags = ContentFlags::EMPTY;
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'<' if i + 1 < len && bytes[i + 1] == b'/' => {
+                flags = flags.union(ContentFlags::HAS_RAW_TAG_CLOSE);
+            }
+            b'-' if i + 2 < len && bytes[i + 1] == b'-' => {
+                if bytes[i + 2] == b'>'
+                    || (i + 3 < len && bytes[i + 2] == b'!' && bytes[i + 3] == b'>')
+                {
+                    flags = flags.union(ContentFlags::HAS_COMMENT_CLOSE);
+                }
+            }
+            b']' if i + 2 < len && bytes[i + 1] == b']' && bytes[i + 2] == b'>' => {
+                flags = flags.union(ContentFlags::HAS_CDATA_CLOSE);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if flags.contains(ContentFlags::MAY_HAVE_HTML)
+        && !flags.contains(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML)
+    {
+        flags = flags.union(ContentFlags::HAS_LOCAL_ONLY_HTML);
+    }
+    flags
+}
+
+#[inline]
+fn is_html_tag_name_boundary(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' | b'/' | b'>')
 }
 
 /// Collects document-wide link reference definitions (first-wins, absolute

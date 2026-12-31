@@ -64,6 +64,7 @@
 mod analyze;
 mod attrs;
 mod details;
+pub(crate) mod doc_tree;
 mod lexer;
 mod mapping;
 mod style;
@@ -332,6 +333,36 @@ impl WrapperDepths {
     }
 }
 
+/// Returns true when `raw_name` (case-insensitive ASCII tag name) can open or
+/// close cross-block HTML state (raw-text elements, block containers, `<a>`,
+/// `<code>`, `<kbd>`, `<pre>`, `<details>`, or `<summary>`).
+///
+/// Single source of truth shared between `html/` and `doc_tree/green.rs`.
+pub(crate) fn is_cross_block_tag_name(raw_name: &[u8]) -> bool {
+    if raw_name.is_empty() || raw_name.len() > 10 {
+        return false;
+    }
+    let mut lower = [0u8; 10];
+    for (dst, &src) in lower.iter_mut().zip(raw_name.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let name = &lower[..raw_name.len()];
+    matches!(
+        name,
+        b"a" | b"code" | b"kbd" | b"pre" | b"details" | b"summary"
+    ) || HtmlContainerKind::from_lowercase_name(name).is_some()
+        || lexer::RawTextTag::from_lowercase_name(name).is_some()
+}
+
+/// Compact cross-block state needed when scanning a purely local (Set B) HTML
+/// leaf that contains no cross-block openers, closers, or suppression tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalEntryState {
+    suppressed: bool,
+    emit_summary_text: bool,
+    active_link: Option<Arc<str>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodeWrapper {
     Code,
@@ -365,6 +396,12 @@ struct HtmlScanner {
     doc: HtmlDocument,
     details_tags: Vec<HtmlDetailsTag>,
     comment_ranges: Vec<TextRange>,
+    /// External summary-text flag seeded when scanning a Set B leaf in
+    /// isolation.
+    external_summary_open: bool,
+    /// External enclosing `<a href>` URL seeded when scanning a Set B leaf in
+    /// isolation.
+    external_link: Option<Arc<str>>,
 }
 
 impl HtmlScanner {
@@ -399,6 +436,36 @@ impl HtmlScanner {
 
     fn has_open_state(&self) -> bool {
         self.mode.is_suppressed() || self.active_link.is_some() || self.wrappers.has_open()
+    }
+
+    fn lex_mode(&self) -> LexMode {
+        self.mode
+    }
+
+    fn local_entry_state(&self) -> LocalEntryState {
+        if self.mode.is_suppressed() {
+            return LocalEntryState {
+                suppressed: true,
+                emit_summary_text: false,
+                active_link: None,
+            };
+        }
+        LocalEntryState {
+            suppressed: false,
+            emit_summary_text: !self.wrappers.summary_depths.is_empty()
+                && self.wrappers.code == 0
+                && self.wrappers.kbd == 0
+                && self.wrappers.pre == 0,
+            active_link: self.active_link.as_ref().map(|(_, href)| Arc::clone(href)),
+        }
+    }
+
+    fn set_local_entry_state(
+        &mut self,
+        state: &LocalEntryState,
+    ) {
+        self.external_summary_open = state.emit_summary_text;
+        self.external_link = state.active_link.as_ref().map(Arc::clone);
     }
 
     fn clear_local_elements(&mut self) {
@@ -584,10 +651,11 @@ impl HtmlScanner {
                         );
                     }
                     if collect_content
-                        && !self.wrappers.summary_depths.is_empty()
-                        && self.wrappers.code == 0
-                        && self.wrappers.kbd == 0
-                        && self.wrappers.pre == 0
+                        && (self.external_summary_open
+                            || (!self.wrappers.summary_depths.is_empty()
+                                && self.wrappers.code == 0
+                                && self.wrappers.kbd == 0
+                                && self.wrappers.pre == 0))
                     {
                         map.push_ranges(range, &mut self.doc.summary_text);
                     }
@@ -632,7 +700,10 @@ impl HtmlScanner {
                             && let Some(image) = build_image(
                                 attrs,
                                 mapped,
-                                self.active_link.as_ref().map(|(_, href)| Arc::clone(href)),
+                                self.active_link
+                                    .as_ref()
+                                    .map(|(_, href)| Arc::clone(href))
+                                    .or_else(|| self.external_link.as_ref().map(Arc::clone)),
                             )
                         {
                             self.doc.images.push(image);
