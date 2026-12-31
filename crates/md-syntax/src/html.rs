@@ -3,13 +3,23 @@
 //! CommonMark leaves HTML blocks and inline HTML as raw text spans. This module
 //! extracts the subset of HTML structure needed for rich Markdown rendering and
 //! editing via [`analyze_html`]:
-//! - `<img ...>` tags (source URL, alt text, pixel/percent dimensions, and any
-//!   enclosing `<a href="...">` destination).
+//! - `<img ...>` tags (source URL, alt text, pixel/percent dimensions,
+//!   alignment, and any enclosing `<a href="...">` destination).
 //! - `<details>` / `<summary>` collapsible regions and spellcheckable
 //!   `<summary>` text ranges.
+//! - Common block containers (`<p>`, `<div>`, `<center>`, `<section>`,
+//!   `<article>`, `<header>`, `<footer>`, `<main>`, `<aside>`, `<figure>`,
+//!   `<figcaption>`), inline phrasing/styling tags (`<b>`, `<strong>`, `<i>`,
+//!   `<em>`, `<s>`, `<del>`, `<strike>`, `<u>`, `<ins>`, `<mark>`, `<code>`,
+//!   `<kbd>`, `<sup>`, `<sub>`, `<span>`, `<font>`, `<small>`), headings
+//!   (`<h1>`-`<h6>`), links (`<a href="...">`), horizontal rules (`<hr>`), and
+//!   line breaks (`<br>`), along with color and alignment presentation
+//!   attributes (`align`, `color`, and `bgcolor`). Inline CSS `style`
+//!   attributes are intentionally not parsed.
 //! - Cross-block HTML suppression and wrapper intervals (`<!-- ... -->`,
 //!   `<![CDATA[ ... ]]>`, raw-text elements like `<script>` / `<style>`,
-//!   `<code>`, `<pre>`, `<a href="...">`, and `<details>` / `<summary>`).
+//!   `<code>`, `<pre>`, `<a href="...">`, block containers, and `<details>` /
+//!   `<summary>`).
 //!
 //! Deliberate scoping boundaries:
 //! 1. Closing HTML tags (`</a>`, `</details>`, `</script>`, etc.) must complete
@@ -56,11 +66,15 @@ mod attrs;
 mod details;
 mod lexer;
 mod mapping;
+mod style;
 mod text;
 
 use std::cmp::Reverse;
 use std::sync::Arc;
 
+pub use analyze::HtmlBreak;
+pub use analyze::HtmlContainer;
+pub use analyze::HtmlContainerKind;
 pub use analyze::HtmlDocument;
 pub use analyze::HtmlEntity;
 pub use analyze::HtmlHeading;
@@ -73,7 +87,14 @@ pub use attrs::HtmlDimension;
 pub use attrs::HtmlImage;
 pub use attrs::HtmlImageSize;
 pub use details::HtmlDetailsBlock;
+pub use style::HtmlAlign;
+pub use style::HtmlColor;
+pub use style::HtmlStyleAttrs;
+pub use style::parse_html_align;
+pub use style::parse_html_color;
 
+use self::analyze::standalone_container_line;
+use self::analyze::standalone_html_line;
 use self::attrs::build_image;
 use self::attrs::extract_href;
 use self::attrs::extract_id;
@@ -85,7 +106,10 @@ use self::lexer::SuppressKind;
 use self::lexer::tokenize;
 use self::mapping::NormalizedHtml;
 use self::mapping::SourceMap;
+use self::style::extract_style_attrs;
 use crate::ast::HeadingLevel;
+use crate::ast::HtmlLine;
+use crate::source::TextSource;
 use crate::span::TextRange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,10 +129,13 @@ enum InlineTagName {
     Kbd = 11,
     Sup = 12,
     Sub = 13,
+    Span = 14,
+    Font = 15,
+    Small = 16,
 }
 
 impl InlineTagName {
-    const COUNT: usize = 14;
+    const COUNT: usize = 17;
 
     fn index(self) -> usize {
         usize::from(self as u8)
@@ -130,6 +157,9 @@ impl InlineTagName {
             b"kbd" => Some(Self::Kbd),
             b"sup" => Some(Self::Sup),
             b"sub" => Some(Self::Sub),
+            b"span" => Some(Self::Span),
+            b"font" => Some(Self::Font),
+            b"small" => Some(Self::Small),
             _ => None,
         }
     }
@@ -144,6 +174,8 @@ impl InlineTagName {
             Self::Code | Self::Kbd => HtmlInlineKind::Code,
             Self::Sup => HtmlInlineKind::Superscript,
             Self::Sub => HtmlInlineKind::Subscript,
+            Self::Span | Self::Font => HtmlInlineKind::Span,
+            Self::Small => HtmlInlineKind::Small,
         }
     }
 }
@@ -164,6 +196,16 @@ fn heading_level_from_lowercase_name(name: &[u8]) -> Option<HeadingLevel> {
 struct OpenInlineTag {
     tag: InlineTagName,
     open_tag: TextRange,
+    style: HtmlStyleAttrs,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenContainer {
+    kind: HtmlContainerKind,
+    open_tag: TextRange,
+    open_standalone_line: Option<TextRange>,
+    open_epoch: usize,
+    style: HtmlStyleAttrs,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +213,7 @@ struct OpenHeading {
     level: HeadingLevel,
     open_tag: TextRange,
     id: Option<String>,
+    style: HtmlStyleAttrs,
 }
 
 /// Which HTML constructs a scan pass collects.
@@ -302,6 +345,7 @@ enum CodeWrapper {
 /// block-local inline formatting, links, headings, and rules.
 #[derive(Default)]
 struct HtmlScanner {
+    bounds: TextRange,
     mode: LexMode,
     wrappers: WrapperDepths,
     quote_depth: usize,
@@ -311,7 +355,12 @@ struct HtmlScanner {
     active_link: Option<(usize, Arc<str>)>,
     inline_stack: Vec<OpenInlineTag>,
     inline_counts: [usize; InlineTagName::COUNT],
-    open_link: Option<(TextRange, Arc<str>)>,
+    container_stack: Vec<OpenContainer>,
+    container_counts: [usize; HtmlContainerKind::COUNT],
+    top_block_epoch: usize,
+    matched_cross_block_container: bool,
+    saw_unmatched_container: bool,
+    open_link: Option<(TextRange, Arc<str>, HtmlStyleAttrs)>,
     open_heading: Option<OpenHeading>,
     doc: HtmlDocument,
     details_tags: Vec<HtmlDetailsTag>,
@@ -319,8 +368,11 @@ struct HtmlScanner {
 }
 
 impl HtmlScanner {
-    fn new() -> Self {
-        Self::default()
+    fn new(bounds: TextRange) -> Self {
+        Self {
+            bounds,
+            ..Self::default()
+        }
     }
 
     fn set_quote_depth(
@@ -328,6 +380,10 @@ impl HtmlScanner {
         depth: usize,
     ) {
         self.quote_depth = depth;
+    }
+
+    fn advance_top_block(&mut self) {
+        self.top_block_epoch = self.top_block_epoch.saturating_add(1);
     }
 
     fn suppresses_images(&self) -> bool {
@@ -485,12 +541,19 @@ impl HtmlScanner {
 
     fn scan_html_block(
         &mut self,
+        source: &dyn TextSource,
+        lines: &[HtmlLine],
         norm: &NormalizedHtml<'_>,
     ) {
         if norm.as_str().is_empty() {
             return;
         }
-        self.scan_with_map(norm.as_str(), norm.source_map(), ScanScope::HtmlBlock);
+        self.scan_with_map(
+            norm.as_str(),
+            norm.source_map(),
+            ScanScope::HtmlBlock,
+            Some((source, lines)),
+        );
     }
 
     fn scan_with_map(
@@ -498,6 +561,7 @@ impl HtmlScanner {
         html: &str,
         map: SourceMap<'_>,
         scope: ScanScope,
+        html_lines: Option<(&dyn TextSource, &[HtmlLine])>,
     ) {
         let collect_content = scope.collects_content();
         let in_html_block = scope.collects_entities();
@@ -531,8 +595,8 @@ impl HtmlScanner {
                 HtmlToken::OpenTag { range, name, attrs } => {
                     // HTML ignores trailing `/` on non-void elements (`<a/>`,
                     // `<details/>`, `<summary/>`, `<code/>`, `<kbd/>`,
-                    // `<pre/>`, `<b/>`), so all wrapper elements open
-                    // regardless of trailing slash.
+                    // `<pre/>`, `<b/>`, `<div/>`, `<p/>`), so all wrapper
+                    // elements open regardless of trailing slash.
                     if name == b"a" {
                         self.close_link(map.map_byte_start(range.start));
                         self.open_link = None;
@@ -542,7 +606,8 @@ impl HtmlScanner {
                                 self.active_link = Some((after, Arc::clone(&href)));
                             }
                             if let Some(mapped) = map.map_range(range) {
-                                self.open_link = Some((mapped, href));
+                                let style = extract_style_attrs(attrs, None);
+                                self.open_link = Some((mapped, href, style));
                             }
                         }
                     } else if name == b"details" {
@@ -579,8 +644,42 @@ impl HtmlScanner {
                                 standalone_line: None,
                             });
                         }
+                    } else if name == b"br" {
+                        if let Some(mapped) = map.map_range(range) {
+                            let standalone_line = html_lines
+                                .and_then(|(src, lines)| standalone_html_line(src, lines, mapped));
+                            self.doc.breaks.push(HtmlBreak {
+                                range: mapped,
+                                standalone_line,
+                            });
+                        }
                     } else if name == b"pre" {
                         self.on_code_wrapper_open(CodeWrapper::Pre, map.map_byte_end(range.end));
+                    } else if let Some(container_kind) =
+                        HtmlContainerKind::from_lowercase_name(name)
+                    {
+                        if collect_content && let Some(mapped) = map.map_range(range) {
+                            let default_align = (container_kind == HtmlContainerKind::Center)
+                                .then_some(HtmlAlign::Center);
+                            let style = extract_style_attrs(attrs, default_align);
+                            let open_standalone_line = html_lines.and_then(|(src, lines)| {
+                                standalone_container_line(
+                                    src,
+                                    lines,
+                                    mapped,
+                                    self.quote_depth,
+                                    self.bounds,
+                                )
+                            });
+                            self.container_counts[container_kind.index()] += 1;
+                            self.container_stack.push(OpenContainer {
+                                kind: container_kind,
+                                open_tag: mapped,
+                                open_standalone_line,
+                                open_epoch: self.top_block_epoch,
+                                style,
+                            });
+                        }
                     } else if let Some(inline_tag) = InlineTagName::from_lowercase_name(name) {
                         if inline_tag == InlineTagName::Code {
                             self.on_code_wrapper_open(
@@ -594,10 +693,12 @@ impl HtmlScanner {
                             );
                         }
                         if let Some(mapped) = map.map_range(range) {
+                            let style = extract_style_attrs(attrs, None);
                             self.inline_counts[inline_tag.index()] += 1;
                             self.inline_stack.push(OpenInlineTag {
                                 tag: inline_tag,
                                 open_tag: mapped,
+                                style,
                             });
                         }
                     } else if let Some(level) = heading_level_from_lowercase_name(name)
@@ -607,13 +708,14 @@ impl HtmlScanner {
                             level,
                             open_tag: mapped,
                             id: extract_id(attrs),
+                            style: extract_style_attrs(attrs, None),
                         });
                     }
                 }
                 HtmlToken::CloseTag { range, name } => {
                     if name == b"a" {
                         self.close_link(map.map_byte_start(range.start));
-                        if let Some((open_tag, href)) = self.open_link.take()
+                        if let Some((open_tag, href, style)) = self.open_link.take()
                             && let Some(close_tag) = map.map_range(range)
                             && open_tag.end() <= close_tag.start()
                         {
@@ -622,6 +724,7 @@ impl HtmlScanner {
                                 open_tag,
                                 close_tag,
                                 href,
+                                style,
                             });
                         }
                     } else if name == b"pre" {
@@ -640,6 +743,52 @@ impl HtmlScanner {
                         if let Some(mapped) = map.map_range(range) {
                             self.details_tags
                                 .push(HtmlDetailsTag::CloseSummary { range: mapped });
+                        }
+                    } else if let Some(container_kind) =
+                        HtmlContainerKind::from_lowercase_name(name)
+                    {
+                        if collect_content {
+                            if self.container_counts[container_kind.index()] > 0 {
+                                while let Some(open) = self.container_stack.pop() {
+                                    self.container_counts[open.kind.index()] -= 1;
+                                    if open.kind == container_kind {
+                                        if let Some(close_tag) = map.map_range(range)
+                                            && open.open_tag.end() <= close_tag.start()
+                                        {
+                                            if open.open_epoch != self.top_block_epoch {
+                                                self.matched_cross_block_container = true;
+                                            }
+                                            let close_standalone_line =
+                                                html_lines.and_then(|(src, lines)| {
+                                                    standalone_container_line(
+                                                        src,
+                                                        lines,
+                                                        close_tag,
+                                                        self.quote_depth,
+                                                        self.bounds,
+                                                    )
+                                                });
+                                            self.doc.containers.push(HtmlContainer {
+                                                kind: open.kind,
+                                                range: TextRange::new(
+                                                    open.open_tag.start(),
+                                                    close_tag.end(),
+                                                ),
+                                                open_tag: open.open_tag,
+                                                close_tag,
+                                                open_standalone_line: open.open_standalone_line,
+                                                close_standalone_line,
+                                                style: open.style,
+                                            });
+                                        }
+                                        break;
+                                    } else {
+                                        self.saw_unmatched_container = true;
+                                    }
+                                }
+                            } else {
+                                self.saw_unmatched_container = true;
+                            }
                         }
                     } else if let Some(inline_tag) = InlineTagName::from_lowercase_name(name) {
                         if inline_tag == InlineTagName::Code {
@@ -672,6 +821,7 @@ impl HtmlScanner {
                                             ),
                                             open_tag: open.open_tag,
                                             close_tag,
+                                            style: open.style,
                                         });
                                     }
                                     break;
@@ -694,6 +844,7 @@ impl HtmlScanner {
                             open_tag: open.open_tag,
                             close_tag,
                             id: open.id,
+                            style: open.style,
                             text: String::new(),
                             standalone_line: None,
                         });
@@ -731,12 +882,18 @@ impl HtmlScanner {
             .inline_styles
             .sort_by_key(|s| (s.range.start(), Reverse(s.range.end())));
         self.doc
+            .containers
+            .sort_by_key(|c| (c.range.start(), Reverse(c.range.end())));
+        self.doc
             .links
             .sort_by_key(|l| (l.range.start(), Reverse(l.range.end())));
         self.doc
             .headings
             .sort_by_key(|h| (h.range.start(), Reverse(h.range.end())));
         self.doc.has_cross_block_html = has_cross_block_html;
+        self.doc.has_cross_block_container = self.matched_cross_block_container;
+        self.doc.has_unmatched_container_tag =
+            !self.container_stack.is_empty() || self.saw_unmatched_container;
         (self.doc, self.details_tags, self.comment_ranges)
     }
 }
@@ -1294,6 +1451,54 @@ mod tests {
         assert_eq!(doc.details[0].summary, "Hi");
         assert!(doc.details[0].range.start() >= det_bounds.start());
         assert!(doc.details[0].range.end() <= det_bounds.end());
+
+        // Standalone container blocks on non-initial lines must stay strictly
+        // inside the supplied block bounds (including indented blockquotes and
+        // list items).
+        let div_win = "before\n\n<div>\nhi\n</div>\n\nafter";
+        let div_tree = parse(div_win, Options::extended());
+        let div_slice = &div_tree.blocks[1..2];
+        let div_bounds = div_slice[0].range;
+        let bounded_div = BoundedSource {
+            full: div_win,
+            bounds: div_bounds,
+        };
+        let div_doc = analyze_html(&bounded_div, div_slice);
+        assert_eq!(div_doc.containers.len(), 1);
+        assert_eq!(
+            div_doc.containers[0].open_standalone_line,
+            Some(TextRange::new(8, 13))
+        );
+        assert_eq!(
+            div_doc.containers[0].close_standalone_line,
+            Some(TextRange::new(17, 23))
+        );
+
+        let quoted_div = "before\n\n  > <div>\n  > hi\n  > </div>\n\nafter";
+        let q_tree = parse(quoted_div, Options::extended());
+        let q_slice = &q_tree.blocks[1..2];
+        let q_bounds = q_slice[0].range;
+        let bounded_q = BoundedSource {
+            full: quoted_div,
+            bounds: q_bounds,
+        };
+        let q_doc = analyze_html(&bounded_q, q_slice);
+        assert_eq!(q_doc.containers.len(), 1);
+        assert!(q_doc.containers[0].open_standalone_line.is_some());
+        assert!(q_doc.containers[0].close_standalone_line.is_some());
+
+        let list_div = "before\n\n- <div>\n  hi\n  </div>\n\nafter";
+        let l_tree = parse(list_div, Options::extended());
+        let l_slice = &l_tree.blocks[1..2];
+        let l_bounds = l_slice[0].range;
+        let bounded_l = BoundedSource {
+            full: list_div,
+            bounds: l_bounds,
+        };
+        let l_doc = analyze_html(&bounded_l, l_slice);
+        assert_eq!(l_doc.containers.len(), 1);
+        assert!(l_doc.containers[0].open_standalone_line.is_none());
+        assert!(l_doc.containers[0].close_standalone_line.is_some());
     }
 
     #[test]
@@ -1971,5 +2176,177 @@ mod tests {
         );
         assert_eq!(mc_doc.details.len(), 1);
         assert_eq!(mc_doc.details[0].summary, "ashown tail");
+    }
+
+    #[test]
+    fn parses_html_colors_alignment_containers_breaks_and_inline_styles() {
+        // Color parser: #rgb, #rrggbb, and CSS named colors via palette.
+        assert_eq!(parse_html_color("#f0a"), Some(HtmlColor::new(255, 0, 170)));
+        assert_eq!(
+            parse_html_color("#1e1e2e"),
+            Some(HtmlColor::new(0x1e, 0x1e, 0x2e))
+        );
+        assert_eq!(parse_html_color("red"), Some(HtmlColor::new(255, 0, 0)));
+        assert_eq!(
+            parse_html_color("RebeccaPurple"),
+            Some(HtmlColor::new(102, 51, 153))
+        );
+        assert_eq!(
+            parse_html_color("CornflowerBlue"),
+            Some(HtmlColor::new(100, 149, 237))
+        );
+        assert_eq!(
+            parse_html_color("lightgray"),
+            Some(HtmlColor::new(211, 211, 211))
+        );
+        assert_eq!(
+            parse_html_color("lightgrey"),
+            Some(HtmlColor::new(211, 211, 211))
+        );
+        assert_eq!(parse_html_color("transparent"), None);
+        assert_eq!(parse_html_color("not-a-color"), None);
+        assert_eq!(parse_html_color("#12345"), None);
+
+        // Alignment parser.
+        assert_eq!(parse_html_align("left"), Some(HtmlAlign::Left));
+        assert_eq!(parse_html_align(" Center "), Some(HtmlAlign::Center));
+        assert_eq!(parse_html_align("RIGHT"), Some(HtmlAlign::Right));
+        assert_eq!(parse_html_align("justify"), None);
+
+        // Containers, <center>, headings, links, images, inline phrasing, and
+        // <br> across HTML blocks, paragraphs, and tables. Inline CSS `style`
+        // attributes are ignored.
+        let src = concat!(
+            "<p align=\"center\" color=\"#89b4fa\" bgcolor=\"#1e1e2e\">\n",
+            "  <h1 align=\"right\" color=\"red\">Title</h1>\n",
+            "  <img src=\"logo.png\" align=\"center\" />\n",
+            "  <br>\n",
+            "  <font color=\"gold\">Gold</font> and <small>Note</small>\n",
+            "</p>\n\n",
+            "<center>Centered</center>\n",
+            "<center align=\"left\">Override</center>\n\n",
+            "<div align=\"center\">\n\n",
+            "# Markdown Heading\n\n",
+            "Para <span color=\"#0a141e\" bgcolor=\"yellow\" style=\"color: red\">hi</span>",
+            "<br/>next\n\n",
+            "| A<br>B | <a href=\"https://example.com\" color=\"cyan\">link</a> |\n",
+            "| --- | --- |\n",
+            "| 1 | 2 |\n\n",
+            "</div>\n",
+            "<!-- <br> <div align=\"center\">ignored</div> -->\n",
+        );
+        let tree = parse(src, Options::extended());
+        let doc = analyze_html(&src, &tree.blocks);
+        assert!(!doc.has_cross_block_html);
+        assert!(doc.has_cross_block_container);
+
+        assert_eq!(doc.containers.len(), 4);
+        assert_eq!(doc.containers[0].kind, HtmlContainerKind::Paragraph);
+        assert_eq!(doc.containers[0].style.align, Some(HtmlAlign::Center));
+        assert_eq!(
+            doc.containers[0].style.color,
+            Some(HtmlColor::new(0x89, 0xb4, 0xfa))
+        );
+        assert_eq!(
+            doc.containers[0].style.background,
+            Some(HtmlColor::new(0x1e, 0x1e, 0x2e))
+        );
+        assert!(doc.containers[0].open_standalone_line.is_some());
+        assert!(doc.containers[0].close_standalone_line.is_some());
+
+        assert_eq!(doc.containers[1].kind, HtmlContainerKind::Center);
+        assert_eq!(doc.containers[1].style.align, Some(HtmlAlign::Center));
+        assert!(doc.containers[1].open_standalone_line.is_none());
+
+        assert_eq!(doc.containers[2].kind, HtmlContainerKind::Center);
+        assert_eq!(doc.containers[2].style.align, Some(HtmlAlign::Left));
+
+        assert_eq!(doc.containers[3].kind, HtmlContainerKind::Div);
+        assert_eq!(doc.containers[3].style.align, Some(HtmlAlign::Center));
+        assert!(doc.containers[3].open_standalone_line.is_some());
+        assert!(doc.containers[3].close_standalone_line.is_some());
+
+        assert_eq!(doc.headings.len(), 1);
+        assert_eq!(doc.headings[0].style.align, Some(HtmlAlign::Right));
+        assert_eq!(doc.headings[0].style.color, Some(HtmlColor::new(255, 0, 0)));
+
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[0].align, Some(HtmlAlign::Center));
+
+        assert_eq!(doc.links.len(), 1);
+        assert_eq!(doc.links[0].style.color, Some(HtmlColor::new(0, 255, 255)));
+
+        // Three unsuppressed <br> tags: standalone in HtmlBlock, inline in
+        // Paragraph, and inside a GFM table cell (commented <br> excluded).
+        assert_eq!(doc.breaks.len(), 3);
+        assert!(doc.breaks[0].standalone_line.is_some());
+        assert!(doc.breaks[1].standalone_line.is_none());
+        assert!(doc.breaks[2].standalone_line.is_none());
+
+        let styled: Vec<(HtmlInlineKind, HtmlStyleAttrs)> = doc
+            .inline_styles
+            .iter()
+            .map(|s| (s.kind, s.style))
+            .collect();
+        assert_eq!(
+            styled,
+            vec![
+                (
+                    HtmlInlineKind::Span,
+                    HtmlStyleAttrs {
+                        align: None,
+                        color: Some(HtmlColor::new(255, 215, 0)),
+                        background: None,
+                    }
+                ),
+                (HtmlInlineKind::Small, HtmlStyleAttrs::default()),
+                (
+                    HtmlInlineKind::Span,
+                    HtmlStyleAttrs {
+                        align: None,
+                        color: Some(HtmlColor::new(10, 20, 30)),
+                        background: Some(HtmlColor::new(255, 255, 0)),
+                    }
+                ),
+            ]
+        );
+
+        // Pathological unmatched closing container tags stay O(N).
+        let mut unmatched = String::with_capacity(10 * 2_000);
+        for _ in 0..2_000 {
+            unmatched.push_str("<div>");
+        }
+        for _ in 0..2_000 {
+            unmatched.push_str("</section>");
+        }
+        unmatched.push_str("</div>");
+        let utree = parse(&unmatched, Options::extended());
+        let udoc = analyze_html(&unmatched, &utree.blocks);
+        assert_eq!(udoc.containers.len(), 1);
+        assert_eq!(udoc.containers[0].kind, HtmlContainerKind::Div);
+
+        // Unmatched container tags do not set `has_cross_block_html` or
+        // `has_cross_block_container` on their own, while still flagging
+        // `has_unmatched_container_tag` for local incremental edits.
+        let unclosed_p = "<p>\n\nParagraph 1\n\nParagraph 2\n";
+        let up_tree = parse(unclosed_p, Options::extended());
+        let up_doc = analyze_html(&unclosed_p, &up_tree.blocks);
+        assert!(!up_doc.has_cross_block_html);
+        assert!(!up_doc.has_cross_block_container);
+        assert!(up_doc.has_unmatched_container_tag);
+
+        let stray_close = "Paragraph\n\n</div>\n";
+        let sc_tree = parse(stray_close, Options::extended());
+        let sc_doc = analyze_html(&stray_close, &sc_tree.blocks);
+        assert!(!sc_doc.has_cross_block_html);
+        assert!(!sc_doc.has_cross_block_container);
+        assert!(sc_doc.has_unmatched_container_tag);
+
+        let mismatched = "<div><section>text</div>\n";
+        let mm_tree = parse(mismatched, Options::extended());
+        let mm_doc = analyze_html(&mismatched, &mm_tree.blocks);
+        assert_eq!(mm_doc.containers.len(), 1);
+        assert!(!mm_doc.has_cross_block_container);
+        assert!(mm_doc.has_unmatched_container_tag);
     }
 }

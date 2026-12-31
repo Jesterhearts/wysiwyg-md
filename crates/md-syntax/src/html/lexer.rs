@@ -300,7 +300,7 @@ struct Html5Emitter<'a, 'b, F> {
     last_start_tag: Vec<u8>,
     active_raw: Option<RawTextTag>,
     collect_attrs: bool,
-    seen_attrs: u8,
+    seen_attrs: u16,
     attrs: Vec<TagAttr>,
     cur_attr_name: Vec<u8>,
     cur_attr_value: Option<Vec<u8>>,
@@ -366,7 +366,7 @@ where
         }
         // Per WHATWG HTML5, duplicate attributes on the same start tag are
         // discarded even when the first occurrence has no value or an empty
-        // value. Track only the 6 inspected attributes in an O(1) bitmask.
+        // value. Track inspected attributes in an O(1) bitmask.
         let bit = attr_bit(&self.cur_attr_name);
         if bit == 0 || self.seen_attrs & bit != 0 {
             self.cur_attr_name.clear();
@@ -733,13 +733,13 @@ where
 }
 
 fn tag_needs_attrs(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"a" | b"img" | b"details" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
-    )
+    matches!(name, b"a" | b"img" | b"details")
+        || super::HtmlContainerKind::from_lowercase_name(name).is_some()
+        || super::InlineTagName::from_lowercase_name(name).is_some()
+        || super::heading_level_from_lowercase_name(name).is_some()
 }
 
-fn attr_bit(name: &[u8]) -> u8 {
+fn attr_bit(name: &[u8]) -> u16 {
     match name {
         b"href" => 1 << 0,
         b"src" => 1 << 1,
@@ -748,6 +748,9 @@ fn attr_bit(name: &[u8]) -> u8 {
         b"height" => 1 << 4,
         b"open" => 1 << 5,
         b"id" => 1 << 6,
+        b"align" => 1 << 7,
+        b"color" => 1 << 8,
+        b"bgcolor" => 1 << 9,
         _ => 0,
     }
 }

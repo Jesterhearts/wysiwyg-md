@@ -94,6 +94,7 @@ fn apply_html_inline_styles(
             HtmlInlineKind::Underline => Some(3),
             HtmlInlineKind::Highlight => Some(4),
             HtmlInlineKind::Code => None,
+            HtmlInlineKind::Span | HtmlInlineKind::Small => continue,
         };
         if has_line_break(source, style.open_tag)
             || has_line_break(source, style.close_tag)

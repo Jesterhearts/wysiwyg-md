@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use super::lexer::TagAttr;
+use super::style::HtmlAlign;
+use super::style::extract_style_attrs;
 use crate::span::TextRange;
 
 /// Parsed HTML `width` or `height` attribute dimension.
@@ -25,6 +27,7 @@ pub struct HtmlImage {
     pub src: String,
     pub alt: String,
     pub size: HtmlImageSize,
+    pub align: Option<HtmlAlign>,
     pub link_href: Option<Arc<str>>,
 }
 
@@ -95,11 +98,13 @@ pub(super) fn build_image(
             size.height = parse_dimension(val);
         }
     }
+    let align = extract_style_attrs(attrs, None).align;
     Some(HtmlImage {
         range,
         src: src?,
         alt: alt.unwrap_or_default(),
         size,
+        align,
         link_href,
     })
 }

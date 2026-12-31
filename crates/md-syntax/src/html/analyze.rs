@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::HtmlDetailsBlock;
 use super::HtmlImage;
 use super::HtmlScanner;
+use super::HtmlStyleAttrs;
 use super::ScanScope;
 use super::details::build_details_blocks_in_bounds;
 use super::mapping::NormalizedHtml;
@@ -46,31 +47,113 @@ pub enum HtmlInlineKind {
     Superscript,
     /// `<sub>`
     Subscript,
+    /// `<span>` or `<font>`
+    Span,
+    /// `<small>`
+    Small,
 }
 
 /// Matched inline HTML formatting element with exact opening and closing tag
-/// byte ranges.
+/// byte ranges and optional color/alignment style attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtmlInlineStyle {
     pub kind: HtmlInlineKind,
     pub range: TextRange,
     pub open_tag: TextRange,
     pub close_tag: TextRange,
+    pub style: HtmlStyleAttrs,
+}
+
+/// Common HTML block container tag recognized by [`analyze_html`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum HtmlContainerKind {
+    Paragraph = 0,
+    Div = 1,
+    Center = 2,
+    Section = 3,
+    Article = 4,
+    Header = 5,
+    Footer = 6,
+    Main = 7,
+    Aside = 8,
+    Figure = 9,
+    Figcaption = 10,
+}
+
+impl HtmlContainerKind {
+    pub(super) const COUNT: usize = 11;
+
+    pub(super) fn index(self) -> usize {
+        usize::from(self as u8)
+    }
+
+    pub(super) fn from_lowercase_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"p" => Some(Self::Paragraph),
+            b"div" => Some(Self::Div),
+            b"center" => Some(Self::Center),
+            b"section" => Some(Self::Section),
+            b"article" => Some(Self::Article),
+            b"header" => Some(Self::Header),
+            b"footer" => Some(Self::Footer),
+            b"main" => Some(Self::Main),
+            b"aside" => Some(Self::Aside),
+            b"figure" => Some(Self::Figure),
+            b"figcaption" => Some(Self::Figcaption),
+            _ => None,
+        }
+    }
+}
+
+/// Matched HTML block container element (`<p>`, `<div>`, `<center>`,
+/// `<section>`, `<article>`, `<header>`, `<footer>`, `<main>`, `<aside>`,
+/// `<figure>`, `<figcaption>`) with exact opening and closing tag byte ranges,
+/// optional standalone line ranges, and presentation attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HtmlContainer {
+    pub kind: HtmlContainerKind,
+    pub range: TextRange,
+    pub open_tag: TextRange,
+    pub close_tag: TextRange,
+    /// Full physical line content range within the analyzed block bounds
+    /// (excluding trailing line ending) when the opening tag is the sole
+    /// non-whitespace content on a single HTML block line with only horizontal
+    /// whitespace or parser-verified blockquote prefixes.
+    pub open_standalone_line: Option<TextRange>,
+    /// Full physical line content range within the analyzed block bounds
+    /// (excluding trailing line ending) when the closing tag is the sole
+    /// non-whitespace content on a single HTML block line with only horizontal
+    /// whitespace or parser-verified blockquote prefixes.
+    pub close_standalone_line: Option<TextRange>,
+    pub style: HtmlStyleAttrs,
+}
+
+/// HTML `<br>` line-break void tag with exact source byte range and optional
+/// standalone HTML block line range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HtmlBreak {
+    pub range: TextRange,
+    /// Full container-stripped `HtmlBlock` line range when this `<br>` is the
+    /// sole non-whitespace content on a single HTML block line.
+    pub standalone_line: Option<TextRange>,
 }
 
 /// Matched HTML `<a href="...">...</a>` anchor with exact opening and closing
-/// tag byte ranges.
+/// tag byte ranges and optional presentation attributes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HtmlLink {
     pub range: TextRange,
     pub open_tag: TextRange,
     pub close_tag: TextRange,
     pub href: Arc<str>,
+    pub style: HtmlStyleAttrs,
 }
 
 /// Matched HTML `<h1>...</h1>` through `<h6>...</h6>` heading with exact
-/// opening and closing tag byte ranges, optional `id` attribute, extracted
-/// plain text, and optional standalone HTML block line range.
+/// opening and closing tag byte ranges, optional `id` attribute, presentation
+/// attributes, extracted plain text, and optional standalone HTML block line
+/// range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HtmlHeading {
     pub level: HeadingLevel,
@@ -78,6 +161,7 @@ pub struct HtmlHeading {
     pub open_tag: TextRange,
     pub close_tag: TextRange,
     pub id: Option<String>,
+    pub style: HtmlStyleAttrs,
     /// Whitespace-normalized plain heading text (HTML tags stripped and
     /// entities decoded; Markdown delimiters are preserved literally for
     /// `HtmlBlock` headings and interpreted for inline paragraph headings).
@@ -120,8 +204,17 @@ pub struct HtmlDocument {
     pub details: Vec<HtmlDetailsBlock>,
     /// Matched inline HTML formatting elements (`<b>`, `<strong>`, `<i>`,
     /// `<em>`, `<s>`, `<del>`, `<strike>`, `<u>`, `<ins>`, `<mark>`, `<code>`,
-    /// `<kbd>`, `<sup>`, `<sub>`), ordered outer-before-inner in source order.
+    /// `<kbd>`, `<sup>`, `<sub>`, `<span>`, `<font>`, `<small>`), ordered
+    /// outer-before-inner in source order.
     pub inline_styles: Vec<HtmlInlineStyle>,
+    /// Matched HTML block containers (`<p>`, `<div>`, `<center>`, `<section>`,
+    /// `<article>`, `<header>`, `<footer>`, `<main>`, `<aside>`, `<figure>`,
+    /// `<figcaption>`) outside Markdown headings and tables, ordered
+    /// outer-before-inner in source order.
+    pub containers: Vec<HtmlContainer>,
+    /// HTML `<br>` line-break void tags outside suppressed HTML regions, in
+    /// source order.
+    pub breaks: Vec<HtmlBreak>,
     /// Matched single-block/single-cell `<a href="...">...</a>` anchors, in
     /// source order.
     pub links: Vec<HtmlLink>,
@@ -148,10 +241,21 @@ pub struct HtmlDocument {
     /// Sorted, non-overlapping source intervals wrapped by an enclosing
     /// `<a href="...">` tag, sharing the anchor's `Arc<str>` URL target.
     pub link_wraps: Vec<(TextRange, Arc<str>)>,
-    /// True when HTML state stays open across any top-level block boundary
-    /// (including top-level list item boundaries) or remains open at the end
-    /// of the analyzed blocks.
+    /// True when HTML state (`<!--`, CDATA, raw-text elements, `<code>`,
+    /// `<kbd>`, `<pre>`, `<a href=...>`, `<details>`, or `<summary>`) stays
+    /// open across any top-level block boundary (including top-level list item
+    /// boundaries) or remains open at the end of the analyzed blocks.
     pub has_cross_block_html: bool,
+    /// True when a matched HTML block container (`<p>`, `<div>`, `<center>`,
+    /// etc.) spans multiple top-level blocks. Kept separate from
+    /// [`Self::has_cross_block_html`] so callers that do not render containers
+    /// do not fall back to full-document mode on cross-block containers.
+    pub has_cross_block_container: bool,
+    /// True when any container tag (`<p>`, `<div>`, `<center>`, etc.) remained
+    /// unclosed at the end of the analyzed blocks or had an unmatched closing
+    /// tag, allowing incremental callers to detect newly paired cross-block
+    /// containers without forcing full-document mode on unmatched tags.
+    pub has_unmatched_container_tag: bool,
 }
 
 impl HtmlDocument {
@@ -230,7 +334,7 @@ pub fn analyze_html(
             .unwrap_or(first_block.range.end()),
     );
 
-    let mut scanner = HtmlScanner::new();
+    let mut scanner = HtmlScanner::new(bounds);
     let mut quote_depth = 0usize;
     let mut heading_depth = 0usize;
     let mut table_depth = 0usize;
@@ -247,6 +351,7 @@ pub fn analyze_html(
         match action {
             Action::ExitTopBlock => {
                 scanner.break_delimiter_run();
+                scanner.advance_top_block();
                 if scanner.has_open_state() {
                     has_cross_block_html = true;
                 }
@@ -311,7 +416,7 @@ pub fn analyze_html(
                             let headings_before = scanner.doc.headings.len();
                             let rules_before = scanner.doc.rules.len();
                             let norm = normalize_html_lines(source, lines);
-                            scanner.scan_html_block(&norm);
+                            scanner.scan_html_block(source, lines, &norm);
                             scanner.clear_local_elements();
                             finalize_html_block_headings(
                                 source,
@@ -364,6 +469,7 @@ pub fn analyze_html(
                             ScanScope::StateOnly
                         };
                         let headings_before = scanner.doc.headings.len();
+                        let breaks_before = scanner.doc.breaks.len();
                         visit_text_block(
                             source,
                             lines,
@@ -372,6 +478,14 @@ pub fn analyze_html(
                             &mut scanner,
                             &mut html_spans_buf,
                         );
+                        if scope.collects_content() {
+                            for br in &mut scanner.doc.breaks[breaks_before..] {
+                                if br.standalone_line.is_none() {
+                                    br.standalone_line =
+                                        standalone_text_line(source, lines, br.range);
+                                }
+                            }
+                        }
                         if scope.collects_content() && scanner.doc.headings.len() > headings_before
                         {
                             let new_headings = &mut scanner.doc.headings[headings_before..];
@@ -550,7 +664,7 @@ fn visit_inline_html_region(
                 continue;
             }
             let slice = &full_text[clamped_start..clamped_end];
-            scanner.scan_with_map(slice, full_map.shift(clamped_start), scope);
+            scanner.scan_with_map(slice, full_map.shift(clamped_start), scope, None);
             norm_cursor = clamped_end;
             src_cursor = span.end();
         }
@@ -629,13 +743,61 @@ fn finalize_html_block_headings(
     }
 }
 
-fn standalone_html_line(
+pub(super) fn standalone_container_line(
+    source: &dyn TextSource,
+    lines: &[HtmlLine],
+    range: TextRange,
+    quote_depth: usize,
+    bounds: TextRange,
+) -> Option<TextRange> {
+    let line = standalone_html_line(source, lines, range)?;
+    let min_start = bounds.start().min(source.byte_len());
+    let max_end = bounds.end().min(source.byte_len());
+    if line.start() < min_start || line.end() > max_end {
+        return None;
+    }
+    let mut i = line.start();
+    let mut quotes = 0usize;
+    let start = loop {
+        if i == min_start {
+            break min_start;
+        }
+        i -= 1;
+        match source.byte_at(i) {
+            Some(b'\n' | b'\r') => break i + 1,
+            Some(b' ' | b'\t') => {}
+            Some(b'>') if quotes < quote_depth => quotes += 1,
+            _ => return None,
+        }
+    };
+    (start < line.end()).then_some(TextRange::new(start, line.end()))
+}
+
+pub(super) fn standalone_html_line(
     source: &dyn TextSource,
     lines: &[HtmlLine],
     range: TextRange,
 ) -> Option<TextRange> {
     let idx = lines.partition_point(|line| line.range.end() <= range.start());
     let line = lines.get(idx)?.range;
+    standalone_line_in(source, line, range)
+}
+
+fn standalone_text_line(
+    source: &dyn TextSource,
+    lines: &[TextLine],
+    range: TextRange,
+) -> Option<TextRange> {
+    let idx = lines.partition_point(|line| line.range.end() <= range.start());
+    let line = lines.get(idx)?.range;
+    standalone_line_in(source, line, range)
+}
+
+fn standalone_line_in(
+    source: &dyn TextSource,
+    line: TextRange,
+    range: TextRange,
+) -> Option<TextRange> {
     if line.start() > range.start() || range.end() > line.end() {
         return None;
     }
