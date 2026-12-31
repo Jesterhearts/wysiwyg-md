@@ -1,14 +1,6 @@
 use std::io;
 use std::io::Write;
 
-use crossterm::SynchronizedUpdate;
-use crossterm::cursor::Hide;
-use crossterm::cursor::MoveTo;
-use crossterm::cursor::Show;
-use crossterm::queue;
-use crossterm::terminal::Clear;
-use crossterm::terminal::ClearType;
-
 use crate::context_menu::ContextMenuView;
 use crate::help::HelpView;
 use crate::images::ImageStore;
@@ -25,6 +17,11 @@ use crate::style::Effects;
 use crate::style::Reset;
 use crate::style::Size;
 use crate::style::Style;
+use crate::terminal::write_clear_all;
+use crate::terminal::write_hide_cursor;
+use crate::terminal::write_move_to;
+use crate::terminal::write_show_cursor;
+use crate::terminal::write_sync_update;
 use crate::theme::DEFAULT_THEME;
 use crate::theme::Theme;
 use crate::theme::ThemeColor;
@@ -95,11 +92,11 @@ pub fn draw_with_options(
     options: DrawOptions<'_>,
     images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
-    io::stdout().sync_update(|out| {
+    write_sync_update(&mut io::stdout(), |out| {
         draw_frame_with_options(
             screen, out, size, page, top, height, footer, bar, options, images,
         )
-    })?
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -112,7 +109,7 @@ pub fn draw_help(
     images: Option<&mut ImageStore>,
     theme: &Theme,
 ) -> io::Result<()> {
-    io::stdout().sync_update(|out| {
+    write_sync_update(&mut io::stdout(), |out| {
         draw_help_frame(
             screen,
             out,
@@ -123,7 +120,7 @@ pub fn draw_help(
             images,
             theme,
         )
-    })?
+    })
 }
 
 fn prepare_frame(
@@ -134,7 +131,7 @@ fn prepare_frame(
     clear_kitty_graphics: bool,
     images: Option<&mut ImageStore>,
 ) -> io::Result<()> {
-    queue!(out, Hide)?;
+    write_hide_cursor(out)?;
     if kitty_graphics {
         let clear_rows = size.height.max(min_clear_rows);
         if let Some(store) = images {
@@ -152,7 +149,7 @@ fn prepare_frame(
         }
         // Discard the previous frame, including multi-cell OSC glyphs.
         write!(out, "{Reset}")?;
-        queue!(out, Clear(ClearType::All))?;
+        write_clear_all(out)?;
     }
     Ok(())
 }
@@ -304,12 +301,14 @@ pub(crate) fn draw_frame_with_options(
     }
     if options.palette.is_some() {
         if let Some((x, y)) = palette_cursor {
-            queue!(out, MoveTo(x, y), Show)?;
+            write_move_to(out, x, y)?;
+            write_show_cursor(out)?;
         }
     } else if options.context_menu.is_none()
         && let Some((x, y)) = cursor
     {
-        queue!(out, MoveTo(x, y), Show)?;
+        write_move_to(out, x, y)?;
+        write_show_cursor(out)?;
     }
     out.flush()
 }
@@ -845,14 +844,13 @@ mod tests {
     fn palette_theme_and_theme_background_commands_update_editor_state() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::KeyModifiers;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::KeyModifiers;
 
         let mut editor = Editor::new(
             vec![Tab::new("note.md".into(), Document::new("hello".into()))],

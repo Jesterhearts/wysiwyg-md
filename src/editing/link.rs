@@ -284,18 +284,17 @@ fn escape_link_label(
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::markdown::Target;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn ctrl_k_escapes_special_characters_in_urls_and_labels() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -339,8 +338,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_preserves_brackets_inside_parsed_code_spans() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -401,8 +400,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_rejects_multiblock_and_code_block_selections() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -429,8 +428,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_does_not_nest_links_inside_or_around_existing_link() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -456,8 +455,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_preserves_inline_and_reference_image_markup_in_labels() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -512,8 +511,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_inside_inline_code_expands_full_content_outside_ticks() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -552,8 +551,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_preserves_preceding_bang_and_prefixes() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -603,8 +602,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_inside_reference_image_label_protects_image_syntax() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -692,8 +691,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_guards_collapsed_carets_and_partial_selections_on_delims() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -745,8 +744,8 @@ mod tests {
 
     #[test]
     fn ctrl_k_extended_delims_bare_urls_and_frontmatter_guards() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {

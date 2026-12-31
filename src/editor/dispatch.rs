@@ -2,13 +2,6 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use crossterm::event::Event;
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
-use crossterm::event::MouseButton;
-use crossterm::event::MouseEvent;
-use crossterm::event::MouseEventKind;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Conflict;
@@ -37,6 +30,13 @@ use crate::selection::DragAction;
 use crate::selection::DragMode;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
+use crate::terminal::event::Event;
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
+use crate::terminal::event::MouseButton;
+use crate::terminal::event::MouseEvent;
+use crate::terminal::event::MouseEventKind;
 
 pub fn is_selection_event(kind: MouseEventKind) -> bool {
     matches!(
@@ -168,6 +168,26 @@ struct DispatchContext<'a> {
 }
 
 impl Editor {
+    pub(super) fn apply_resize(
+        &mut self,
+        w: u16,
+        h: u16,
+    ) {
+        let palette_was_open = self.palette.is_open();
+        self.first_visible = None;
+        self.context_menu.close();
+        if self.palette.is_open() && !palette::CommandPalette::can_display(w, h) {
+            self.palette.close();
+            self.message = " Palette needs 24x5".into();
+        }
+        self.tabs[self.active].document.break_edit_group();
+        self.clicks = Clicks::default();
+        self.finish_active_drag();
+        if !self.help.is_open() && !palette_was_open {
+            self.snap_to_cursor();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch(
         &mut self,
@@ -203,15 +223,16 @@ impl Editor {
                 return false;
             }
         }
-        let palette_was_open = self.palette.is_open();
-        if let Event::Resize(w, h) = input {
-            self.first_visible = None;
-            self.context_menu.close();
-            if self.palette.is_open() && !palette::CommandPalette::can_display(w, h) {
-                self.palette.close();
-                self.message = " Palette needs 24x5".into();
-            }
+        if let Event::Resize {
+            width: w,
+            height: h,
+            ..
+        } = input
+        {
+            self.apply_resize(w, h);
+            return false;
         }
+        let palette_was_open = self.palette.is_open();
         // Record a wrap-width-independent anchor for the top visible row
         // before `page` may be replaced by a cursor-centered window below.
         let wrap_anchor = page.wrap_anchor(top);
@@ -263,10 +284,7 @@ impl Editor {
                 self.finish_active_drag();
             }
         }
-        if matches!(
-            input,
-            Event::Resize(..) | Event::FocusLost | Event::FocusGained
-        ) {
+        if matches!(input, Event::FocusLost | Event::FocusGained) {
             if !self.help.is_open() && !palette_was_open {
                 self.snap_to_cursor();
             }
@@ -875,7 +893,10 @@ impl Editor {
                     self.context_menu.close();
                     false
                 }
-                _ => true,
+                _ => {
+                    self.restore_scroll(ctx.was_scrolled);
+                    true
+                }
             },
             Event::Paste(value) => {
                 let accepts_paste = self.context_menu.has_enabled_paste();
@@ -1070,6 +1091,15 @@ impl Editor {
                 return true;
             }
             Event::Mouse(m)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::Down(MouseButton::Back | MouseButton::Forward)
+                ) =>
+            {
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
                 if m.row >= bar.height()
                     && m.row < bar.height() + height
                     && matches!(
@@ -1174,6 +1204,15 @@ impl Editor {
                 return true;
             }
             Event::Mouse(m)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::Down(MouseButton::Back | MouseButton::Forward)
+                ) =>
+            {
+                self.follow = false;
+                return true;
+            }
+            Event::Mouse(m)
                 if m.row >= bar.height()
                     && m.row < bar.height() + height
                     && matches!(
@@ -1202,6 +1241,14 @@ impl Editor {
         let was_scrolled = ctx.was_scrolled;
         let active = self.active;
         match m.kind {
+            MouseEventKind::Down(MouseButton::Back) => {
+                self.finish_active_drag();
+                let _ = self.run_command(palette::EditorCommand::NavigateBack, ctx);
+            }
+            MouseEventKind::Down(MouseButton::Forward) => {
+                self.finish_active_drag();
+                let _ = self.run_command(palette::EditorCommand::NavigateForward, ctx);
+            }
             MouseEventKind::Down(MouseButton::Right) => {
                 self.open_context_menu_at_mouse(m, ctx);
                 self.restore_scroll(was_scrolled);
@@ -2122,21 +2169,20 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::images::write_test_png;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn block_image_reveals_source_above_image_on_click_and_keeps_preview_visible() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let img_path = dir.path().join("diagram.png");
@@ -2286,11 +2332,11 @@ mod tests {
 
     #[test]
     fn inline_image_hides_on_click_and_reappears_when_cursor_leaves() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("gear.png"), 40, 20, [200, 200, 50, 255]);
@@ -2381,10 +2427,10 @@ mod tests {
 
     #[test]
     fn double_click_on_image_selects_entire_element_and_html_img_works() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("logo.png"), 400, 200, [100, 150, 250, 255]);
@@ -2641,10 +2687,10 @@ mod tests {
 
     #[test]
     fn dragging_across_collapsed_image_selects_it_without_jumping() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("box.png"), 100, 60, [50, 60, 70, 255]);
@@ -2743,10 +2789,10 @@ mod tests {
 
     #[test]
     fn double_click_on_image_snaps_trailing_combining_mark_to_grapheme_boundary() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "![a](b.png)\u{0301} next";
         let mut editor = crate::editor::Editor::new(
@@ -2779,10 +2825,10 @@ mod tests {
 
     #[test]
     fn clicking_scrolled_block_image_keeps_viewport_stationary_until_release() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(200, 160, image::Rgba([20, 40, 80, 255]));
@@ -2850,10 +2896,10 @@ mod tests {
 
     #[test]
     fn dragging_from_revealed_image_source_into_preview_selects_forward() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(120, 80, image::Rgba([20, 90, 160, 255]));
@@ -2931,10 +2977,10 @@ mod tests {
 
     #[test]
     fn double_clicking_revealed_image_source_selects_word_instead_of_whole_element() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("directory");
@@ -3258,10 +3304,10 @@ mod tests {
 
     #[test]
     fn double_clicking_image_preserves_selection_across_reveal_reflow() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         // Double-clicking an image preserves its selection even when revealing
         // the image on the first click reflows the page so the original cell no
@@ -3373,11 +3419,11 @@ mod tests {
 
     #[test]
     fn editor_dispatch_handles_find_mouse_tabs_and_passthrough_prompts() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.md");
@@ -3547,23 +3593,13 @@ mod tests {
 
     #[test]
     fn shift_click_escape_sequences_and_alt_click_link_editing() {
-        use crossterm::Command;
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
-        let mut enable = String::new();
-        crate::terminal::EnableShiftClick
-            .write_ansi(&mut enable)
-            .unwrap();
-        assert_eq!(enable, "\x1b[>1s");
-
-        let mut disable = String::new();
-        crate::terminal::DisableShiftClick
-            .write_ansi(&mut disable)
-            .unwrap();
-        assert_eq!(disable, "\x1b[>0s");
+        assert_eq!(crate::terminal::ENABLE_SHIFT_CLICK, "\x1b[>1s");
+        assert_eq!(crate::terminal::DISABLE_SHIFT_CLICK, "\x1b[>0s");
 
         let text = "[target](#heading)\n\n# Heading\n";
         let mut editor = crate::editor::Editor::new(
@@ -3592,8 +3628,8 @@ mod tests {
 
     #[test]
     fn ctrl_c_and_ctrl_v_copy_and_paste_without_quitting() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new(
@@ -3743,8 +3779,8 @@ mod tests {
 
     #[test]
     fn formatting_shortcuts_toggle_inline_styles_links_and_headings() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new(
@@ -3866,8 +3902,8 @@ mod tests {
 
     #[test]
     fn fallback_save_as_and_alt_heading_shortcuts_work() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -3891,8 +3927,8 @@ mod tests {
 
     #[test]
     fn save_as_fallback_keys_pass_through_prompts() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -3924,8 +3960,8 @@ mod tests {
 
     #[test]
     fn ordinary_enter_and_tab_keep_large_note_source_lazy() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -3954,11 +3990,11 @@ mod tests {
 
     #[test]
     fn f1_help_pane_scrolls_blocks_edits_preserves_prompts_and_handles_ctrl_q() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let body = (0..30)
@@ -4077,7 +4113,7 @@ mod tests {
         // Focus changes and resize keep help open without clobbering document
         // scroll state.
         editor.send(Event::FocusLost, 80, 14, now);
-        editor.send(Event::Resize(100, 14), 100, 14, now);
+        editor.send(Event::resize(100, 14), 100, 14, now);
         assert!(editor.help.is_open());
 
         // Closing with Esc restores the scrolled document viewport unchanged.
@@ -4164,8 +4200,8 @@ mod tests {
 
     #[test]
     fn ctrl_backspace_and_ctrl_delete_remove_whole_words_and_undo_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let mut editor = super::Editor::new(
@@ -4301,8 +4337,8 @@ mod tests {
 
     #[test]
     fn backspace_and_delete_coalesce_within_pause_and_rebase_details_on_undo() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let text = "abcdef\n<details>\n<summary>First</summary>\nBody\n</details>\n";
         let details_start = text.find("<details>").unwrap();
@@ -4404,11 +4440,11 @@ mod tests {
 
     #[test]
     fn triple_clicking_in_lists_selects_the_clicked_item_not_the_full_list() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let triple_click = |editor: &mut super::Editor, column: u16, row: u16, start: Instant| {
             for step in 0..3 {
@@ -4530,11 +4566,11 @@ mod tests {
 
     #[test]
     fn clicking_inside_revealed_link_moves_cursor_while_pretty_and_ctrl_click_open() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let click_at = |ed: &mut crate::editor::Editor,
                         column: u16,
@@ -4695,10 +4731,10 @@ mod tests {
 
     #[test]
     fn revealed_multiline_html_table_footnote_and_linked_image_clicks_stay_in_place() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let click_at = |ed: &mut crate::editor::Editor,
                         column: u16,
@@ -4844,12 +4880,12 @@ mod tests {
 
     #[test]
     fn double_click_drag_handles_entities_images_preview_rows_and_shift_continuation() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
 
@@ -5079,12 +5115,12 @@ mod tests {
 
     #[test]
     fn shift_click_selects_between_anchor_and_clicked_cell_across_markdown_and_scroll() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let click = |ed: &mut crate::editor::Editor,
                      col: u16,
@@ -5345,11 +5381,11 @@ mod tests {
 
     #[test]
     fn selecting_collapsed_link_text_includes_opening_bracket_in_both_directions() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let drag = |ed: &mut crate::editor::Editor,

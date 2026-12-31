@@ -1,34 +1,61 @@
 use std::io;
+use std::io::Write;
 use std::sync::Once;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossterm::event::DisableBracketedPaste;
-use crossterm::event::DisableMouseCapture;
-use crossterm::event::Event;
-use crossterm::event::KeyEventKind;
-use crossterm::event::KeyModifiers;
-use crossterm::event::MouseButton;
-use crossterm::event::MouseEventKind;
-use crossterm::event::PopKeyboardEnhancementFlags;
-use crossterm::execute;
-use crossterm::queue;
-use crossterm::terminal::EnterAlternateScreen;
-use crossterm::terminal::LeaveAlternateScreen;
-use crossterm::terminal::disable_raw_mode;
-use crossterm::terminal::enable_raw_mode;
-
 use crate::editor::is_selection_event;
 use crate::images;
-use crate::style::Size;
 
+pub mod event;
+mod input;
 mod probe;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
+use event::Event;
+use event::KeyEventKind;
+use event::KeyModifiers;
+use event::MouseButton;
+use event::MouseEventKind;
+pub use platform::terminal_geometry;
+pub use platform::window_pixels;
 pub use probe::ProbeOutcome;
 pub use probe::detect_kitty_capabilities;
 pub use probe::detect_theme_capabilities;
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+pub type TerminalInput = input::TerminalInput<platform::RawInput>;
+
+impl TerminalInput {
+    pub fn open() -> io::Result<Self> {
+        Ok(Self::new(platform::RawInput::open()?))
+    }
+}
+
+const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
+const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
+const HIDE_CURSOR: &str = "\x1b[?25l";
+const SHOW_CURSOR: &str = "\x1b[?25h";
+const CLEAR_ALL: &str = "\x1b[2J";
+const CLEAR_CURRENT_LINE: &str = "\x1b[2K";
+const BEGIN_SYNC_UPDATE: &str = "\x1b[?2026h";
+const END_SYNC_UPDATE: &str = "\x1b[?2026l";
+const PUSH_KITTY_KEYBOARD: &str = "\x1b[>1u";
+const POP_KITTY_KEYBOARD: &str = "\x1b[<u";
+const ENABLE_SGR_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const DISABLE_SGR_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const ENABLE_BRACKETED_PASTE: &str = "\x1b[?2004h";
+const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
+const ENABLE_IN_BAND_RESIZE: &str = "\x1b[?2048h";
+const DISABLE_IN_BAND_RESIZE: &str = "\x1b[?2048l";
 
 pub const ENABLE_SHIFT_CLICK: &str = "\x1b[>1s";
 pub const DISABLE_SHIFT_CLICK: &str = "\x1b[>0s";
@@ -38,103 +65,60 @@ const CLEAR_TITLE: &str = "\x1b]0;\x07";
 
 static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
 static TITLE_MODIFIED: AtomicBool = AtomicBool::new(false);
+static INPUT_MODES_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY_GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub struct EnableShiftClick;
-
-impl crossterm::Command for EnableShiftClick {
-    fn write_ansi(
-        &self,
-        f: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        f.write_str(ENABLE_SHIFT_CLICK)
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> io::Result<()> {
-        Ok(())
-    }
+pub fn write_move_to(
+    out: &mut impl Write,
+    col: u16,
+    row: u16,
+) -> io::Result<()> {
+    write!(out, "\x1b[{};{}H", u32::from(row) + 1, u32::from(col) + 1)
 }
 
-pub struct DisableShiftClick;
-
-impl crossterm::Command for DisableShiftClick {
-    fn write_ansi(
-        &self,
-        f: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        f.write_str(DISABLE_SHIFT_CLICK)
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> io::Result<()> {
-        Ok(())
-    }
+pub fn write_hide_cursor(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(HIDE_CURSOR.as_bytes())
 }
 
-struct PushTitle;
-
-impl crossterm::Command for PushTitle {
-    fn write_ansi(
-        &self,
-        f: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        f.write_str(PUSH_TITLE)
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> io::Result<()> {
-        Ok(())
-    }
+pub fn write_show_cursor(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(SHOW_CURSOR.as_bytes())
 }
 
-struct PopTitle;
-
-impl crossterm::Command for PopTitle {
-    fn write_ansi(
-        &self,
-        f: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        f.write_str(POP_TITLE)
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> io::Result<()> {
-        Ok(())
-    }
+pub fn write_clear_all(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(CLEAR_ALL.as_bytes())
 }
 
-struct ClearTitle;
-
-impl crossterm::Command for ClearTitle {
-    fn write_ansi(
-        &self,
-        f: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        f.write_str(CLEAR_TITLE)
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> io::Result<()> {
-        Ok(())
-    }
+pub fn write_clear_current_line(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(CLEAR_CURRENT_LINE.as_bytes())
 }
 
-struct SetWindowTitle<'a>(&'a str);
+pub fn write_sync_update<W: Write>(
+    out: &mut W,
+    draw: impl FnOnce(&mut W) -> io::Result<()>,
+) -> io::Result<()> {
+    out.write_all(BEGIN_SYNC_UPDATE.as_bytes())?;
+    let result = draw(out);
+    let end_result = out.write_all(END_SYNC_UPDATE.as_bytes());
+    let flush_result = out.flush();
+    result?;
+    end_result?;
+    flush_result
+}
 
-impl crossterm::Command for SetWindowTitle<'_> {
-    fn write_ansi(
-        &self,
-        f: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        write!(f, "\x1b]0;{}\x07", self.0)
-    }
+pub fn enable_input_modes(out: &mut impl Write) -> io::Result<()> {
+    write!(
+        out,
+        "{PUSH_KITTY_KEYBOARD}{ENABLE_SGR_MOUSE}{ENABLE_SHIFT_CLICK}{ENABLE_BRACKETED_PASTE}{ENABLE_IN_BAND_RESIZE}"
+    )?;
+    out.flush()
+}
 
-    // Skip WinAPI title updates when ANSI escapes are unavailable because
-    // PushTitle, ClearTitle, and PopTitle have no matching WinAPI restore path.
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> io::Result<()> {
-        Ok(())
-    }
+pub fn disable_input_modes(out: &mut impl Write) -> io::Result<()> {
+    write!(
+        out,
+        "{POP_KITTY_KEYBOARD}{DISABLE_IN_BAND_RESIZE}{DISABLE_SHIFT_CLICK}{DISABLE_SGR_MOUSE}{DISABLE_BRACKETED_PASTE}{SHOW_CURSOR}"
+    )?;
+    out.flush()
 }
 
 pub fn format_window_title(filename: &str) -> String {
@@ -167,12 +151,13 @@ pub(crate) fn sync_window_title_with(
 }
 
 pub fn sync_window_title(
-    out: &mut impl io::Write,
+    out: &mut impl Write,
     last_title: &mut Option<String>,
     filename: &str,
 ) -> io::Result<bool> {
     sync_window_title_with(last_title, filename, |title| {
-        execute!(out, SetWindowTitle(title))
+        write!(out, "\x1b]0;{title}\x07")?;
+        out.flush()
     })
 }
 
@@ -187,7 +172,7 @@ pub struct TerminalSession {
 impl TerminalSession {
     pub fn enter() -> io::Result<Self> {
         install_panic_restore_hook();
-        enable_raw_mode()?;
+        platform::enable_raw_mode()?;
         if let Err(err) = write_enter_sequences(&mut io::stdout()) {
             restore_terminal();
             return Err(err);
@@ -204,49 +189,59 @@ impl Drop for TerminalSession {
     }
 }
 
-pub fn terminal_size() -> io::Result<Size> {
-    let (width, height) = crossterm::terminal::size()?;
-    Ok(Size::new(width, height))
+fn write_enter_sequences(out: &mut impl Write) -> io::Result<()> {
+    write!(out, "{ENTER_ALT_SCREEN}{PUSH_TITLE}")?;
+    out.flush()
 }
 
-fn write_enter_sequences(out: &mut impl io::Write) -> io::Result<()> {
-    execute!(out, EnterAlternateScreen, PushTitle)
-}
-
-fn queue_restore_title_sequences(
-    out: &mut impl io::Write,
+fn write_restore_title_sequences(
+    out: &mut impl Write,
     clear_title: bool,
     pop_title: bool,
 ) -> io::Result<()> {
     // Clear the title before popping the stack: terminals without CSI 22/23
-    // title-stack support (such as st) reset to their default title instead of
-    // keeping "Editing <filename>", while terminals with a stack immediately
-    // restore the pushed title on top of it.
+    // title-stack support reset to their default title instead of keeping
+    // "Editing <filename>", while terminals with a stack immediately restore
+    // the pushed title on top of it.
     if clear_title {
-        queue!(out, ClearTitle)?;
+        out.write_all(CLEAR_TITLE.as_bytes())?;
     }
     if pop_title {
-        queue!(out, PopTitle)?;
+        out.write_all(POP_TITLE.as_bytes())?;
     }
     Ok(())
 }
 
 fn write_restore_sequences(
-    out: &mut impl io::Write,
+    out: &mut impl Write,
     clear_title: bool,
     pop_title: bool,
 ) -> io::Result<()> {
-    queue_restore_title_sequences(out, clear_title, pop_title)?;
-    execute!(out, LeaveAlternateScreen, crossterm::cursor::Show)
+    write_restore_title_sequences(out, clear_title, pop_title)?;
+    write!(out, "{LEAVE_ALT_SCREEN}{SHOW_CURSOR}")?;
+    out.flush()
+}
+
+fn cleanup_capture_modes(out: &mut impl Write) {
+    if KITTY_GRAPHICS_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = images::write_delete_all(out);
+    }
+    if INPUT_MODES_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = disable_input_modes(out);
+    }
 }
 
 fn restore_terminal() {
+    let mut out = io::stdout();
+    // Clean up Kitty graphics and input modes before leaving the alternate
+    // screen and disabling raw mode, even when triggered from the panic hook.
+    cleanup_capture_modes(&mut out);
     // Only clear or pop the title once, even if both the panic hook and Drop
     // run.
     let clear_title = TITLE_MODIFIED.swap(false, Ordering::AcqRel);
     let pop_title = TITLE_PUSHED.swap(false, Ordering::AcqRel);
-    let _ = write_restore_sequences(&mut io::stdout(), clear_title, pop_title);
-    let _ = disable_raw_mode();
+    let _ = write_restore_sequences(&mut out, clear_title, pop_title);
+    let _ = platform::disable_raw_mode();
 }
 
 fn install_panic_restore_hook() {
@@ -261,25 +256,28 @@ fn install_panic_restore_hook() {
 }
 
 pub struct Capture {
-    pub kitty_graphics: bool,
-    pub keyboard_enhancement: bool,
+    _private: (),
+}
+
+impl Capture {
+    pub fn enter(kitty_graphics: bool) -> io::Result<Self> {
+        KITTY_GRAPHICS_ACTIVE.store(kitty_graphics, Ordering::Release);
+        INPUT_MODES_ACTIVE.store(true, Ordering::Release);
+        if let Err(err) = enable_input_modes(&mut io::stdout()) {
+            cleanup_capture_modes(&mut io::stdout());
+            return Err(err);
+        }
+        Ok(Self { _private: () })
+    }
+
+    pub fn mark_kitty_graphics(&mut self) {
+        KITTY_GRAPHICS_ACTIVE.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if self.kitty_graphics {
-            let _ = images::write_delete_all(&mut io::stdout());
-        }
-        if self.keyboard_enhancement {
-            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(
-            io::stdout(),
-            DisableShiftClick,
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            crossterm::cursor::Show
-        );
+        cleanup_capture_modes(&mut io::stdout());
     }
 }
 
@@ -315,6 +313,52 @@ pub enum LoopEvent {
     DragScrollTick,
 }
 
+pub trait EventSource {
+    fn poll(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<bool>;
+
+    fn read(&mut self) -> io::Result<Event>;
+}
+
+impl EventSource for TerminalInput {
+    fn poll(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        TerminalInput::poll(self, timeout)
+    }
+
+    fn read(&mut self) -> io::Result<Event> {
+        TerminalInput::read(self)
+    }
+}
+
+#[cfg(test)]
+pub struct FnEventSource<P, R> {
+    pub poll_fn: P,
+    pub read_fn: R,
+}
+
+#[cfg(test)]
+impl<P, R> EventSource for FnEventSource<P, R>
+where
+    P: FnMut(Duration) -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+{
+    fn poll(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        (self.poll_fn)(timeout)
+    }
+
+    fn read(&mut self) -> io::Result<Event> {
+        (self.read_fn)()
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn poll_next_input_or_image<P, R>(
     images: &mut images::ImageStore,
@@ -326,23 +370,22 @@ where
     P: FnMut(Duration) -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
 {
-    match poll_next_event(images, defer_images, None, poll_fn, read_fn, Instant::now)? {
+    let mut source = FnEventSource { poll_fn, read_fn };
+    match poll_next_event_from(images, defer_images, None, &mut source, Instant::now)? {
         LoopEvent::Input(event) => Ok(Some(event)),
         LoopEvent::ImageUpdate | LoopEvent::DragScrollTick => Ok(None),
     }
 }
 
-pub fn poll_next_event<P, R, N>(
+pub fn poll_next_event_from<S, N>(
     images: &mut images::ImageStore,
     defer_images: bool,
     drag_scroll_at: Option<Instant>,
-    mut poll_fn: P,
-    mut read_fn: R,
+    source: &mut S,
     mut now_fn: N,
 ) -> io::Result<LoopEvent>
 where
-    P: FnMut(Duration) -> io::Result<bool>,
-    R: FnMut() -> io::Result<Event>,
+    S: EventSource + ?Sized,
     N: FnMut() -> Instant,
 {
     loop {
@@ -350,13 +393,13 @@ where
         // or failed background image updates or drag-scroll ticks so a mouse
         // release or move targets the rendered rows it was issued against and
         // rapid typing is never delayed by image decode bursts.
-        if !poll_fn(Duration::ZERO)? {
+        if !source.poll(Duration::ZERO)? {
             if let Some(deadline) = drag_scroll_at {
                 let remaining = deadline.saturating_duration_since(now_fn());
                 if remaining.is_zero() {
                     return Ok(LoopEvent::DragScrollTick);
                 }
-                if !poll_fn(remaining)? {
+                if !source.poll(remaining)? {
                     continue;
                 }
             } else if !defer_images {
@@ -378,13 +421,13 @@ where
                     (a, b) => a.or(b),
                 };
                 if let Some(timeout) = wait
-                    && !poll_fn(timeout)?
+                    && !source.poll(timeout)?
                 {
                     continue;
                 }
             }
         }
-        match read_fn()? {
+        match source.read()? {
             Event::Key(k) if k.kind == KeyEventKind::Release => continue,
             Event::Key(k)
                 if !(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -399,6 +442,8 @@ where
                         MouseEventKind::ScrollUp
                             | MouseEventKind::ScrollDown
                             | MouseEventKind::Down(MouseButton::Right)
+                            | MouseEventKind::Down(MouseButton::Back)
+                            | MouseEventKind::Down(MouseButton::Forward)
                     ) =>
             {
                 continue;
@@ -414,23 +459,33 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::Command;
-    use crossterm::execute;
-
     use super::CLEAR_TITLE;
-    use super::ClearTitle;
+    use super::DISABLE_BRACKETED_PASTE;
+    use super::DISABLE_IN_BAND_RESIZE;
+    use super::DISABLE_SGR_MOUSE;
+    use super::DISABLE_SHIFT_CLICK;
+    use super::ENABLE_BRACKETED_PASTE;
+    use super::ENABLE_IN_BAND_RESIZE;
+    use super::ENABLE_SGR_MOUSE;
+    use super::ENABLE_SHIFT_CLICK;
+    use super::POP_KITTY_KEYBOARD;
     use super::POP_TITLE;
+    use super::PUSH_KITTY_KEYBOARD;
     use super::PUSH_TITLE;
-    use super::PopTitle;
-    use super::PushTitle;
-    use super::SetWindowTitle;
+    use super::disable_input_modes;
+    use super::enable_input_modes;
+    use super::event::Event;
+    use super::event::KeyModifiers;
+    use super::event::MouseButton;
+    use super::event::MouseEvent;
+    use super::event::MouseEventKind;
     use super::format_window_title;
     use super::poll_next_input_or_image;
-    use super::queue_restore_title_sequences;
     use super::sync_window_title;
     use super::sync_window_title_with;
     use super::write_enter_sequences;
     use super::write_restore_sequences;
+    use super::write_restore_title_sequences;
     use crate::images::ImageStore;
 
     #[test]
@@ -449,24 +504,24 @@ mod tests {
     }
 
     #[test]
-    fn title_commands_encode_expected_ansi_sequences() {
-        let mut push = String::new();
-        PushTitle.write_ansi(&mut push).unwrap();
-        assert_eq!(push, PUSH_TITLE);
+    fn input_mode_writers_emit_modern_protocols_and_cleanup() {
+        let mut enabled = Vec::new();
+        enable_input_modes(&mut enabled).unwrap();
+        let enabled = String::from_utf8(enabled).unwrap();
+        assert!(enabled.contains(PUSH_KITTY_KEYBOARD));
+        assert!(enabled.contains(ENABLE_SGR_MOUSE));
+        assert!(enabled.contains(ENABLE_SHIFT_CLICK));
+        assert!(enabled.contains(ENABLE_BRACKETED_PASTE));
+        assert!(enabled.contains(ENABLE_IN_BAND_RESIZE));
 
-        let mut clear = String::new();
-        ClearTitle.write_ansi(&mut clear).unwrap();
-        assert_eq!(clear, CLEAR_TITLE);
-
-        let mut pop = String::new();
-        PopTitle.write_ansi(&mut pop).unwrap();
-        assert_eq!(pop, POP_TITLE);
-
-        let mut set = String::new();
-        SetWindowTitle("Editing notes.md")
-            .write_ansi(&mut set)
-            .unwrap();
-        assert_eq!(set, "\x1b]0;Editing notes.md\x07");
+        let mut disabled = Vec::new();
+        disable_input_modes(&mut disabled).unwrap();
+        let disabled = String::from_utf8(disabled).unwrap();
+        assert!(disabled.contains(POP_KITTY_KEYBOARD));
+        assert!(disabled.contains(DISABLE_IN_BAND_RESIZE));
+        assert!(disabled.contains(DISABLE_SHIFT_CLICK));
+        assert!(disabled.contains(DISABLE_SGR_MOUSE));
+        assert!(disabled.contains(DISABLE_BRACKETED_PASTE));
     }
 
     #[test]
@@ -475,9 +530,7 @@ mod tests {
         let mut last = None;
 
         let changed = sync_window_title_with(&mut last, "notes.md", |title| {
-            let mut seq = String::new();
-            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
-            emitted.push(seq);
+            emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
         .unwrap();
@@ -485,7 +538,6 @@ mod tests {
         assert_eq!(emitted, vec!["\x1b]0;Editing notes.md\x07"]);
         assert_eq!(last.as_deref(), Some("Editing notes.md"));
 
-        // Repeating the same filename emits nothing.
         emitted.clear();
         let changed = sync_window_title_with(&mut last, "notes.md", |_| {
             panic!("unchanged title must not emit")
@@ -494,11 +546,8 @@ mod tests {
         assert!(!changed);
         assert!(emitted.is_empty());
 
-        // Switching to a different filename emits the new title.
         let changed = sync_window_title_with(&mut last, "draft.md", |title| {
-            let mut seq = String::new();
-            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
-            emitted.push(seq);
+            emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
         .unwrap();
@@ -506,19 +555,14 @@ mod tests {
         assert_eq!(emitted, vec!["\x1b]0;Editing draft.md\x07"]);
         assert_eq!(last.as_deref(), Some("Editing draft.md"));
 
-        // Control characters are stripped before emitting OSC 0.
         emitted.clear();
         sync_window_title_with(&mut last, "a\x07b\x1bc.md", |title| {
-            let mut seq = String::new();
-            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
-            emitted.push(seq);
+            emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
         .unwrap();
         assert_eq!(emitted, vec!["\x1b]0;Editing abc.md\x07"]);
 
-        // An emit error leaves the cached title unchanged so a retry still
-        // writes.
         let err = sync_window_title_with(&mut last, "retry.md", |_| {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
         });
@@ -526,9 +570,7 @@ mod tests {
         assert_eq!(last.as_deref(), Some("Editing abc.md"));
         emitted.clear();
         let changed = sync_window_title_with(&mut last, "retry.md", |title| {
-            let mut seq = String::new();
-            SetWindowTitle(title).write_ansi(&mut seq).unwrap();
-            emitted.push(seq);
+            emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
         .unwrap();
@@ -537,63 +579,49 @@ mod tests {
     }
 
     #[test]
-    fn session_and_title_writers_match_active_crossterm_backend() {
-        #[cfg(windows)]
-        let ansi_supported = PushTitle.is_ansi_code_supported();
-        #[cfg(not(windows))]
-        let ansi_supported = true;
-
-        let mut push_out = Vec::new();
-        execute!(push_out, PushTitle).unwrap();
-        let push_out = String::from_utf8(push_out).unwrap();
-
+    fn session_and_title_writers_emit_expected_ansi_sequences() {
         let mut set_out = Vec::new();
         let mut last = None;
         let changed = sync_window_title(&mut set_out, &mut last, "notes.md").unwrap();
         assert!(changed);
-        let set_out = String::from_utf8(set_out).unwrap();
+        assert_eq!(
+            String::from_utf8(set_out).unwrap(),
+            "\x1b]0;Editing notes.md\x07"
+        );
 
         let mut restore_title_both = Vec::new();
-        queue_restore_title_sequences(&mut restore_title_both, true, true).unwrap();
-        let restore_title_both = String::from_utf8(restore_title_both).unwrap();
+        write_restore_title_sequences(&mut restore_title_both, true, true).unwrap();
+        assert_eq!(
+            String::from_utf8(restore_title_both).unwrap(),
+            format!("{CLEAR_TITLE}{POP_TITLE}")
+        );
 
-        if ansi_supported {
-            assert_eq!(push_out, PUSH_TITLE);
-            assert_eq!(set_out, "\x1b]0;Editing notes.md\x07");
-            assert_eq!(restore_title_both, format!("{CLEAR_TITLE}{POP_TITLE}"));
+        let mut entered = Vec::new();
+        write_enter_sequences(&mut entered).unwrap();
+        assert!(String::from_utf8(entered).unwrap().contains(PUSH_TITLE));
 
-            let mut entered = Vec::new();
-            write_enter_sequences(&mut entered).unwrap();
-            let entered = String::from_utf8(entered).unwrap();
-            assert!(entered.contains(PUSH_TITLE));
+        let mut restored_both = Vec::new();
+        write_restore_sequences(&mut restored_both, true, true).unwrap();
+        let restored_both = String::from_utf8(restored_both).unwrap();
+        let clear_pos = restored_both
+            .find(CLEAR_TITLE)
+            .expect("expected clear title fallback");
+        let pop_pos = restored_both
+            .find(POP_TITLE)
+            .expect("expected pop title sequence");
+        assert!(clear_pos < pop_pos);
 
-            let mut restored_both = Vec::new();
-            write_restore_sequences(&mut restored_both, true, true).unwrap();
-            let restored_both = String::from_utf8(restored_both).unwrap();
-            let clear_pos = restored_both
-                .find(CLEAR_TITLE)
-                .expect("expected clear title fallback");
-            let pop_pos = restored_both
-                .find(POP_TITLE)
-                .expect("expected pop title sequence");
-            assert!(clear_pos < pop_pos);
+        let mut restored_pop_only = Vec::new();
+        write_restore_sequences(&mut restored_pop_only, false, true).unwrap();
+        let restored_pop_only = String::from_utf8(restored_pop_only).unwrap();
+        assert!(!restored_pop_only.contains(CLEAR_TITLE));
+        assert!(restored_pop_only.contains(POP_TITLE));
 
-            let mut restored_pop_only = Vec::new();
-            write_restore_sequences(&mut restored_pop_only, false, true).unwrap();
-            let restored_pop_only = String::from_utf8(restored_pop_only).unwrap();
-            assert!(!restored_pop_only.contains(CLEAR_TITLE));
-            assert!(restored_pop_only.contains(POP_TITLE));
-
-            let mut restored_none = Vec::new();
-            write_restore_sequences(&mut restored_none, false, false).unwrap();
-            let restored_none = String::from_utf8(restored_none).unwrap();
-            assert!(!restored_none.contains(CLEAR_TITLE));
-            assert!(!restored_none.contains(POP_TITLE));
-        } else {
-            assert!(push_out.is_empty());
-            assert!(set_out.is_empty());
-            assert!(restore_title_both.is_empty());
-        }
+        let mut restored_none = Vec::new();
+        write_restore_sequences(&mut restored_none, false, false).unwrap();
+        let restored_none = String::from_utf8(restored_none).unwrap();
+        assert!(!restored_none.contains(CLEAR_TITLE));
+        assert!(!restored_none.contains(POP_TITLE));
     }
 
     #[test]
@@ -622,23 +650,19 @@ mod tests {
     }
 
     #[test]
-    fn poll_next_input_passes_right_click_events() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyModifiers;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
+    fn poll_next_input_passes_right_back_and_forward_click_events() {
         let mut store = ImageStore::default();
-        let right = Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Right),
-            column: 4,
-            row: 2,
-            modifiers: KeyModifiers::NONE,
-        });
-        let received =
-            poll_next_input_or_image(&mut store, false, |_| Ok(true), || Ok(right.clone()))
-                .unwrap();
-        assert_eq!(received, Some(right));
+        for button in [MouseButton::Right, MouseButton::Back, MouseButton::Forward] {
+            let click = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(button),
+                column: 4,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            });
+            let received =
+                poll_next_input_or_image(&mut store, false, |_| Ok(true), || Ok(click.clone()))
+                    .unwrap();
+            assert_eq!(received, Some(click));
+        }
     }
 }

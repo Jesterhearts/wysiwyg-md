@@ -322,9 +322,6 @@ impl Editor {
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::render::Screen;
     use crate::render::scaled;
@@ -334,6 +331,8 @@ mod tests {
     use crate::style::MATCH_STYLE;
     use crate::style::SELECTION_STYLE;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn find_highlights_matches_in_text_inline_code_tables_and_scaled_headings() {
@@ -370,7 +369,7 @@ mod tests {
             // non-active yellow match and inline code is selected in blue.
             let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find
                 .handle_key(
-                    crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    crate::terminal::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                     &rope,
                 )
             else {
@@ -468,7 +467,7 @@ mod tests {
         assert_eq!(first, 0..2);
         let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find
             .handle_key(
-                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                crate::terminal::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 &rope,
             )
         else {
@@ -571,7 +570,7 @@ mod tests {
 
         // Ctrl-N while Find is open switches tabs and searches the new tab.
         let crate::find::FindKey::Handled(next_tab) = find.handle_key(
-            crossterm::event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            crate::terminal::event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
             &tabs[active].document.text,
         ) else {
             panic!("expected tab switch");
@@ -593,8 +592,8 @@ mod tests {
 
     #[test]
     fn closing_find_and_closed_f3_keep_delimiters_and_list_digits_revealed() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let text = "_**bold**_ and **other**\n1. a\n1. b";
         let mut editor = crate::editor::Editor::new(
@@ -760,11 +759,11 @@ mod tests {
 
     #[test]
     fn clicking_and_dragging_revealed_markdown_after_find_keeps_targets_stationary() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new("note.md".into(), Document::new("**bold**".into()))],
@@ -924,11 +923,11 @@ mod tests {
 
     #[test]
     fn clicking_after_scrolling_away_from_find_match_does_not_snap_view_back() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = format!("alpha\n{}", "row\n".repeat(12));
         let mut editor = crate::editor::Editor::new(
@@ -985,8 +984,8 @@ mod tests {
 
     #[test]
     fn ctrl_x_cuts_selection_and_ctrl_h_replaces_single_and_all() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new(
@@ -1103,8 +1102,8 @@ mod tests {
 
     #[test]
     fn shift_enter_in_replace_field_navigates_backward() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1134,8 +1133,8 @@ mod tests {
 
     #[test]
     fn single_match_replace_advances_from_exact_replacement_end() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1161,8 +1160,8 @@ mod tests {
 
     #[test]
     fn undo_and_redo_replace_all_preserves_details_expansion_state() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1217,8 +1216,8 @@ mod tests {
 
     #[test]
     fn replace_before_combining_mark_stores_grapheme_snapped_origin() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {

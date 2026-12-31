@@ -1,8 +1,9 @@
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
 
 /// Minimum terminal width to lay out the shortcut sections in two columns.
 const TWO_COLUMN_MIN_WIDTH: u16 = 100;
@@ -270,6 +271,10 @@ pub const SECTIONS: &[Section] = &[
             Shortcut {
                 keys: "Scroll wheel",
                 action: "Scroll document or help pane",
+            },
+            Shortcut {
+                keys: "Back / Forward",
+                action: "Go back or forward in jump history",
             },
         ],
     },
@@ -807,9 +812,6 @@ fn push_split_word(
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
     use unicode_width::UnicodeWidthStr;
 
     use super::HelpKey;
@@ -819,6 +821,9 @@ mod tests {
     use super::SECTIONS;
     use super::TWO_COLUMN_MIN_WIDTH;
     use super::layout_rows;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
 
     fn key(
         code: KeyCode,

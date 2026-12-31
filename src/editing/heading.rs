@@ -1118,17 +1118,16 @@ fn existing_heading_prefix(
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn inserting_heading_on_empty_line_advances_caret_past_prefix() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1148,8 +1147,8 @@ mod tests {
 
     #[test]
     fn indented_headings_change_level_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1171,8 +1170,8 @@ mod tests {
 
     #[test]
     fn toggling_atx_heading_off_removes_valid_closing_hashes_only() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1205,8 +1204,8 @@ mod tests {
 
     #[test]
     fn empty_atx_headings_without_trailing_space_toggle_off() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1242,8 +1241,8 @@ mod tests {
 
     #[test]
     fn container_prefixes_preserved_when_toggling_headings() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1277,8 +1276,8 @@ mod tests {
 
     #[test]
     fn nested_list_headings_indented_four_plus_spaces_preserve_container() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1329,8 +1328,8 @@ mod tests {
 
     #[test]
     fn adding_heading_on_four_space_indented_paragraph_continuation() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1366,8 +1365,8 @@ mod tests {
 
     #[test]
     fn changing_or_toggling_setext_heading_removes_underline() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1401,10 +1400,11 @@ mod tests {
 
     #[test]
     fn footnote_prefixes_and_continuations_preserved_on_headings() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1461,11 +1461,12 @@ mod tests {
 
     #[test]
     fn multiline_setext_headings_preserve_full_body_across_changes() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1563,11 +1564,12 @@ mod tests {
 
     #[test]
     fn adding_heading_strips_only_parser_confirmed_container_prefixes() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1623,8 +1625,8 @@ mod tests {
 
     #[test]
     fn heading_shortcuts_are_no_ops_on_yaml_frontmatter() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1670,11 +1672,12 @@ mod tests {
 
     #[test]
     fn trailing_literal_hashes_escaped_when_adding_headings() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1762,10 +1765,11 @@ mod tests {
 
     #[test]
     fn toggling_atx_heading_off_escapes_exposed_block_markers() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1822,10 +1826,11 @@ mod tests {
 
     #[test]
     fn toggling_heading_off_validates_against_surrounding_blocks() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1909,10 +1914,11 @@ mod tests {
 
     #[test]
     fn heading_removal_inside_loose_lists_and_footnotes_preserves_structure() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1979,8 +1985,8 @@ mod tests {
 
     #[test]
     fn adding_heading_does_not_split_multiline_links_emphasis_or_code() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2013,11 +2019,12 @@ mod tests {
 
     #[test]
     fn converting_setext_heading_preserves_code_backslash_and_collapses_hard_break() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2070,10 +2077,11 @@ mod tests {
 
     #[test]
     fn adding_heading_strips_orphaned_hard_break_backslash() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2132,8 +2140,8 @@ mod tests {
 
     #[test]
     fn setext_bare_cr_line_endings_and_atx_heading_attributes_toggle_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {

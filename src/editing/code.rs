@@ -1185,18 +1185,17 @@ fn unwrap_code_span(selected: &str) -> Option<&str> {
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::markdown::Target;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn ctrl_e_chooses_longer_backtick_delimiter_for_embedded_backticks() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1229,8 +1228,8 @@ mod tests {
 
     #[test]
     fn ctrl_e_on_separator_between_code_spans_does_not_fuse_them() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1255,8 +1254,8 @@ mod tests {
 
     #[test]
     fn ctrl_e_across_paragraphs_formats_each_paragraph_separately() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1281,8 +1280,8 @@ mod tests {
 
     #[test]
     fn multiblock_ctrl_e_preserves_existing_code_span_boundaries() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1344,8 +1343,8 @@ mod tests {
 
     #[test]
     fn literal_backticks_inside_multi_backtick_code_span_not_unwrapped() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1389,8 +1388,8 @@ mod tests {
 
     #[test]
     fn ctrl_e_does_not_break_inline_link_boundaries_on_partial_selection() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1415,8 +1414,8 @@ mod tests {
 
     #[test]
     fn merging_existing_code_span_does_not_cross_into_adjacent_link() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1465,8 +1464,8 @@ mod tests {
 
     #[test]
     fn multiline_inline_code_wrapping_guards_triple_backtick_fence() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1492,8 +1491,8 @@ mod tests {
 
     #[test]
     fn merging_leading_plain_prefix_with_bold_or_code_span() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1536,10 +1535,11 @@ mod tests {
 
     #[test]
     fn removing_inline_code_escapes_syntax_triggering_content() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1612,8 +1612,8 @@ mod tests {
 
     #[test]
     fn ctrl_e_table_pipes_and_pipeless_row_structure() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {

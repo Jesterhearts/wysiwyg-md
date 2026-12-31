@@ -3,8 +3,8 @@ use std::io::Write;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
+
+use crate::terminal::write_move_to;
 
 const KITTY_CHUNK_BYTES: usize = 4096;
 
@@ -72,7 +72,7 @@ pub fn write_place_image(
     out: &mut impl Write,
     placement: KittyPlacement,
 ) -> io::Result<()> {
-    queue!(out, MoveTo(placement.screen_x, placement.screen_y))?;
+    write_move_to(out, placement.screen_x, placement.screen_y)?;
     if placement.z != 0 {
         write!(
             out,

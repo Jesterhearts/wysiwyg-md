@@ -1313,18 +1313,17 @@ pub(super) fn strip_trailing_line_end(
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::markdown::Target;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn yaml_frontmatter_collapses_expands_highlights_and_stays_at_document_start() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let text = "---\ntitle: Hello\ntags: [rust]\n---\n\n# Heading\n\nBody\n";
         let mut editor = crate::editor::Editor::new(
@@ -1624,10 +1623,10 @@ mod tests {
 
     #[test]
     fn html_anchor_wrapping_img_exposes_link_target_in_inline_and_block_html() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let mut cache = crate::markdown::SyntaxCache::default();
         let mut store = crate::images::ImageStore::synchronous();
@@ -1699,11 +1698,11 @@ mod tests {
     #[test]
     fn incremental_html_suppression_links_source_order_and_trailing_cr_image() {
         use crop::Rope;
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
 
         use crate::markdown::Preview;
         use crate::markdown::SyntaxCache;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let mut cache = SyntaxCache::default();
 

@@ -7,14 +7,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossterm::event;
-use crossterm::event::EnableBracketedPaste;
-use crossterm::event::EnableMouseCapture;
-use crossterm::event::Event;
-use crossterm::event::KeyboardEnhancementFlags;
-use crossterm::event::PushKeyboardEnhancementFlags;
-use crossterm::execute;
-
 use crate::cli::startup_path_key;
 use crate::clipboard;
 use crate::config;
@@ -40,14 +32,19 @@ use crate::style::Size;
 use crate::tabs;
 use crate::tabs::Tab;
 use crate::terminal::Capture;
-use crate::terminal::EnableShiftClick;
+use crate::terminal::EventSource;
+#[cfg(test)]
+use crate::terminal::FnEventSource;
 use crate::terminal::LoopEvent;
 use crate::terminal::TerminalCapabilities;
+use crate::terminal::TerminalInput;
 use crate::terminal::TerminalTheme;
+use crate::terminal::event::Event;
 use crate::terminal::mark_title_modified;
-use crate::terminal::poll_next_event;
+use crate::terminal::poll_next_event_from;
 use crate::terminal::sync_window_title;
-use crate::terminal::terminal_size;
+use crate::terminal::terminal_geometry;
+use crate::terminal::window_pixels;
 use crate::theme;
 
 mod dispatch;
@@ -1244,13 +1241,14 @@ fn toggled_task_marker(state: markdown::TaskState) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn step_editor<D, P, R, N>(
     editor: &mut Editor,
-    size: Size,
-    mut draw_fn: D,
-    mut poll_fn: P,
+    mut size: Size,
+    draw_fn: D,
+    poll_fn: P,
     read_fn: R,
-    mut now_fn: N,
+    now_fn: N,
 ) -> io::Result<bool>
 where
     D: FnMut(&mut Editor, &layout::Page<'_>, usize, u16, u16, &render::TabBar) -> io::Result<()>,
@@ -1258,7 +1256,24 @@ where
     R: FnMut() -> io::Result<Event>,
     N: FnMut() -> Instant,
 {
-    let queued = poll_fn(Duration::ZERO)?;
+    let mut source = FnEventSource { poll_fn, read_fn };
+    step_editor_with_source(editor, &mut size, draw_fn, &mut source, now_fn)
+}
+
+fn step_editor_with_source<D, S, N>(
+    editor: &mut Editor,
+    size: &mut Size,
+    mut draw_fn: D,
+    source: &mut S,
+    mut now_fn: N,
+) -> io::Result<bool>
+where
+    D: FnMut(&mut Editor, &layout::Page<'_>, usize, u16, u16, &render::TabBar) -> io::Result<()>,
+    S: EventSource + ?Sized,
+    N: FnMut() -> Instant,
+{
+    let current_size = *size;
+    let queued = source.poll(Duration::ZERO)?;
     // Preserve existing image geometry while a mouse drag is active or while
     // additional terminal input is already queued so filesystem changes cannot
     // shift click targets before queued input drains.
@@ -1266,21 +1281,21 @@ where
     editor.images.set_gesture_frozen(freeze_images);
     // Surface already-polled open errors without draining worker completions
     // here: decode completions wait until queued terminal input has been
-    // drained inside `poll_next_event`.
+    // drained inside `poll_next_event_from`.
     editor.apply_pending_open_error();
     let bar = render::TabBar::new_with_theme(
         &editor.tabs,
         editor.active,
         editor.first_visible,
-        size.width,
-        size.height,
+        current_size.width,
+        current_size.height,
         &editor.color_theme,
     );
-    let height = size
+    let height = current_size
         .height
-        .saturating_sub(editor.footer_height(size.height, bar.height()) + bar.height());
+        .saturating_sub(editor.footer_height(current_size.height, bar.height()) + bar.height());
     let view = layout::View {
-        width: size.width,
+        width: current_size.width,
         height,
         kitty: editor.kitty,
         explicit_width: editor.explicit_width,
@@ -1344,15 +1359,14 @@ where
         tab.top = page.anchor(resolved);
         top = resolved;
     }
-    draw_fn(editor, &page, top, size.width, height, &bar)?;
+    draw_fn(editor, &page, top, current_size.width, height, &bar)?;
     let defer_images = editor.is_dragging();
     let drag_scroll_at = editor.drag_scroll_deadline();
-    match poll_next_event(
+    match poll_next_event_from(
         &mut editor.images,
         defer_images,
         drag_scroll_at,
-        poll_fn,
-        read_fn,
+        source,
         &mut now_fn,
     )? {
         LoopEvent::ImageUpdate => Ok(false),
@@ -1361,10 +1375,23 @@ where
             Ok(false)
         }
         LoopEvent::Input(input) => {
-            if matches!(input, Event::Resize(..)) {
-                editor.cell = images::CellSize::detect();
+            if let Event::Resize {
+                width,
+                height,
+                pixels,
+            } = input
+            {
+                // Update cell pixel metrics when pixel geometry is reported,
+                // falling back to platform pixel lookup if a mode 2048 report
+                // omitted pixel dimensions.
+                if let Some(ws) = pixels.or_else(window_pixels) {
+                    editor.cell = images::CellSize::from_window_pixels(ws);
+                }
+                if width > 0 && height > 0 {
+                    *size = Size::new(width, height);
+                }
             }
-            let quit = editor.dispatch(input, &bar, view, size.height, page, top, now_fn());
+            let quit = editor.dispatch(input, &bar, view, current_size.height, page, top, now_fn());
             Ok(quit)
         }
     }
@@ -1381,21 +1408,9 @@ pub fn edit(
     format: config::FormatConfig,
     color_theme: theme::Theme,
 ) -> io::Result<()> {
-    let keyboard_enhancement = execute!(
-        io::stdout(),
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .is_ok();
-    let mut capture = Capture {
-        kitty_graphics: caps.graphics,
-        keyboard_enhancement,
-    };
-    execute!(
-        io::stdout(),
-        EnableMouseCapture,
-        EnableShiftClick,
-        EnableBracketedPaste
-    )?;
+    let mut capture = Capture::enter(caps.graphics)?;
+    let (mut size, initial_pixels) = terminal_geometry()?;
+    let mut input = TerminalInput::open()?;
     let mut editor = Editor::with_session_config(
         tabs,
         caps,
@@ -1406,15 +1421,20 @@ pub fn edit(
         format,
         color_theme,
     );
-    editor.cell = images::CellSize::detect();
+    editor.cell = initial_pixels.map_or_else(
+        images::CellSize::default,
+        images::CellSize::from_window_pixels,
+    );
     let mut screen = render::Screen::new(0, 0);
     let mut last_title = None;
     loop {
-        capture.kitty_graphics |= editor.kitty_graphics;
-        let size = terminal_size()?;
-        let quit = step_editor(
+        if editor.kitty_graphics {
+            capture.mark_kitty_graphics();
+        }
+        let draw_size = size;
+        let quit = step_editor_with_source(
             &mut editor,
-            size,
+            &mut size,
             |editor, page, top, width, height, bar| {
                 if sync_window_title(
                     &mut io::stdout(),
@@ -1426,9 +1446,9 @@ pub fn edit(
                 let kitty_graphics = editor.kitty_graphics;
                 let clear_kitty_graphics = std::mem::take(&mut editor.pending_kitty_cleanup);
                 let curly_underlines = editor.curly_underlines;
-                let footer_rows = editor.footer_height(size.height, bar.height());
-                let context_menu = editor.context_menu.view(size.width, size.height);
-                let palette_view = editor.palette.view(size.width, size.height);
+                let footer_rows = editor.footer_height(draw_size.height, bar.height());
+                let context_menu = editor.context_menu.view(draw_size.width, draw_size.height);
+                let palette_view = editor.palette.view(draw_size.width, draw_size.height);
                 let color_theme = &editor.color_theme;
                 let draw_options = render::DrawOptions {
                     kitty_graphics,
@@ -1439,10 +1459,10 @@ pub fn edit(
                     theme: color_theme,
                 };
                 if editor.help.is_open() {
-                    let help_view = editor.help.view(size.width, size.height);
+                    let help_view = editor.help.view(draw_size.width, draw_size.height);
                     render::draw_help(
                         &mut screen,
-                        size,
+                        draw_size,
                         &help_view,
                         kitty_graphics,
                         clear_kitty_graphics,
@@ -1454,7 +1474,7 @@ pub fn edit(
                         render::SaveBar::new_with_theme(&editor.save_as.view(), width, color_theme);
                     render::draw_with_options(
                         &mut screen,
-                        size,
+                        draw_size,
                         page,
                         top,
                         height,
@@ -1472,7 +1492,7 @@ pub fn edit(
                     );
                     render::draw_with_options(
                         &mut screen,
-                        size,
+                        draw_size,
                         page,
                         top,
                         height,
@@ -1486,7 +1506,7 @@ pub fn edit(
                     let status = editor.status_for(link);
                     render::draw_with_options(
                         &mut screen,
-                        size,
+                        draw_size,
                         page,
                         top,
                         height,
@@ -1497,14 +1517,7 @@ pub fn edit(
                     )
                 }
             },
-            // Startup probing blocks until the terminal's DA1 sentinel arrives
-            // (see `terminal::probe`), so Crossterm owns all post-startup input
-            // directly. Relying on Crossterm's input decoder rather than
-            // keeping a custom raw TTY escape/keyboard/mouse/paste/SIGWINCH
-            // reader in front of it is intentional and matches the previous
-            // post-handoff behavior.
-            event::poll,
-            event::read,
+            &mut input,
             Instant::now,
         )?;
         if quit {
@@ -1518,20 +1531,19 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::images::write_test_png;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn eof_scroll_clamp_prevents_upward_scroll_and_keeps_resize_clicks_fixed() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
 
@@ -1608,7 +1620,7 @@ mod tests {
                 row: 0,
                 modifiers: KeyModifiers::NONE,
             }),
-            Event::Key(crossterm::event::KeyEvent::new(
+            Event::Key(crate::terminal::event::KeyEvent::new(
                 KeyCode::Esc,
                 KeyModifiers::NONE,
             )),
@@ -1656,7 +1668,7 @@ mod tests {
         // Start at Ctrl-End in a 5-row terminal (4 body rows), render so top
         // scrolls to line6, then resize to 12 rows.
         click_ed.send(
-            Event::Key(crossterm::event::KeyEvent::new(
+            Event::Key(crate::terminal::event::KeyEvent::new(
                 KeyCode::End,
                 KeyModifiers::CONTROL,
             )),
@@ -1665,7 +1677,7 @@ mod tests {
             Instant::now(),
         );
         click_ed.send(
-            Event::Key(crossterm::event::KeyEvent::new(
+            Event::Key(crate::terminal::event::KeyEvent::new(
                 KeyCode::Esc,
                 KeyModifiers::NONE,
             )),
@@ -1686,7 +1698,7 @@ mod tests {
                 row: 0,
                 modifiers: KeyModifiers::NONE,
             }),
-            Event::Key(crossterm::event::KeyEvent::new(
+            Event::Key(crate::terminal::event::KeyEvent::new(
                 KeyCode::Char('X'),
                 KeyModifiers::NONE,
             )),
@@ -1716,11 +1728,11 @@ mod tests {
 
     #[test]
     fn editor_stdin_ephemeral_quit_and_save_as_lifecycle() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
@@ -1862,8 +1874,8 @@ mod tests {
 
     #[test]
     fn editor_save_as_ctrl_o_overwrites_and_attaches_path() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("overwrite.md");
@@ -1893,8 +1905,8 @@ mod tests {
 
     #[test]
     fn ctrl_r_reloads_document_confirms_dirty_edits_and_refreshes_images() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let note_path = dir.path().join("note.md");
@@ -2028,8 +2040,8 @@ mod tests {
 
     #[test]
     fn reload_normalizes_multibyte_cursor_and_scroll_offsets() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("utf8.md");
@@ -2077,8 +2089,8 @@ mod tests {
             crate::editor::Editor::new(vec![Tab::new(path, Document::new(wrapped))], false);
         for _ in 0..3 {
             wrap_ed.send(
-                Event::Mouse(crossterm::event::MouseEvent {
-                    kind: crossterm::event::MouseEventKind::ScrollDown,
+                Event::Mouse(crate::terminal::event::MouseEvent {
+                    kind: crate::terminal::event::MouseEventKind::ScrollDown,
                     column: 0,
                     row: 0,
                     modifiers: KeyModifiers::NONE,
@@ -2101,8 +2113,8 @@ mod tests {
 
     #[test]
     fn in_editor_new_tab_open_file_tab_completion_and_save_as() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("alpha.md");
@@ -2189,8 +2201,8 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let alpha = dir.path().join("alpha.md");
@@ -2270,12 +2282,12 @@ mod tests {
     fn f8_toggles_centered_prose_mode_and_preserves_scroll_and_wrap_width() {
         use std::num::NonZeroU16;
 
-        use crossterm::event::Event;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::KeyModifiers;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::KeyModifiers;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text: String = (0..30)
             .map(|i| format!("Paragraph line {i:02} with several words.\n"))
@@ -2573,10 +2585,10 @@ mod tests {
         use std::num::NonZeroU16;
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::KeyModifiers;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::KeyModifiers;
 
         let mut ed = crate::editor::Editor::with_config(
             vec![Tab::new(

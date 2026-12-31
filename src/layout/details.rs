@@ -285,20 +285,19 @@ fn build_footer_row<'a>(
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn details_blocks_collapse_expand_nest_and_support_click_keyboard_and_find() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = concat!(
             "intro [jump](#secret)\n",
@@ -606,8 +605,8 @@ mod tests {
 
     #[test]
     fn right_and_left_arrows_cross_collapsed_details_blocks() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let text = "a\n<details>\n<summary>Fold</summary>\nhidden\n</details>\nafter";
         let mut editor = crate::editor::Editor::new(
@@ -663,11 +662,11 @@ mod tests {
 
     #[test]
     fn undo_and_redo_rebase_details_open_state() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "top\n<details>\n<summary>First</summary>\nBody\n</details>\n";
         let mut editor = crate::editor::Editor::new(
@@ -750,8 +749,8 @@ mod tests {
 
     #[test]
     fn find_expands_collapsed_yaml_frontmatter_without_html_tags() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let text = "---\ntitle: Secret\n---\n\nBody\n";
         let mut editor = crate::editor::Editor::new(

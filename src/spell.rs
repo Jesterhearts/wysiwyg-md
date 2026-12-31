@@ -133,14 +133,6 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    use crossterm::event::Event;
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
-    use crossterm::event::MouseButton;
-    use crossterm::event::MouseEvent;
-    use crossterm::event::MouseEventKind;
-
     use super::SpellChecker;
     use crate::document::Document;
     use crate::editor::Editor;
@@ -150,6 +142,13 @@ mod tests {
     use crate::tabs::Tab;
     use crate::terminal::TerminalCapabilities;
     use crate::terminal::TerminalTheme;
+    use crate::terminal::event::Event;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
+    use crate::terminal::event::MouseButton;
+    use crate::terminal::event::MouseEvent;
+    use crate::terminal::event::MouseEventKind;
 
     fn test_editor(
         text: &str,

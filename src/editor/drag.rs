@@ -262,11 +262,10 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn drag_to_bottom_and_top_scrolls_viewport_and_extends_selection() {
@@ -274,10 +273,10 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text: String = (0..60).map(|i| format!("line {i:02} body\n")).collect();
         let line_len = "line 00 body\n".len();
@@ -411,10 +410,10 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text: String = (0..25).map(|i| format!("row {i:02} content\n")).collect();
         let line_len = "row 00 content\n".len();
@@ -506,10 +505,10 @@ mod tests {
 
     #[test]
     fn horizontal_drag_on_top_row_without_tab_bar_does_not_scroll() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text: String = (0..20)
             .map(|i| format!("line {i:02} alpha beta\n"))
@@ -573,10 +572,10 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text: String = (0..30).map(|i| format!("line {i:02} abcdefgh\n")).collect();
         let line_len = "line 00 abcdefgh\n".len();
@@ -674,11 +673,11 @@ mod tests {
 
     #[test]
     fn drag_scroll_crosses_scaled_heading_and_cancels_on_key() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "line 0\nline 1\nline 2\nline 3\n# Big\nline 5";
         let mut editor = crate::editor::Editor::new(
@@ -746,10 +745,10 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text: String = (0..20)
             .map(|i| format!("alpha{i:02} beta{i:02} gamma{i:02}\n"))
@@ -905,10 +904,10 @@ mod tests {
 
     #[test]
     fn double_click_drag_stops_at_wrapped_row_end_for_wide_glyph_margin_and_auto_scroll() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let t1 = now + Duration::from_millis(50);

@@ -1,12 +1,11 @@
 use std::num::NonZeroU16;
 use std::ops::Range;
 
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
-
 use crate::line_input::LineInput;
 use crate::style::Rect;
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
 
 mod commands;
 
@@ -765,10 +764,6 @@ fn clamp_scroll(
 mod tests {
     use std::num::NonZeroU16;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
-
     use super::CommandPalette;
     use super::ConfigSnapshot;
     use super::EditorCommand;
@@ -778,6 +773,9 @@ mod tests {
     use super::PaletteOutcome;
     use super::ValuePromptKind;
     use crate::config::KittyMode;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
 
     fn sample_config() -> ConfigSnapshot {
         ConfigSnapshot {
@@ -968,11 +966,6 @@ mod tests {
     fn editor_ctrl_p_updates_session_config_runs_commands_and_preserves_scroll() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::config::ProseConfig;
         use crate::document::Document;
         use crate::editor::Editor;
@@ -981,6 +974,10 @@ mod tests {
         use crate::tabs::Tab;
         use crate::terminal::TerminalCapabilities;
         use crate::terminal::TerminalTheme;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let body = (0..30)
@@ -1044,7 +1041,7 @@ mod tests {
         assert!(!editor.follow);
 
         // Resize while palette is open keeps palette open and preserves scroll.
-        editor.send(Event::Resize(90, 18), 80, 14, now);
+        editor.send(Event::resize(90, 18), 80, 14, now);
         assert!(editor.palette.is_open());
         assert!(editor.scrolled);
 
@@ -1336,15 +1333,14 @@ mod tests {
     fn palette_history_navigation_spelling_from_scrolled_view_and_tiny_terminal_guard() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::spell::SpellChecker;
         use crate::tabs::Tab;
         use crate::terminal::TerminalCapabilities;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
 
@@ -1467,7 +1463,7 @@ mod tests {
             now,
         );
         assert!(editor.palette.is_open());
-        editor.send(Event::Resize(20, 14), 80, 14, now);
+        editor.send(Event::resize(20, 14), 80, 14, now);
         assert!(!editor.palette.is_open());
         assert!(editor.status().contains("24x5"));
         assert!(editor.scrolled);
@@ -1559,12 +1555,11 @@ mod tests {
     fn clipboard_errors_surface_inside_palette_in_both_commands_and_value_prompt() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-
         use crate::clipboard::Clipboard;
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
 
         let now = Instant::now();
         let mut editor = Editor::new(
@@ -1641,11 +1636,10 @@ mod tests {
     fn palette_format_commands_and_config_prompts_work_end_to_end() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
 
         let now = Instant::now();
         let raw = "Title\n===\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa\n";
@@ -1826,11 +1820,10 @@ mod tests {
         use std::fs;
         use std::time::Instant;
 
-        use crossterm::event::Event;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.md");
@@ -1935,13 +1928,12 @@ mod tests {
         use std::num::NonZeroU16;
         use std::time::Instant;
 
-        use crossterm::event::Event;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::navigation::Location;
         use crate::selection::Selection;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
 
         let initial = "First   very   long   paragraph   that   wraps   onto   multiple   \
                        lines.\n\n<details>\n<summary>Info</summary>\n\nInterior anchor \

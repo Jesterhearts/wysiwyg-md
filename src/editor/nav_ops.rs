@@ -232,19 +232,18 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::Event;
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
-    use crossterm::event::MouseButton;
-    use crossterm::event::MouseEvent;
-    use crossterm::event::MouseEventKind;
-
     use crate::document::Document;
     use crate::editor::Editor;
     use crate::navigation::ROAM_LINE_THRESHOLD;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::Event;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
+    use crate::terminal::event::MouseButton;
+    use crate::terminal::event::MouseEvent;
+    use crate::terminal::event::MouseEventKind;
 
     fn send_key(
         editor: &mut Editor,
@@ -1006,5 +1005,165 @@ mod tests {
         assert_eq!(find_ed.tabs[0].selection.cursor, 3);
         alt_right(&mut find_ed, now);
         assert_eq!(find_ed.tabs[0].selection.cursor, find_text.len());
+    }
+
+    fn mouse_nav(
+        editor: &mut Editor,
+        button: MouseButton,
+        column: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+        now: Instant,
+    ) {
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(button),
+                column,
+                row,
+                modifiers,
+            }),
+            60,
+            12,
+            now,
+        );
+    }
+
+    #[test]
+    fn mouse_back_and_forward_navigate_history_ignore_modifiers_and_respect_modals() {
+        let now = Instant::now();
+        let text = "intro [^note] and end\n\nline 2\n\n[^note]: body";
+        let mut editor = Editor::new(
+            vec![
+                Tab::new("one.md".into(), Document::new(text.into())),
+                Tab::new("two.md".into(), Document::new("second tab".into())),
+            ],
+            false,
+        );
+
+        // Click footnote reference [^note] on body row 0 (screen row 1 with tab
+        // bar) col 7.
+        click(&mut editor, 7, 1, KeyModifiers::NONE, now);
+        let def_offset = text.find("[^note]:").unwrap();
+        assert_eq!(editor.tabs[0].selection, Selection::at(def_offset));
+
+        // Unmodified mouse Back returns to the reference; Forward with Shift
+        // and Ctrl modifiers still navigates forward (modifiers ignored).
+        mouse_nav(
+            &mut editor,
+            MouseButton::Back,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        let saved_ref = editor.tabs[0].selection.cursor;
+        assert!(saved_ref < def_offset);
+
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            0,
+            0,
+            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(def_offset));
+
+        // Back button over the tab bar (row 0) still navigates back, and with
+        // Alt modifier still works.
+        mouse_nav(&mut editor, MouseButton::Back, 2, 0, KeyModifiers::ALT, now);
+        assert_eq!(editor.tabs[0].selection.cursor, saved_ref);
+
+        // Modal overlays and prompts block mouse Back/Forward just like
+        // Alt-Left/Alt-Right.
+        send_key(&mut editor, KeyCode::F(1), KeyModifiers::NONE, now);
+        assert!(editor.help.is_open());
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.cursor, saved_ref);
+        send_key(&mut editor, KeyCode::Esc, KeyModifiers::NONE, now);
+
+        send_key(&mut editor, KeyCode::Char('p'), KeyModifiers::CONTROL, now);
+        assert!(editor.palette.is_open());
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.cursor, saved_ref);
+        send_key(&mut editor, KeyCode::Esc, KeyModifiers::NONE, now);
+
+        send_key(&mut editor, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+        assert!(editor.find.is_open());
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(editor.find.is_open());
+        assert_eq!(editor.tabs[0].selection.cursor, saved_ref);
+        send_key(&mut editor, KeyCode::Esc, KeyModifiers::NONE, now);
+
+        send_key(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL, now);
+        assert!(editor.save_as.is_open());
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(editor.save_as.is_open());
+        assert_eq!(editor.tabs[0].selection.cursor, saved_ref);
+        send_key(&mut editor, KeyCode::Esc, KeyModifiers::NONE, now);
+
+        // Right-click opens context menu; Forward stays inactive while open.
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            60,
+            12,
+            now,
+        );
+        assert!(editor.context_menu.is_open());
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(editor.context_menu.is_open());
+        assert_eq!(editor.tabs[0].selection.cursor, saved_ref);
+        send_key(&mut editor, KeyCode::Esc, KeyModifiers::NONE, now);
+
+        // After closing overlays, mouse Forward navigates again.
+        mouse_nav(
+            &mut editor,
+            MouseButton::Forward,
+            4,
+            2,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection, Selection::at(def_offset));
     }
 }

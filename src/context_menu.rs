@@ -10,10 +10,11 @@
 
 use std::ops::Range;
 
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
 use unicode_width::UnicodeWidthStr;
+
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
 
 /// Inline formatting style toggled from the selection right-click menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -605,15 +606,14 @@ fn enabled_item(
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
-
     use super::ContextMenu;
     use super::ContextMenuAction;
     use super::ContextMenuCommand;
     use super::ContextMenuKey;
     use super::InlineStyle;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -758,17 +758,16 @@ mod tests {
     fn selection_right_click_menu_runs_copy_cut_paste_and_all_style_toggles() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::selection::Selection;
         use crate::spell::SpellChecker;
         use crate::tabs::Tab;
         use crate::terminal::TerminalCapabilities;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let right_click = |column: u16, row: u16| {
@@ -910,14 +909,13 @@ mod tests {
     fn general_right_click_menu_runs_paste_save_undo_redo_and_respects_boundaries() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let right_click = |column: u16, row: u16| {
@@ -1107,14 +1105,13 @@ mod tests {
     fn right_click_during_active_edge_drag_stops_drag_and_cancels_scroll_timer() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let text = (0..40)
@@ -1172,15 +1169,14 @@ mod tests {
     fn undersized_viewport_refuses_to_open_truncated_context_menu() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::selection::Selection;
         use crate::tabs::Tab;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let mut ed = Editor::new(
@@ -1227,17 +1223,16 @@ mod tests {
     fn bracketed_paste_applies_in_menus_with_paste_and_dismisses_spell_menu() {
         use std::time::Instant;
 
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
         use crate::document::Document;
         use crate::editor::Editor;
         use crate::selection::Selection;
         use crate::spell::SpellChecker;
         use crate::tabs::Tab;
         use crate::terminal::TerminalCapabilities;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let now = Instant::now();
         let right_click = |column: u16, row: u16| {

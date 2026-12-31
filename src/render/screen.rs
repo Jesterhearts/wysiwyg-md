@@ -3,8 +3,6 @@ use std::io::Write;
 use std::ops::Index;
 use std::ops::IndexMut;
 
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -14,6 +12,7 @@ use crate::style::Effects;
 use crate::style::RESET_UNDERLINE_COLOR;
 use crate::style::Reset;
 use crate::style::Style;
+use crate::terminal::write_move_to;
 
 /// Returns the terminal cell width of a single grapheme cluster for the cell
 /// grid and UI text measurement.
@@ -465,7 +464,7 @@ pub(crate) fn flush_screen(
             }
             let w = u16::from(cell.width.max(1));
             if cursor_pos != Some((x, y)) {
-                queue!(out, MoveTo(x, y))?;
+                write_move_to(out, x, y)?;
             }
             if cell.style != current_style {
                 write_style_transition(out, current_style, cell.style)?;

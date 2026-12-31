@@ -1363,9 +1363,6 @@ mod tests {
         assert_eq!(page.resolve(anchor), 0);
     }
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::History;
     use crate::editor::Action;
     use crate::editor::key_action;
@@ -1375,6 +1372,8 @@ mod tests {
     use crate::selection::Clicks;
     use crate::tabs::Tab;
     use crate::tabs::follow;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn large_note_jumps_keep_global_offsets_and_markdown_context() {
@@ -1515,9 +1514,9 @@ mod tests {
 
     #[test]
     fn backward_drag_across_scaled_rows_replaces_the_source_range() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
 
         let mut document = Document::new("# abcdef\r\n界z".into());
         let mut selection = Selection::at(document.source().len());

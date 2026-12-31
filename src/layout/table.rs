@@ -657,9 +657,6 @@ fn wrap_at(
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::editor::Action;
     use crate::editor::key_action;
     use crate::layout::test_layout as layout;
@@ -667,6 +664,8 @@ mod tests {
     use crate::markdown::Target;
     use crate::selection::Selection;
     use crate::style::Effects;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn table_alignment_positions_headers_and_body_by_display_width() {
@@ -1086,7 +1085,7 @@ mod tests {
             );
             let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(next)) = find_dash
                 .handle_key(
-                    crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    crate::terminal::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                     &comp_rope,
                 )
             else {

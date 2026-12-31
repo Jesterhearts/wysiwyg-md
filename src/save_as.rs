@@ -3,13 +3,13 @@ use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::selection::word_delete_range;
 use crate::selection::word_jump;
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
 
 const DEFAULT_PATH: &str = "untitled.md";
 const MAX_PATH_BYTES: usize = 4096;
@@ -642,7 +642,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn path_completion_follows_directory_symlinks_and_appends_slash() {
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real_dir");

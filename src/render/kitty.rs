@@ -1,11 +1,6 @@
 use std::io;
 use std::io::Write;
 
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::terminal::Clear;
-use crossterm::terminal::ClearType;
-
 use super::Screen;
 use super::glyph_style;
 use super::screen::reset_style;
@@ -22,6 +17,8 @@ use crate::markdown::Script;
 use crate::style::Rect;
 use crate::style::Reset;
 use crate::style::Style;
+use crate::terminal::write_clear_current_line;
+use crate::terminal::write_move_to;
 use crate::theme::Theme;
 use crate::theme::fg_style;
 
@@ -31,7 +28,8 @@ pub(super) fn clear_screen_preserving_images(
 ) -> io::Result<()> {
     write!(out, "{Reset}")?;
     for y in 0..rows {
-        queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
+        write_move_to(out, 0, y)?;
+        write_clear_current_line(out)?;
     }
     Ok(())
 }
@@ -366,7 +364,7 @@ pub(crate) fn unscaled_osc66_excluding(
             write_style_transition(out, current_style.unwrap_or_default(), style)?;
             current_style = Some(style);
         }
-        queue!(out, MoveTo(glyph.x, y))?;
+        write_move_to(out, glyph.x, y)?;
         match (glyph.script, glyph.explicit_width) {
             (Some(script), Some(explicit)) => write!(
                 out,
@@ -414,7 +412,7 @@ pub(crate) fn scaled_excluding(
             current_style = Some(style);
         }
         let fraction = heading_fraction(row.heading, glyph.script);
-        queue!(out, MoveTo(glyph.x, y))?;
+        write_move_to(out, glyph.x, y)?;
         if let Some(explicit) = glyph.explicit_width {
             write!(
                 out,
@@ -771,7 +769,7 @@ mod tests {
 
     #[test]
     fn resize_event_without_grid_clear_preserves_transmitted_image_state() {
-        use crossterm::event::Event;
+        use crate::terminal::event::Event;
 
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(80, 60, image::Rgba([90, 40, 130, 255]));
@@ -827,7 +825,7 @@ mod tests {
 
         // Receiving Event::Resize must not clear transmitted flags because
         // Kitty draws clear line-by-line (CSI 2K) instead of CSI 2J.
-        editor.send(Event::Resize(60, 12), 60, 12, now);
+        editor.send(Event::resize(60, 12), 60, 12, now);
         assert!(editor.images.image_data(id).unwrap().3);
     }
 
@@ -950,13 +948,13 @@ mod tests {
     fn explicit_width_checkbox_toggles_on_both_cells_moves_cursor_cleanly_and_emits_osc66() {
         use std::time::Duration;
 
-        use crossterm::event::Event;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::KeyModifiers;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::KeyModifiers;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "- [ ] Todo\n- [x] Done\n";
         let caps = crate::terminal::TerminalCapabilities {

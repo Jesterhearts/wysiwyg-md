@@ -2,12 +2,13 @@ use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossterm::event::KeyModifiers;
-use crossterm::event::MouseButton;
-use crossterm::event::MouseEvent;
-use crossterm::event::MouseEventKind;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::terminal::event::KeyModifiers;
+use crate::terminal::event::MouseButton;
+use crate::terminal::event::MouseEvent;
+use crate::terminal::event::MouseEventKind;
 
 mod drag_scroll;
 
@@ -760,21 +761,20 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use super::Clicks;
     use super::Selection;
     use crate::editor::Action;
     use crate::editor::key_action;
     use crate::layout::test_layout as layout;
     use crate::layout::test_selected_layout as selected_layout;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn repeated_click_after_navigation_ignores_the_new_document() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
 
         let mut clicks = Clicks::default();
         let start = Instant::now();
@@ -810,9 +810,9 @@ mod tests {
 
     #[test]
     fn ctrl_click_keeps_press_modifiers_and_drag_cancels_navigation() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
 
         let text = "[go](file.md)";
         let page = layout(text, 0, 30, 3, false);
@@ -880,9 +880,9 @@ mod tests {
 
     #[test]
     fn repeated_clicks_keep_the_first_target_when_markers_appear() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
         let source = "before\r\n \r\n**cafe\u{301}** here\r\nnext\r\n\r\nafter";
         let mut selection = Selection::default();
         let mut clicks = Clicks::default();
@@ -1020,9 +1020,9 @@ mod tests {
 
     #[test]
     fn double_click_drag_extends_selection_word_by_word_in_both_directions() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
 
         let text = "alpha beta gamma delta";
         let page = layout(text, 0, 40, 3, false);
@@ -1107,9 +1107,9 @@ mod tests {
 
     #[test]
     fn double_click_drag_handles_line_breaks_eof_coalesced_release_and_graphemes() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
 
         // Line breaks (LF and CRLF), blank lines, and dragging past EOL.
         for nl in ["\n", "\r\n"] {
@@ -1241,9 +1241,9 @@ mod tests {
 
     #[test]
     fn shift_click_extends_from_anchor_supports_drag_and_blocks_multi_clicks() {
-        use crossterm::event::MouseButton::Left;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind::*;
+        use crate::terminal::event::MouseButton::Left;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind::*;
 
         let text = "alpha beta gamma delta";
         let page = layout(text, 0, 40, 3, false);

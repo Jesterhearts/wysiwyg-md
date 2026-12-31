@@ -727,17 +727,16 @@ fn shift_after_replace(
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn smart_enter_and_tab_continue_exit_and_indent_lists_and_quotes() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -826,8 +825,8 @@ mod tests {
 
     #[test]
     fn list_contained_fenced_code_blocks_disable_smart_enter_and_tab() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -850,8 +849,8 @@ mod tests {
 
     #[test]
     fn tab_on_ordered_list_item_indents_to_nest_under_parent() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -899,8 +898,8 @@ mod tests {
 
     #[test]
     fn outdent_across_continuation_line_aligns_with_enclosing_parent() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -924,8 +923,8 @@ mod tests {
 
     #[test]
     fn enter_on_quoted_and_list_opening_fence_lines() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -953,8 +952,8 @@ mod tests {
 
     #[test]
     fn parsed_fence_context_and_unrelated_paragraph_stop_indent_scan() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -995,8 +994,8 @@ mod tests {
 
     #[test]
     fn indented_code_and_thematic_breaks_suppress_smart_list_edits() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1018,8 +1017,8 @@ mod tests {
 
     #[test]
     fn padded_list_markers_compute_actual_content_column() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1051,8 +1050,8 @@ mod tests {
 
     #[test]
     fn ordered_task_lists_continue_unchecked_and_exit_when_empty() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1080,8 +1079,8 @@ mod tests {
 
     #[test]
     fn indented_code_block_suppresses_tab_list_indentation() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1101,8 +1100,8 @@ mod tests {
 
     #[test]
     fn raw_html_blocks_and_yaml_frontmatter_suppress_smart_list_continuation() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1136,8 +1135,8 @@ mod tests {
 
     #[test]
     fn tab_and_shift_tab_on_multibyte_utf8_list_selection() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1164,8 +1163,8 @@ mod tests {
 
     #[test]
     fn outdenting_tab_indented_child_removes_only_parent_columns() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1189,8 +1188,8 @@ mod tests {
 
     #[test]
     fn empty_task_marker_without_trailing_space_clears_on_enter() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1227,8 +1226,8 @@ mod tests {
 
     #[test]
     fn smart_enter_continues_innermost_nested_container() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1257,8 +1256,8 @@ mod tests {
 
     #[test]
     fn smart_enter_and_list_indent_suppressed_in_multiline_inline_code() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1287,8 +1286,8 @@ mod tests {
 
     #[test]
     fn non_list_numbered_or_empty_marker_after_paragraph_not_continued() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1316,8 +1315,8 @@ mod tests {
 
     #[test]
     fn list_indented_blockquotes_continue_and_exit_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1423,8 +1422,8 @@ mod tests {
 
     #[test]
     fn smart_enter_continues_multiline_formatted_list_items() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1535,8 +1534,8 @@ mod tests {
 
     #[test]
     fn smart_enter_nested_and_quoted_multiline_list_items() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1724,8 +1723,8 @@ mod tests {
 
     #[test]
     fn smart_enter_does_not_continue_list_on_blank_suppressed_or_inner_container_lines() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1838,8 +1837,8 @@ mod tests {
 
     #[test]
     fn empty_list_item_enter_indents_previous_item_and_third_enter_resets_line() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2106,8 +2105,8 @@ mod tests {
 
     #[test]
     fn empty_list_item_continuation_handles_middle_edits_loose_lists_and_boundaries() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -3046,8 +3045,8 @@ mod tests {
 
     #[test]
     fn paste_list_item_replaces_empty_matching_entry_and_rebases_prefixes() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let paste_into = |src: &str, cursor: usize, clip: &str| -> (String, usize) {
             let mut ed = crate::editor::Editor::new(

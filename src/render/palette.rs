@@ -601,10 +601,6 @@ fn clip_to_width(
 mod tests {
     use std::num::NonZeroU16;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
-
     use super::Screen;
     use super::draw_palette;
     use crate::config::KittyMode;
@@ -612,6 +608,9 @@ mod tests {
     use crate::palette::ConfigSnapshot;
     use crate::style::AnsiColor;
     use crate::style::Effects;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
 
     fn sample_config() -> ConfigSnapshot {
         ConfigSnapshot {

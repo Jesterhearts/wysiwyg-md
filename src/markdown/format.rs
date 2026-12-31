@@ -1170,9 +1170,6 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::editor::Action;
     use crate::editor::key_action;
@@ -1184,6 +1181,8 @@ mod tests {
     use crate::style::AnsiColor;
     use crate::style::Effects;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn links_use_markdown_ranges_and_visible_cells() {
@@ -1454,11 +1453,11 @@ mod tests {
 
     #[test]
     fn task_lists_render_checkboxes_and_toggle_on_click_and_space() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "- [ ] Todo\n- [x] Done\n";
         let mut editor = crate::editor::Editor::new(
@@ -1549,11 +1548,11 @@ mod tests {
 
     #[test]
     fn partial_and_canceled_task_checkboxes_render_colors_reveal_and_toggle() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "- [~] Tilde\n- [/] Slash\n- [-] Dropped\n";
         let mut editor = crate::editor::Editor::new(
@@ -2161,11 +2160,13 @@ mod tests {
         assert_eq!(partial_page.hit(t_col, 0, 0, 10), Some((0, t_offset)));
         let mut clicks = crate::selection::Clicks::default();
         let now = std::time::Instant::now();
-        let down = crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        let down = crate::terminal::event::MouseEvent {
+            kind: crate::terminal::event::MouseEventKind::Down(
+                crate::terminal::event::MouseButton::Left,
+            ),
             column: t_col,
             row: 0,
-            modifiers: crossterm::event::KeyModifiers::NONE,
+            modifiers: crate::terminal::event::KeyModifiers::NONE,
         };
         assert_eq!(
             sel.mouse(
@@ -2184,11 +2185,13 @@ mod tests {
             .map(|g| g.text)
             .collect();
         assert_eq!(mid_click_row, "&amp; tail");
-        let up = crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        let up = crate::terminal::event::MouseEvent {
+            kind: crate::terminal::event::MouseEventKind::Up(
+                crate::terminal::event::MouseButton::Left,
+            ),
             column: t_col,
             row: 0,
-            modifiers: crossterm::event::KeyModifiers::NONE,
+            modifiers: crate::terminal::event::KeyModifiers::NONE,
         };
         assert_eq!(
             sel.mouse(

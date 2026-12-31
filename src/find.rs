@@ -1,12 +1,12 @@
 use std::ops::Range;
 
 use crop::Rope;
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
 
 use crate::line_input::LineInput;
 use crate::selection::Selection;
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
 
 mod search;
 
@@ -515,14 +515,14 @@ fn prefill_selection(
 #[cfg(test)]
 mod tests {
     use crop::Rope;
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
 
     use super::Find;
     use super::FindKey;
     use super::FindOutcome;
     use crate::selection::Selection;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyEvent;
+    use crate::terminal::event::KeyModifiers;
 
     fn key(
         code: KeyCode,

@@ -139,18 +139,17 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::images::write_test_png;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn block_image_keeps_stable_preview_height_while_editing_path() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(
@@ -266,8 +265,8 @@ mod tests {
 
     #[test]
     fn deleting_image_line_invalidates_stable_preview_and_empty_selection_does_not_highlight() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("valid.png"), 100, 60, [20, 80, 140, 255]);
@@ -373,8 +372,8 @@ mod tests {
 
     #[test]
     fn async_loading_image_retains_dimensions_when_path_edited_before_decode_completes() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("slow.png"), 100, 80, [10, 50, 90, 255]);
@@ -406,8 +405,8 @@ mod tests {
 
     #[test]
     fn typing_text_after_standalone_image_discards_stale_block_preview() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(80, 60, image::Rgba([30, 120, 40, 255]));
@@ -475,11 +474,11 @@ mod tests {
 
     #[test]
     fn mouse_gesture_defers_async_image_completion_until_release() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([20, 120, 200, 255]));
@@ -560,8 +559,8 @@ mod tests {
 
     #[test]
     fn indenting_standalone_image_into_code_block_discards_stable_preview() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(80, 60, image::Rgba([60, 80, 140, 255]));
@@ -769,10 +768,10 @@ mod tests {
 
     #[test]
     fn mouse_drag_freezes_image_geometry_when_missing_file_appears_mid_gesture() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let source = "![Missing](new.png)\n\nTarget line".to_string();
@@ -838,8 +837,8 @@ mod tests {
 
     #[test]
     fn incomplete_multiline_image_longer_than_margin_retains_stable_preview() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         image::RgbaImage::from_pixel(80, 60, image::Rgba([30, 140, 90, 255]))
@@ -887,10 +886,10 @@ mod tests {
 
     #[test]
     fn incomplete_multiline_image_retains_stable_preview_when_scrolled_partially_offscreen() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         image::RgbaImage::from_pixel(80, 60, image::Rgba([30, 140, 90, 255]))
@@ -1028,8 +1027,8 @@ mod tests {
 
     #[test]
     fn async_image_open_error_preserves_active_save_conflict_prompt() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join("note.md");
@@ -1101,10 +1100,10 @@ mod tests {
 
     #[test]
     fn queued_terminal_input_is_processed_before_completed_image_redraw() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("ready.png");
@@ -1170,11 +1169,11 @@ mod tests {
 
     #[test]
     fn queued_events_drain_before_failed_image_collapses_and_combining_end_keeps_inline_reveal() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
 
@@ -1387,8 +1386,8 @@ mod tests {
 
     #[test]
     fn open_error_deferred_during_find_and_save_as_and_html_entity_does_not_close_comment() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let corrupt_jpg = dir.path().join("corrupt.jpg");
@@ -1494,11 +1493,11 @@ mod tests {
     #[test]
     fn save_failure_beats_deferred_open_error_queued_input_freezes_fs_and_multiline_collapse_anchors()
      {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let now = Instant::now();
@@ -1796,11 +1795,11 @@ mod tests {
 
     #[test]
     fn linked_local_image_frozen_retry_deadline_and_indented_list_incomplete_preview() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         let now = Instant::now();
@@ -2129,8 +2128,8 @@ mod tests {
 
     #[test]
     fn editing_to_truncated_image_keeps_stable_preview_and_retry_wakes_during_pending_work() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let now = Instant::now();

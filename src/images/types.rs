@@ -4,6 +4,7 @@ use image::metadata::Orientation;
 
 use super::probe::DecoderWorkBuffers;
 use super::source::FileStamp;
+use crate::terminal::event::WindowPixels;
 
 pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub(super) const MAX_IMAGE_DIM: u32 = 16_384;
@@ -34,15 +35,12 @@ impl Default for CellSize {
 }
 
 impl CellSize {
-    pub fn detect() -> Self {
-        let Ok(ws) = crossterm::terminal::window_size() else {
-            return Self::default();
-        };
-        if ws.columns == 0 || ws.rows == 0 || ws.width == 0 || ws.height == 0 {
+    pub fn from_window_pixels(ws: WindowPixels) -> Self {
+        if ws.cols == 0 || ws.rows == 0 || ws.pixel_width == 0 || ws.pixel_height == 0 {
             return Self::default();
         }
-        let width = (ws.width / ws.columns).clamp(4, 64);
-        let height = (ws.height / ws.rows).clamp(6, 128);
+        let width = (ws.pixel_width / ws.cols).clamp(4, 64);
+        let height = (ws.pixel_height / ws.rows).clamp(6, 128);
         Self { width, height }
     }
 }

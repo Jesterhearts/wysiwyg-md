@@ -584,9 +584,6 @@ impl Footer<'_> {
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::layout::test_layout as layout;
     use crate::layout::test_selected_layout as selected_layout;
@@ -596,6 +593,8 @@ mod tests {
     use crate::style::Color;
     use crate::style::Effects;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn tab_bar_shows_active_and_unsaved_files_above_the_document() {
@@ -706,7 +705,7 @@ mod tests {
         find.paste("hello", &rope);
         // Select entire query with Ctrl-A.
         find.handle_key(
-            crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            crate::terminal::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
             &rope,
         );
 
@@ -793,11 +792,11 @@ mod tests {
         rev.open(&rope, Selection::at(0), None);
         rev.paste("abcd", &rope);
         rev.handle_key(
-            crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            crate::terminal::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
             &rope,
         );
         rev.handle_key(
-            crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            crate::terminal::event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
             &rope,
         );
         let (text, bgs, cursor_x) = render_bar(&rev, 25);
@@ -815,7 +814,7 @@ mod tests {
         scrolled.paste("abcdefghijkl", &rope);
         for _ in 0..4 {
             scrolled.handle_key(
-                crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                crate::terminal::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
                 &rope,
             );
         }
@@ -900,8 +899,8 @@ mod tests {
 
     #[test]
     fn find_bar_respects_one_row_footer_budget_on_short_terminal() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
 

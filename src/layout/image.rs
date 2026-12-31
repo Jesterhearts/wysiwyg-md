@@ -1204,21 +1204,20 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::images::write_test_png;
     use crate::layout::test_layout as layout;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn multiline_collapsed_images_do_not_block_scrolling_and_below_eof_ignores_image_hits() {
-        use crossterm::event::Event;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         // 1 text line + 8 three-line <img> tags + trailing lines in --plain
         // mode.
@@ -1354,11 +1353,11 @@ mod tests {
 
     #[test]
     fn inline_image_wrap_boundary_incomplete_syntax_offscreen_scroll_and_premultiplied_alpha() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("ok.png"), 100, 60, [50, 100, 150, 255]);
@@ -2120,11 +2119,11 @@ mod tests {
 
     #[test]
     fn math_inline_block_editing_stable_preview_plain_mode_and_mouse_interactions() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let mut cache = crate::markdown::SyntaxCache::default();
         let mut store = crate::images::ImageStore::synchronous();
@@ -2506,8 +2505,8 @@ mod tests {
 
     #[test]
     fn deferred_display_math_renders_text_fallback_and_math_errors_preserve_preview_height() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         // 1. Exhaust the 64-image cache budget with 64 distinct inline
         //    equations followed by a display math equation. The deferred

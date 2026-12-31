@@ -1343,9 +1343,6 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::editor::Action;
     use crate::editor::key_action;
@@ -1354,14 +1351,16 @@ mod tests {
     use crate::layout::test_selected_layout as selected_layout;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn end_and_click_target_the_same_wrap_boundary() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
 
         let text = "helloworld!";
         let page = layout(text, 0, 10, 20, true);
@@ -1723,11 +1722,11 @@ mod tests {
         editor.tabs[0].selection = Selection::at(6);
         let now = Instant::now();
         for kind in [
-            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            crate::terminal::event::MouseEventKind::Down(crate::terminal::event::MouseButton::Left),
+            crate::terminal::event::MouseEventKind::Up(crate::terminal::event::MouseButton::Left),
         ] {
             editor.send(
-                crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+                crate::terminal::event::Event::Mouse(crate::terminal::event::MouseEvent {
                     kind,
                     column: 3,
                     row: 0,
@@ -1740,7 +1739,7 @@ mod tests {
         }
         assert_eq!(editor.tabs[0].selection, Selection::at(3));
         editor.send(
-            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crate::terminal::event::Event::Key(crate::terminal::event::KeyEvent::new(
                 KeyCode::Home,
                 KeyModifiers::NONE,
             )),
@@ -1875,7 +1874,7 @@ mod tests {
 
         let crate::find::FindKey::Handled(crate::find::FindOutcome::Jump(second)) = find
             .handle_key(
-                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                crate::terminal::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 &rope,
             )
         else {
@@ -1960,11 +1959,10 @@ mod tests {
 
     #[test]
     fn word_wrap_backward_find_scrolls_consumed_space_match_into_view() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
-
         use crate::render::Screen;
         use crate::style::AnsiColor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let text = format!("hello world\n{}tail\n", "line\n".repeat(20));
         let mut editor = crate::editor::Editor::new(
@@ -2171,8 +2169,8 @@ mod tests {
             false,
         );
         scrolled_editor.send(
-            Event::Mouse(crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::ScrollDown,
+            Event::Mouse(crate::terminal::event::MouseEvent {
+                kind: crate::terminal::event::MouseEventKind::ScrollDown,
                 column: 0,
                 row: 0,
                 modifiers: KeyModifiers::NONE,

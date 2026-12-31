@@ -1420,18 +1420,17 @@ fn has_surrounding_marker(
 mod tests {
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use crate::document::Document;
     use crate::markdown::Target;
     use crate::selection::Selection;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn toggling_italic_on_fully_selected_bold_wraps_to_triple_stars() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1455,8 +1454,8 @@ mod tests {
 
     #[test]
     fn boundary_whitespace_stays_outside_emphasis_delimiters() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1477,8 +1476,8 @@ mod tests {
 
     #[test]
     fn cross_paragraph_emphasis_formats_and_unwraps_each_paragraph() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1506,8 +1505,8 @@ mod tests {
 
     #[test]
     fn selecting_across_two_bold_spans_does_not_unwrap_outer_delims() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1532,8 +1531,8 @@ mod tests {
 
     #[test]
     fn ctrl_b_across_adjacent_list_items_preserves_list_markers() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1558,8 +1557,8 @@ mod tests {
 
     #[test]
     fn escaped_leading_punctuation_stays_inside_formatted_span() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1592,8 +1591,8 @@ mod tests {
 
     #[test]
     fn multiline_blockquote_emphasis_toggles_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1622,8 +1621,8 @@ mod tests {
 
     #[test]
     fn ctrl_a_ctrl_b_leaves_yaml_frontmatter_untouched() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1647,8 +1646,8 @@ mod tests {
 
     #[test]
     fn footnote_definition_marker_stays_outside_bold_and_code() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1668,8 +1667,8 @@ mod tests {
 
     #[test]
     fn trailing_backslash_in_selection_is_escaped_on_emphasis() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1689,8 +1688,8 @@ mod tests {
 
     #[test]
     fn underscore_bold_and_italic_delimiters_toggle_off_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1717,8 +1716,8 @@ mod tests {
 
     #[test]
     fn ctrl_b_preserves_literal_asterisks_and_toggles_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1758,8 +1757,8 @@ mod tests {
 
     #[test]
     fn collapsed_reference_link_suffix_stays_inside_bold() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1787,8 +1786,8 @@ mod tests {
 
     #[test]
     fn partial_selection_inside_emphasis_splits_and_reformats_cleanly() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1920,8 +1919,8 @@ mod tests {
 
     #[test]
     fn emphasis_wrapping_validates_in_surrounding_paragraph_context() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -1980,8 +1979,8 @@ mod tests {
 
     #[test]
     fn literal_marker_runs_in_code_or_text_are_never_deleted() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2025,8 +2024,8 @@ mod tests {
 
     #[test]
     fn formatting_shortcut_or_collapsed_ref_link_label_preserves_target() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2080,8 +2079,8 @@ mod tests {
 
     #[test]
     fn collapsed_cursor_formatting_inside_shortcut_ref_link() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2128,8 +2127,8 @@ mod tests {
 
     #[test]
     fn partial_selections_sharing_inline_boundary_do_not_corrupt() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2156,8 +2155,8 @@ mod tests {
 
     #[test]
     fn unwrapping_bold_adjacent_to_underscore_emphasis_preserves_neighbor() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2192,8 +2191,8 @@ mod tests {
 
     #[test]
     fn caret_inside_bold_or_multi_backtick_delims_does_not_corrupt() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2234,8 +2233,8 @@ mod tests {
 
     #[test]
     fn formatting_whole_shortcut_ref_link_preserves_reference_key() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2268,8 +2267,8 @@ mod tests {
 
     #[test]
     fn footnote_references_are_treated_as_atomic_ranges() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2295,8 +2294,8 @@ mod tests {
 
     #[test]
     fn clamped_full_content_unwrap_preserves_adjacent_emphasis() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2323,8 +2322,8 @@ mod tests {
 
     #[test]
     fn removing_emphasis_escapes_exposed_block_triggering_punctuation() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2360,8 +2359,8 @@ mod tests {
 
     #[test]
     fn full_ref_link_keys_and_inline_destinations_are_protected() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2420,8 +2419,8 @@ mod tests {
 
     #[test]
     fn unwrapping_italic_adjacent_to_nested_underscore_star_emphasis() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2462,8 +2461,8 @@ mod tests {
 
     #[test]
     fn literal_backslashes_before_selection_are_doubled_on_wrap() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2494,8 +2493,8 @@ mod tests {
 
     #[test]
     fn escaping_literal_asterisks_during_merged_emphasis_remaps_utf8_selection() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2525,8 +2524,8 @@ mod tests {
 
     #[test]
     fn toggling_italic_rejects_edit_that_removes_neighbor_bold() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2551,8 +2550,8 @@ mod tests {
 
     #[test]
     fn inserting_empty_inline_markers_after_literal_backslash_escapes_it() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2582,10 +2581,11 @@ mod tests {
 
     #[test]
     fn selecting_escaped_punctuation_preserves_literal_character() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2658,10 +2658,11 @@ mod tests {
 
     #[test]
     fn removing_emphasis_or_code_in_literal_brackets_validates_all_ref_defs() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
         use md_syntax::BlockKind;
         use md_syntax::InlineKind;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
@@ -2729,8 +2730,8 @@ mod tests {
 
     #[test]
     fn formatting_shortcuts_reject_splitting_strikethrough_delimiters() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {

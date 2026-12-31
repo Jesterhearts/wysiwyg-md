@@ -599,15 +599,14 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
-
     use super::Document;
     use super::History;
     use super::SaveOutcome;
     use crate::editor::Action;
     use crate::editor::key_action;
     use crate::selection::Selection;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn typing_and_backspacing_in_the_middle_use_only_local_text() {
@@ -1124,8 +1123,8 @@ mod tests {
 
     #[test]
     fn redo_preserves_custom_post_edit_selection() {
-        use crossterm::event::Event;
-        use crossterm::event::KeyEvent;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
 
         let now = Instant::now();
         let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {

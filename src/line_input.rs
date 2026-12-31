@@ -1,13 +1,13 @@
 use std::ops::Range;
 
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::selection::word_delete_range;
 use crate::selection::word_jump;
+use crate::terminal::event::KeyCode;
+use crate::terminal::event::KeyEvent;
+use crate::terminal::event::KeyModifiers;
 
 /// Single-line text field with grapheme-aware cursor, selection, word edits,
 /// and a byte-length cap.

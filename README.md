@@ -8,6 +8,12 @@ Yet another TUI Markdown editor. What makes this one any different?
   sized and positioned rather than as simple colored elements.
 - Images render inline using the kitty image protocols, allowing for rich document presentation.
 
+> [!NOTE]
+> This targets modern terminal emulators such as term41, Kitty, and Ghostty for rich presentation
+> and requires modern input protocols (Kitty keyboard, SGR mouse, bracketed paste, and in-band
+> resize). Use `--plain` to disable rich presentation on compatible emulators; other emulators
+> should use another program.
+
 <details>
 
 <summary> Functionality </summary>
@@ -142,12 +148,13 @@ renders equation text to match.
   select a word (drag after double-clicking to extend by word), triple-click to select a paragraph
   or list item, right-click to open a context menu (Copy, Cut, Paste, and style toggles on a
   selection; spelling suggestions on a misspelled word; or Paste, Save, Undo, and Redo anywhere else
-  in the document), and use the scroll wheel to scroll.
+  in the document), use the scroll wheel to scroll, and click the mouse Back or Forward buttons to
+  move through navigation history.
 - **Navigation**: Use arrow keys, Home and End (within a displayed row), Page Up and Page Down,
   Ctrl-Home and Ctrl-End (start and end of file), and Ctrl-Left or Ctrl-Right to jump by word. Press
-  Alt-Left and Alt-Right to move back and forward through cursor and file navigation history. Hold
-  Shift to extend the selection. Press Ctrl-A to select the whole file, or Esc to clear the
-  selection.
+  Alt-Left and Alt-Right (or the mouse Back and Forward buttons) to move back and forward through
+  cursor and file navigation history. Hold Shift to extend the selection. Press Ctrl-A to select the
+  whole file, or Esc to clear the selection.
 - **Word deletion**: Press Ctrl-Backspace or Ctrl-Delete to delete a word backward or forward (also
   works in the Find, Replace, Open, and Save As bars).
 - **Copy, cut, and paste**: Press Ctrl-C to copy, Ctrl-X to cut (including hidden Markdown markers),

@@ -1,17 +1,15 @@
 //! Startup terminal capability and theme probing.
 //!
-//! On Unix, every startup probe ends with a Primary Device Attributes query
-//! (DA1, `CSI c`) as a sentinel and blocks until the terminal replies with
+//! Every startup probe ends with a Primary Device Attributes query (DA1,
+//! `CSI c`) as a sentinel and blocks until the terminal replies with
 //! `CSI ? ... c` (or the user cancels startup with Ctrl-C, or the input stream
 //! closes or errors).
 //!
 //! Intentional design choice and accepted tradeoffs:
 //! - VT100-compatible terminals process control sequences in FIFO order, emit
 //!   replies for supported queries before answering DA1, and silently ignore
-//!   unsupported queries. Relying on DA1 as the synchronization boundary is an
-//!   explicit choice to eliminate the ~1,500-line post-startup raw TTY/VT
-//!   keyboard, mouse, paste, and SIGWINCH input stack previously needed when
-//!   startup probing could time out mid-sequence or leave replies in flight.
+//!   unsupported queries. Relying on DA1 as the synchronization boundary keeps
+//!   startup probing completely separate from the post-startup input loop.
 //! - We intentionally do NOT bound the DA1 wait with a timeout, because a
 //!   timeout reintroduces post-startup escape-sequence completion while the
 //!   user is editing. Instead, pressing Ctrl-C (`0x03`) aborts startup with an
@@ -22,43 +20,32 @@
 //!   terminal that cannot answer the query.
 //! - Reading strictly one byte at a time stops on the final `c` byte of DA1,
 //!   leaving all user input arriving after DA1 unread in the terminal buffer
-//!   for Crossterm. Non-probe bytes arriving before DA1 are intentionally
-//!   discarded so startup probing does not duplicate Crossterm's input decoder.
+//!   for the main input reader. Non-probe bytes arriving before DA1 are
+//!   intentionally discarded.
 
 use std::env;
-#[cfg(unix)]
-use std::fs;
 use std::io;
-#[cfg(unix)]
-use std::io::IsTerminal;
 use std::io::Write;
-#[cfg(unix)]
-use std::os::fd::AsFd;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::fd::BorrowedFd;
-#[cfg(unix)]
 use std::time::Duration;
-#[cfg(unix)]
 use std::time::Instant;
 
 use super::TerminalCapabilities;
 use super::TerminalTheme;
+use super::platform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeOutcome<T> {
     Ready(T),
     /// The user pressed Ctrl-C while waiting for the terminal's DA1 sentinel.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Interrupted,
 }
 
-#[cfg(unix)]
 const FULL_CAPABILITIES_PROBE: &[u8] = b"\x1b[H\x1b]66;w=2; \x1b\\\x1b[6n\x1b[H\x1b]66;s=2;X\x1b\\\x1b[6n\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[?996n\x1b]11;?\x1b\\\x1b[c";
 
-#[cfg(unix)]
 const THEME_ONLY_PROBE: &[u8] = b"\x1b[?996n\x1b]11;?\x1b\\\x1b[c";
 
-#[cfg(any(unix, test))]
 fn is_kitty_graphics_probe_ok(data: &[u8]) -> bool {
     let Ok(body) = std::str::from_utf8(data) else {
         return false;
@@ -72,7 +59,6 @@ fn is_kitty_graphics_probe_ok(data: &[u8]) -> bool {
     header.split(',').any(|kv| kv == "i=31") && payload == "OK"
 }
 
-#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeMode {
     /// Expects CPR #1 for `w=2` (explicit width) and CPR #2 for `s=2` (sizing),
@@ -82,7 +68,6 @@ enum ProbeMode {
     ThemeOnly,
 }
 
-#[cfg(any(unix, test))]
 struct CapabilityProbeActor {
     mode: ProbeMode,
     sizing: bool,
@@ -94,7 +79,6 @@ struct CapabilityProbeActor {
     saw_da1: bool,
 }
 
-#[cfg(any(unix, test))]
 impl CapabilityProbeActor {
     fn new(mode: ProbeMode) -> Self {
         Self {
@@ -110,7 +94,6 @@ impl CapabilityProbeActor {
     }
 }
 
-#[cfg(any(unix, test))]
 fn parse_probe_byte(
     parser: &mut vtparse::VTParser,
     actor: &mut CapabilityProbeActor,
@@ -126,7 +109,6 @@ fn parse_probe_byte(
     }
 }
 
-#[cfg(any(unix, test))]
 pub(crate) fn parse_osc_rgb(spec: &[u8]) -> Option<(f32, f32, f32)> {
     let text = std::str::from_utf8(spec).ok()?.trim();
     if let Some(rest) = text
@@ -175,7 +157,6 @@ pub(crate) fn parse_osc_rgb(spec: &[u8]) -> Option<(f32, f32, f32)> {
     None
 }
 
-#[cfg(any(unix, test))]
 fn parse_scaled_hex(component: &str) -> Option<f32> {
     let len = component.len();
     if !(1..=4).contains(&len) || !component.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -186,7 +167,6 @@ fn parse_scaled_hex(component: &str) -> Option<f32> {
     Some(value as f32 / max as f32)
 }
 
-#[cfg(any(unix, test))]
 pub(crate) fn theme_from_rgb(
     r: f32,
     g: f32,
@@ -225,7 +205,6 @@ fn fallback_theme() -> TerminalTheme {
     resolve_theme(None, None, colorfgbg.as_deref())
 }
 
-#[cfg(any(unix, test))]
 impl vtparse::VTActor for CapabilityProbeActor {
     fn print(
         &mut self,
@@ -343,217 +322,122 @@ impl vtparse::VTActor for CapabilityProbeActor {
     }
 }
 
-#[cfg(unix)]
-enum UnixProbeResult {
+pub(super) trait ProbeByteSource {
+    fn read_byte(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> io::Result<Option<u8>>;
+
+    fn flush_input(&mut self);
+}
+
+enum ProbeResult {
     Completed(CapabilityProbeActor),
     Interrupted,
     Unavailable,
 }
 
-#[cfg(unix)]
 const INTERRUPT_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[cfg(unix)]
 fn drain_on_interrupt(
-    fd: BorrowedFd<'_>,
+    source: &mut impl ProbeByteSource,
     parser: &mut vtparse::VTParser,
     actor: &mut CapabilityProbeActor,
     timeout: Duration,
 ) {
-    use rustix::event::PollFd;
-    use rustix::event::PollFlags;
-    use rustix::event::Timespec;
-
     // Give already-queued or in-flight probe replies a short bounded window to
     // reach DA1 so they do not leak into the parent shell after
-    // `TerminalSession::drop` restores cooked mode with `TCSANOW`. A second
-    // Ctrl-C (`0x03`) exits immediately.
+    // `TerminalSession::drop` restores cooked mode. A second Ctrl-C (`0x03`)
+    // exits immediately.
     let deadline = Instant::now() + timeout;
-    let mut byte = [0u8; 1];
     while !actor.saw_da1 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let ts = Timespec {
-            tv_sec: remaining.as_secs() as _,
-            tv_nsec: remaining.subsec_nanos() as _,
-        };
-        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-        match rustix::event::poll(&mut fds, Some(&ts)) {
-            Ok(0) => break,
-            Ok(_) => {
-                let revents = fds[0].revents();
-                if !revents.contains(PollFlags::IN) {
-                    break;
-                }
-                match rustix::io::read(fd, &mut byte) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if byte[0] == 0x03 {
-                            break;
-                        }
-                        parse_probe_byte(parser, actor, byte[0]);
-                    }
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(err)
-                        if err == rustix::io::Errno::AGAIN
-                            || err == rustix::io::Errno::WOULDBLOCK =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                }
-            }
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => break,
+        match source.read_byte(Some(remaining)) {
+            Ok(Some(0x03)) | Ok(None) | Err(_) => break,
+            Ok(Some(byte)) => parse_probe_byte(parser, actor, byte),
         }
     }
-
     if !actor.saw_da1 {
-        let _ = rustix::termios::tcflush(fd, rustix::termios::QueueSelector::IFlush);
+        source.flush_input();
     }
 }
 
-#[cfg(unix)]
+fn run_probe_with_source(
+    source: &mut impl ProbeByteSource,
+    out: &mut impl Write,
+    probe: &[u8],
+    mode: ProbeMode,
+) -> ProbeResult {
+    if out.write_all(probe).is_err() || out.flush().is_err() {
+        return ProbeResult::Unavailable;
+    }
+    let mut parser = vtparse::VTParser::new();
+    let mut actor = CapabilityProbeActor::new(mode);
+    while !actor.saw_da1 {
+        match source.read_byte(None) {
+            Ok(Some(0x03)) => {
+                drain_on_interrupt(source, &mut parser, &mut actor, INTERRUPT_DRAIN_TIMEOUT);
+                return ProbeResult::Interrupted;
+            }
+            Ok(Some(byte)) => parse_probe_byte(&mut parser, &mut actor, byte),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if actor.saw_da1 {
+        ProbeResult::Completed(actor)
+    } else {
+        ProbeResult::Unavailable
+    }
+}
+
+#[cfg(all(unix, test))]
 fn run_unix_probe_on_fd(
     fd: BorrowedFd<'_>,
     out: &mut impl Write,
     probe: &[u8],
     mode: ProbeMode,
-) -> UnixProbeResult {
-    use rustix::event::PollFd;
-    use rustix::event::PollFlags;
+) -> ProbeResult {
+    struct FdSource<'a>(BorrowedFd<'a>);
 
-    if out.write_all(probe).is_err() || out.flush().is_err() {
-        return UnixProbeResult::Unavailable;
-    }
+    impl ProbeByteSource for FdSource<'_> {
+        fn read_byte(
+            &mut self,
+            timeout: Option<Duration>,
+        ) -> io::Result<Option<u8>> {
+            super::unix::read_probe_byte_fd(self.0, timeout)
+        }
 
-    let mut parser = vtparse::VTParser::new();
-    let mut actor = CapabilityProbeActor::new(mode);
-    let mut byte = [0u8; 1];
-
-    // Deliberately block without a timeout until the trailing DA1
-    // (CSI ? ... c) sentinel arrives, the user presses Ctrl-C (0x03), or the
-    // stream reaches EOF or errors. Terminals answer queries in FIFO order and
-    // ignore unsupported ones, so waiting for DA1 drains all supported replies
-    // before Crossterm starts without needing post-startup raw input
-    // filtering. Raw mode disables ISIG, so checking 0x03 directly lets the
-    // user abort startup cleanly if a non-compliant PTY ignores DA1. Reading
-    // one byte at a time stops on the final 'c' byte so user input after DA1
-    // stays unread for Crossterm; bytes before DA1 are discarded to avoid
-    // duplicating Crossterm's input decoder.
-    while !actor.saw_da1 {
-        match rustix::io::read(fd, &mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == 0x03 {
-                    drain_on_interrupt(fd, &mut parser, &mut actor, INTERRUPT_DRAIN_TIMEOUT);
-                    return UnixProbeResult::Interrupted;
-                }
-                parse_probe_byte(&mut parser, &mut actor, byte[0]);
-            }
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(err) if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::WOULDBLOCK => {
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                match rustix::event::poll(&mut fds, None) {
-                    Ok(_) => {
-                        let revents = fds[0].revents();
-                        if revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
-                            && !revents.contains(PollFlags::IN)
-                        {
-                            break;
-                        }
-                    }
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(_) => break,
-                }
-            }
-            Err(_) => break,
+        fn flush_input(&mut self) {
+            let _ = rustix::termios::tcflush(self.0, rustix::termios::QueueSelector::IFlush);
         }
     }
 
-    if actor.saw_da1 {
-        UnixProbeResult::Completed(actor)
-    } else {
-        UnixProbeResult::Unavailable
-    }
+    let mut source = FdSource(fd);
+    run_probe_with_source(&mut source, out, probe, mode)
 }
 
-#[cfg(unix)]
-fn same_terminal(
-    input_fd: BorrowedFd<'_>,
-    output_fd: BorrowedFd<'_>,
-) -> bool {
-    if let (Ok(in_stat), Ok(out_stat)) = (rustix::fs::fstat(input_fd), rustix::fs::fstat(output_fd))
-    {
-        let in_chr = rustix::fs::FileType::from_raw_mode(in_stat.st_mode)
-            == rustix::fs::FileType::CharacterDevice;
-        let out_chr = rustix::fs::FileType::from_raw_mode(out_stat.st_mode)
-            == rustix::fs::FileType::CharacterDevice;
-        if in_chr
-            && out_chr
-            && in_stat.st_dev == out_stat.st_dev
-            && in_stat.st_ino == out_stat.st_ino
-            && in_stat.st_rdev == out_stat.st_rdev
-        {
-            return true;
-        }
-    }
-    // `/dev/tty` has its own device node (for example 5:0) distinct from the
-    // underlying `/dev/pts/N` slave, so compare controlling-terminal session
-    // IDs: each POSIX session has at most one controlling terminal.
-    match (
-        rustix::termios::tcgetsid(input_fd),
-        rustix::termios::tcgetsid(output_fd),
-    ) {
-        (Ok(in_sid), Ok(out_sid)) => in_sid == out_sid,
-        _ => false,
-    }
-}
-
-#[cfg(unix)]
-fn should_probe_term(term: Option<&str>) -> bool {
-    !matches!(term, None | Some("" | "dumb"))
-}
-
-#[cfg(unix)]
-fn run_unix_probe(
+fn run_platform_probe(
     probe: &[u8],
     mode: ProbeMode,
-) -> UnixProbeResult {
-    let mut stdout = io::stdout();
-    let term = env::var("TERM").ok();
-    if !stdout.is_terminal() || !should_probe_term(term.as_deref()) {
-        return UnixProbeResult::Unavailable;
-    }
-    let stdin = io::stdin();
-    let tty_file;
-    let raw_fd = if stdin.is_terminal() {
-        stdin.as_fd()
-    } else {
-        let Ok(file) = fs::File::open("/dev/tty") else {
-            return UnixProbeResult::Unavailable;
-        };
-        tty_file = file;
-        tty_file.as_fd()
+) -> ProbeResult {
+    let Some(mut source) = platform::ProbeSource::open() else {
+        return ProbeResult::Unavailable;
     };
-    if !same_terminal(raw_fd, stdout.as_fd()) {
-        return UnixProbeResult::Unavailable;
-    }
-    run_unix_probe_on_fd(raw_fd, &mut stdout, probe, mode)
+    run_probe_with_source(&mut source, &mut io::stdout(), probe, mode)
 }
 
-#[cfg(unix)]
 pub fn detect_kitty_capabilities() -> ProbeOutcome<TerminalCapabilities> {
     // Measure OSC 66 explicit-width (`w=2`) and text-sizing (`s=2`) advances
     // separately, query Kitty graphics support, query DEC color scheme
     // preference (CSI ? 996 n), query OSC 11 background color, and finish with
-    // DA1 (CSI c) as a sentinel before Crossterm initializes its event reader.
-    let actor = match run_unix_probe(FULL_CAPABILITIES_PROBE, ProbeMode::FullCapabilities) {
-        UnixProbeResult::Completed(actor) => actor,
-        UnixProbeResult::Interrupted => return ProbeOutcome::Interrupted,
-        UnixProbeResult::Unavailable => {
+    // DA1 (CSI c) as a sentinel before the main input loop starts.
+    let actor = match run_platform_probe(FULL_CAPABILITIES_PROBE, ProbeMode::FullCapabilities) {
+        ProbeResult::Completed(actor) => actor,
+        ProbeResult::Interrupted => return ProbeOutcome::Interrupted,
+        ProbeResult::Unavailable => {
             return ProbeOutcome::Ready(TerminalCapabilities {
                 theme: fallback_theme(),
                 ..TerminalCapabilities::PLAIN
@@ -571,12 +455,11 @@ pub fn detect_kitty_capabilities() -> ProbeOutcome<TerminalCapabilities> {
     })
 }
 
-#[cfg(unix)]
 pub fn detect_theme_capabilities() -> ProbeOutcome<TerminalTheme> {
-    let actor = match run_unix_probe(THEME_ONLY_PROBE, ProbeMode::ThemeOnly) {
-        UnixProbeResult::Completed(actor) => actor,
-        UnixProbeResult::Interrupted => return ProbeOutcome::Interrupted,
-        UnixProbeResult::Unavailable => return ProbeOutcome::Ready(fallback_theme()),
+    let actor = match run_platform_probe(THEME_ONLY_PROBE, ProbeMode::ThemeOnly) {
+        ProbeResult::Completed(actor) => actor,
+        ProbeResult::Interrupted => return ProbeOutcome::Interrupted,
+        ProbeResult::Unavailable => return ProbeOutcome::Ready(fallback_theme()),
     };
     let colorfgbg = env::var("COLORFGBG").ok();
     ProbeOutcome::Ready(resolve_theme(
@@ -586,51 +469,9 @@ pub fn detect_theme_capabilities() -> ProbeOutcome<TerminalTheme> {
     ))
 }
 
-#[cfg(not(unix))]
-fn detect_text_sizing_only() -> TerminalCapabilities {
-    let mut out = io::stdout();
-    let theme = fallback_theme();
-    if out.write_all(b"\x1b[H\x1b]66;w=2; \x1b\\").is_err() || out.flush().is_err() {
-        return TerminalCapabilities {
-            theme,
-            ..TerminalCapabilities::PLAIN
-        };
-    }
-    let explicit_width = matches!(crossterm::cursor::position(), Ok((2, 0)));
-    if out.write_all(b"\x1b[H\x1b]66;s=2;X\x1b\\").is_err() || out.flush().is_err() {
-        return TerminalCapabilities {
-            explicit_width,
-            curly_underlines: true,
-            theme,
-            ..TerminalCapabilities::PLAIN
-        };
-    }
-    let sizing = matches!(crossterm::cursor::position(), Ok((2, 0)));
-    TerminalCapabilities {
-        sizing,
-        explicit_width,
-        graphics: false,
-        curly_underlines: true,
-        theme,
-    }
-}
-
-#[cfg(not(unix))]
-pub fn detect_kitty_capabilities() -> ProbeOutcome<TerminalCapabilities> {
-    ProbeOutcome::Ready(detect_text_sizing_only())
-}
-
-#[cfg(not(unix))]
-pub fn detect_theme_capabilities() -> ProbeOutcome<TerminalTheme> {
-    ProbeOutcome::Ready(fallback_theme())
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
-
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyModifiers;
 
     use super::CapabilityProbeActor;
     use super::ProbeMode;
@@ -639,10 +480,12 @@ mod tests {
     use crate::document::Document;
     use crate::images::write_test_png;
     use crate::tabs::Tab;
+    use crate::terminal::event::KeyCode;
+    use crate::terminal::event::KeyModifiers;
 
     #[test]
     fn kitty_capability_probe_parsing_and_sizing_only_rendering() {
-        use crossterm::event::Event;
+        use crate::terminal::event::Event;
 
         // Kitty graphics probe response parsing recognizes only a matching
         // `i=31` `OK` reply, and `vtparse::VTParser` + `CapabilityProbeActor`
@@ -797,7 +640,7 @@ mod tests {
             },
             |_timeout| Ok(true),
             || {
-                Ok(Event::Key(crossterm::event::KeyEvent::new(
+                Ok(Event::Key(crate::terminal::event::KeyEvent::new(
                     KeyCode::Esc,
                     KeyModifiers::NONE,
                 )))
@@ -830,16 +673,16 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
+        use super::super::unix::same_terminal;
+        use super::super::unix::should_probe_term;
         use super::FULL_CAPABILITIES_PROBE;
+        use super::ProbeResult;
         use super::THEME_ONLY_PROBE;
-        use super::UnixProbeResult;
         use super::run_unix_probe_on_fd;
-        use super::same_terminal;
-        use super::should_probe_term;
 
         // 1. Full capabilities probe collects split replies arriving over time,
         //    blocks until DA1 arrives, and stops on the final 'c' byte so user
-        //    bytes right after DA1 stay in the fd for Crossterm.
+        //    bytes right after DA1 stay in the fd for the main input reader.
         let (mut reader, mut writer) = std::io::pipe().unwrap();
         let sender = thread::spawn(move || {
             writer.write_all(b"\x1b[1;3R\x1b[1;3R").unwrap();
@@ -851,7 +694,7 @@ mod tests {
             writer.write_all(b"\x1b[?62;chi\x11").unwrap();
         });
         let mut sink = Vec::new();
-        let UnixProbeResult::Completed(actor) = run_unix_probe_on_fd(
+        let ProbeResult::Completed(actor) = run_unix_probe_on_fd(
             reader.as_fd(),
             &mut sink,
             FULL_CAPABILITIES_PROBE,
@@ -886,7 +729,7 @@ mod tests {
             .unwrap();
         drop(writer2);
         let mut sink2 = Vec::new();
-        let UnixProbeResult::Completed(actor2) = run_unix_probe_on_fd(
+        let ProbeResult::Completed(actor2) = run_unix_probe_on_fd(
             reader2.as_fd(),
             &mut sink2,
             FULL_CAPABILITIES_PROBE,
@@ -916,7 +759,7 @@ mod tests {
                 .unwrap();
         });
         let mut sink3 = Vec::new();
-        let UnixProbeResult::Completed(actor3) = run_unix_probe_on_fd(
+        let ProbeResult::Completed(actor3) = run_unix_probe_on_fd(
             reader3.as_fd(),
             &mut sink3,
             THEME_ONLY_PROBE,
@@ -951,7 +794,7 @@ mod tests {
             ProbeMode::ThemeOnly,
         );
         sender_ctrlc.join().unwrap();
-        assert!(matches!(ctrlc_result, UnixProbeResult::Interrupted));
+        assert!(matches!(ctrlc_result, ProbeResult::Interrupted));
 
         let (mut reader_ctrlc_delayed, mut writer_ctrlc_delayed) = std::io::pipe().unwrap();
         let sender_ctrlc_delayed = thread::spawn(move || {
@@ -969,7 +812,7 @@ mod tests {
             ProbeMode::FullCapabilities,
         );
         sender_ctrlc_delayed.join().unwrap();
-        assert!(matches!(ctrlc_delayed_result, UnixProbeResult::Interrupted));
+        assert!(matches!(ctrlc_delayed_result, ProbeResult::Interrupted));
         let mut leftover = Vec::new();
         reader_ctrlc_delayed.read_to_end(&mut leftover).unwrap();
         assert!(
@@ -987,7 +830,7 @@ mod tests {
             FULL_CAPABILITIES_PROBE,
             ProbeMode::FullCapabilities,
         );
-        assert!(matches!(ctrlc_partial_result, UnixProbeResult::Interrupted));
+        assert!(matches!(ctrlc_partial_result, ProbeResult::Interrupted));
         drop(writer_ctrlc_partial);
         let mut leftover_partial = Vec::new();
         reader_ctrlc_partial
@@ -1009,7 +852,7 @@ mod tests {
             THEME_ONLY_PROBE,
             ProbeMode::ThemeOnly,
         );
-        assert!(matches!(eof_result, UnixProbeResult::Unavailable));
+        assert!(matches!(eof_result, ProbeResult::Unavailable));
 
         // 6. `same_terminal` matches identical character devices and rejects
         //    mismatched or non-device descriptors; `should_probe_term` skips
