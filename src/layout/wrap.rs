@@ -51,7 +51,6 @@ pub(super) struct PendingInlineImage {
     pub(super) cols: u16,
     pub(super) ready: Option<(u32, u32, u32)>,
     pub(super) decode_key: Option<usize>,
-    pub(super) caption: Option<String>,
     pub(super) label: Option<String>,
     pub(super) kind: ImageLabelKind,
     pub(super) offset: usize,
@@ -229,7 +228,6 @@ impl<'a> LineWrapper<'a> {
                     cols: inline.cols,
                     ready: inline.ready,
                     decode_key: inline.decode_key,
-                    caption: inline.caption.clone(),
                     label: inline.label.clone(),
                     kind: inline.kind,
                     offset: inline.offset,
@@ -1027,7 +1025,6 @@ pub(super) fn rows<'a>(
     );
     let image_hits = planned.hits;
     let decode_keys = planned.decode_keys;
-    let active_preview_key = planned.active_preview_key;
     let active_block_preview = planned.active_block_preview;
 
     let table_input = TableReflowInput {
@@ -1132,8 +1129,6 @@ pub(super) fn rows<'a>(
         tasks,
         image_hits,
         decode_keys,
-        active_preview_key,
-        cols,
         groups: out.groups,
         contains_cursor: (window.start..=window.end).contains(&cursor),
         active_block_preview,
@@ -2269,7 +2264,7 @@ mod tests {
             theme: crate::terminal::TerminalTheme::Dark,
         };
         let window = view.window(&rope, &preview, 0);
-        let mut page = view.page_with_images(
+        let page = view.page_with_images(
             &window,
             &preview,
             Selection::at(0),
@@ -2834,7 +2829,7 @@ mod tests {
             width: 10,
             height: 20,
         };
-        let mut page = {
+        let page = {
             let mut ctx = crate::layout::ImageContext {
                 store: &mut store,
                 base_dir: Some(dir.path()),

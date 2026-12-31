@@ -5,14 +5,11 @@ use super::AnchorKind;
 use super::BlockImageRow;
 use super::BreakHighlight;
 use super::CaretHint;
-use super::ColumnLayout;
 use super::DetailsRow;
 use super::ImageHit;
-use super::ImageLabelKind;
 use super::Page;
 use super::Row;
-use super::image::truncate_to_width;
-use crate::images::AdmitOutcome;
+use crate::images::DecodeKey;
 use crate::images::ImageMode;
 use crate::images::ImageStore;
 use crate::markdown::Link;
@@ -21,24 +18,35 @@ use crate::markdown::Task;
 use crate::style::Effects;
 
 impl Page<'_> {
-    /// Admit images into the decode cache in actual displayed-row priority:
-    /// images inside `top..top+height` first, then offscreen margin images if
-    /// budget remains.
+    /// Synchronize visible and offscreen-margin image decodes with the store in
+    /// displayed-row priority: images inside `top..top+height` are always
+    /// admitted into the soft LRU cache, and offscreen margin images prefetch
+    /// while soft cache capacity remains.
     pub fn prepare_visible_images(
-        &mut self,
+        &self,
         store: &mut ImageStore,
         top: usize,
         height: u16,
     ) {
-        store.begin_admit();
+        let visible_rows: Vec<usize> = self.visible(top, height).map(|(i, _, _)| i).collect();
+        let mut retained_ids = Vec::new();
+        for &row_idx in &visible_rows {
+            if let Some(BlockImageRow::Slice {
+                image_id: Some(id), ..
+            }) = self.rows[row_idx].block_image
+                && !retained_ids.contains(&id)
+            {
+                retained_ids.push(id);
+            }
+        }
         if self.decode_keys.is_empty() {
-            store.end_frame();
+            store.sync_frame_decodes(&[], &[], &retained_ids);
             return;
         }
-        let visible_rows: Vec<usize> = self.visible(top, height).map(|(i, _, _)| i).collect();
-        let mut order = Vec::with_capacity(self.decode_keys.len());
+        let mut visible = Vec::new();
+        let mut margin = Vec::new();
         let mut seen = vec![false; self.decode_keys.len()];
-        let mut collect_row = |row: &Row<'_>, include_labels: bool| {
+        let mut collect_row = |row: &Row<'_>, include_labels: bool, target: &mut Vec<usize>| {
             if let Some(block) = &row.block_image {
                 let key = match block {
                     BlockImageRow::Slice {
@@ -55,7 +63,7 @@ impl Page<'_> {
                     && !seen[k]
                 {
                     seen[k] = true;
-                    order.push(k);
+                    target.push(k);
                 }
             }
             for inline in &row.inline_images {
@@ -63,225 +71,26 @@ impl Page<'_> {
                     && !seen[k]
                 {
                     seen[k] = true;
-                    order.push(k);
+                    target.push(k);
                 }
             }
         };
         // Prioritize visible image boxes (block slices and inline images)
         // before label-only rows (captions or loading labels whose image rows
-        // have scrolled above the viewport).
+        // have scrolled above the viewport), then collect offscreen margin
+        // images for bounded prefetch.
         for &row_idx in &visible_rows {
-            collect_row(&self.rows[row_idx], false);
+            collect_row(&self.rows[row_idx], false, &mut visible);
         }
         for &row_idx in &visible_rows {
-            collect_row(&self.rows[row_idx], true);
+            collect_row(&self.rows[row_idx], true, &mut visible);
         }
         for row in &self.rows {
-            collect_row(row, true);
+            collect_row(row, true, &mut margin);
         }
-
-        let mut outcomes: Vec<Option<AdmitOutcome>> = vec![None; self.decode_keys.len()];
-        for key_idx in order {
-            outcomes[key_idx] = Some(store.admit_and_request(&self.decode_keys[key_idx]));
-        }
-        store.end_frame();
-
-        let mut has_label = vec![false; self.decode_keys.len()];
-        for row in &self.rows {
-            if let Some(BlockImageRow::Label {
-                decode_key: Some(k),
-                ..
-            }) = &row.block_image
-            {
-                has_label[*k] = true;
-            }
-        }
-
-        let limit = self.cols.full_limit;
-        let decode_keys = &self.decode_keys;
-        for row in &mut self.rows {
-            let mut replacement_block: Option<(BlockImageRow, Option<u16>)> = None;
-            match &mut row.block_image {
-                Some(BlockImageRow::Slice {
-                    image_id,
-                    decode_key: Some(k),
-                    slice_row,
-                    cols,
-                    px_w,
-                    px_h,
-                    selected,
-                    stale,
-                    ..
-                }) => {
-                    // Retained replacement slices carry the replacement's
-                    // decode key only for visible-first admission priority;
-                    // keep the previous working image's pixels intact until
-                    // the replacement finishes decoding and is replanned.
-                    if !*stale && let Some(outcome) = &outcomes[*k] {
-                        match outcome {
-                            AdmitOutcome::Ready {
-                                id,
-                                px_w: w,
-                                px_h: h,
-                            } => {
-                                *image_id = Some(*id);
-                                *px_w = *w;
-                                *px_h = *h;
-                            }
-                            AdmitOutcome::Loading => {
-                                *image_id = None;
-                            }
-                            AdmitOutcome::Deferred | AdmitOutcome::Failed(_) => {
-                                if !has_label[*k] {
-                                    if *slice_row == 0 {
-                                        let caption = decode_keys[*k]
-                                            .math_latex()
-                                            .map(crate::images::sanitize_text)
-                                            .unwrap_or_else(|| "math".into());
-                                        let (raw_text, kind) = match outcome {
-                                            AdmitOutcome::Deferred => (
-                                                format!("[Math: {caption}]"),
-                                                ImageLabelKind::Plain,
-                                            ),
-                                            AdmitOutcome::Failed(reason) => (
-                                                format!("[Math error: {reason}]"),
-                                                ImageLabelKind::Error,
-                                            ),
-                                            _ => unreachable!(),
-                                        };
-                                        let (text, width) = truncate_to_width(&raw_text, limit);
-                                        let matched = row.glyphs.first().is_some_and(|g| g.matched);
-                                        let min_width = *cols;
-                                        let new_width = width.max(min_width).min(limit).max(1);
-                                        replacement_block = Some((
-                                            BlockImageRow::Label {
-                                                text,
-                                                caption,
-                                                min_width,
-                                                decode_key: Some(*k),
-                                                kind,
-                                                selected: *selected,
-                                                matched,
-                                            },
-                                            Some(new_width),
-                                        ));
-                                    } else {
-                                        replacement_block = Some((BlockImageRow::Blank, None));
-                                    }
-                                } else {
-                                    *image_id = None;
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(BlockImageRow::Label {
-                    text,
-                    caption,
-                    min_width,
-                    decode_key: Some(k),
-                    kind,
-                    ..
-                }) => {
-                    if let Some(outcome) = &outcomes[*k] {
-                        let (t, width) = match outcome {
-                            AdmitOutcome::Ready { .. } => {
-                                *kind = ImageLabelKind::Caption;
-                                truncate_to_width(caption, limit)
-                            }
-                            AdmitOutcome::Loading => {
-                                *kind = ImageLabelKind::Loading;
-                                truncate_to_width(&format!("Loading {caption}..."), limit)
-                            }
-                            AdmitOutcome::Deferred => {
-                                *kind = ImageLabelKind::Plain;
-                                truncate_to_width(&format!("[Image: {caption}]"), limit)
-                            }
-                            AdmitOutcome::Failed(reason) => {
-                                *kind = ImageLabelKind::Error;
-                                truncate_to_width(
-                                    &format!("[Unreadable image: {caption} ({reason})]"),
-                                    limit,
-                                )
-                            }
-                        };
-                        *text = t;
-                        row.width = width.max(*min_width).min(limit).max(1);
-                        let end_x = row.end_x();
-                        if let Some((x, _)) = &mut row.break_highlight {
-                            *x = end_x;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if let Some((block, new_width)) = replacement_block {
-                row.block_image = Some(block);
-                if let Some(w) = new_width {
-                    row.width = w;
-                    let end_x = row.end_x();
-                    if let Some((x, _)) = &mut row.break_highlight {
-                        *x = end_x;
-                    }
-                }
-            }
-            for inline in &mut row.inline_images {
-                let Some(k) = inline.decode_key else {
-                    continue;
-                };
-                let Some(outcome) = &outcomes[k] else {
-                    continue;
-                };
-                match outcome {
-                    AdmitOutcome::Ready { id, px_w, px_h } => {
-                        inline.ready = Some((*id, *px_w, *px_h));
-                        inline.label = None;
-                        inline.kind = ImageLabelKind::Caption;
-                    }
-                    AdmitOutcome::Loading => {
-                        inline.ready = None;
-                        let text = match inline.caption.as_deref() {
-                            Some(caption) => format!("Loading {caption}..."),
-                            None => "...".into(),
-                        };
-                        let (t, _) = truncate_to_width(&text, inline.cols);
-                        inline.label = Some(t);
-                        inline.kind = ImageLabelKind::Loading;
-                    }
-                    AdmitOutcome::Deferred => {
-                        inline.ready = None;
-                        let text = match inline.caption.as_deref() {
-                            Some(caption) => format!("[img: {caption}]"),
-                            None => "[math]".into(),
-                        };
-                        let (t, _) = truncate_to_width(&text, inline.cols);
-                        inline.label = Some(t);
-                        inline.kind = ImageLabelKind::Plain;
-                    }
-                    AdmitOutcome::Failed(_) => {
-                        inline.ready = None;
-                        let text = match inline.caption.as_deref() {
-                            Some(caption) => format!("[err: {caption}]"),
-                            None => "[math err]".into(),
-                        };
-                        let (t, _) = truncate_to_width(&text, inline.cols);
-                        inline.label = Some(t);
-                        inline.kind = ImageLabelKind::Error;
-                    }
-                }
-            }
-        }
-        if self.cols.centered {
-            recenter_block_image_groups(&mut self.rows, &mut self.caret, self.cols);
-        }
-        if let Some(k) = self.active_preview_key
-            && let Some(AdmitOutcome::Ready { id, px_w, px_h }) = &outcomes[k]
-            && let Some(preview) = &mut self.active_block_preview
-        {
-            preview.image_id = Some(*id);
-            preview.px_w = *px_w;
-            preview.px_h = *px_h;
-        }
+        let visible_keys: Vec<&DecodeKey> = visible.iter().map(|&i| &self.decode_keys[i]).collect();
+        let margin_keys: Vec<&DecodeKey> = margin.iter().map(|&i| &self.decode_keys[i]).collect();
+        store.sync_frame_decodes(&visible_keys, &margin_keys, &retained_ids);
     }
 
     pub fn row_above(
@@ -996,51 +805,6 @@ impl Page<'_> {
     }
 }
 
-fn block_image_group_key(row: &Row<'_>) -> Option<(usize, bool)> {
-    row.block_image.as_ref()?;
-    let offset = row.glyphs.first().map_or(row.end, |g| g.offset);
-    Some((offset, row.preview_only))
-}
-
-fn recenter_block_image_groups(
-    rows: &mut [Row<'_>],
-    caret: &mut (usize, u16),
-    cols: ColumnLayout,
-) {
-    let mut start = 0;
-    while start < rows.len() {
-        let Some(key) = block_image_group_key(&rows[start]) else {
-            start += 1;
-            continue;
-        };
-        let mut end = start + 1;
-        while end < rows.len() && block_image_group_key(&rows[end]) == Some(key) {
-            end += 1;
-        }
-        let max_width = rows[start..end]
-            .iter()
-            .filter(|r| !matches!(r.block_image, Some(BlockImageRow::Blank)))
-            .map(|r| r.width)
-            .max()
-            .unwrap_or(0);
-        let new_x = cols.wide_block_x(max_width);
-        for (idx, row) in rows[start..end].iter_mut().enumerate() {
-            let old_x = row.x;
-            if old_x != new_x {
-                row.set_x(new_x);
-                if caret.0 == start + idx {
-                    caret.1 = caret.1.saturating_sub(old_x).saturating_add(new_x);
-                }
-            }
-            let end_x = row.end_x();
-            if let Some((x, _)) = &mut row.break_highlight {
-                *x = end_x;
-            }
-        }
-        start = end;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1085,7 +849,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut page = view.page_with_images(
+        let page = view.page_with_images(
             &window,
             &index,
             Selection::at(text.len()),
@@ -1094,21 +858,45 @@ mod tests {
         );
         assert!(page.rows.len() >= 3);
         // Scroll to row 2 (only images 4 and 5 are visible!) with a 2-image
-        // budget.
+        // soft LRU cap: visible row 2 images claim decode capacity, while
+        // offscreen margin images (0..4) are not prefetched past the cap.
         page.prepare_visible_images(&mut store, 2, 1);
-        // Row 0 images (offscreen) were deferred to Plain; Row 2 images
-        // (visible) claimed the 2-image decode budget!
-        assert!(
-            page.rows[0]
-                .inline_images
-                .iter()
-                .all(|img| img.kind == crate::layout::ImageLabelKind::Plain)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.has_pending() {
+            store.poll_finished();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(store.decoded_count(), 2);
+        let mut ctx2 = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: Some(dir.path()),
+            cell: crate::images::CellSize::default(),
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
+        };
+        let page2 = view.page_with_images(
+            &window,
+            &index,
+            Selection::at(text.len()),
+            Default::default(),
+            Some(&mut ctx2),
         );
         assert!(
-            page.rows[2]
+            page2.rows[2]
                 .inline_images
                 .iter()
-                .all(|img| img.kind == crate::layout::ImageLabelKind::Loading)
+                .all(|img| img.ready.is_some()),
+            "visible row 2 images must decode first"
+        );
+        assert!(
+            page2.rows[0]
+                .inline_images
+                .iter()
+                .all(|img| img.ready.is_none()),
+            "offscreen margin images must not prefetch past the soft cap"
         );
     }
 
@@ -1139,12 +927,12 @@ mod tests {
         };
         let window = view.window(&rope, &preview, 0);
 
-        // Budget only 2 images per wave and cap failed entries at 2 to force
-        // multi-wave async failures above max_failed_entries in one layout
-        // window.
+        // Cap failed entries at 2 while 4 visible images fail on the same
+        // frame: soft LRU admits all 4 visible images at once and frame-marked
+        // failure eviction retains all 4 while visible without retry loops.
         let mut store =
             crate::images::ImageStore::with_limits(2, 16 * 1024 * 1024).with_failed_limit(2);
-        for wave in 0..6 {
+        {
             let mut ctx = crate::layout::ImageContext {
                 store: &mut store,
                 base_dir: Some(dir.path()),
@@ -1154,7 +942,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &window,
                 &preview,
                 Selection::default(),
@@ -1162,19 +950,16 @@ mod tests {
                 Some(&mut ctx),
             );
             page.prepare_visible_images(&mut store, 0, view.height);
-            if !store.has_pending() {
-                assert!(wave >= 2, "expected at least two async waves to fail all 4");
-                break;
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while store.has_pending() {
-                store.poll_finished();
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for failed decodes"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+        }
+        assert!(store.has_pending());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.has_pending() {
+            store.poll_finished();
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for failed decodes"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(store.failed_count(), 4);
         assert!(!store.has_pending());
@@ -1190,7 +975,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &window,
                 &preview,
                 Selection::default(),
@@ -1224,7 +1009,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &many_window,
                 &many_preview,
                 Selection::default(),
@@ -1249,7 +1034,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &empty_window,
                 &empty_preview,
                 Selection::default(),
@@ -1307,7 +1092,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &window,
                 &preview,
                 Selection::at(doc.len()),
@@ -1341,7 +1126,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut page = view.page_with_images(
+        let page = view.page_with_images(
             &window,
             &preview,
             Selection::at(doc.len()),
@@ -1581,15 +1366,15 @@ mod tests {
     }
 
     #[test]
-    fn centered_prepare_visible_images_recenters_wider_fallback_labels() {
+    fn centered_wide_error_label_centers_across_terminal_width() {
         use std::num::NonZeroU16;
 
         use crop::Rope;
 
         let dir = tempfile::tempdir().unwrap();
         // Valid PNG header (20x20 px -> 2 cols) with truncated payload so
-        // planning starts narrow at prose_margin = 35 and synchronous
-        // admission turns the label into a wider error message.
+        // synchronous decode fails directly in planning and produces a wide
+        // error label centered across the 100-column terminal.
         crate::images::write_truncated_test_png(&dir.path().join("bad.png"), 20, 20);
 
         let view = crate::layout::View {
@@ -1602,15 +1387,12 @@ mod tests {
             },
         };
 
-        // 1. Corrupt block image: initially narrow (x = 33), then Failed label
-        //    grows past 67 cols and recenters instead of truncating at 100 -
-        //    33.
         let img_doc = "Intro\n\n![bad_img_caption_1234567](bad.png)\n";
         let preview = crate::markdown::test_tree(img_doc);
         let rope = Rope::from(img_doc);
         let window = view.window(&rope, &preview, 0);
         let mut store = crate::images::ImageStore::synchronous();
-        let mut page = {
+        let page = {
             let mut ctx = crate::layout::ImageContext {
                 store: &mut store,
                 base_dir: Some(dir.path()),
@@ -1631,75 +1413,26 @@ mod tests {
                 Some(&mut ctx),
             )
         };
-        let label_idx = page
-            .rows
-            .iter()
-            .position(|r| matches!(r.block_image, Some(super::BlockImageRow::Label { .. })))
-            .expect("image label row");
-        assert_eq!(page.rows[label_idx].x, 33);
         page.prepare_visible_images(&mut store, 0, view.height);
 
-        let label_row = &page.rows[label_idx];
+        let label_row = page
+            .rows
+            .iter()
+            .find(|r| matches!(r.block_image, Some(super::BlockImageRow::Label { .. })))
+            .expect("image error label row");
         let Some(super::BlockImageRow::Label { text, kind, .. }) = &label_row.block_image else {
             panic!("expected error label row");
         };
-        assert_eq!(*kind, super::ImageLabelKind::Error);
+        assert_eq!(*kind, crate::layout::ImageLabelKind::Error);
         assert!(
             text.len() > 67,
-            "expected error label wider than old 67-col budget, got {text:?}"
+            "expected error label wider than prose column, got {text:?}"
         );
         assert!(
             !text.ends_with('\u{2026}'),
             "error label that fits screen should not truncate: {text:?}"
         );
-        let expected_x = (100 - label_row.width) / 2;
-        assert_eq!(label_row.x, expected_x);
-        assert_eq!(page.rows[label_idx - 1].x, expected_x);
-
-        // 2. Deferred display math block: slice 0 turns into a wide `[Math:
-        //    ...]` label that recenters across the full terminal width.
-        let expr = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11}";
-        let math_doc = format!("Intro\n\n$$\n{expr}\n$$\n");
-        let math_preview = crate::markdown::test_tree(&math_doc);
-        let math_rope = Rope::from(math_doc.as_str());
-        let math_window = view.window(&math_rope, &math_preview, 0);
-        let mut zero_budget = crate::images::ImageStore::with_limits(0, 16 * 1024 * 1024);
-        let mut math_page = {
-            let mut ctx = crate::layout::ImageContext {
-                store: &mut zero_budget,
-                base_dir: Some(dir.path()),
-                cell: crate::images::CellSize {
-                    width: 10,
-                    height: 20,
-                },
-                revealed_inline: None,
-                stable_preview: None,
-                kitty_graphics: true,
-                theme: crate::terminal::TerminalTheme::Dark,
-            };
-            view.page_with_images(
-                &math_window,
-                &math_preview,
-                Selection::at(0),
-                Default::default(),
-                Some(&mut ctx),
-            )
-        };
-        math_page.prepare_visible_images(&mut zero_budget, 0, view.height);
-
-        let math_label_row = math_page
-            .rows
-            .iter()
-            .find(|r| matches!(r.block_image, Some(super::BlockImageRow::Label { .. })))
-            .expect("deferred math fallback label row");
-        let Some(super::BlockImageRow::Label { text, kind, .. }) = &math_label_row.block_image
-        else {
-            unreachable!();
-        };
-        let expected_math_text = format!("[Math: {expr}]");
-        assert_eq!(*kind, super::ImageLabelKind::Plain);
-        assert_eq!(text, &expected_math_text);
-        assert_eq!(math_label_row.x, (100 - math_label_row.width) / 2);
+        assert_eq!(label_row.x, (100 - label_row.width) / 2);
     }
 
     #[test]

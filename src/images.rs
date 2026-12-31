@@ -5,9 +5,18 @@
 //!   or decompression bombs. Decode memory budgets and file, dimension, or
 //!   pixel caps are intentionally omitted so large local photos decode without
 //!   artificial limits.
-//! - Header dimensions and EXIF orientation are probed upfront with bounded
-//!   header reads and cached by `FileStamp` so images reserve their true layout
-//!   size on first load without reflowing from a single placeholder row.
+//! - Header dimensions and EXIF orientation are probed upfront and cached by
+//!   `FileStamp` so images reserve their true layout size on first load without
+//!   reflowing from a single placeholder row.
+//! - Decoded RGBA canvases use a soft `lru::LruCache`: visible images are
+//!   always admitted (a terminal viewport naturally bounds how many images fit
+//!   on screen), offscreen margin images prefetch while soft cache capacity
+//!   remains, and non-visible entries evict from the LRU tail after each frame.
+//! - Header, math-metric, and failure caches use unbounded `lru::LruCache`
+//!   instances tagged with the last-used frame number so active-frame entries
+//!   are never evicted mid-frame, and pause eviction during mouse drag gestures
+//!   alongside a `FrameFsCache` of resolved paths, file stamps, and transient
+//!   header probe errors.
 //! - Decode or I/O failures are cached until the file's `FileStamp` changes or
 //!   the user refreshes images (`ImageStore::refresh`), rather than scheduling
 //!   background transient retry backoff timers.
@@ -16,11 +25,14 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::hash::Hash;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+
+use lru::LruCache;
 
 use crate::markdown::ImageSizeHint;
 #[cfg(test)]
@@ -59,7 +71,6 @@ use source::format_badge;
 pub use source::local_image_open_target;
 pub use source::resolve_source;
 pub use source::sanitize_text;
-pub(crate) use types::AdmitOutcome;
 pub use types::CellSize;
 pub(crate) use types::DecodeKey;
 use types::DecodeSource;
@@ -87,62 +98,13 @@ use worker::DecodeResponse;
 use worker::WorkerHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PlanSource {
-    File {
-        src: String,
-        alt: String,
-        size: ImageSizeHint,
-        base_dir: Option<PathBuf>,
-    },
-    Math {
-        latex: String,
-        display: bool,
-        ink: [u8; 3],
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PlanCacheKey {
-    source: PlanSource,
-    mode: ImageMode,
-    viewport: (u16, u16),
-    cell: CellSize,
-    kitty: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MathProbeKey {
     latex: String,
     display: bool,
 }
 
-struct CachedMathHeader {
-    metrics: Result<MathMetrics, String>,
-    last_used: u64,
-}
-
-#[derive(Clone, Default)]
-struct PlanPins {
-    stamp_pin: Option<(OsString, Result<FileStamp, StampError>)>,
-    header_pin: Option<FileStamp>,
-    math_header_pin: Option<MathProbeKey>,
-    failed_pins: Vec<DecodeKey>,
-}
-
-#[derive(Clone)]
-struct CachedPlan {
-    display: PlannedDisplay,
-    pins: PlanPins,
-}
-
-struct CachedHeader {
-    header: Result<ProbedHeader, String>,
-    last_used: u64,
-}
-
 struct FailedEntry {
     reason: String,
-    last_used: u64,
     allow_open: bool,
 }
 
@@ -152,34 +114,56 @@ struct CachedImage {
     height: u32,
     rgba: Vec<u8>,
     transmitted: bool,
-    last_used: u64,
+}
+
+/// Per-frame filesystem lookup cache (path resolution, file stamps, and
+/// transient header I/O errors). Cleared on each non-frozen `begin_frame()`
+/// and retained across frames while `gesture_frozen` is true so filesystem
+/// changes cannot shift image geometry or mouse targets mid-drag.
+#[derive(Default)]
+struct FrameFsCache {
+    resolved: HashMap<(String, Option<PathBuf>), ResolvedSource>,
+    stamps: HashMap<OsString, Result<FileStamp, StampError>>,
+    transient_header_errors: HashMap<FileStamp, String>,
+}
+
+impl FrameFsCache {
+    fn clear(&mut self) {
+        self.resolved.clear();
+        self.stamps.clear();
+        self.transient_header_errors.clear();
+    }
+}
+
+fn evict_lru_before<K: Eq + Hash, V>(
+    cache: &mut LruCache<K, (V, u64)>,
+    max_entries: usize,
+    frame_id: u64,
+) {
+    while cache.len() > max_entries && cache.peek_lru().is_some_and(|(_, (_, f))| *f != frame_id) {
+        cache.pop_lru();
+    }
 }
 
 pub struct ImageStore {
     next_id: u32,
-    clock: u64,
+    frame_id: u64,
     max_cached_images: usize,
     max_cached_bytes: usize,
     max_header_entries: usize,
     max_failed_entries: usize,
-    headers: HashMap<FileStamp, CachedHeader>,
-    frame_headers: HashSet<FileStamp>,
-    math_headers: HashMap<MathProbeKey, CachedMathHeader>,
-    frame_math_headers: HashSet<MathProbeKey>,
-    decoded: HashMap<DecodeKey, CachedImage>,
+    headers: LruCache<FileStamp, (Result<ProbedHeader, String>, u64)>,
+    math_headers: LruCache<MathProbeKey, (Result<MathMetrics, String>, u64)>,
+    failed: LruCache<DecodeKey, (FailedEntry, u64)>,
+    decoded: LruCache<DecodeKey, CachedImage>,
     by_id: HashMap<u32, DecodeKey>,
-    failed: HashMap<DecodeKey, FailedEntry>,
-    frame_failed: HashSet<DecodeKey>,
+    fs_cache: FrameFsCache,
     gesture_frozen: bool,
-    last_frame_plans: HashMap<PlanCacheKey, CachedPlan>,
-    curr_frame_plans: HashMap<PlanCacheKey, CachedPlan>,
-    last_frame_stamps: HashMap<OsString, Result<FileStamp, StampError>>,
-    curr_frame_stamps: HashMap<OsString, Result<FileStamp, StampError>>,
     in_flight: HashSet<DecodeKey>,
     deferred_responses: VecDeque<DecodeResponse>,
     frame_keys: HashSet<DecodeKey>,
     frame_order: Vec<DecodeKey>,
-    frame_bytes: usize,
+    pinned_ids: HashSet<u32>,
     pending_deletes: Vec<u32>,
     total_bytes: usize,
     worker: Option<WorkerHandle>,
@@ -193,29 +177,23 @@ impl Default for ImageStore {
     fn default() -> Self {
         Self {
             next_id: 1,
-            clock: 0,
+            frame_id: 0,
             max_cached_images: MAX_CACHED_IMAGES,
             max_cached_bytes: MAX_CACHED_BYTES,
             max_header_entries: MAX_HEADER_ENTRIES,
             max_failed_entries: MAX_FAILED_ENTRIES,
-            headers: HashMap::new(),
-            frame_headers: HashSet::new(),
-            math_headers: HashMap::new(),
-            frame_math_headers: HashSet::new(),
-            decoded: HashMap::new(),
+            headers: LruCache::unbounded(),
+            math_headers: LruCache::unbounded(),
+            failed: LruCache::unbounded(),
+            decoded: LruCache::unbounded(),
             by_id: HashMap::new(),
-            failed: HashMap::new(),
-            frame_failed: HashSet::new(),
+            fs_cache: FrameFsCache::default(),
             gesture_frozen: false,
-            last_frame_plans: HashMap::new(),
-            curr_frame_plans: HashMap::new(),
-            last_frame_stamps: HashMap::new(),
-            curr_frame_stamps: HashMap::new(),
             in_flight: HashSet::new(),
             deferred_responses: VecDeque::new(),
             frame_keys: HashSet::new(),
             frame_order: Vec::new(),
-            frame_bytes: 0,
+            pinned_ids: HashSet::new(),
             pending_deletes: Vec::new(),
             total_bytes: 0,
             worker: None,
@@ -277,6 +255,11 @@ impl ImageStore {
     }
 
     #[cfg(test)]
+    pub fn decoded_count(&self) -> usize {
+        self.decoded.len()
+    }
+
+    #[cfg(test)]
     pub fn queued_decode_count(&self) -> usize {
         let Some(worker) = self.worker.as_ref() else {
             return 0;
@@ -315,56 +298,101 @@ impl ImageStore {
         &mut self,
         frozen: bool,
     ) {
-        if !frozen {
-            self.last_frame_plans.clear();
-            self.curr_frame_plans.clear();
-            self.last_frame_stamps.clear();
-            self.curr_frame_stamps.clear();
-        }
         self.gesture_frozen = frozen;
-    }
-
-    /// Reset all per-frame tracking before a layout pass begins geometry
-    /// planning.
-    pub fn begin_frame(&mut self) {
-        self.frame_keys.clear();
-        self.frame_order.clear();
-        self.frame_bytes = 0;
-        // Always clear per-frame pins so images that leave the viewport during
-        // a frozen gesture or queued-input burst are released immediately;
-        // reused frozen plans reapply their own pins.
-        self.frame_headers.clear();
-        self.frame_math_headers.clear();
-        self.frame_failed.clear();
-        if !self.gesture_frozen {
-            self.last_frame_plans.clear();
-            self.curr_frame_plans.clear();
-            self.last_frame_stamps.clear();
-            self.curr_frame_stamps.clear();
-        } else if !self.curr_frame_plans.is_empty() {
-            std::mem::swap(&mut self.last_frame_plans, &mut self.curr_frame_plans);
-            self.curr_frame_plans.clear();
-            std::mem::swap(&mut self.last_frame_stamps, &mut self.curr_frame_stamps);
-            self.curr_frame_stamps.clear();
+        if !frozen {
+            self.fs_cache.clear();
+            evict_lru_before(&mut self.headers, self.max_header_entries, self.frame_id);
+            evict_lru_before(
+                &mut self.math_headers,
+                self.max_header_entries,
+                self.frame_id,
+            );
+            evict_lru_before(&mut self.failed, self.max_failed_entries, self.frame_id);
         }
     }
 
-    /// Reset only decode-admission tracking before Stage 2
-    /// (`admit_and_request`) so header and failure pins recorded during Stage 1
-    /// (`plan_geometry`) remain intact.
-    pub(crate) fn begin_admit(&mut self) {
+    /// Reset per-frame tracking before a layout pass begins geometry planning.
+    pub fn begin_frame(&mut self) {
+        self.frame_id = self.frame_id.wrapping_add(1);
         self.frame_keys.clear();
         self.frame_order.clear();
-        self.frame_bytes = 0;
+        self.pinned_ids.clear();
+        if !self.gesture_frozen {
+            self.fs_cache.clear();
+        }
+    }
+
+    /// Synchronize active frame decodes in visibility priority order.
+    ///
+    /// Visible images are always admitted into the soft LRU cache; offscreen
+    /// margin images prefetch while soft cache capacity remains; and
+    /// `retained_ids` protects decoded image IDs still displayed by visible
+    /// retained preview slices while a replacement decodes or syntax is
+    /// temporarily incomplete.
+    pub(crate) fn sync_frame_decodes(
+        &mut self,
+        visible: &[&DecodeKey],
+        margin: &[&DecodeKey],
+        retained_ids: &[u32],
+    ) {
+        self.frame_keys.clear();
+        self.frame_order.clear();
+        self.pinned_ids.clear();
+        let mut active_bytes = 0usize;
+        for &key in visible {
+            if self.activate_key(key) {
+                active_bytes = active_bytes.saturating_add(key.canvas_bytes());
+            }
+        }
+        let mut extra_retained_count = 0usize;
+        for &id in retained_ids {
+            if let Some(key) = self.by_id.get(&id)
+                && let Some(entry) = self.decoded.get_mut(key)
+            {
+                // Count retained previews whose key is not already in
+                // `frame_keys` against the prefetch budget so offscreen margins
+                // cannot exceed the soft cap on top of retained pixels.
+                if self.pinned_ids.insert(id) && !self.frame_keys.contains(key) {
+                    extra_retained_count += 1;
+                    active_bytes = active_bytes.saturating_add(entry.rgba.len());
+                }
+            }
+        }
+        for &key in margin {
+            if self.frame_keys.contains(key)
+                || self
+                    .decoded
+                    .peek(key)
+                    .is_some_and(|entry| self.pinned_ids.contains(&entry.id))
+            {
+                continue;
+            }
+            let bytes = key.canvas_bytes();
+            if self.frame_keys.len().saturating_add(extra_retained_count) >= self.max_cached_images
+                || active_bytes.saturating_add(bytes) > self.max_cached_bytes
+            {
+                continue;
+            }
+            if self.activate_key(key) {
+                active_bytes = active_bytes.saturating_add(bytes);
+            }
+        }
+        self.end_frame();
     }
 
     /// Prune obsolete queued decodes, reprioritize pending work to match the
-    /// latest visibility order, drain obsolete completed buffers, and trim any
-    /// oversized caches whose previous frame pins have expired.
+    /// latest visibility order, drain obsolete completed buffers, and evict
+    /// non-visible LRU entries.
     pub fn end_frame(&mut self) {
-        self.evict_headers_if_needed();
-        self.evict_math_headers_if_needed();
-        self.evict_failed_if_needed();
+        if !self.gesture_frozen {
+            evict_lru_before(&mut self.headers, self.max_header_entries, self.frame_id);
+            evict_lru_before(
+                &mut self.math_headers,
+                self.max_header_entries,
+                self.frame_id,
+            );
+            evict_lru_before(&mut self.failed, self.max_failed_entries, self.frame_id);
+        }
         self.evict_if_needed();
         let mut stale_decodes = Vec::new();
         self.deferred_responses.retain(|resp| {
@@ -405,13 +433,6 @@ impl ImageStore {
                 }
             }
         }
-        // Retain only the active frame's plans and stamps as the next frame's
-        // frozen lookup baseline so queued-input bursts never accumulate dead
-        // intermediate plans.
-        std::mem::swap(&mut self.last_frame_plans, &mut self.curr_frame_plans);
-        self.curr_frame_plans.clear();
-        std::mem::swap(&mut self.last_frame_stamps, &mut self.curr_frame_stamps);
-        self.curr_frame_stamps.clear();
     }
 
     pub fn has_pending(&self) -> bool {
@@ -434,11 +455,8 @@ impl ImageStore {
                 changed = true;
             }
         }
-        if changed {
-            self.last_frame_plans.clear();
-            self.curr_frame_plans.clear();
-            self.last_frame_stamps.clear();
-            self.curr_frame_stamps.clear();
+        if changed && !self.gesture_frozen {
+            self.fs_cache.clear();
         }
         changed
     }
@@ -452,7 +470,7 @@ impl ImageStore {
         id: u32,
     ) -> Option<(u32, u32, &[u8], bool)> {
         let key = self.by_id.get(&id)?;
-        let entry = self.decoded.get(key)?;
+        let entry = self.decoded.peek(key)?;
         Some((entry.width, entry.height, &entry.rgba, entry.transmitted))
     }
 
@@ -461,7 +479,7 @@ impl ImageStore {
         id: u32,
     ) {
         if let Some(key) = self.by_id.get(&id)
-            && let Some(entry) = self.decoded.get_mut(key)
+            && let Some(entry) = self.decoded.peek_mut(key)
         {
             entry.transmitted = true;
         }
@@ -473,7 +491,7 @@ impl ImageStore {
     /// disabling Kitty graphics mid-session) so re-enabling Kitty mode later
     /// retransmits cached RGBA canvases.
     pub fn mark_all_untransmitted(&mut self) {
-        for entry in self.decoded.values_mut() {
+        for (_, entry) in self.decoded.iter_mut() {
             entry.transmitted = false;
         }
         self.pending_deletes.clear();
@@ -482,7 +500,7 @@ impl ImageStore {
     /// Drop all cached image headers, decoded canvases, and failures so the
     /// next frame reloads fresh images from disk and frees old terminal data.
     pub fn refresh(&mut self) {
-        for entry in self.decoded.values() {
+        for (_, entry) in self.decoded.iter() {
             if entry.transmitted {
                 self.pending_deletes.push(entry.id);
             }
@@ -491,27 +509,21 @@ impl ImageStore {
         // cannot deliver stale pixels into the refreshed cache.
         self.worker = None;
         self.headers.clear();
-        self.frame_headers.clear();
         self.math_headers.clear();
-        self.frame_math_headers.clear();
+        self.failed.clear();
         self.decoded.clear();
         self.by_id.clear();
-        self.failed.clear();
-        self.frame_failed.clear();
-        self.last_frame_plans.clear();
-        self.curr_frame_plans.clear();
-        self.last_frame_stamps.clear();
-        self.curr_frame_stamps.clear();
+        self.fs_cache.clear();
         self.in_flight.clear();
         self.deferred_responses.clear();
         self.frame_keys.clear();
         self.frame_order.clear();
-        self.frame_bytes = 0;
+        self.pinned_ids.clear();
         self.total_bytes = 0;
     }
 
     /// Stage 1: Resolve path, header dimensions, and layout geometry without
-    /// consuming decode cache capacity yet.
+    /// enqueueing background decodes yet.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_geometry(
         &mut self,
@@ -524,70 +536,15 @@ impl ImageStore {
         cell: CellSize,
         kitty: bool,
     ) -> PlannedDisplay {
-        let plan_key = PlanCacheKey {
-            source: PlanSource::File {
-                src: src.to_owned(),
-                alt: alt.to_owned(),
-                size,
-                base_dir: base_dir.map(Path::to_path_buf),
-            },
-            mode,
-            viewport,
-            cell,
-            kitty,
-        };
-        if let Some(cached) = self.curr_frame_plans.get(&plan_key) {
-            return cached.display.clone();
-        }
-        let cached = if self.gesture_frozen
-            && let Some(prev) = self.last_frame_plans.get(&plan_key).cloned()
-        {
-            self.reapply_cached_plan_pins(&prev.pins);
-            prev
-        } else {
-            self.plan_geometry_uncached(src, alt, size, mode, base_dir, viewport, cell, kitty)
-        };
-        let display = cached.display.clone();
-        self.curr_frame_plans.insert(plan_key, cached);
-        display
-    }
-
-    fn reapply_cached_plan_pins(
-        &mut self,
-        pins: &PlanPins,
-    ) {
-        if let Some((stamp_key, stamp_res)) = &pins.stamp_pin {
-            self.curr_frame_stamps
-                .entry(stamp_key.clone())
-                .or_insert_with(|| stamp_res.clone());
-        }
-        if let Some(stamp) = &pins.header_pin {
-            self.frame_headers.insert(stamp.clone());
-        }
-        if let Some(math_key) = &pins.math_header_pin {
-            self.frame_math_headers.insert(math_key.clone());
-        }
-        for key in &pins.failed_pins {
-            self.frame_failed.insert(key.clone());
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn plan_geometry_uncached(
-        &mut self,
-        src: &str,
-        alt: &str,
-        size: ImageSizeHint,
-        mode: ImageMode,
-        base_dir: Option<&Path>,
-        viewport: (u16, u16),
-        cell: CellSize,
-        kitty: bool,
-    ) -> CachedPlan {
-        let mut pins = PlanPins::default();
-        let resolved = resolve_source(src, base_dir);
+        let resolve_key = (src.to_owned(), base_dir.map(Path::to_path_buf));
+        let resolved = self
+            .fs_cache
+            .resolved
+            .entry(resolve_key)
+            .or_insert_with(|| resolve_source(src, base_dir))
+            .clone();
         let caption_text = caption_for(alt, src);
-        let display = match resolved {
+        match resolved {
             ResolvedSource::Invalid(reason) => PlannedDisplay::Fallback(FallbackImage {
                 label: format_badge(mode, "Invalid image", &caption_text, Some(&reason)),
                 kind: FallbackKind::Error,
@@ -601,35 +558,23 @@ impl ImageStore {
             ResolvedSource::Local(path) => {
                 let open_target = OpenTarget::Local(path.clone());
                 if !kitty {
-                    return CachedPlan {
-                        display: PlannedDisplay::Fallback(FallbackImage {
-                            label: format_badge(mode, "Image", &caption_text, None),
-                            kind: FallbackKind::Plain,
-                            open_target: Some(open_target),
-                        }),
-                        pins,
-                    };
+                    return PlannedDisplay::Fallback(FallbackImage {
+                        label: format_badge(mode, "Image", &caption_text, None),
+                        kind: FallbackKind::Plain,
+                        open_target: Some(open_target),
+                    });
                 }
                 // Reuse file stamps across differently captioned references to
-                // the same exact path spelling within a frame (keyed by
-                // OsString so `photo.png/` and `photo.png` stay distinct).
+                // the same exact path spelling within a frame (or across frames
+                // while `gesture_frozen`), keyed by OsString so `photo.png/`
+                // and `photo.png` stay distinct.
                 let stamp_key = path.as_os_str().to_os_string();
-                let stamp_res =
-                    if let Some(cached) = self.curr_frame_stamps.get(&stamp_key).cloned() {
-                        cached
-                    } else if self.gesture_frozen
-                        && let Some(cached) = self.last_frame_stamps.get(&stamp_key).cloned()
-                    {
-                        self.curr_frame_stamps
-                            .insert(stamp_key.clone(), cached.clone());
-                        cached
-                    } else {
-                        let fresh = file_stamp(&path);
-                        self.curr_frame_stamps
-                            .insert(stamp_key.clone(), fresh.clone());
-                        fresh
-                    };
-                pins.stamp_pin = Some((stamp_key, stamp_res.clone()));
+                let stamp_res = self
+                    .fs_cache
+                    .stamps
+                    .entry(stamp_key.clone())
+                    .or_insert_with(|| file_stamp(&path))
+                    .clone();
                 let stamp = match stamp_res {
                     Ok(stamp) => stamp,
                     Err(err) => {
@@ -638,38 +583,26 @@ impl ImageStore {
                         } else {
                             "Unreadable image"
                         };
-                        return CachedPlan {
-                            display: PlannedDisplay::Fallback(FallbackImage {
-                                label: format_badge(
-                                    mode,
-                                    prefix,
-                                    &caption_text,
-                                    Some(&err.message),
-                                ),
-                                kind: err.kind,
-                                open_target: None,
-                            }),
-                            pins,
-                        };
+                        return PlannedDisplay::Fallback(FallbackImage {
+                            label: format_badge(mode, prefix, &caption_text, Some(&err.message)),
+                            kind: err.kind,
+                            open_target: None,
+                        });
                     }
                 };
-                pins.header_pin = Some(stamp.clone());
                 let probed = match self.read_header(&stamp) {
                     Ok(header) => header,
                     Err(err) => {
-                        return CachedPlan {
-                            display: PlannedDisplay::Fallback(FallbackImage {
-                                label: format_badge(
-                                    mode,
-                                    "Unreadable image",
-                                    &caption_text,
-                                    Some(&err.message),
-                                ),
-                                kind: FallbackKind::Error,
-                                open_target: None,
-                            }),
-                            pins,
-                        };
+                        return PlannedDisplay::Fallback(FallbackImage {
+                            label: format_badge(
+                                mode,
+                                "Unreadable image",
+                                &caption_text,
+                                Some(&err.message),
+                            ),
+                            kind: FallbackKind::Error,
+                            open_target: None,
+                        });
                     }
                 };
                 let layout = compute_display_layout(
@@ -691,42 +624,85 @@ impl ImageStore {
                     draw_h: layout.draw_h,
                     center_y: mode == ImageMode::Inline,
                 };
-                if let Some(entry) = self.failed.get_mut(&key) {
-                    self.clock += 1;
-                    entry.last_used = self.clock;
+                if let Some((entry, last_frame)) = self.failed.get_mut(&key) {
+                    *last_frame = self.frame_id;
                     let reason = entry.reason.clone();
                     let open = entry.allow_open.then_some(open_target);
-                    pins.failed_pins.push(key.clone());
-                    self.frame_failed.insert(key);
-                    return CachedPlan {
-                        display: PlannedDisplay::Fallback(FallbackImage {
-                            label: format_badge(
-                                mode,
-                                "Unreadable image",
-                                &caption_text,
-                                Some(&reason),
-                            ),
-                            kind: FallbackKind::Error,
-                            open_target: open,
-                        }),
-                        pins,
-                    };
+                    return PlannedDisplay::Fallback(FallbackImage {
+                        label: format_badge(mode, "Unreadable image", &caption_text, Some(&reason)),
+                        kind: FallbackKind::Error,
+                        open_target: open,
+                    });
                 }
-                if let Some(entry) = self.decoded.get(&key) {
-                    return CachedPlan {
-                        display: PlannedDisplay::Ready(
-                            ReadyImage {
-                                id: entry.id,
+                if let Some(entry) = self.decoded.peek(&key) {
+                    return PlannedDisplay::Ready(
+                        ReadyImage {
+                            id: entry.id,
+                            cols: layout.cols,
+                            rows: layout.rows,
+                            px_w: entry.width,
+                            px_h: entry.height,
+                            caption: Some(caption_text),
+                            open_target: Some(open_target),
+                        },
+                        key,
+                    );
+                }
+                #[cfg(test)]
+                if self.sync_decode {
+                    return match decode_canvas(&key) {
+                        Ok(rgba) => {
+                            let id = self.insert_decoded(key.clone(), rgba);
+                            PlannedDisplay::Ready(
+                                ReadyImage {
+                                    id,
+                                    cols: layout.cols,
+                                    rows: layout.rows,
+                                    px_w: layout.canvas_w,
+                                    px_h: layout.canvas_h,
+                                    caption: Some(caption_text),
+                                    open_target: Some(open_target),
+                                },
+                                key,
+                            )
+                        }
+                        Err(DecodeError::Changed) => {
+                            if let Some(stamp) = key.file_stamp() {
+                                self.headers.pop(stamp);
+                            }
+                            self.fs_cache.stamps.remove(&stamp_key);
+                            PlannedDisplay::Pending {
+                                key,
                                 cols: layout.cols,
                                 rows: layout.rows,
-                                px_w: entry.width,
-                                px_h: entry.height,
                                 caption: Some(caption_text),
                                 open_target: Some(open_target),
-                            },
-                            key,
-                        ),
-                        pins,
+                            }
+                        }
+                        Err(
+                            DecodeError::Failed(reason) | DecodeError::WorkerUnavailable(reason),
+                        ) => {
+                            self.failed.put(
+                                key,
+                                (
+                                    FailedEntry {
+                                        reason: reason.clone(),
+                                        allow_open: false,
+                                    },
+                                    self.frame_id,
+                                ),
+                            );
+                            PlannedDisplay::Fallback(FallbackImage {
+                                label: format_badge(
+                                    mode,
+                                    "Unreadable image",
+                                    &caption_text,
+                                    Some(&reason),
+                                ),
+                                kind: FallbackKind::Error,
+                                open_target: None,
+                            })
+                        }
                     };
                 }
                 PlannedDisplay::Pending {
@@ -737,8 +713,7 @@ impl ImageStore {
                     open_target: Some(open_target),
                 }
             }
-        };
-        CachedPlan { display, pins }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -752,60 +727,17 @@ impl ImageStore {
         kitty: bool,
         ink: [u8; 3],
     ) -> PlannedDisplay {
-        let plan_key = PlanCacheKey {
-            source: PlanSource::Math {
-                latex: latex.to_owned(),
-                display: display_style,
-                ink,
-            },
-            mode,
-            viewport,
-            cell,
-            kitty,
-        };
-        if let Some(cached) = self.curr_frame_plans.get(&plan_key) {
-            return cached.display.clone();
-        }
-        let cached = if self.gesture_frozen
-            && let Some(prev) = self.last_frame_plans.get(&plan_key).cloned()
-        {
-            self.reapply_cached_plan_pins(&prev.pins);
-            prev
-        } else {
-            self.plan_math_geometry_uncached(latex, display_style, mode, viewport, cell, kitty, ink)
-        };
-        let display = cached.display.clone();
-        self.curr_frame_plans.insert(plan_key, cached);
-        display
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn plan_math_geometry_uncached(
-        &mut self,
-        latex: &str,
-        display_style: bool,
-        mode: ImageMode,
-        viewport: (u16, u16),
-        cell: CellSize,
-        kitty: bool,
-        ink: [u8; 3],
-    ) -> CachedPlan {
-        let mut pins = PlanPins::default();
         if !kitty {
-            return CachedPlan {
-                display: PlannedDisplay::Fallback(FallbackImage {
-                    label: sanitize_text(latex),
-                    kind: FallbackKind::Plain,
-                    open_target: None,
-                }),
-                pins,
-            };
+            return PlannedDisplay::Fallback(FallbackImage {
+                label: sanitize_text(latex),
+                kind: FallbackKind::Plain,
+                open_target: None,
+            });
         }
         let probe_key = MathProbeKey {
             latex: latex.to_owned(),
             display: display_style,
         };
-        pins.math_header_pin = Some(probe_key.clone());
         let metrics = match self.read_math_header(&probe_key) {
             Ok(metrics) => metrics,
             Err(reason) => {
@@ -813,14 +745,11 @@ impl ImageStore {
                     ImageMode::Inline => format!("[math err: {reason}]"),
                     ImageMode::Block => format!("[Math error: {reason}]"),
                 };
-                return CachedPlan {
-                    display: PlannedDisplay::Fallback(FallbackImage {
-                        label,
-                        kind: FallbackKind::Error,
-                        open_target: None,
-                    }),
-                    pins,
-                };
+                return PlannedDisplay::Fallback(FallbackImage {
+                    label,
+                    kind: FallbackKind::Error,
+                    open_target: None,
+                });
             }
         };
         let layout = compute_math_layout(metrics, mode, viewport, cell);
@@ -839,122 +768,117 @@ impl ImageStore {
             draw_h: layout.display.draw_h,
             center_y: false,
         };
-        if let Some(entry) = self.failed.get_mut(&key) {
-            self.clock += 1;
-            entry.last_used = self.clock;
+        if let Some((entry, last_frame)) = self.failed.get_mut(&key) {
+            *last_frame = self.frame_id;
             let reason = entry.reason.clone();
-            pins.failed_pins.push(key.clone());
-            self.frame_failed.insert(key);
             let label = match mode {
                 ImageMode::Inline => format!("[math err: {reason}]"),
                 ImageMode::Block => format!("[Math error: {reason}]"),
             };
-            return CachedPlan {
-                display: PlannedDisplay::Fallback(FallbackImage {
-                    label,
-                    kind: FallbackKind::Error,
-                    open_target: None,
-                }),
-                pins,
-            };
-        }
-        if let Some(entry) = self.decoded.get(&key) {
-            return CachedPlan {
-                display: PlannedDisplay::Ready(
-                    ReadyImage {
-                        id: entry.id,
-                        cols: layout.display.cols,
-                        rows: layout.display.rows,
-                        px_w: entry.width,
-                        px_h: entry.height,
-                        caption: None,
-                        open_target: None,
-                    },
-                    key,
-                ),
-                pins,
-            };
-        }
-        CachedPlan {
-            display: PlannedDisplay::Pending {
-                key,
-                cols: layout.display.cols,
-                rows: layout.display.rows,
-                caption: None,
+            return PlannedDisplay::Fallback(FallbackImage {
+                label,
+                kind: FallbackKind::Error,
                 open_target: None,
-            },
-            pins,
+            });
         }
-    }
-
-    /// Stage 2: Admit a planned image into the active frame budget and enqueue
-    /// pixel decoding if needed. Callers invoke this in visibility priority
-    /// order (visible rows before offscreen margins).
-    pub(crate) fn admit_and_request(
-        &mut self,
-        key: &DecodeKey,
-    ) -> AdmitOutcome {
-        if let Some(entry) = self.failed.get_mut(key) {
-            self.clock += 1;
-            entry.last_used = self.clock;
-            let reason = entry.reason.clone();
-            self.frame_failed.insert(key.clone());
-            return AdmitOutcome::Failed(reason);
-        }
-        let canvas_bytes = (key.canvas_w as usize)
-            .saturating_mul(key.canvas_h as usize)
-            .saturating_mul(4);
-        if !self.admit_frame_key(key, canvas_bytes) {
-            return AdmitOutcome::Deferred;
-        }
-        if let Some(entry) = self.decoded.get_mut(key) {
-            self.clock += 1;
-            entry.last_used = self.clock;
-            return AdmitOutcome::Ready {
-                id: entry.id,
-                px_w: entry.width,
-                px_h: entry.height,
-            };
-        }
-        if self.in_flight.contains(key) {
-            return AdmitOutcome::Loading;
+        if let Some(entry) = self.decoded.peek(&key) {
+            return PlannedDisplay::Ready(
+                ReadyImage {
+                    id: entry.id,
+                    cols: layout.display.cols,
+                    rows: layout.display.rows,
+                    px_w: entry.width,
+                    px_h: entry.height,
+                    caption: None,
+                    open_target: None,
+                },
+                key,
+            );
         }
         #[cfg(test)]
         if self.sync_decode {
-            let result = decode_canvas(key);
-            self.finish_decode(DecodeResponse {
-                key: key.clone(),
-                result,
-            });
-            if let Some(entry) = self.decoded.get(key) {
-                return AdmitOutcome::Ready {
-                    id: entry.id,
-                    px_w: entry.width,
-                    px_h: entry.height,
-                };
-            }
-            let reason = self
-                .failed
-                .get(key)
-                .map_or("decode failed", |entry| entry.reason.as_str())
-                .to_owned();
-            return AdmitOutcome::Failed(reason);
-        }
-        if let Err(reason) = self.enqueue_decode(key.clone()) {
-            self.clock += 1;
-            self.frame_failed.insert(key.clone());
-            self.failed.insert(
-                key.clone(),
-                FailedEntry {
-                    reason: reason.clone(),
-                    last_used: self.clock,
-                    allow_open: true,
+            return match decode_canvas(&key) {
+                Ok(rgba) => {
+                    let id = self.insert_decoded(key.clone(), rgba);
+                    PlannedDisplay::Ready(
+                        ReadyImage {
+                            id,
+                            cols: layout.display.cols,
+                            rows: layout.display.rows,
+                            px_w: layout.display.canvas_w,
+                            px_h: layout.display.canvas_h,
+                            caption: None,
+                            open_target: None,
+                        },
+                        key,
+                    )
+                }
+                Err(DecodeError::Changed) => PlannedDisplay::Pending {
+                    key,
+                    cols: layout.display.cols,
+                    rows: layout.display.rows,
+                    caption: None,
+                    open_target: None,
                 },
-            );
-            self.evict_failed_if_needed();
-            return AdmitOutcome::Failed(reason);
+                Err(DecodeError::Failed(reason) | DecodeError::WorkerUnavailable(reason)) => {
+                    self.failed.put(
+                        key,
+                        (
+                            FailedEntry {
+                                reason: reason.clone(),
+                                allow_open: false,
+                            },
+                            self.frame_id,
+                        ),
+                    );
+                    let label = match mode {
+                        ImageMode::Inline => format!("[math err: {reason}]"),
+                        ImageMode::Block => format!("[Math error: {reason}]"),
+                    };
+                    PlannedDisplay::Fallback(FallbackImage {
+                        label,
+                        kind: FallbackKind::Error,
+                        open_target: None,
+                    })
+                }
+            };
         }
-        AdmitOutcome::Loading
+        PlannedDisplay::Pending {
+            key,
+            cols: layout.display.cols,
+            rows: layout.display.rows,
+            caption: None,
+            open_target: None,
+        }
+    }
+
+    fn activate_key(
+        &mut self,
+        key: &DecodeKey,
+    ) -> bool {
+        if let Some((_, last_frame)) = self.failed.get_mut(key) {
+            *last_frame = self.frame_id;
+            return false;
+        }
+        if self.decoded.get_mut(key).is_none()
+            && !self.in_flight.contains(key)
+            && let Err(reason) = self.enqueue_decode(key.clone())
+        {
+            // Defer applying worker-startup failures until `poll_finished` runs
+            // outside drags/input bursts so image geometry stays frozen while
+            // `gesture_frozen` is active.
+            self.in_flight.insert(key.clone());
+            self.deferred_responses.push_back(DecodeResponse {
+                key: key.clone(),
+                result: Err(DecodeError::WorkerUnavailable(reason)),
+            });
+        }
+        if self.frame_keys.insert(key.clone()) {
+            self.frame_order.push(key.clone());
+            true
+        } else {
+            false
+        }
     }
 
     #[cfg(test)]
@@ -973,31 +897,8 @@ impl ImageStore {
         match self.plan_geometry(src, alt, size, mode, base_dir, viewport, cell, kitty) {
             PlannedDisplay::Fallback(fb) => ImageDisplay::Fallback(fb),
             PlannedDisplay::Ready(ready, key) => {
-                let cap = ready.caption.as_deref().unwrap_or("image");
-                match self.admit_and_request(&key) {
-                    AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
-                        id,
-                        px_w,
-                        px_h,
-                        ..ready
-                    }),
-                    AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
-                        cols: ready.cols,
-                        rows: ready.rows,
-                        caption: Some(format!("Loading {cap}...")),
-                        open_target: ready.open_target,
-                    }),
-                    AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
-                        label: format_badge(mode, "Image", cap, None),
-                        kind: FallbackKind::Plain,
-                        open_target: ready.open_target,
-                    }),
-                    AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
-                        label: format_badge(mode, "Unreadable image", cap, Some(&reason)),
-                        kind: FallbackKind::Error,
-                        open_target: None,
-                    }),
-                }
+                self.activate_key(&key);
+                ImageDisplay::Ready(ready)
             }
             PlannedDisplay::Pending {
                 key,
@@ -1006,34 +907,14 @@ impl ImageStore {
                 caption,
                 open_target,
             } => {
+                self.activate_key(&key);
                 let cap = caption.as_deref().unwrap_or("image");
-                match self.admit_and_request(&key) {
-                    AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
-                        id,
-                        cols,
-                        rows,
-                        px_w,
-                        px_h,
-                        caption,
-                        open_target,
-                    }),
-                    AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
-                        cols,
-                        rows,
-                        caption: Some(format!("Loading {cap}...")),
-                        open_target,
-                    }),
-                    AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
-                        label: format_badge(mode, "Image", cap, None),
-                        kind: FallbackKind::Plain,
-                        open_target,
-                    }),
-                    AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
-                        label: format_badge(mode, "Unreadable image", cap, Some(&reason)),
-                        kind: FallbackKind::Error,
-                        open_target: None,
-                    }),
-                }
+                ImageDisplay::Loading(LoadingImage {
+                    cols,
+                    rows,
+                    caption: Some(format!("Loading {cap}...")),
+                    open_target,
+                })
             }
         }
     }
@@ -1060,119 +941,51 @@ impl ImageStore {
             default_math_ink(theme),
         ) {
             PlannedDisplay::Fallback(fb) => ImageDisplay::Fallback(fb),
-            PlannedDisplay::Ready(ready, key) => match self.admit_and_request(&key) {
-                AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
-                    id,
-                    px_w,
-                    px_h,
-                    ..ready
-                }),
-                AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
-                    cols: ready.cols,
-                    rows: ready.rows,
-                    caption: None,
-                    open_target: None,
-                }),
-                AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
-                    label: sanitize_text(latex),
-                    kind: FallbackKind::Plain,
-                    open_target: None,
-                }),
-                AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
-                    label: format!("[Math error: {reason}]"),
-                    kind: FallbackKind::Error,
-                    open_target: None,
-                }),
-            },
+            PlannedDisplay::Ready(ready, key) => {
+                self.activate_key(&key);
+                ImageDisplay::Ready(ready)
+            }
             PlannedDisplay::Pending {
                 key, cols, rows, ..
-            } => match self.admit_and_request(&key) {
-                AdmitOutcome::Ready { id, px_w, px_h } => ImageDisplay::Ready(ReadyImage {
-                    id,
-                    cols,
-                    rows,
-                    px_w,
-                    px_h,
-                    caption: None,
-                    open_target: None,
-                }),
-                AdmitOutcome::Loading => ImageDisplay::Loading(LoadingImage {
+            } => {
+                self.activate_key(&key);
+                ImageDisplay::Loading(LoadingImage {
                     cols,
                     rows,
                     caption: None,
                     open_target: None,
-                }),
-                AdmitOutcome::Deferred => ImageDisplay::Fallback(FallbackImage {
-                    label: sanitize_text(latex),
-                    kind: FallbackKind::Plain,
-                    open_target: None,
-                }),
-                AdmitOutcome::Failed(reason) => ImageDisplay::Fallback(FallbackImage {
-                    label: format!("[Math error: {reason}]"),
-                    kind: FallbackKind::Error,
-                    open_target: None,
-                }),
-            },
+                })
+            }
         }
-    }
-
-    fn admit_frame_key(
-        &mut self,
-        key: &DecodeKey,
-        canvas_bytes: usize,
-    ) -> bool {
-        if self.frame_keys.contains(key) {
-            return true;
-        }
-        if self.frame_keys.len() >= self.max_cached_images
-            || self.frame_bytes.saturating_add(canvas_bytes) > self.max_cached_bytes
-        {
-            return false;
-        }
-        self.frame_keys.insert(key.clone());
-        self.frame_order.push(key.clone());
-        self.frame_bytes = self.frame_bytes.saturating_add(canvas_bytes);
-        true
     }
 
     fn read_header(
         &mut self,
         stamp: &FileStamp,
     ) -> Result<ProbedHeader, ProbeError> {
-        self.frame_headers.insert(stamp.clone());
-        if let Some(cached) = self.headers.get_mut(stamp) {
-            self.clock += 1;
-            cached.last_used = self.clock;
-            return cached.header.clone().map_err(ProbeError::format);
+        if let Some((cached, last_frame)) = self.headers.get_mut(stamp) {
+            *last_frame = self.frame_id;
+            return cached.clone().map_err(ProbeError::format);
+        }
+        if let Some(message) = self.fs_cache.transient_header_errors.get(stamp) {
+            return Err(ProbeError {
+                message: message.clone(),
+                cacheable: false,
+            });
         }
         match probe_header(&stamp.path) {
             Ok(header) => {
-                self.clock += 1;
-                self.headers.insert(
-                    stamp.clone(),
-                    CachedHeader {
-                        header: Ok(header),
-                        last_used: self.clock,
-                    },
-                );
-                if self.headers.len() >= self.max_header_entries.saturating_mul(2) {
-                    self.evict_headers_if_needed();
-                }
+                self.headers.put(stamp.clone(), (Ok(header), self.frame_id));
                 Ok(header)
             }
             Err(err) => {
                 if err.cacheable {
-                    self.clock += 1;
-                    self.headers.insert(
-                        stamp.clone(),
-                        CachedHeader {
-                            header: Err(err.message.clone()),
-                            last_used: self.clock,
-                        },
-                    );
-                    if self.headers.len() >= self.max_header_entries.saturating_mul(2) {
-                        self.evict_headers_if_needed();
-                    }
+                    self.headers
+                        .put(stamp.clone(), (Err(err.message.clone()), self.frame_id));
+                } else {
+                    self.fs_cache
+                        .transient_header_errors
+                        .insert(stamp.clone(), err.message.clone());
                 }
                 Err(err)
             }
@@ -1183,101 +996,14 @@ impl ImageStore {
         &mut self,
         key: &MathProbeKey,
     ) -> Result<MathMetrics, String> {
-        self.frame_math_headers.insert(key.clone());
-        if let Some(cached) = self.math_headers.get_mut(key) {
-            self.clock += 1;
-            cached.last_used = self.clock;
-            return cached.metrics.clone();
+        if let Some((cached, last_frame)) = self.math_headers.get_mut(key) {
+            *last_frame = self.frame_id;
+            return cached.clone();
         }
         let metrics = probe_math(&key.latex, key.display);
-        self.clock += 1;
-        self.math_headers.insert(
-            key.clone(),
-            CachedMathHeader {
-                metrics: metrics.clone(),
-                last_used: self.clock,
-            },
-        );
-        if self.math_headers.len() >= self.max_header_entries.saturating_mul(2) {
-            self.evict_math_headers_if_needed();
-        }
+        self.math_headers
+            .put(key.clone(), (metrics.clone(), self.frame_id));
         metrics
-    }
-
-    fn evict_math_headers_if_needed(&mut self) {
-        let excess = self
-            .math_headers
-            .len()
-            .saturating_sub(self.max_header_entries);
-        if excess == 0 || self.math_headers.len() <= self.frame_math_headers.len() {
-            return;
-        }
-        let mut candidates: Vec<(u64, MathProbeKey)> = self
-            .math_headers
-            .iter()
-            .filter(|(k, _)| !self.frame_math_headers.contains(*k))
-            .map(|(k, entry)| (entry.last_used, k.clone()))
-            .collect();
-        let to_remove = excess.min(candidates.len());
-        if to_remove == 0 {
-            return;
-        }
-        if to_remove < candidates.len() {
-            candidates.select_nth_unstable_by_key(to_remove, |(ts, _)| *ts);
-        }
-        for (_, key) in candidates.into_iter().take(to_remove) {
-            self.math_headers.remove(&key);
-        }
-    }
-
-    fn evict_headers_if_needed(&mut self) {
-        let excess = self.headers.len().saturating_sub(self.max_header_entries);
-        if excess == 0 || self.headers.len() <= self.frame_headers.len() {
-            return;
-        }
-        let mut candidates: Vec<(u64, FileStamp)> = self
-            .headers
-            .iter()
-            .filter(|(k, _)| !self.frame_headers.contains(*k))
-            .map(|(k, entry)| (entry.last_used, k.clone()))
-            .collect();
-        let to_remove = excess.min(candidates.len());
-        if to_remove == 0 {
-            return;
-        }
-        if to_remove < candidates.len() {
-            candidates.select_nth_unstable_by_key(to_remove, |(ts, _)| *ts);
-        }
-        for (_, key) in candidates.into_iter().take(to_remove) {
-            self.headers.remove(&key);
-        }
-    }
-
-    fn evict_failed_if_needed(&mut self) {
-        let excess = self.failed.len().saturating_sub(self.max_failed_entries);
-        if excess == 0 {
-            return;
-        }
-        let mut candidates: Vec<(u64, DecodeKey)> = self
-            .failed
-            .iter()
-            .filter(|(k, _)| {
-                !self.frame_failed.contains(*k)
-                    && !self.frame_keys.contains(*k)
-                    && !self.in_flight.contains(*k)
-            })
-            .map(|(k, entry)| (entry.last_used, k.clone()))
-            .collect();
-        let to_remove = excess.min(candidates.len());
-        if to_remove == 0 {
-            return;
-        }
-        if to_remove < candidates.len() {
-            candidates.select_nth_unstable_by_key(to_remove, |(ts, _)| *ts);
-        }
-        for (_, key) in candidates.into_iter().take(to_remove) {
-            self.failed.remove(&key);
-        }
     }
 
     fn enqueue_decode(
@@ -1318,6 +1044,34 @@ impl ImageStore {
         ))
     }
 
+    fn insert_decoded(
+        &mut self,
+        key: DecodeKey,
+        rgba: Vec<u8>,
+    ) -> u32 {
+        self.failed.pop(&key);
+        let bytes = rgba.len();
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        let entry = CachedImage {
+            id,
+            width: key.canvas_w,
+            height: key.canvas_h,
+            rgba,
+            transmitted: false,
+        };
+        if let Some(old) = self.decoded.put(key.clone(), entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.rgba.len());
+            self.by_id.remove(&old.id);
+            if old.transmitted {
+                self.pending_deletes.push(old.id);
+            }
+        }
+        self.by_id.insert(id, key);
+        self.total_bytes += bytes;
+        id
+    }
+
     fn finish_decode(
         &mut self,
         response: DecodeResponse,
@@ -1331,28 +1085,7 @@ impl ImageStore {
         }
         match response.result {
             Ok(rgba) => {
-                self.failed.remove(&response.key);
-                let bytes = rgba.len();
-                let id = self.next_id;
-                self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-                self.clock += 1;
-                let entry = CachedImage {
-                    id,
-                    width: response.key.canvas_w,
-                    height: response.key.canvas_h,
-                    rgba,
-                    transmitted: false,
-                    last_used: self.clock,
-                };
-                if let Some(old) = self.decoded.insert(response.key.clone(), entry) {
-                    self.total_bytes = self.total_bytes.saturating_sub(old.rgba.len());
-                    self.by_id.remove(&old.id);
-                    if old.transmitted {
-                        self.pending_deletes.push(old.id);
-                    }
-                }
-                self.by_id.insert(id, response.key);
-                self.total_bytes += bytes;
+                self.insert_decoded(response.key, rgba);
                 self.evict_if_needed();
             }
             Err(DecodeError::Changed) => {
@@ -1360,42 +1093,47 @@ impl ImageStore {
                 // stale header and trigger a redraw so the new file is probed
                 // and decoded cleanly without recording a failure.
                 if let Some(stamp) = response.key.file_stamp() {
-                    self.headers.remove(stamp);
+                    self.headers.pop(stamp);
                 }
-                self.failed.remove(&response.key);
+                self.failed.pop(&response.key);
                 return true;
             }
             Err(DecodeError::Failed(reason)) => {
-                self.clock += 1;
-                self.frame_failed.insert(response.key.clone());
-                self.failed.insert(
+                self.failed.put(
                     response.key,
-                    FailedEntry {
-                        reason,
-                        last_used: self.clock,
-                        allow_open: false,
-                    },
+                    (
+                        FailedEntry {
+                            reason,
+                            allow_open: false,
+                        },
+                        self.frame_id,
+                    ),
                 );
-                self.evict_failed_if_needed();
+            }
+            Err(DecodeError::WorkerUnavailable(reason)) => {
+                self.failed.put(
+                    response.key,
+                    (
+                        FailedEntry {
+                            reason,
+                            allow_open: true,
+                        },
+                        self.frame_id,
+                    ),
+                );
             }
         }
         true
     }
 
     fn evict_if_needed(&mut self) {
-        while self.decoded.len() > self.max_cached_images
-            || self.total_bytes > self.max_cached_bytes
+        while (self.decoded.len() > self.max_cached_images
+            || self.total_bytes > self.max_cached_bytes)
+            && self.decoded.peek_lru().is_some_and(|(key, entry)| {
+                !self.frame_keys.contains(key) && !self.pinned_ids.contains(&entry.id)
+            })
         {
-            let Some(oldest_key) = self
-                .decoded
-                .iter()
-                .filter(|(key, _)| !self.frame_keys.contains(*key))
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            if let Some(old) = self.decoded.remove(&oldest_key) {
+            if let Some((_, old)) = self.decoded.pop_lru() {
                 self.total_bytes = self.total_bytes.saturating_sub(old.rgba.len());
                 self.by_id.remove(&old.id);
                 if old.transmitted {
@@ -1457,7 +1195,7 @@ mod tests {
     use crate::images::probe::SupportedFormat;
 
     #[test]
-    fn cache_budget_and_failure_cache_enforce_limits_without_thrashing() {
+    fn soft_lru_admits_visible_images_and_evicts_non_visible_without_thrashing() {
         let dir = tempfile::tempdir().unwrap();
         let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([1, 2, 3, 255]));
         for i in 0..3 {
@@ -1466,21 +1204,28 @@ mod tests {
         let mut store = ImageStore::with_limits(2, MAX_CACHED_BYTES);
         store.sync_decode = true;
 
-        // First populate B and C (2 cached images).
+        // Visible images are always admitted even when a frame temporarily
+        // exceeds the soft 2-image cache cap.
         store.begin_frame();
-        assert!(matches!(
-            store.resolve(
-                "img1.png",
-                "1",
+        for i in 0..3 {
+            let d = store.resolve(
+                &format!("img{i}.png"),
+                "img",
                 ImageSizeHint::default(),
                 ImageMode::Block,
                 Some(dir.path()),
                 (60, 20),
                 CellSize::default(),
                 true,
-            ),
-            ImageDisplay::Ready(_)
-        ));
+            );
+            assert!(matches!(d, ImageDisplay::Ready(_)));
+        }
+        store.end_frame();
+        assert_eq!(store.decoded.len(), 3);
+
+        // Once img0 and img1 leave the active frame, end_frame evicts oldest
+        // non-visible entries back down to the soft cap of 2.
+        store.begin_frame();
         assert!(matches!(
             store.resolve(
                 "img2.png",
@@ -1497,49 +1242,9 @@ mod tests {
         store.end_frame();
         assert_eq!(store.decoded.len(), 2);
 
-        // Now request A, B, C in order: A and B fit in budget, C falls back and
-        // is evicted so decoded count stays strictly <= 2.
-        store.begin_frame();
-        let d0 = store.resolve(
-            "img0.png",
-            "0",
-            ImageSizeHint::default(),
-            ImageMode::Block,
-            Some(dir.path()),
-            (60, 20),
-            CellSize::default(),
-            true,
-        );
-        let d1 = store.resolve(
-            "img1.png",
-            "1",
-            ImageSizeHint::default(),
-            ImageMode::Block,
-            Some(dir.path()),
-            (60, 20),
-            CellSize::default(),
-            true,
-        );
-        let d2 = store.resolve(
-            "img2.png",
-            "2",
-            ImageSizeHint::default(),
-            ImageMode::Block,
-            Some(dir.path()),
-            (60, 20),
-            CellSize::default(),
-            true,
-        );
-        store.end_frame();
-        assert!(matches!(d0, ImageDisplay::Ready(_)));
-        assert!(matches!(d1, ImageDisplay::Ready(_)));
-        assert!(matches!(d2, ImageDisplay::Fallback(_)));
-        assert!(store.decoded.len() <= 2);
-
-        // Failure cache does not clear active entries and loop when exceeding
-        // limit.
-        let mut fail_store = ImageStore::with_limits(4, MAX_CACHED_BYTES);
-        fail_store.max_failed_entries = 2;
+        // Failure cache protects active-frame entries via frame_id and trims
+        // back to cap once scrolled away.
+        let mut fail_store = ImageStore::with_limits(4, MAX_CACHED_BYTES).with_failed_limit(2);
         fail_store.sync_decode = true;
         for i in 0..4 {
             write_truncated_test_png(&dir.path().join(format!("bad{i}.png")), 20, 20);
@@ -1562,6 +1267,9 @@ mod tests {
             fail_store.end_frame();
             assert_eq!(fail_store.failed.len(), 4, "round {round}");
         }
+        fail_store.begin_frame();
+        fail_store.end_frame();
+        assert_eq!(fail_store.failed.len(), 2);
     }
 
     #[test]
@@ -1650,7 +1358,25 @@ mod tests {
                 store.end_frame();
                 assert!(matches!(denied, ImageDisplay::Fallback(_)));
 
+                // Transient header I/O errors stay frozen while dragging, then
+                // recover immediately after unfreezing.
+                store.set_gesture_frozen(true);
                 fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+                store.begin_frame();
+                let frozen_denied = store.plan_geometry(
+                    "locked.png",
+                    "Locked",
+                    ImageSizeHint::default(),
+                    ImageMode::Block,
+                    Some(dir.path()),
+                    (60, 20),
+                    CellSize::default(),
+                    true,
+                );
+                store.end_frame();
+                assert!(matches!(frozen_denied, PlannedDisplay::Fallback(_)));
+
+                store.set_gesture_frozen(false);
                 store.begin_frame();
                 let recovered = store.resolve(
                     "locked.png",
@@ -1677,7 +1403,7 @@ mod tests {
             write_truncated_test_png(&dir.path().join(format!("bad{i}.png")), 20, 20);
         }
 
-        // Frame 1 pins 4 headers and 4 failures above the limit of 2.
+        // Frame 1 tags 4 headers and 4 failures above the limit of 2.
         let mut store = ImageStore::with_limits(4, MAX_CACHED_BYTES)
             .with_header_limit(2)
             .with_failed_limit(2);
@@ -1699,8 +1425,8 @@ mod tests {
         assert_eq!(store.header_count(), 4);
         assert_eq!(store.failed_count(), 4);
 
-        // Switching to an image-free frame clears pins and trims both caches
-        // back to their limits immediately.
+        // Switching to an image-free frame advances frame_id and trims both
+        // caches back to their limits immediately.
         store.begin_frame();
         store.end_frame();
         assert_eq!(store.header_count(), 2);
@@ -1739,19 +1465,7 @@ mod tests {
             }
         }
         reprio.begin_frame();
-        assert!(matches!(
-            reprio.admit_and_request(&keys[2]),
-            AdmitOutcome::Loading
-        ));
-        assert!(matches!(
-            reprio.admit_and_request(&keys[3]),
-            AdmitOutcome::Loading
-        ));
-        assert!(matches!(
-            reprio.admit_and_request(&keys[1]),
-            AdmitOutcome::Loading
-        ));
-        reprio.end_frame();
+        reprio.sync_frame_decodes(&[&keys[2], &keys[3], &keys[1]], &[], &[]);
 
         assert_eq!(
             reprio.queued_decode_paths(),
@@ -1819,24 +1533,20 @@ mod tests {
         .unwrap();
 
         store.begin_frame();
-        assert!(matches!(
-            store.admit_and_request(&k1),
-            AdmitOutcome::Loading
-        ));
-        store.end_frame();
+        store.sync_frame_decodes(&[&k1], &[], &[]);
         assert!(!store.in_flight.contains(&k0));
         assert!(store.in_flight.contains(&k1));
         assert_eq!(store.deferred_response_count(), 1);
         assert!(store.decoded.is_empty());
 
         store.begin_frame();
-        store.end_frame();
+        store.sync_frame_decodes(&[], &[], &[]);
         assert_eq!(store.deferred_response_count(), 0);
         assert!(!store.has_pending());
     }
 
     #[test]
-    fn within_frame_plan_reuse_resets_on_begin_frame() {
+    fn within_frame_stamp_reuse_resets_on_begin_frame() {
         let dir = tempfile::tempdir().unwrap();
         let dup_path = dir.path().join("dup.png");
         image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]))
@@ -1903,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn trailing_separator_and_memory_limit_fallback_open_target() {
+    fn trailing_separator_stays_distinct_in_stamp_cache() {
         let dir = tempfile::tempdir().unwrap();
 
         #[cfg(unix)]
@@ -1941,134 +1651,21 @@ mod tests {
     }
 
     #[test]
-    fn frozen_plan_bounds_pin_eviction_worker_spawn_failure_and_truncated_files() {
+    fn gesture_freeze_worker_spawn_failure_and_truncated_files() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Repeated frozen frames editing a large alt string keep only the
-        //    active frame's plan instead of accumulating intermediate edits.
-        let bmp_path = dir.path().join("flip.bmp");
-        image::RgbImage::from_pixel(40, 80, image::Rgb([10, 80, 160]))
-            .save(&bmp_path)
-            .unwrap();
-        let mut frozen_store = ImageStore::default();
-        frozen_store.set_gesture_frozen(true);
-        let base_alt = "x".repeat(4096);
-        for i in 0..200 {
-            frozen_store.begin_frame();
-            let alt = format!("{base_alt}_{i}");
-            let _ = frozen_store.plan_geometry(
-                "flip.bmp",
-                &alt,
-                ImageSizeHint::default(),
-                ImageMode::Block,
-                Some(dir.path()),
-                (60, 20),
-                CellSize::default(),
-                false,
-            );
-            frozen_store.end_frame();
-        }
-        assert!(
-            frozen_store.last_frame_plans.len() <= 1 && frozen_store.curr_frame_plans.is_empty(),
-            "frozen frames must not accumulate stale intermediate plans (got last={}, curr={})",
-            frozen_store.last_frame_plans.len(),
-            frozen_store.curr_frame_plans.len()
-        );
-
-        // 2. Across 50 frozen frames each showing a different image, obsolete
-        //    header pins are released on every frame.
-        let mut frozen_pin_store = ImageStore::default().with_header_limit(4);
-        let dormant = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
-        let (_tx, rx) = mpsc::channel::<DecodeResponse>();
-        frozen_pin_store.worker = Some(WorkerHandle {
-            queue: Arc::clone(&dormant),
-            rx,
-        });
-        frozen_pin_store.set_gesture_frozen(true);
-        for i in 0..50 {
-            let name = format!("frozen_{i}.svg");
-            let p = dir.path().join(&name);
-            fs::write(&p, b"<svg></svg>").unwrap();
-            frozen_pin_store.begin_frame();
-            let _ = frozen_pin_store.plan_geometry(
-                &name,
-                "s",
-                ImageSizeHint::default(),
-                ImageMode::Block,
-                Some(dir.path()),
-                (60, 20),
-                CellSize::default(),
-                true,
-            );
-            frozen_pin_store.end_frame();
-        }
-        assert!(
-            frozen_pin_store.headers.len() <= 4,
-            "frozen frames must release obsolete header pins (got {})",
-            frozen_pin_store.headers.len()
-        );
-        assert_eq!(frozen_pin_store.frame_headers.len(), 1);
-        assert_eq!(frozen_pin_store.last_frame_plans.len(), 1);
-
-        // 3. Worker thread startup failures degrade cleanly.
-        let fail_png = dir.path().join("worker_fail.png");
-        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 40, 60, 255]))
-            .save(&fail_png)
-            .unwrap();
-        let mut fail_worker_store = ImageStore {
-            fail_worker_spawn: true,
-            ..ImageStore::default()
-        };
-        fail_worker_store.begin_frame();
-        let PlannedDisplay::Pending { key: fkey, .. } = fail_worker_store.plan_geometry(
-            "worker_fail.png",
-            "w",
-            ImageSizeHint::default(),
-            ImageMode::Block,
-            Some(dir.path()),
-            (60, 20),
-            CellSize::default(),
-            true,
-        ) else {
-            panic!("expected Pending before admit");
-        };
-        let outcome = fail_worker_store.admit_and_request(&fkey);
-        assert!(
-            matches!(outcome, AdmitOutcome::Failed(ref msg) if msg.contains("image worker unavailable")),
-            "decode worker spawn failure must return AdmitOutcome::Failed (got {outcome:?})"
-        );
-        fail_worker_store.end_frame();
-        assert!(!fail_worker_store.has_pending());
-        assert!(fail_worker_store.failed.contains_key(&fkey));
-
-        // 4. Reusing a frozen plan carries its file stamp forward.
+        // 1. Gesture freeze pauses header eviction and preserves cached file
+        //    stamps across frames (including differently captioned references
+        //    to the same path), then clears stamps and trims stale headers on
+        //    unfreeze.
         let dup_png = dir.path().join("frozen_dup.png");
         image::RgbaImage::from_pixel(20, 20, image::Rgba([30, 90, 150, 255]))
             .save(&dup_png)
             .unwrap();
-        let mut dup_store = ImageStore::synchronous();
-        for _ in 0..2 {
-            dup_store.begin_frame();
-            assert!(matches!(
-                dup_store.resolve(
-                    "frozen_dup.png",
-                    "cap A",
-                    ImageSizeHint::default(),
-                    ImageMode::Block,
-                    Some(dir.path()),
-                    (60, 20),
-                    CellSize::default(),
-                    true,
-                ),
-                ImageDisplay::Ready(_)
-            ));
-            dup_store.end_frame();
-        }
-        fs::remove_file(&dup_png).unwrap();
-        dup_store.set_gesture_frozen(true);
+        let mut dup_store = ImageStore::synchronous().with_header_limit(2);
         dup_store.begin_frame();
         assert!(matches!(
-            dup_store.plan_geometry(
+            dup_store.resolve(
                 "frozen_dup.png",
                 "cap A",
                 ImageSizeHint::default(),
@@ -2078,9 +1675,12 @@ mod tests {
                 CellSize::default(),
                 true,
             ),
-            PlannedDisplay::Ready(_, _)
+            ImageDisplay::Ready(_)
         ));
         dup_store.end_frame();
+
+        fs::remove_file(&dup_png).unwrap();
+        dup_store.set_gesture_frozen(true);
         dup_store.begin_frame();
         let plan_a = dup_store.plan_geometry(
             "frozen_dup.png",
@@ -2106,10 +1706,152 @@ mod tests {
         assert!(matches!(plan_a, PlannedDisplay::Ready(_, _)));
         assert!(
             matches!(plan_b, PlannedDisplay::Ready(_, _)),
-            "differently captioned reference to same path must reuse carried frozen stamp"
+            "differently captioned reference to same path must reuse frozen stamp"
         );
 
-        // 5. Truncated PNG and BMP fail cleanly with FallbackKind::Error.
+        // Unfreezing clears cached path resolutions and stamps so changes on
+        // disk (including ambiguous query-string filenames like
+        // `photo.png?v=1`) take effect on the next frame, while remaining
+        // frozen during a drag.
+        let ambig_decoded = dir.path().join("ambig name.png");
+        let ambig_lit = dir.path().join("ambig%20name.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&ambig_lit)
+            .unwrap();
+        dup_store.set_gesture_frozen(false);
+        dup_store.begin_frame();
+        let before_ambig = dup_store.plan_geometry(
+            "ambig%20name.png",
+            "ambig",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        dup_store.end_frame();
+        dup_store.set_gesture_frozen(true);
+        image::RgbaImage::from_pixel(120, 80, image::Rgba([200, 10, 10, 255]))
+            .save(&ambig_decoded)
+            .unwrap();
+        dup_store.begin_frame();
+        let frozen_ambig = dup_store.plan_geometry(
+            "ambig%20name.png",
+            "ambig",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        dup_store.end_frame();
+        assert_eq!(before_ambig, frozen_ambig);
+
+        dup_store.set_gesture_frozen(false);
+        dup_store.begin_frame();
+        let unfrozen_ambig = dup_store.plan_geometry(
+            "ambig%20name.png",
+            "ambig",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert_ne!(before_ambig, unfrozen_ambig);
+        assert!(matches!(
+            dup_store.plan_geometry(
+                "frozen_dup.png",
+                "cap A",
+                ImageSizeHint::default(),
+                ImageMode::Block,
+                Some(dir.path()),
+                (60, 20),
+                CellSize::default(),
+                true,
+            ),
+            PlannedDisplay::Fallback(FallbackImage {
+                kind: FallbackKind::Missing,
+                ..
+            })
+        ));
+        dup_store.end_frame();
+
+        // 2. Worker thread startup failures stay deferred while gesture_frozen
+        //    so geometry cannot shift mid-drag, then record `allow_open: true`
+        //    when `poll_finished` runs.
+        let fail_png = dir.path().join("worker_fail.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 40, 60, 255]))
+            .save(&fail_png)
+            .unwrap();
+        let mut fail_worker_store = ImageStore {
+            fail_worker_spawn: true,
+            ..ImageStore::default()
+        };
+        fail_worker_store.set_gesture_frozen(true);
+        fail_worker_store.begin_frame();
+        let PlannedDisplay::Pending { key: fkey, .. } = fail_worker_store.plan_geometry(
+            "worker_fail.png",
+            "w",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        ) else {
+            panic!("expected Pending before sync_frame_decodes");
+        };
+        fail_worker_store.sync_frame_decodes(&[&fkey], &[], &[]);
+        // A second frozen frame before `poll_finished` keeps Pending geometry
+        // intact instead of collapsing to a 1-row error label mid-gesture.
+        fail_worker_store.begin_frame();
+        let still_pending = fail_worker_store.plan_geometry(
+            "worker_fail.png",
+            "w",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert!(matches!(still_pending, PlannedDisplay::Pending { .. }));
+        fail_worker_store.sync_frame_decodes(&[&fkey], &[], &[]);
+        assert_eq!(fail_worker_store.deferred_response_count(), 1);
+
+        fail_worker_store.set_gesture_frozen(false);
+        assert!(
+            fail_worker_store.poll_finished(),
+            "worker spawn failure must request a redraw"
+        );
+        assert!(!fail_worker_store.has_pending());
+        assert!(fail_worker_store.failed.contains(&fkey));
+        fail_worker_store.begin_frame();
+        let after = fail_worker_store.plan_geometry(
+            "worker_fail.png",
+            "w",
+            ImageSizeHint::default(),
+            ImageMode::Block,
+            Some(dir.path()),
+            (60, 20),
+            CellSize::default(),
+            true,
+        );
+        assert!(matches!(
+            after,
+            PlannedDisplay::Fallback(FallbackImage {
+                kind: FallbackKind::Error,
+                open_target: Some(_),
+                ..
+            })
+        ));
+        fail_worker_store.end_frame();
+
+        // 3. Truncated PNG and BMP fail cleanly with FallbackKind::Error.
         let trunc_png = dir.path().join("truncated.png");
         image::RgbaImage::from_pixel(200, 200, image::Rgba([20, 40, 60, 255]))
             .save(&trunc_png)

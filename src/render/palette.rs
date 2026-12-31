@@ -794,7 +794,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut page = view.page_with_state(
+        let page = view.page_with_state(
             &window,
             &preview,
             Selection::at(text.len()),

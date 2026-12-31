@@ -55,21 +55,14 @@ pub enum BlockImageRow {
         px_w: u32,
         px_h: u32,
         selected: bool,
-        stale: bool,
     },
     Label {
         text: String,
-        caption: String,
-        min_width: u16,
         decode_key: Option<usize>,
         kind: ImageLabelKind,
         selected: bool,
         matched: bool,
     },
-    /// Empty row left behind when a multi-row label-less block (such as a
-    /// deferred display math equation) falls back to a single label row,
-    /// preserving row count and scroll anchors.
-    Blank,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +71,6 @@ pub struct InlineImageSpan {
     pub cols: u16,
     pub ready: Option<(u32, u32, u32)>,
     pub decode_key: Option<usize>,
-    pub caption: Option<String>,
     pub label: Option<String>,
     pub kind: ImageLabelKind,
     pub offset: usize,
@@ -166,7 +158,6 @@ pub(super) struct PlannedImages<'a> {
     pub(super) plain_display_math: Vec<Range<usize>>,
     pub(super) hits: Vec<ImageHit>,
     pub(super) decode_keys: Vec<DecodeKey>,
-    pub(super) active_preview_key: Option<usize>,
     pub(super) active_block_preview: Option<StableBlockPreview>,
 }
 
@@ -197,7 +188,6 @@ pub(super) fn plan_images<'a>(
         plain_display_math: Vec::new(),
         hits: Vec::new(),
         decode_keys: Vec::new(),
-        active_preview_key: None,
         active_block_preview: None,
     };
     let mut instance_counter = 0usize;
@@ -310,7 +300,6 @@ pub(super) fn plan_images<'a>(
                     planned.decode_keys.push(key);
                     instance_counter += 1;
                     if revealed {
-                        planned.active_preview_key = Some(key_idx);
                         planned.active_block_preview = Some(StableBlockPreview {
                             line_start: line_range.start,
                             line_end: line_range.end,
@@ -339,7 +328,6 @@ pub(super) fn plan_images<'a>(
                         is_selected,
                         is_matched,
                         revealed,
-                        false,
                         None,
                     );
                 }
@@ -353,9 +341,7 @@ pub(super) fn plan_images<'a>(
                     let key_idx = planned.decode_keys.len();
                     planned.decode_keys.push(key);
                     instance_counter += 1;
-                    let loading_label = caption
-                        .as_deref()
-                        .map(|c| (format!("Loading {c}..."), c.to_owned()));
+                    let loading_label = caption.as_deref().map(|c| format!("Loading {c}..."));
                     if revealed
                         && let Some(stable) = stable_match.filter(|s| s.source != current_source)
                     {
@@ -368,9 +354,9 @@ pub(super) fn plan_images<'a>(
                             ctx.as_deref()
                                 .and_then(|c| c.store.image_data(id).map(|_| id))
                         });
-                        let label_pair = loading_label.as_ref().map(|(text, cap)| {
-                            (text.as_str(), cap.as_str(), ImageLabelKind::Loading)
-                        });
+                        let label_pair = loading_label
+                            .as_deref()
+                            .map(|text| (text, ImageLabelKind::Loading));
                         push_retained_preview_rows(
                             &mut rows,
                             &stable,
@@ -386,7 +372,6 @@ pub(super) fn plan_images<'a>(
                         );
                     } else {
                         if revealed {
-                            planned.active_preview_key = Some(key_idx);
                             planned.active_block_preview = Some(StableBlockPreview {
                                 line_start: line_range.start,
                                 line_end: line_range.end,
@@ -403,9 +388,9 @@ pub(super) fn plan_images<'a>(
                                 math_ink,
                             });
                         }
-                        let label_pair = loading_label.as_ref().map(|(text, cap)| {
-                            (text.as_str(), cap.as_str(), ImageLabelKind::Loading)
-                        });
+                        let label_pair = loading_label
+                            .as_deref()
+                            .map(|text| (text, ImageLabelKind::Loading));
                         push_loading_block_rows(
                             &mut rows,
                             cols,
@@ -419,7 +404,6 @@ pub(super) fn plan_images<'a>(
                             is_selected,
                             is_matched,
                             revealed,
-                            false,
                         );
                     }
                 }
@@ -441,11 +425,7 @@ pub(super) fn plan_images<'a>(
                             &mut rows,
                             &stable,
                             keep_id,
-                            Some((
-                                fb.label.as_str(),
-                                fb.label.as_str(),
-                                label_kind_from_fallback(fb.kind),
-                            )),
+                            Some((fb.label.as_str(), label_kind_from_fallback(fb.kind))),
                             None,
                             instance_counter,
                             image.range.start,
@@ -456,7 +436,6 @@ pub(super) fn plan_images<'a>(
                         );
                     } else if !revealed {
                         rows.push(build_label_row(
-                            &fb.label,
                             &fb.label,
                             None,
                             label_kind_from_fallback(fb.kind),
@@ -470,7 +449,6 @@ pub(super) fn plan_images<'a>(
                         ));
                     } else if matches!(fb.kind, FallbackKind::Missing | FallbackKind::Error) {
                         rows.push(build_label_row(
-                            &fb.label,
                             &fb.label,
                             None,
                             label_kind_from_fallback(fb.kind),
@@ -619,7 +597,7 @@ pub(super) fn plan_images<'a>(
                 &mut rows,
                 &stable,
                 keep_id,
-                Some((incomplete_label, incomplete_label, ImageLabelKind::Error)),
+                Some((incomplete_label, ImageLabelKind::Error)),
                 None,
                 instance_counter,
                 stable.line_start,
@@ -833,7 +811,7 @@ fn push_retained_preview_rows<'a>(
     rows: &mut Vec<Row<'a>>,
     stable: &StableBlockPreview,
     keep_id: Option<u32>,
-    label: Option<(&str, &str, ImageLabelKind)>,
+    label: Option<(&str, ImageLabelKind)>,
     label_decode_key: Option<usize>,
     instance: usize,
     image_start: usize,
@@ -858,7 +836,7 @@ fn push_retained_preview_rows<'a>(
             rows: stable.rows,
             px_w: stable.px_w,
             px_h: stable.px_h,
-            caption: label.map(|(_, cap, _)| cap.to_owned()),
+            caption: None,
             open_target: None,
         };
         push_ready_block_rows(
@@ -873,8 +851,7 @@ fn push_retained_preview_rows<'a>(
             selected,
             matched,
             true,
-            true,
-            label.map(|(text, _, kind)| (text.to_owned(), kind)),
+            label.map(|(text, kind)| (text.to_owned(), kind)),
         );
     } else {
         push_loading_block_rows(
@@ -889,7 +866,6 @@ fn push_retained_preview_rows<'a>(
             limit,
             selected,
             matched,
-            true,
             true,
         );
     }
@@ -908,7 +884,6 @@ fn push_ready_block_rows<'a>(
     selected: bool,
     matched: bool,
     preview_only: bool,
-    stale: bool,
     caption_override: Option<(String, ImageLabelKind)>,
 ) {
     let cols = ready.cols.min(limit).max(1);
@@ -943,7 +918,6 @@ fn push_ready_block_rows<'a>(
             px_w: ready.px_w,
             px_h: ready.px_h,
             selected,
-            stale,
         });
         rows.push(row);
     }
@@ -954,10 +928,8 @@ fn push_ready_block_rows<'a>(
             .map(|c| (c.clone(), ImageLabelKind::Caption))
     });
     if let Some((caption_text, kind)) = label {
-        let base_caption = ready.caption.as_deref().unwrap_or(&caption_text);
         rows.push(build_label_row(
             &caption_text,
-            base_caption,
             decode_key,
             kind,
             image_start,
@@ -976,7 +948,7 @@ fn push_loading_block_rows<'a>(
     rows: &mut Vec<Row<'a>>,
     cols: u16,
     total_rows: u16,
-    label: Option<(&str, &str, ImageLabelKind)>,
+    label: Option<(&str, ImageLabelKind)>,
     decode_key: Option<usize>,
     instance: usize,
     image_start: usize,
@@ -985,7 +957,6 @@ fn push_loading_block_rows<'a>(
     selected: bool,
     matched: bool,
     preview_only: bool,
-    stale: bool,
 ) {
     let cols = cols.min(limit).max(1);
     for slice_row in 0..total_rows {
@@ -1019,14 +990,12 @@ fn push_loading_block_rows<'a>(
             px_w: 0,
             px_h: 0,
             selected,
-            stale,
         });
         rows.push(row);
     }
-    if let Some((text, caption, label_kind)) = label {
+    if let Some((text, label_kind)) = label {
         rows.push(build_label_row(
             text,
-            caption,
             decode_key,
             label_kind,
             image_start,
@@ -1043,7 +1012,6 @@ fn push_loading_block_rows<'a>(
 #[allow(clippy::too_many_arguments)]
 fn build_label_row<'a>(
     text: &str,
-    caption: &str,
     decode_key: Option<usize>,
     kind: ImageLabelKind,
     image_start: usize,
@@ -1077,8 +1045,6 @@ fn build_label_row<'a>(
     });
     row.block_image = Some(BlockImageRow::Label {
         text: truncated,
-        caption: caption.to_owned(),
-        min_width,
         decode_key,
         kind,
         selected,
@@ -1093,11 +1059,10 @@ pub(super) fn build_inline_item<'a>(
     cursor: usize,
     limit: u16,
 ) -> LineGlyph<'a> {
-    let (cols, ready, caption, label, kind) = match &planned.display {
+    let (cols, ready, label, kind) = match &planned.display {
         PlannedDisplay::Ready(r, _) => (
             r.cols.min(limit).max(1),
             Some((r.id, r.px_w, r.px_h)),
-            r.caption.clone(),
             None,
             ImageLabelKind::Caption,
         ),
@@ -1108,20 +1073,13 @@ pub(super) fn build_inline_item<'a>(
                 None => "...".into(),
             };
             let (text, _) = truncate_to_width(&loading_text, cols);
-            (
-                cols,
-                None,
-                caption.clone(),
-                Some(text),
-                ImageLabelKind::Loading,
-            )
+            (cols, None, Some(text), ImageLabelKind::Loading)
         }
         PlannedDisplay::Fallback(fb) => {
             let (text, width) = truncate_to_width(&fb.label, limit);
             (
                 width.max(1),
                 None,
-                Some(fb.label.clone()),
                 Some(text),
                 label_kind_from_fallback(fb.kind),
             )
@@ -1153,7 +1111,6 @@ pub(super) fn build_inline_item<'a>(
             cols,
             ready,
             decode_key: planned.decode_key,
-            caption,
             label,
             kind,
             offset: planned.range.start,
@@ -1653,129 +1610,25 @@ mod tests {
     }
 
     #[test]
-    fn deferred_block_label_updates_hit_width_for_longer_placeholder() {
-        use crop::Rope;
-
-        let dir = tempfile::tempdir().unwrap();
-        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 100, 180, 255]))
-            .save(dir.path().join("a.png"))
-            .unwrap();
-        image::RgbaImage::from_pixel(20, 20, image::Rgba([180, 100, 20, 255]))
-            .save(dir.path().join("b.png"))
-            .unwrap();
-
-        // Pre-populate cache with b.png (short caption "b", 2 cols wide), then
-        // lay out a.png + b.png with a 1-image frame budget so b.png
-        // transitions from "b" (width 2) to "[Image: b]" (width 10) during
-        // admission.
-        let mut store = crate::images::ImageStore::with_limits(1, 16 * 1024 * 1024);
-        let doc = "![a](a.png)\n\n![b](b.png)\n";
-        let b_start = doc.find("![b]").unwrap();
-        let preview = crate::markdown::test_tree(doc);
-        let rope = Rope::from(doc);
-        let view = crate::layout::View {
-            width: 60,
-            height: 20,
-            kitty: true,
-            explicit_width: true,
-            prose: crate::layout::ProseMode::FullWidth,
-        };
-
-        // First decode b.png so plan_geometry initially plans it as Ready with
-        // short caption "b" (width 2).
-        let b_only_doc = "![b](b.png)\n";
-        let b_preview = crate::markdown::test_tree(b_only_doc);
-        let b_rope = Rope::from(b_only_doc);
-        let b_window = view.window(&b_rope, &b_preview, 0);
-        {
-            let mut ctx = crate::layout::ImageContext {
-                store: &mut store,
-                base_dir: Some(dir.path()),
-                cell: crate::images::CellSize::default(),
-                revealed_inline: None,
-                stable_preview: None,
-                kitty_graphics: true,
-                theme: crate::terminal::TerminalTheme::Dark,
-            };
-            let mut page = view.page_with_images(
-                &b_window,
-                &b_preview,
-                Selection::at(b_only_doc.len()),
-                crate::find::Highlights::default(),
-                Some(&mut ctx),
-            );
-            page.prepare_visible_images(&mut store, 0, view.height);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while store.has_pending() {
-            store.poll_finished();
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Now lay out both images: a.png takes the 1-image budget and b.png is
-        // deferred to "[Image: b]" (width 10).
-        let window = view.window(&rope, &preview, 0);
-        let mut ctx = crate::layout::ImageContext {
-            store: &mut store,
-            base_dir: Some(dir.path()),
-            cell: crate::images::CellSize::default(),
-            revealed_inline: None,
-            stable_preview: None,
-            kitty_graphics: true,
-            theme: crate::terminal::TerminalTheme::Dark,
-        };
-        let mut page = view.page_with_images(
-            &window,
-            &preview,
-            Selection::at(doc.len()),
-            crate::find::Highlights::default(),
-            Some(&mut ctx),
-        );
-        page.prepare_visible_images(&mut store, 0, view.height);
-
-        let (label_row, label_text) = page
-            .rows
-            .iter()
-            .enumerate()
-            .find_map(|(i, row)| match &row.block_image {
-                Some(crate::layout::BlockImageRow::Label {
-                    text,
-                    kind: crate::layout::ImageLabelKind::Plain,
-                    ..
-                }) => Some((i, text.as_str())),
-                _ => None,
-            })
-            .expect("deferred plain label row for b.png");
-        assert_eq!(label_text, "[Image: b]");
-        // Column 8 is inside "[Image: b]" (len 10) but beyond the original
-        // 2-col caption width; both hit testing and image_at must target b.png
-        // there.
-        let hit = page.hit(8, label_row as u16, 0, view.height);
-        assert_eq!(hit, Some((label_row, b_start)));
-        assert!(page.image_at(8, hit.unwrap()).is_some());
-    }
-
-    #[test]
-    fn visible_replacement_slices_prioritize_without_caption_and_label_updates_break_highlight() {
+    fn visible_replacement_slices_prioritize_without_caption() {
         use crop::Rope;
 
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Editing an image path in a short viewport where the retained
-        //    preview slices are visible while the caption row is scrolled below
-        //    the screen must still prioritize decoding the replacement ahead of
-        //    offscreen thumbnails, without blanking the retained image slices
-        //    prematurely.
+        // Editing an image path in a short viewport where the retained preview
+        // slices are visible while the caption row is scrolled below the screen
+        // must still prioritize decoding the replacement ahead of offscreen
+        // thumbnails, without blanking the retained image slices prematurely.
         write_test_png(&dir.path().join("orig.png"), 80, 160, [20, 120, 220, 255]);
         write_test_png(&dir.path().join("repl.png"), 40, 40, [220, 80, 20, 255]);
         write_test_png(&dir.path().join("off0.png"), 20, 20, [10, 200, 10, 255]);
         write_test_png(&dir.path().join("off1.png"), 20, 20, [200, 200, 10, 255]);
 
-        // Cache budget of 2 images: orig.png + repl.png can fit, but if the 2
-        // offscreen thumbnails ahead of repl.png were admitted first, repl.png
-        // would be deferred indefinitely.
-        let mut store = crate::images::ImageStore::with_limits(2, 16 * 1024 * 1024);
+        // Soft cap smaller than orig.png's byte size: verifies that visible
+        // retained preview pixels stay pinned in the cache even when the image
+        // exceeds the soft byte limit while its replacement loads or syntax is
+        // incomplete.
+        let mut store = crate::images::ImageStore::with_limits(1, 1);
         let short_view = crate::layout::View {
             width: 60,
             height: 4,
@@ -1806,7 +1659,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = short_view.page_with_images(
+            let page = short_view.page_with_images(
                 &orig_win,
                 &orig_preview,
                 Selection::at(edit_pos),
@@ -1845,7 +1698,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut repl_page = short_view.page_with_images(
+        let repl_page = short_view.page_with_images(
             &repl_win,
             &repl_preview,
             Selection::at(edit_pos),
@@ -1886,111 +1739,48 @@ mod tests {
             retained_ids.iter().all(|id| *id == orig_stable.image_id),
             "retained replacement slices must keep orig.png pixels while repl.png loads"
         );
-
-        // Despite the 2-image cache budget and 2 preceding offscreen
-        // thumbnails, repl.png must be queued/loading instead of Deferred.
-        let repl_label_kind = repl_page
-            .rows
-            .iter()
-            .rev()
-            .find_map(|row| match &row.block_image {
-                Some(crate::layout::BlockImageRow::Label { kind, .. }) => Some(*kind),
-                _ => None,
-            })
-            .expect("replacement label row");
-        assert_eq!(
-            repl_label_kind,
-            crate::layout::ImageLabelKind::Loading,
-            "visible retained replacement must be prioritized ahead of offscreen thumbnails"
+        assert!(
+            store.image_data(orig_stable.image_id.unwrap()).is_some(),
+            "retained preview pixels exceeding soft byte cap must not be evicted while visible"
+        );
+        assert!(
+            store.has_pending(),
+            "visible retained replacement must be queued for decode"
         );
 
-        // 2. When a deferred block image label widens during
-        //    `prepare_visible_images` while its trailing newline is selected,
-        //    `break_highlight` moves to the updated row width instead of
-        //    staying covered at the old caption width.
-        let mut sel_store = crate::images::ImageStore::with_limits(1, 16 * 1024 * 1024);
-        let sel_view = crate::layout::View {
-            width: 60,
-            height: 20,
-            kitty: true,
-            explicit_width: true,
-            prose: crate::layout::ProseMode::FullWidth,
-        };
-        let b_only = "![b](off1.png)\n";
-        let b_prev = crate::markdown::test_tree(b_only);
-        let b_rope = Rope::from(b_only);
-        let b_win = sel_view.window(&b_rope, &b_prev, 0);
-        {
-            let mut ctx = crate::layout::ImageContext {
-                store: &mut sel_store,
-                base_dir: Some(dir.path()),
-                cell: crate::images::CellSize::default(),
-                revealed_inline: None,
-                stable_preview: None,
-                kitty_graphics: true,
-                theme: crate::terminal::TerminalTheme::Dark,
-            };
-            let mut page = sel_view.page_with_images(
-                &b_win,
-                &b_prev,
-                Selection::at(b_only.len()),
-                crate::find::Highlights::default(),
-                Some(&mut ctx),
-            );
-            page.prepare_visible_images(&mut sel_store, 0, sel_view.height);
-        }
-        while sel_store.has_pending() {
-            let _ = sel_store.poll_finished();
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        let both_doc = "![a](off0.png)\n\n![b](off1.png)\n";
-        let b_start = both_doc.find("![b]").unwrap();
-        let both_prev = crate::markdown::test_tree(both_doc);
-        let both_rope = Rope::from(both_doc);
-        let both_win = sel_view.window(&both_rope, &both_prev, 0);
-        let mut ctx = crate::layout::ImageContext {
-            store: &mut sel_store,
+        // Incomplete syntax (`decode_keys` empty) must also protect the
+        // retained preview's pixels from eviction.
+        let inc_doc = "![t0](off0.png)\n\n![t1](off1.png)\n\n![edit](repl.png\n";
+        let inc_preview = crate::markdown::test_tree(inc_doc);
+        let inc_rope = Rope::from(inc_doc);
+        let inc_win =
+            short_view.window_with_stable(&inc_rope, &inc_preview, edit_pos, Some(&orig_stable));
+        let mut inc_ctx = crate::layout::ImageContext {
+            store: &mut store,
             base_dir: Some(dir.path()),
             cell: crate::images::CellSize::default(),
             revealed_inline: None,
-            stable_preview: None,
+            stable_preview: Some(&orig_stable),
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut sel_page = sel_view.page_with_images(
-            &both_win,
-            &both_prev,
-            Selection {
-                anchor: b_start,
-                ..Selection::at(both_doc.len())
-            },
+        let inc_page = short_view.page_with_images(
+            &inc_win,
+            &inc_preview,
+            Selection::at(edit_pos),
             crate::find::Highlights::default(),
-            Some(&mut ctx),
+            Some(&mut inc_ctx),
         );
-        sel_page.prepare_visible_images(&mut sel_store, 0, sel_view.height);
-
-        let (label_row, label_text) = sel_page
-            .rows
-            .iter()
-            .enumerate()
-            .find_map(|(i, row)| match &row.block_image {
-                Some(crate::layout::BlockImageRow::Label {
-                    text,
-                    kind: crate::layout::ImageLabelKind::Plain,
-                    ..
-                }) => Some((i, text.as_str())),
-                _ => None,
-            })
-            .expect("deferred plain label row for b");
-        assert_eq!(label_text, "[Image: b]");
+        inc_page.prepare_visible_images(&mut store, inc_page.caret.0, short_view.height);
+        assert!(
+            store.image_data(orig_stable.image_id.unwrap()).is_some(),
+            "incomplete syntax retained preview pixels must stay pinned while visible"
+        );
         assert_eq!(
-            sel_page.rows[label_row].break_highlight.map(|(x, _)| x),
-            Some(sel_page.rows[label_row].width),
-            "selected newline highlight must track updated label width"
+            store.queued_decode_count(),
+            0,
+            "offscreen margin images must not prefetch when retained preview already fills budget"
         );
-        assert_eq!(sel_page.rows[label_row].width, 10);
     }
 
     #[test]
@@ -2027,7 +1817,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut init_page = cap_view.page_with_images(
+            let init_page = cap_view.page_with_images(
                 &cap_win,
                 &cap_preview,
                 Selection::at(cap_doc.len()),
@@ -2051,7 +1841,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut cap_page = cap_view.page_with_images(
+        let cap_page = cap_view.page_with_images(
             &cap_win,
             &cap_preview,
             Selection::at(cap_doc.len()),
@@ -2091,7 +1881,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut cap_page2 = cap_view.page_with_images(
+        let cap_page2 = cap_view.page_with_images(
             &cap_win,
             &cap_preview,
             Selection::at(cap_doc.len()),
@@ -2364,7 +2154,7 @@ mod tests {
             );
             assert!(err_page.rows.iter().any(|r| matches!(
                 r.block_image,
-                Some(crate::layout::BlockImageRow::Slice { stale: true, .. })
+                Some(crate::layout::BlockImageRow::Slice { .. })
             )));
             assert!(err_page.rows.iter().any(|r| matches!(
                 &r.block_image,
@@ -2419,7 +2209,7 @@ mod tests {
             );
             assert!(multiline_err_page.rows.iter().any(|r| matches!(
                 r.block_image,
-                Some(crate::layout::BlockImageRow::Slice { stale: true, .. })
+                Some(crate::layout::BlockImageRow::Slice { .. })
             )));
             assert!(multiline_err_page.rows.iter().any(|r| matches!(
                 &r.block_image,
@@ -2501,14 +2291,13 @@ mod tests {
     }
 
     #[test]
-    fn deferred_display_math_renders_text_fallback_and_math_errors_preserve_preview_height() {
+    fn visible_display_math_past_soft_cap_renders_and_math_errors_preserve_preview_height() {
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
-        // 1. Exhaust the 64-image cache budget with 64 distinct inline
-        //    equations followed by a display math equation. The deferred
-        //    display math equation must show a visible `[Math: ...]` fallback
-        //    label on its first row and blank rows below, never an empty box.
+        // 1. Exceed the 64-image soft LRU cap with 64 distinct inline equations
+        //    followed by a visible display math equation: all visible equations
+        //    render cleanly without deferring.
         let mut doc = String::new();
         for i in 0..64 {
             doc.push_str(&format!("$x_{{{i}}}$ "));
@@ -2542,28 +2331,22 @@ mod tests {
             &mut cache,
             Some(&mut ctx),
         );
-        let fallback_labels: Vec<_> = page
-            .rows
-            .iter()
-            .filter_map(|r| match &r.block_image {
-                Some(crate::layout::BlockImageRow::Label { text, kind, .. }) => Some((text, kind)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            fallback_labels,
-            vec![(
-                &String::from("[Math: \\frac{a}{b}]"),
-                &crate::layout::ImageLabelKind::Plain,
-            )],
-            "deferred display math must display a readable fallback label"
+        assert!(
+            page.rows.iter().any(|r| matches!(
+                r.block_image,
+                Some(crate::layout::BlockImageRow::Slice {
+                    image_id: Some(_),
+                    ..
+                })
+            )),
+            "visible display math past the soft cap must still render"
         );
         assert!(
             !page.rows.iter().any(|r| matches!(
                 r.block_image,
                 Some(crate::layout::BlockImageRow::Slice { image_id: None, .. })
             )),
-            "deferred display math must not leave empty placeholder box slices"
+            "visible display math must not leave empty placeholder box slices"
         );
 
         // 2. Editing a valid display math block near the bottom of the viewport

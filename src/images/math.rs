@@ -9,7 +9,6 @@ use super::CellSize;
 use super::DecodeKey;
 use super::DisplayLayout;
 use super::ImageMode;
-use super::MAX_CACHED_BYTES;
 use super::decode::DecodeError;
 use super::decode::MAX_BLOCK_ROWS;
 use super::svg::render_svg_bytes_to_canvas;
@@ -143,45 +142,15 @@ pub(super) fn compute_math_layout(
     let scale = (f64::from(max_px_w) / svg_w)
         .min(f64::from(max_px_h) / svg_h)
         .min(1.0);
-    let mut draw_w = (svg_w * scale).round().clamp(1.0, f64::from(max_px_w)) as u32;
-    let mut draw_h = (svg_h * scale).round().clamp(1.0, f64::from(max_px_h)) as u32;
-    let mut cols = draw_w.div_ceil(cell_w).clamp(1, u32::from(max_cols)) as u16;
-    let mut rows = match mode {
+    let draw_w = (svg_w * scale).round().clamp(1.0, f64::from(max_px_w)) as u32;
+    let draw_h = (svg_h * scale).round().clamp(1.0, f64::from(max_px_h)) as u32;
+    let cols = draw_w.div_ceil(cell_w).clamp(1, u32::from(max_cols)) as u16;
+    let rows = match mode {
         ImageMode::Inline => 1,
         ImageMode::Block => draw_h.div_ceil(cell_h).clamp(1, u32::from(max_rows)) as u16,
     };
-    let mut canvas_w = u32::from(cols) * cell_w;
-    let mut canvas_h = u32::from(rows) * cell_h;
-
-    let max_canvas_bytes = MAX_CACHED_BYTES as u64;
-    let canvas_bytes = |w: u32, h: u32| u64::from(w) * u64::from(h) * 4;
-    if canvas_bytes(canvas_w, canvas_h) > max_canvas_bytes {
-        let mut factor = (max_canvas_bytes as f64 / canvas_bytes(canvas_w, canvas_h) as f64).sqrt();
-        loop {
-            let next_w = ((f64::from(draw_w) * factor).floor() as u32).clamp(1, draw_w);
-            let next_h = ((f64::from(draw_h) * factor).floor() as u32).clamp(1, draw_h);
-            let next_cols = next_w.div_ceil(cell_w).clamp(1, u32::from(max_cols)) as u16;
-            let next_rows = match mode {
-                ImageMode::Inline => 1,
-                ImageMode::Block => next_h.div_ceil(cell_h).clamp(1, u32::from(max_rows)) as u16,
-            };
-            let next_cw = u32::from(next_cols) * cell_w;
-            let next_ch = u32::from(next_rows) * cell_h;
-            if canvas_bytes(next_cw, next_ch) <= max_canvas_bytes
-                || (next_cols == 1 && next_rows == 1)
-                || factor < 1e-6
-            {
-                draw_w = next_w;
-                draw_h = next_h;
-                cols = next_cols;
-                rows = next_rows;
-                canvas_w = next_cw;
-                canvas_h = next_ch;
-                break;
-            }
-            factor *= 0.95;
-        }
-    }
+    let canvas_w = u32::from(cols) * cell_w;
+    let canvas_h = u32::from(rows) * cell_h;
 
     let draw_w = draw_w.min(canvas_w);
     let draw_h = draw_h.min(canvas_h);

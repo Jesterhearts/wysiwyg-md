@@ -3310,6 +3310,7 @@ dependencies = [
  "harper-core",
  "html-escape",
  "image",
+ "lru",
  "md-syntax",
  "nucleo-matcher",
  "open",

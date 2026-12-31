@@ -113,14 +113,6 @@ pub(crate) enum PlannedDisplay {
     Fallback(FallbackImage),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AdmitOutcome {
-    Ready { id: u32, px_w: u32, px_h: u32 },
-    Loading,
-    Deferred,
-    Failed(String),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayLayout {
     pub cols: u16,
@@ -172,10 +164,9 @@ impl DecodeKey {
         }
     }
 
-    pub(crate) fn math_latex(&self) -> Option<&str> {
-        match &self.source {
-            DecodeSource::Math(math) => Some(&math.latex),
-            DecodeSource::File(_) => None,
-        }
+    pub(super) fn canvas_bytes(&self) -> usize {
+        (self.canvas_w as usize)
+            .saturating_mul(self.canvas_h as usize)
+            .saturating_mul(4)
     }
 }

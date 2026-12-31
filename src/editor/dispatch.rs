@@ -2232,7 +2232,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &window,
                 index,
                 tab.selection,
@@ -2385,7 +2385,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &window,
                 index,
                 tab.selection,
@@ -3218,7 +3218,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut page = view.page_with_images(
+            let page = view.page_with_images(
                 &win,
                 index,
                 tab.selection,

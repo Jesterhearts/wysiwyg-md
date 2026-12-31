@@ -429,8 +429,6 @@ pub struct Page<'a> {
     tasks: Vec<Task>,
     image_hits: Vec<ImageHit>,
     decode_keys: Vec<DecodeKey>,
-    active_preview_key: Option<usize>,
-    cols: ColumnLayout,
     pub rows: Vec<Row<'a>>,
     pub caret: (usize, u16),
     active_match_rows: Option<(usize, usize)>,
@@ -769,7 +767,7 @@ pub fn layout_with_images<'a>(
     mut images: Option<&mut ImageContext<'_>>,
 ) -> Page<'a> {
     let tree = DocumentTree::from_str(text, markdown::md_syntax_options());
-    let mut page = rows(
+    let page = rows(
         text,
         selection,
         highlights,

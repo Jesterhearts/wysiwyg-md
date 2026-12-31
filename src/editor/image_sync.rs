@@ -194,11 +194,7 @@ mod tests {
         assert_eq!(page.rows.len(), 8);
         assert!(matches!(
             page.rows[1].block_image,
-            Some(crate::layout::BlockImageRow::Slice {
-                stale: true,
-                total_rows: 5,
-                ..
-            })
+            Some(crate::layout::BlockImageRow::Slice { total_rows: 5, .. })
         ));
         assert!(matches!(
             &page.rows[6].block_image,
@@ -1687,7 +1683,7 @@ mod tests {
         );
         assert!(page.rows.iter().any(|r| matches!(
             r.block_image,
-            Some(crate::layout::BlockImageRow::Slice { stale: true, .. })
+            Some(crate::layout::BlockImageRow::Slice { .. })
         )));
 
         // 4. Collapsing a multiline inline image after moving Down from its
@@ -1872,7 +1868,7 @@ mod tests {
                 kitty_graphics: true,
                 theme: crate::terminal::TerminalTheme::Dark,
             };
-            let mut loading_page = view.page_with_images(
+            let loading_page = view.page_with_images(
                 &win,
                 index,
                 tab.selection,
@@ -1943,7 +1939,7 @@ mod tests {
             .filter(|r| {
                 matches!(
                     r.block_image,
-                    Some(crate::layout::BlockImageRow::Slice { stale: true, .. })
+                    Some(crate::layout::BlockImageRow::Slice { .. })
                 )
             })
             .count();

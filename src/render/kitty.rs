@@ -270,7 +270,6 @@ pub(super) fn draw_block_image_row(
             let style = image_label_style(*kind, *selected, *matched, theme);
             screen.set_stringn(x, y, text, usize::from(avail), style);
         }
-        BlockImageRow::Blank => {}
     }
 }
 
@@ -804,7 +803,7 @@ mod tests {
             kitty_graphics: true,
             theme: crate::terminal::TerminalTheme::Dark,
         };
-        let mut page = view.page_with_images(
+        let page = view.page_with_images(
             &window,
             index,
             editor.tabs[0].selection,

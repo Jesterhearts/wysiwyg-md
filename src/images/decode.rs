@@ -28,6 +28,7 @@ const MAX_INLINE_COLS: u16 = 16;
 pub(super) enum DecodeError {
     Changed,
     Failed(String),
+    WorkerUnavailable(String),
 }
 
 /// Decodes, resizes, and orients a local image into an RGBA canvas.
@@ -189,48 +190,15 @@ pub fn compute_display_layout(
     let scale = (f64::from(max_px_w) / desired_w)
         .min(f64::from(max_px_h) / desired_h)
         .min(1.0);
-    let mut draw_w = (desired_w * scale).round().clamp(1.0, f64::from(max_px_w)) as u32;
-    let mut draw_h = (desired_h * scale).round().clamp(1.0, f64::from(max_px_h)) as u32;
-    let mut cols = draw_w.div_ceil(cell_w).clamp(1, u32::from(max_cols)) as u16;
-    let mut rows = match mode {
+    let draw_w = (desired_w * scale).round().clamp(1.0, f64::from(max_px_w)) as u32;
+    let draw_h = (desired_h * scale).round().clamp(1.0, f64::from(max_px_h)) as u32;
+    let cols = draw_w.div_ceil(cell_w).clamp(1, u32::from(max_cols)) as u16;
+    let rows = match mode {
         ImageMode::Inline => 1,
         ImageMode::Block => draw_h.div_ceil(cell_h).clamp(1, u32::from(max_rows)) as u16,
     };
-    let mut canvas_w = u32::from(cols) * cell_w;
-    let mut canvas_h = u32::from(rows) * cell_h;
-
-    // Fit a single preview canvas inside the decode cache budget so large
-    // HiDPI cell grids downscale proportionally instead of staying permanently
-    // deferred.
-    let max_canvas_bytes = super::MAX_CACHED_BYTES as u64;
-    let canvas_bytes = |w: u32, h: u32| u64::from(w) * u64::from(h) * 4;
-    if canvas_bytes(canvas_w, canvas_h) > max_canvas_bytes {
-        let mut factor = (max_canvas_bytes as f64 / canvas_bytes(canvas_w, canvas_h) as f64).sqrt();
-        loop {
-            let next_w = ((f64::from(draw_w) * factor).floor() as u32).clamp(1, draw_w);
-            let next_h = ((f64::from(draw_h) * factor).floor() as u32).clamp(1, draw_h);
-            let next_cols = next_w.div_ceil(cell_w).clamp(1, u32::from(max_cols)) as u16;
-            let next_rows = match mode {
-                ImageMode::Inline => 1,
-                ImageMode::Block => next_h.div_ceil(cell_h).clamp(1, u32::from(max_rows)) as u16,
-            };
-            let next_cw = u32::from(next_cols) * cell_w;
-            let next_ch = u32::from(next_rows) * cell_h;
-            if canvas_bytes(next_cw, next_ch) <= max_canvas_bytes
-                || (next_cols == 1 && next_rows == 1)
-                || factor < 1e-6
-            {
-                draw_w = next_w;
-                draw_h = next_h;
-                cols = next_cols;
-                rows = next_rows;
-                canvas_w = next_cw;
-                canvas_h = next_ch;
-                break;
-            }
-            factor *= 0.95;
-        }
-    }
+    let canvas_w = u32::from(cols) * cell_w;
+    let canvas_h = u32::from(rows) * cell_h;
 
     DisplayLayout {
         cols,
@@ -257,7 +225,6 @@ mod tests {
     use crate::images::ImageDisplay;
     use crate::images::ImageMode;
     use crate::images::ImageStore;
-    use crate::images::MAX_CACHED_BYTES;
     use crate::images::probe::SupportedFormat;
     use crate::images::probe::probe_dimensions;
     use crate::images::probe::probe_header;
@@ -333,26 +300,6 @@ mod tests {
         assert_eq!(inline.rows, 1);
         assert_eq!(inline.cols, 6);
         assert_eq!((inline.draw_w, inline.draw_h), (60, 20));
-
-        // A single large image on a high-DPI viewport scales down
-        // proportionally so its RGBA canvas fits within MAX_CACHED_BYTES.
-        let hidpi = compute_display_layout(
-            (5040, 1657),
-            ImageSizeHint::default(),
-            ImageMode::Block,
-            (128, 40),
-            CellSize {
-                width: 40,
-                height: 72,
-            },
-        );
-        let hidpi_bytes = u64::from(hidpi.canvas_w) * u64::from(hidpi.canvas_h) * 4;
-        assert!(
-            hidpi_bytes <= MAX_CACHED_BYTES as u64,
-            "single-image canvas ({hidpi_bytes} B) must fit within MAX_CACHED_BYTES \
-             ({MAX_CACHED_BYTES} B)"
-        );
-        assert!(hidpi.cols >= 1 && hidpi.rows >= 1);
     }
 
     #[test]

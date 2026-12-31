@@ -107,8 +107,14 @@ Key invariants:
   (no system font scan on the UI thread, accepting full SVG DOM parsing for trusted local SVGs
   instead of fragile root-tag heuristics); and WebP/BMP delegate to `image::ImageReader` with a
   single `exif_metadata()` read and `Limits::no_limits()` (accepting `image-webp`'s animated chunk
-  scanning and unbounded EXIF metadata reads on trusted local files). Opening images runs header
-  validation and OS launcher handoff synchronously on click, matching URL links.
+  scanning and unbounded EXIF metadata reads on trusted local files). Decoded RGBA canvases use a
+  soft LRU cache (visible images are always admitted because a terminal viewport naturally bounds
+  how many images fit on screen, offscreen margin images prefetch while soft cache capacity remains,
+  and non-visible entries evict after each frame). Decoded canvases and header, math-metric, and
+  failure caches use `lru::LruCache::unbounded()` with O(1) tail eviction; header, math, and failure
+  caches pause eviction during mouse drag gestures alongside a per-frame filesystem cache of
+  resolved paths, file stamps, and transient probe errors. Opening images runs header validation and
+  OS launcher handoff synchronously on click, matching URL links.
 
 ## Placing New Code
 
