@@ -9,22 +9,25 @@ state, formatting, layout, and terminal rendering.
 ### `md-edit` (workspace root)
 
 The core editor binary crate. It contains pure editing, presentation, and application logic built on
-top of ASTs produced by `md-syntax`.
+top of persistent syntax trees produced by `md-syntax`.
 
 Responsibilities:
 
-- Managing text buffers, undo/redo history, selections, tabs, clipboard access, and file I/O.
+- Managing text buffers, undo/redo history (storing `O(1)` detached `DocumentTree` snapshots),
+  selections, tabs, clipboard access, and file I/O.
 - Running editor commands, structural editing actions, search and replace, navigation, and document
-  formatting.
-- Translating `md-syntax` ASTs into display styles, layout, inline media and math previews,
-  spellcheck ranges, and terminal output.
-- Handling configuration, command-line options, and interactive UI overlays.
+  formatting directly against `DocumentTree` Red-Node queries.
+- Translating visible `DocumentTree` ranges (`containers_overlapping`, `children_overlapping`,
+  `html_in_range`) into display styles, layout, inline media and math previews, spellcheck ranges,
+  and terminal output without parallel AST caches.
+- Handling theme-independent syntect code-fence highlighting (`SyntaxCache`, keyed by immutable
+  green `NodeId`), configuration, command-line options, and interactive UI overlays.
 
 Boundary:
 
 - `md-edit` must not implement custom Markdown or embedded HTML parsing logic. Any feature that
-  needs to recognize or interpret document syntax must consume ASTs or syntax helpers from
-  `md-syntax`.
+  needs to recognize or interpret document syntax must consume `DocumentTree` queries, ASTs, or
+  syntax helpers from `md-syntax`.
 
 ### `md-syntax` (`crates/md-syntax`)
 
@@ -34,10 +37,15 @@ Responsibilities:
 
 - Parsing CommonMark, GitHub Flavored Markdown, editor syntax extensions (such as frontmatter, math,
   alerts, footnotes, and extra inline markup), and embedded HTML structures needed by the editor.
-- Producing typed ASTs with exact source byte ranges.
-- Maintaining incremental syntax trees so edits reparse only affected regions and viewport queries
-  remain fast.
-- Providing syntax-level query helpers (such as line container analysis, marker inspection, anchor
+- Maintaining the persistent, `Arc`-backed Green-Red `DocumentTree` backed by nested relative-offset
+  `SumTree`s (at the document root and inside nested containers such as `BlockQuote`, `List`,
+  `ListItem`, `FootnoteDefinition`, and `Table`).
+- Applying edits persistently (`DocumentTree::apply_edit`) with structural sharing of untouched
+  subtrees, lazy Phase-2 inline resolution cached on immutable green nodes, and partitioned
+  `SumTree`-guided HTML analysis (`html_document`, `details_blocks`, `html_in_range`).
+- Providing zero-clone Red-Node views (`SyntaxNode`, `InlineList`, `InlineNode`) with `parent()`,
+  `siblings()`, `node_at_offset()`, `covering_node()`, `containers_overlapping()`, and syntax-level
+  query helpers (such as `line_containers`, `line_continuation_prefix`, marker inspection, anchor
   generation, and plain-text extraction) so the editor does not re-parse raw Markdown text.
 
 Boundary:
@@ -56,10 +64,10 @@ about `md-edit`.
 Source text and user edits (md-edit)
                 |
                 v
-  Incremental parsing and HTML analysis (md-syntax)
+Persistent Green-Red DocumentTree & HTML analysis (md-syntax)
                 |
                 v
-     Typed ASTs with exact source spans
+Zero-clone SyntaxNode / InlineNode & viewport HTML views
                 |
                 v
 Editing, formatting, layout, and rendering (md-edit)
@@ -69,16 +77,19 @@ Key invariants:
 
 - **Single source of truth for syntax:** Display styling, structural editing, document formatting,
   navigation, and spellcheck filtering all derive structure from `md-syntax` rather than scanning
-  Markdown text independently.
-- **Exact source spans:** `md-syntax` tracks exact byte ranges in the source buffer so `md-edit` can
-  map between raw text, rendered views, cursor positions, and edits without custom re-parsing.
+  Markdown text independently or maintaining shadow AST caches in `md-edit`.
+- **Exact source spans:** `md-syntax` stores relative offsets in persistent `SumTree`s and computes
+  exact absolute byte ranges on demand so `md-edit` can map between raw text, rendered views, cursor
+  positions, and edits without custom re-parsing or manual offset shifting.
 
 ## Placing New Code
 
 - **Put code in `md-syntax`** when it parses Markdown or HTML syntax, interprets delimiters or line
-  prefixes, defines AST nodes, or extracts structural metadata from raw source text.
-- **Put code in `md-edit`** when it edits documents, formats ASTs back to text, computes layout,
-  renders to the terminal, manages editor state, or implements user commands using `md-syntax`
-  outputs.
+  prefixes, defines syntax tree nodes or structural flags, or extracts structural metadata from raw
+  source text.
+- **Put code in `md-edit`** when it edits documents, formats syntax trees back to text, computes
+  layout, renders to the terminal, manages editor state, or implements user commands using
+  `md-syntax` outputs.
 - **Extend `md-syntax` first:** If an editor feature needs syntax information that `md-syntax` does
-  not yet expose, add that capability to `md-syntax` instead of writing ad-hoc parsing in `md-edit`.
+  not yet expose, add that capability to `md-syntax` instead of writing ad-hoc parsing or shadow
+  caches in `md-edit`.

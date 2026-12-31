@@ -3,12 +3,11 @@
 //!
 //! Internal and leaf nodes are stored behind `Arc` so cloning a [`SumTree`] is
 //! `O(1)` with structural sharing across snapshots (for example undo/redo
-//! history). Mutations (`split_at`, `concat`, `splice_discard`, `update_at`,
-//! `visit_where_mut`) use copy-on-write via `Arc::make_mut` /
-//! `Arc::unwrap_or_clone`: unshared trees mutate in place, while shared trees
-//! copy only the `O(log N)` spine nodes along the modified path.
+//! history). Mutations (`split_at`, `concat`, `splice_discard`, `update_at`)
+//! use copy-on-write via `Arc::make_mut` / `Arc::unwrap_or_clone`: unshared
+//! trees mutate in place, while shared trees copy only the `O(log N)` spine
+//! nodes along the modified path.
 
-use std::ops::ControlFlow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -592,111 +591,6 @@ impl<T: Item> SumTree<T> {
                         }
                         child_idx += meta.item_count;
                         prefix = prefix.add(meta.summary);
-                    }
-                    for entry in to_push.into_iter().rev() {
-                        stack.push(entry);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Visits items in document order starting at `start_idx` whose ancestor
-    /// subtrees satisfy `subtree_may_match`, stopping early when `visit`
-    /// returns [`ControlFlow::Break`].
-    pub(crate) fn visit_where_from<P, V>(
-        &self,
-        start_idx: usize,
-        mut subtree_may_match: P,
-        mut visit: V,
-    ) where
-        P: FnMut(T::Summary) -> bool,
-        V: FnMut(usize, T::Summary, &T) -> ControlFlow<()>,
-    {
-        let Some(root) = self.root.as_deref() else {
-            return;
-        };
-        if start_idx >= root.meta().item_count || !subtree_may_match(root.meta().summary) {
-            return;
-        }
-        let mut stack: Vec<(usize, T::Summary, &Node<T>)> = vec![(0, T::Summary::default(), root)];
-        while let Some((base_idx, mut prefix, node)) = stack.pop() {
-            match node {
-                Node::Leaf { items, .. } => {
-                    for (offset, item) in items.iter().enumerate() {
-                        let idx = base_idx + offset;
-                        let item_sum = item.summary();
-                        if idx >= start_idx
-                            && subtree_may_match(item_sum)
-                            && visit(idx, prefix, item).is_break()
-                        {
-                            return;
-                        }
-                        prefix = prefix.add(item_sum);
-                    }
-                }
-                Node::Internal { children, .. } => {
-                    let mut child_idx = base_idx;
-                    let mut to_push = Vec::new();
-                    for child in children {
-                        let meta = child.meta();
-                        let child_end = child_idx + meta.item_count;
-                        if child_end > start_idx && subtree_may_match(meta.summary) {
-                            to_push.push((child_idx, prefix, child.as_ref()));
-                        }
-                        child_idx = child_end;
-                        prefix = prefix.add(meta.summary);
-                    }
-                    for entry in to_push.into_iter().rev() {
-                        stack.push(entry);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Mutably visits every item in document order whose ancestor subtrees
-    /// satisfy `subtree_may_match`, skipping non-matching subtrees in
-    /// `O(log N)` using copy-on-write on shared nodes.
-    ///
-    /// Callers must not mutate fields that change `item.summary()`.
-    pub(crate) fn visit_where_mut<P, V>(
-        &mut self,
-        mut subtree_may_match: P,
-        mut visit: V,
-    ) where
-        P: FnMut(T::Summary) -> bool,
-        V: FnMut(&mut T),
-        T::Summary: PartialEq + std::fmt::Debug,
-    {
-        let Some(root_arc) = self.root.as_mut() else {
-            return;
-        };
-        if !subtree_may_match(root_arc.meta().summary) {
-            return;
-        }
-        let mut stack: Vec<&mut Node<T>> = vec![Arc::make_mut(root_arc)];
-        while let Some(node) = stack.pop() {
-            match node {
-                Node::Leaf { items, .. } => {
-                    for item in items.iter_mut() {
-                        let before = item.summary();
-                        if subtree_may_match(before) {
-                            visit(item);
-                            debug_assert_eq!(
-                                item.summary(),
-                                before,
-                                "visit_where_mut must not change item summary"
-                            );
-                        }
-                    }
-                }
-                Node::Internal { children, .. } => {
-                    let mut to_push = Vec::new();
-                    for child in children.iter_mut() {
-                        if subtree_may_match(child.meta().summary) {
-                            to_push.push(Arc::make_mut(child));
-                        }
                     }
                     for entry in to_push.into_iter().rev() {
                         stack.push(entry);
@@ -1559,8 +1453,6 @@ fn assert_node_invariants<T: Item>(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::ControlFlow;
-
     use super::Item;
     use super::SumTree;
     use super::Summary;
@@ -1671,28 +1563,6 @@ mod tests {
         assert_ne!(before_update.get(10).unwrap().len, 777);
         assert_eq!(edited.get(10).unwrap().len, 777);
         assert!(before_update.shared_leaf_count(&edited) >= 20);
-
-        // `visit_where_mut` mutates only matching items in `edited` while
-        // preserving prior snapshots via copy-on-write.
-        let before_visit = edited.clone();
-        edited.visit_where_mut(
-            |s| s.any_flag,
-            |it| {
-                it.tag = it.tag.wrapping_add(100_000);
-            },
-        );
-        before_visit.assert_invariants();
-        edited.assert_invariants();
-        assert_eq!(before_visit.summary(), edited.summary());
-        for i in 0..edited.len() {
-            let old = before_visit.get(i).unwrap();
-            let new = edited.get(i).unwrap();
-            if old.flag {
-                assert_eq!(new.tag, old.tag.wrapping_add(100_000));
-            } else {
-                assert_eq!(new.tag, old.tag);
-            }
-        }
     }
 
     #[test]
@@ -1830,31 +1700,6 @@ mod tests {
                 running = running.add(it.summary());
             }
             assert_eq!(visited, exp_visited, "step {step}");
-
-            if !reference.is_empty() {
-                let start = (next_u64() as usize) % (reference.len() + 1);
-                let limit = ((next_u64() as usize) % 4) + 1;
-                let mut from_visited = Vec::new();
-                tree.visit_where_from(
-                    start,
-                    |s| s.any_flag,
-                    |idx, prefix, &item| {
-                        from_visited.push((idx, prefix, item));
-                        if from_visited.len() >= limit {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        }
-                    },
-                );
-                let exp_from: Vec<_> = exp_visited
-                    .iter()
-                    .copied()
-                    .filter(|&(i, _, _)| i >= start)
-                    .take(limit)
-                    .collect();
-                assert_eq!(from_visited, exp_from, "step {step} start {start}");
-            }
         }
     }
 }

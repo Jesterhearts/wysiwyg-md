@@ -199,7 +199,7 @@ pub(crate) enum ListBoundary {
 }
 
 /// Per-item block metadata recorded for every finalized top-level `ListItem`
-/// so `IncrementalParser` can store individual `ListItem` leaves while
+/// so [`crate::DocumentTree`] can splice individual `ListItem` slots while
 /// deriving list tightness and `ListKind::Ordered::start` exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TopListItemMeta {
@@ -221,7 +221,7 @@ pub(crate) struct TopListItemMeta {
 }
 
 /// Output of Phase 1 block parsing with exact root and top-level list boundary
-/// metadata used by `IncrementalParser` for provable resynchronization.
+/// metadata used by [`crate::DocumentTree`] for provable resynchronization.
 pub(crate) struct BlockParseOutput {
     pub doc: BlockDocument,
     /// Sorted byte offsets (line starts, plus `source.len()` when clean at end)
@@ -3117,24 +3117,23 @@ mod tests {
 
         // A container whose half-open range ends right at `line.start()` (such
         // as an indented code line inside a list item ending with `\n`) does
-        // not enclose the following blank line, matching windowed AST queries.
+        // not enclose the following blank line, matching `DocumentTree`
+        // queries.
         let ended_list = "-     x\n  \nout\n";
         let full_doc = parse_blocks(ended_list, Options::extended());
-        let inc = crate::IncrementalParser::new(ended_list, Options::extended());
+        let tree = crate::DocumentTree::from_str(ended_list, Options::extended());
         let blank_line = split_lines(ended_list)[1].full;
         let full_pfx = line_container_prefix(ended_list, &full_doc.blocks, blank_line);
-        let win_pfx = line_container_prefix(
-            ended_list,
-            &inc.block_structure_in_range(blank_line),
-            blank_line,
-        );
-        assert_eq!(full_pfx, win_pfx);
+        let full_chain = line_container_chain(ended_list, &full_doc.blocks, blank_line);
+        let tree_chain = tree.line_containers(blank_line);
+        assert_eq!(full_chain, tree_chain);
         assert_eq!(full_pfx.content_start, blank_line.start());
         assert_eq!(full_pfx.content_col, 0);
 
         // `line_continuation_prefix` resolves trailing blank lines continuing
         // into open list items and footnotes (respecting CommonMark 5.2).
         let cont_pfx = line_continuation_prefix(ended_list, &full_doc.blocks, blank_line);
+        assert_eq!(cont_pfx, tree.line_continuation_prefix(blank_line));
         assert_eq!(cont_pfx.content_start, blank_line.start() + 2);
         assert_eq!(cont_pfx.content_col, 2);
 

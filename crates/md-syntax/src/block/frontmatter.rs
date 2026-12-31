@@ -113,21 +113,6 @@ pub(crate) struct UnclosedFrontmatter {
     pub watch_end_lf_terminated: bool,
 }
 
-impl UnclosedFrontmatter {
-    /// Returns true if an edit starting at `offset` may modify line 0, line 1,
-    /// or join with a trailing `'\r'` on line 1.
-    pub(crate) fn touches_watch_range(
-        self,
-        offset: usize,
-    ) -> bool {
-        if self.watch_end_lf_terminated {
-            offset < self.watch_end
-        } else {
-            offset <= self.watch_end
-        }
-    }
-}
-
 /// Result of inspecting line 0 for leading YAML (`---`) or TOML (`+++`)
 /// frontmatter.
 pub(crate) enum FrontmatterMatch {

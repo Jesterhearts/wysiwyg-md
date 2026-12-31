@@ -375,14 +375,6 @@ impl CodeLines {
         let _ = shift_code_line_range(self.lines[self.lines.len() - 1].range, next);
         self.offset = next;
     }
-
-    #[cfg(test)]
-    pub(crate) fn ptr_eq(
-        &self,
-        other: &Self,
-    ) -> bool {
-        Arc::ptr_eq(&self.lines, &other.lines)
-    }
 }
 
 impl Default for CodeLines {

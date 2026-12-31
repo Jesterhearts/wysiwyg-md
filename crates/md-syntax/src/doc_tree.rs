@@ -61,13 +61,33 @@ use crate::html::doc_tree::analyze_tree_html;
 use crate::html::doc_tree::analyze_tree_html_has_image_in_range;
 use crate::html::doc_tree::analyze_tree_html_in_range;
 use crate::html::doc_tree::build_cross_block_index;
-use crate::incremental::EditSummary;
 use crate::options::Options;
 use crate::source::TextSource;
 use crate::span::TextEdit;
 use crate::span::TextRange;
 use crate::text::LabelKey;
 use crate::text::split_lines;
+
+/// Summary of the incremental work performed by [`DocumentTree::apply_edit`]
+/// and [`DocumentTree::apply_edit_arc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditSummary {
+    /// Byte range in the new document whose top-level slots were replaced.
+    pub replaced_range: TextRange,
+    /// Full byte range in the new document inspected during block reparsing
+    /// (a superset of `replaced_range` when speculative expansion reads past
+    /// an earlier clean resynchronization point).
+    pub reparsed_range: TextRange,
+    /// Number of leading top-level blocks (or untouched prefix list segments)
+    /// reused verbatim without reparsing.
+    pub reused_prefix_blocks: usize,
+    /// Number of trailing top-level blocks (or untouched suffix list segments)
+    /// reused verbatim without reparsing.
+    pub reused_suffix_blocks: usize,
+    /// True if document-wide link reference definitions or footnote definitions
+    /// changed semantically (invalidating cached inline parses).
+    pub defs_changed: bool,
+}
 
 /// Persistent, `O(1)`-cloneable Green-Red Markdown syntax tree.
 ///

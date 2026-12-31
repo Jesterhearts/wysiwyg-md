@@ -27,6 +27,7 @@ use std::sync::OnceLock;
 
 use super::ContentFlags;
 use super::DocumentTree;
+use super::EditSummary;
 use super::green::ChildSlot;
 use super::green::GreenKind;
 use super::green::GreenNode;
@@ -55,7 +56,6 @@ use crate::block::UnclosedFrontmatter;
 use crate::block::is_frontmatter_close_line;
 use crate::block::parse_blocks;
 use crate::block::parse_blocks_from_lines_with_status;
-use crate::incremental::EditSummary;
 use crate::source::TextSource;
 use crate::span::TextEdit;
 use crate::span::TextRange;

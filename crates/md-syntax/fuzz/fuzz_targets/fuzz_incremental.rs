@@ -1,15 +1,14 @@
 #![no_main]
 
+use std::sync::Arc;
+
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use md_syntax::Block;
-use md_syntax::BlockKind;
-use md_syntax::IncrementalParser;
-use md_syntax::ListKind;
+use md_syntax::DocumentTree;
 use md_syntax::Options;
-use md_syntax::SyntaxTree;
 use md_syntax::TextEdit;
 use md_syntax::TextRange;
+use md_syntax::html::analyze_html;
 use md_syntax::parse;
 
 /// Bit-packed `Options` flags (2 bytes instead of 15) so short fuzz runs
@@ -66,70 +65,14 @@ fn char_boundary_floor(
     idx
 }
 
-fn expected_windowed_blocks(
-    full: &SyntaxTree,
-    win: TextRange,
-) -> Vec<Block> {
-    if win.is_empty() {
-        return Vec::new();
-    }
-    let mut expected = Vec::new();
-    for block in &full.blocks {
-        if !block.range.overlaps(win) {
-            continue;
-        }
-        match &block.kind {
-            BlockKind::List {
-                kind,
-                tight,
-                auto_numbered,
-                items,
-            } => {
-                let mut visible = Vec::new();
-                let mut first_idx = None;
-                for (idx, item) in items.iter().enumerate() {
-                    if item.range.overlaps(win) {
-                        first_idx.get_or_insert(idx);
-                        visible.push(item.clone());
-                    }
-                }
-                if let Some(first_idx) = first_idx {
-                    let shifted_kind = match *kind {
-                        ListKind::Bullet { marker } => ListKind::Bullet { marker },
-                        ListKind::Ordered { start, delimiter } => ListKind::Ordered {
-                            start: start.saturating_add(first_idx as u64),
-                            delimiter,
-                        },
-                    };
-                    let range = TextRange::new(
-                        visible.first().expect("non-empty").range.start(),
-                        visible.last().expect("non-empty").range.end(),
-                    );
-                    expected.push(Block {
-                        range,
-                        kind: BlockKind::List {
-                            kind: shifted_kind,
-                            tight: *tight,
-                            auto_numbered: *auto_numbered,
-                            items: visible,
-                        },
-                    });
-                }
-            }
-            _ => expected.push(block.clone()),
-        }
-    }
-    expected
-}
-
 fuzz_target!(|input: IncrementalInput| {
     let options: Options = input.options.into();
     let mut doc = input.initial;
-    let mut parser = IncrementalParser::new(&doc, options);
+    let mut tree = DocumentTree::from_str(&doc, options);
 
     let full = parse(&doc, options);
-    assert_eq!(parser.tree(&doc), full);
-    assert_eq!(parser.block_count(), full.blocks.len());
+    assert_eq!(tree.to_syntax_tree(), full);
+    assert_eq!(tree.block_count(), full.blocks.len());
 
     for edit in input.edits.into_iter().take(32) {
         let len = doc.len();
@@ -141,30 +84,56 @@ fuzz_target!(|input: IncrementalInput| {
         let end = char_boundary_floor(&doc, start.saturating_add(edit.del_len as usize).min(len));
         doc.replace_range(start..end, &edit.insert);
 
-        let _ = parser.apply_edit(TextEdit::new(start..end, edit.insert.len()), &doc);
+        let (next_tree, _) = tree.apply_edit(
+            TextEdit::new(start..end, edit.insert.len()),
+            Arc::<str>::from(doc.as_str()),
+        );
+        tree = next_tree;
 
         let full = parse(&doc, options);
-        assert_eq!(parser.tree(&doc), full);
-        assert_eq!(parser.block_count(), full.blocks.len());
+        assert_eq!(tree.to_syntax_tree(), full);
+        assert_eq!(tree.block_count(), full.blocks.len());
         for (idx, block) in full.blocks.iter().enumerate() {
-            assert_eq!(parser.block_range(idx), Some(block.range));
+            assert_eq!(tree.block_range(idx), Some(block.range));
         }
+        assert_eq!(tree.link_defs(), full.link_defs);
+        assert_eq!(*tree.footnote_defs(), *full.footnote_defs);
 
         let new_len = doc.len();
         let win_start = if new_len == 0 {
             0
         } else {
-            (edit.window_start as usize) % (new_len + 1)
+            char_boundary_floor(&doc, (edit.window_start as usize) % (new_len + 1))
         };
-        let win_end = win_start
-            .saturating_add(edit.window_len as usize)
-            .min(new_len);
+        let win_end = char_boundary_floor(
+            &doc,
+            win_start
+                .saturating_add(edit.window_len as usize)
+                .min(new_len),
+        );
         let win = TextRange::new(win_start, win_end);
-        let want = expected_windowed_blocks(&full, win);
-        assert_eq!(parser.blocks_in_range(&doc, win), want);
-        let win_tree = parser.tree_in_range(&doc, win);
-        assert_eq!(win_tree.blocks, want);
-        assert_eq!(win_tree.link_defs, full.link_defs);
-        assert_eq!(win_tree.footnote_defs, full.footnote_defs);
+        let overlapping: Vec<TextRange> = tree
+            .containers_overlapping(win)
+            .into_iter()
+            .map(|n| n.range())
+            .collect();
+        let expected_overlapping: Vec<TextRange> = full
+            .blocks
+            .iter()
+            .filter(|b| b.range.overlaps(win))
+            .map(|b| b.range)
+            .collect();
+        assert_eq!(overlapping, expected_overlapping);
+
+        let full_html = analyze_html(&doc, &full.blocks);
+        assert_eq!(*tree.html_document(), full_html);
+        let win_html = tree.html_in_range(win);
+        let expected_win_imgs: Vec<_> = full_html
+            .images
+            .iter()
+            .filter(|img| img.range.overlaps(win))
+            .cloned()
+            .collect();
+        assert_eq!(win_html.images, expected_win_imgs);
     }
 });

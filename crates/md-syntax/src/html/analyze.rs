@@ -324,7 +324,7 @@ impl HtmlDocument {
 /// Scans strictly within the source ranges covered by `blocks` (never reading
 /// outside `blocks.first().range.start()..blocks.last().range.end()`), so
 /// callers may pass either a full [`crate::SyntaxTree::blocks`] slice or a
-/// windowed slice returned by [`crate::IncrementalParser::blocks_in_range`].
+/// windowed block slice.
 ///
 /// See [`crate::html`] module docs for the deliberate scoping boundaries.
 pub fn analyze_html(

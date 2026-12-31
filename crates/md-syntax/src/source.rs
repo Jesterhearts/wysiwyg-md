@@ -1,7 +1,7 @@
 //! Abstract UTF-8 text source for incremental and windowed parsing.
 //!
 //! Implementing [`TextSource`] on a rope or gap buffer lets
-//! [`crate::IncrementalParser`] slice only the dirty or visible byte ranges
+//! [`crate::DocumentTree`] slice only the dirty or visible byte ranges
 //! without flattening the entire document into a single contiguous `String`.
 
 use std::borrow::Cow;

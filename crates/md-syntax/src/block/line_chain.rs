@@ -248,12 +248,6 @@ pub(crate) enum OrderedAutoNumber {
     RepeatOne { fallback_marker: Option<TextRange> },
 }
 
-impl OrderedAutoNumber {
-    pub(crate) const fn is_repeat_one(self) -> bool {
-        matches!(self, Self::RepeatOne { .. })
-    }
-}
-
 /// Decides whether an ordered list uses repeated `1.` / `1)` auto-numbering.
 ///
 /// Single-item lists starting at `1` assume auto-numbering. Multi-item lists
@@ -276,25 +270,7 @@ pub(crate) fn ordered_list_uses_auto_number(
     all_after_first_are_one()
 }
 
-/// Zero-copy view over a borrowed block slice or single top-level list item
-/// chunk, with all AST ranges shifted by `base_offset`.
-#[derive(Clone, Copy)]
-pub(crate) enum BlockView<'a> {
-    Empty,
-    Blocks {
-        blocks: &'a [Block],
-        base_offset: usize,
-    },
-    SingleListItem {
-        kind: ListKind,
-        item: &'a ListItem,
-        base_offset: usize,
-        auto_number: OrderedAutoNumber,
-    },
-}
-
-/// Lightweight copyable header of a [`ListItem`] without its child blocks,
-/// allowing `O(1)` extraction from incremental chunks without cloning subtrees.
+/// Lightweight copyable header of a [`ListItem`] without its child blocks.
 #[derive(Clone, Copy)]
 pub(crate) struct ListItemHead {
     pub range: TextRange,
@@ -351,14 +327,6 @@ impl ListItemHead {
             has_children: !item.children.is_empty(),
         }
     }
-}
-
-/// Preceding top-level list item supplied by [`crate::IncrementalParser`] when
-/// a line starts a top-level list item chunk.
-pub(crate) struct TopLevelPrecedingItem {
-    pub kind: ListKind,
-    pub head: ListItemHead,
-    pub same_list: bool,
 }
 
 #[derive(Clone)]
@@ -426,11 +394,7 @@ pub fn line_container_chain_with_options(
     line: TextRange,
     options: Options,
 ) -> LineContainerChain {
-    let view = BlockView::Blocks {
-        blocks,
-        base_offset: 0,
-    };
-    resolve_line_container_chain(&source, view, line, options, None, || view)
+    resolve_line_container_chain(&source, blocks, line, options)
 }
 
 #[derive(Clone, Copy)]
@@ -979,13 +943,11 @@ fn finalize_line_container_chain<'a>(
     }
 }
 
-pub(crate) fn resolve_line_container_chain<'a>(
+fn resolve_line_container_chain(
     source: &dyn TextSource,
-    view: BlockView<'a>,
+    blocks: &[Block],
     line: TextRange,
     options: Options,
-    top_level_preceding: Option<&TopLevelPrecedingItem>,
-    view_before_line: impl Fn() -> BlockView<'a>,
 ) -> LineContainerChain {
     let line_start = line.start();
     let line_end = strip_line_ending(source, line);
@@ -1010,49 +972,8 @@ pub(crate) fn resolve_line_container_chain<'a>(
         check_root_preceding_paragraph: false,
     };
 
-    let (mut cur_blocks, base_offset): (&[Block], usize) = match view {
-        BlockView::Empty => (&[], 0),
-        BlockView::Blocks {
-            blocks,
-            base_offset,
-        } => (blocks, base_offset),
-        BlockView::SingleListItem {
-            kind,
-            item,
-            base_offset,
-            auto_number,
-        } => {
-            let start = item.range.start() + base_offset;
-            let end = item.range.end() + base_offset;
-            if start <= line_end && end > line_start {
-                let prev_guide = top_level_preceding.map(|p| p.head);
-                let prev_sibling = top_level_preceding
-                    .filter(|p| p.same_list)
-                    .map(|p| (p.kind, p.head));
-                if top_level_preceding.is_none()
-                    && line_start <= item.marker.start() + base_offset
-                    && item.marker.start() + base_offset <= line_end
-                {
-                    state.check_root_preceding_paragraph = true;
-                }
-                let children = step_into_list_item(
-                    &mut state,
-                    source,
-                    line_start,
-                    line_end,
-                    kind,
-                    item,
-                    base_offset,
-                    prev_guide,
-                    prev_sibling,
-                    auto_number,
-                );
-                (children, base_offset)
-            } else {
-                (&[], base_offset)
-            }
-        }
-    };
+    let mut cur_blocks = blocks;
+    let base_offset = 0usize;
 
     while let Some(block_idx) = cur_blocks
         .partition_point(|b| b.range.start() + base_offset <= line_end)
@@ -1134,7 +1055,7 @@ pub(crate) fn resolve_line_container_chain<'a>(
                                         prev_block.range.offset_by(base_offset),
                                         line_start,
                                     );
-                        } else if state.raw_ancestors.is_empty() && top_level_preceding.is_none() {
+                        } else if state.raw_ancestors.is_empty() {
                             state.check_root_preceding_paragraph = true;
                         }
                     }
@@ -1145,10 +1066,6 @@ pub(crate) fn resolve_line_container_chain<'a>(
                         ListItemHead::from_shifted(&items[item_idx - 1], base_offset),
                         true,
                     ))
-                } else if state.raw_ancestors.is_empty()
-                    && let Some(prev) = top_level_preceding
-                {
-                    Some((prev.kind, prev.head, prev.same_list))
                 } else if let Some(prev_block) =
                     block_idx.checked_sub(1).and_then(|i| cur_blocks.get(i))
                     && let BlockKind::List {
@@ -1262,24 +1179,18 @@ pub(crate) fn resolve_line_container_chain<'a>(
         line_end,
         state,
         |active_quote_depth| {
-            let before = view_before_line();
-            find_blank_line_guides(source, before, line_start, line_end, active_quote_depth)
+            find_blank_line_guides(source, blocks, line_start, line_end, active_quote_depth)
         },
-        || match view_before_line() {
-            BlockView::Blocks {
-                blocks,
-                base_offset,
-            } => blocks
-                .partition_point(|b| b.range.start() + base_offset < line_start)
+        || {
+            blocks
+                .partition_point(|b| b.range.start() < line_start)
                 .checked_sub(1)
                 .map(|idx| &blocks[idx])
                 .is_some_and(|prev| {
-                    let range = prev.range.offset_by(base_offset);
-                    range.end() <= line_start
+                    prev.range.end() <= line_start
                         && matches!(prev.kind, BlockKind::Paragraph { .. })
-                        && empty_list_item_allows_next_line_source(source, range, line_start)
-                }),
-            _ => false,
+                        && empty_list_item_allows_next_line_source(source, prev.range, line_start)
+                })
         },
     )
 }
@@ -1439,7 +1350,7 @@ fn list_item_allows_continuation(
 /// `active_quote_depth` in `O(depth)` with zero string allocations.
 fn find_blank_line_guides(
     source: &dyn TextSource,
-    view: BlockView<'_>,
+    mut blocks: &[Block],
     line_start: usize,
     line_end: usize,
     active_quote_depth: usize,
@@ -1447,32 +1358,7 @@ fn find_blank_line_guides(
     let mut guides = Vec::new();
     let mut quote_depth = 0usize;
     let mut ancestor_cols = 0usize;
-
-    let (mut blocks, base_offset): (&[Block], usize) = match view {
-        BlockView::Empty => return guides,
-        BlockView::Blocks {
-            blocks,
-            base_offset,
-        } => (blocks, base_offset),
-        BlockView::SingleListItem {
-            item, base_offset, ..
-        } => {
-            if item.range.start() + base_offset >= line_start {
-                return guides;
-            }
-            if !record_blank_line_item_guide(
-                source,
-                ListItemHead::from_shifted(item, base_offset),
-                line_start,
-                quote_depth == active_quote_depth,
-                &mut ancestor_cols,
-                &mut guides,
-            ) {
-                return guides;
-            }
-            (&item.children, base_offset)
-        }
-    };
+    let base_offset = 0usize;
 
     while let Some(block_idx) = blocks
         .partition_point(|b| b.range.start() + base_offset < line_start)
