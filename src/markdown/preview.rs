@@ -7,14 +7,11 @@ use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::HeadingStyle;
 use md_syntax::IncrementalParser;
-use md_syntax::InlineKind;
 use md_syntax::TextEdit;
 use md_syntax::TextRange;
-use md_syntax::TextSource;
 use md_syntax::html::analyze_html;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::BlockContext;
 use super::DetailsBlock;
 use super::Index;
 use super::RopeSource;
@@ -25,8 +22,6 @@ use super::index::build_index_from_blocks_with_html;
 use super::index::clean_setext_heading;
 use super::index::clean_top_level_table_range;
 use super::index::frontmatter_details_block;
-use super::index::line_full_end_after;
-use super::index::strip_trailing_line_end;
 use super::is_details_open;
 use super::md_syntax_options;
 use super::selection;
@@ -352,183 +347,12 @@ impl Preview {
         count_visible_underlines(&underlines, &clamped, &self.html.details, open)
     }
 
-    pub fn block_context_at(
-        &self,
-        offset: usize,
-    ) -> BlockContext {
-        let len = self.rope.byte_len();
-        if offset > len {
-            return BlockContext::Normal;
-        }
-        let source = RopeSource(&self.rope);
-        let blocks = self.parser.block_structure_at(offset);
-        let mut multiline_para: Option<TextRange> = None;
-        let mut found = BlockContext::Normal;
-
-        md_syntax::walk_blocks(&blocks, |block| {
-            if found != BlockContext::Normal {
-                return;
-            }
-            match &block.kind {
-                BlockKind::Frontmatter { .. } => {
-                    if offset <= block.range.end() {
-                        found = BlockContext::Suppressed;
-                    }
-                }
-                BlockKind::CodeBlock { kind, .. } => {
-                    let mut start = block.range.start();
-                    while start > 0 && matches!(source.byte_at(start - 1), Some(b' ' | b'\t')) {
-                        start -= 1;
-                    }
-                    let end =
-                        strip_trailing_line_end(&source, block.range.start(), block.range.end());
-                    if offset < start || offset > end {
-                        return;
-                    }
-                    match kind {
-                        CodeBlockKind::Fenced { open_fence, .. } => {
-                            let after_open = line_full_end_after(&source, open_fence.end());
-                            let body_start = (after_open > open_fence.end() && after_open <= end)
-                                .then_some(after_open);
-                            found = if body_start.is_some_and(|bs| offset >= bs) {
-                                BlockContext::Suppressed
-                            } else {
-                                BlockContext::FencedCodeOpening
-                            };
-                        }
-                        CodeBlockKind::Indented => {
-                            found = BlockContext::Suppressed;
-                        }
-                    }
-                }
-                BlockKind::HtmlBlock { .. } => {
-                    let mut start = block.range.start();
-                    while start > 0 && matches!(source.byte_at(start - 1), Some(b' ' | b'\t')) {
-                        start -= 1;
-                    }
-                    let end =
-                        strip_trailing_line_end(&source, block.range.start(), block.range.end());
-                    if offset >= start && offset <= end {
-                        found = BlockContext::Suppressed;
-                    }
-                }
-                BlockKind::ThematicBreak { .. } => {
-                    let end =
-                        strip_trailing_line_end(&source, block.range.start(), block.range.end());
-                    if offset >= block.range.start() && offset <= end {
-                        found = BlockContext::Suppressed;
-                    }
-                }
-                BlockKind::Paragraph { lines, .. } | BlockKind::Heading { lines, .. }
-                    if lines.len() > 1
-                        && offset >= block.range.start()
-                        && offset
-                            <= markdown_line_content_end_after(&source, block.range.end()) =>
-                {
-                    multiline_para = Some(block.range);
-                }
-                _ => {}
-            }
-        });
-
-        if found != BlockContext::Normal {
-            return found;
-        }
-
-        // Trailing horizontal whitespace at the end of a line can sit beyond a
-        // paragraph's parsed range while still belonging to a multiline inline
-        // code or math span's closing line; probe the last non-whitespace byte
-        // on the same line when needed.
-        if multiline_para.is_none() {
-            let mut probe = offset;
-            while probe > 0 && matches!(source.byte_at(probe - 1), Some(b' ' | b'\t')) {
-                probe -= 1;
-            }
-            if probe < offset {
-                let probe_blocks = self.parser.block_structure_at(probe);
-                md_syntax::walk_blocks(&probe_blocks, |block| {
-                    if multiline_para.is_some() {
-                        return;
-                    }
-                    if let BlockKind::Paragraph { lines, .. } | BlockKind::Heading { lines, .. } =
-                        &block.kind
-                        && lines.len() > 1
-                        && offset >= block.range.start()
-                        && offset <= markdown_line_content_end_after(&source, block.range.end())
-                    {
-                        multiline_para = Some(block.range);
-                    }
-                });
-            }
-        }
-
-        // Check multiline inline code spans and multiline math inside a
-        // touching multiline paragraph (using IncrementalParser's inline
-        // cache).
-        if let Some(para_range) = multiline_para {
-            let parsed = self.parser.blocks_in_range(&source, para_range);
-            let offset_line_start = markdown_line_start(&source, offset);
-            let mut suppressed = false;
-            md_syntax::walk_blocks(&parsed, |block| {
-                if suppressed {
-                    return;
-                }
-                if let BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } =
-                    &block.kind
-                {
-                    md_syntax::walk_inlines(inlines, |inl| {
-                        if suppressed {
-                            return;
-                        }
-                        let delim_width = match &inl.kind {
-                            InlineKind::CodeSpan { ticks, .. } => *ticks,
-                            InlineKind::InlineMath { latex } if !latex.trim().is_empty() => 1,
-                            InlineKind::DisplayMath { latex } if !latex.trim().is_empty() => 2,
-                            _ => return,
-                        };
-                        if delim_width == 0 || inl.range.len() <= 2 * delim_width {
-                            return;
-                        }
-                        let start = inl.range.start() + delim_width;
-                        if offset < start || inl.range.end() < offset_line_start {
-                            return;
-                        }
-                        if source.slice_range(inl.range).contains(['\n', '\r'])
-                            && offset <= markdown_line_content_end_after(&source, inl.range.end())
-                        {
-                            suppressed = true;
-                        }
-                    });
-                }
-            });
-            if suppressed {
-                return BlockContext::Suppressed;
-            }
-        }
-
-        BlockContext::Normal
-    }
-
     pub fn list_item_selection_bounds_at(
         &self,
         offset: usize,
     ) -> Option<Range<usize>> {
         let source = RopeSource(&self.rope);
         super::list_selection::list_item_selection_bounds_at(&source, &self.parser, offset)
-    }
-
-    /// Resolves the active container chain, previous sibling list item,
-    /// continuation prefixes, and indentation guides for `line_range`.
-    pub fn line_containers(
-        &self,
-        line_range: Range<usize>,
-    ) -> md_syntax::LineContainerChain {
-        let len = self.rope.byte_len();
-        let start = line_range.start.min(len);
-        let end = line_range.end.min(len).max(start);
-        let source = RopeSource(&self.rope);
-        self.parser
-            .line_containers(&source, TextRange::new(start, end))
     }
 
     /// Resolves the double-click word range at `offset` on lines containing
@@ -1206,32 +1030,6 @@ fn line_bounds_at(
     start..end
 }
 
-fn markdown_line_start(
-    source: &dyn TextSource,
-    offset: usize,
-) -> usize {
-    let mut i = offset.min(source.byte_len());
-    while i > 0 {
-        i -= 1;
-        if matches!(source.byte_at(i), Some(b'\n' | b'\r')) {
-            return i + 1;
-        }
-    }
-    0
-}
-
-fn markdown_line_content_end_after(
-    source: &dyn TextSource,
-    offset: usize,
-) -> usize {
-    let len = source.byte_len();
-    let mut i = offset.min(len);
-    while i < len && !matches!(source.byte_at(i), Some(b'\n' | b'\r')) {
-        i += 1;
-    }
-    i
-}
-
 fn cache_covers_point(
     covered: &Range<usize>,
     offset: usize,
@@ -1885,11 +1683,15 @@ mod tests {
         // 3. `line_containers` reports started list items only on parsed list
         //    markers, not on continuation lines.
         let cont = "- first\n  2. second\n";
-        let cp = Preview::new(cont, &mut SyntaxCache::default());
+        let ct = md_syntax::DocumentTree::from_str(cont, crate::markdown::md_syntax_options());
         let line1_start = cont.find("  2.").unwrap();
-        assert!(cp.line_containers(0..7).started_list_item().is_some());
         assert!(
-            cp.line_containers(line1_start..cont.len() - 1)
+            ct.line_containers(md_syntax::TextRange::new(0, 7))
+                .started_list_item()
+                .is_some()
+        );
+        assert!(
+            ct.line_containers(md_syntax::TextRange::new(line1_start, cont.len() - 1))
                 .started_list_item()
                 .is_none()
         );
@@ -2011,21 +1813,23 @@ mod tests {
         // 3. Fenced code body line 0 inside a list item is suppressed by
         //    `block_context_at`.
         let list_fence = "- ~~~\n  - code\n  ~~~\n";
-        let fp = Preview::new(list_fence, &mut SyntaxCache::default());
+        let ft =
+            md_syntax::DocumentTree::from_str(list_fence, crate::markdown::md_syntax_options());
         let line0_pos = list_fence.find("- code").unwrap();
         assert_eq!(
-            fp.block_context_at(line0_pos),
-            super::BlockContext::Suppressed
+            crate::editing::block_context_at(&ft, line0_pos),
+            crate::markdown::BlockContext::Suppressed
         );
 
         // 4. Multiline math inside a Setext heading is recognized by
         //    `block_context_at`.
         let setext_math = "- $x\n  y$\n  ---\n";
-        let mp = Preview::new(setext_math, &mut SyntaxCache::default());
+        let mt =
+            md_syntax::DocumentTree::from_str(setext_math, crate::markdown::md_syntax_options());
         let math_pos = setext_math.find("y$").unwrap();
         assert_eq!(
-            mp.block_context_at(math_pos),
-            super::BlockContext::Suppressed
+            crate::editing::block_context_at(&mt, math_pos),
+            crate::markdown::BlockContext::Suppressed
         );
 
         // 5. Inline formatting delimiters, links, and images break
@@ -2068,6 +1872,8 @@ mod tests {
         }
         let qrope = Rope::from(quoted_list.as_str());
         let qp = Preview::new(&quoted_list, &mut SyntaxCache::default());
+        let qtree =
+            md_syntax::DocumentTree::from_str(&quoted_list, crate::markdown::md_syntax_options());
         let op = crate::editing::indent_list(
             &qrope,
             Selection {
@@ -2076,7 +1882,7 @@ mod tests {
                 drag_reveal: None,
             },
             false,
-            &qp,
+            &qtree,
         )
         .expect("indent quoted list");
         assert!(op.replacement.starts_with(">   - item 0\n"));
@@ -2138,17 +1944,19 @@ mod tests {
         //     whitespace after multiline inline code remain suppressed.
         let nested_code = "- list\n\n      code\n";
         let code_line_start = nested_code.find("      code").unwrap();
-        let ncp = Preview::new(nested_code, &mut SyntaxCache::default());
+        let nct =
+            md_syntax::DocumentTree::from_str(nested_code, crate::markdown::md_syntax_options());
         assert_eq!(
-            ncp.block_context_at(code_line_start),
-            super::BlockContext::Suppressed
+            crate::editing::block_context_at(&nct, code_line_start),
+            crate::markdown::BlockContext::Suppressed
         );
 
         let trailing_code = "> a `foo\n> b`  ";
-        let tcp = Preview::new(trailing_code, &mut SyntaxCache::default());
+        let tct =
+            md_syntax::DocumentTree::from_str(trailing_code, crate::markdown::md_syntax_options());
         assert_eq!(
-            tcp.block_context_at(trailing_code.len()),
-            super::BlockContext::Suppressed
+            crate::editing::block_context_at(&tct, trailing_code.len()),
+            crate::markdown::BlockContext::Suppressed
         );
 
         // 12. Oversized code fences skip syntect highlighting while matching

@@ -1,12 +1,14 @@
 use std::ops::Range;
 
 use crop::Rope;
+use md_syntax::DocumentTree;
 use md_syntax::LeadingListItem;
 use md_syntax::LineContainer;
 use md_syntax::LineContainerChain;
 use md_syntax::LineContainerKind;
 use md_syntax::LineListItem;
 use md_syntax::ListKind;
+use md_syntax::TextRange;
 use md_syntax::rebase_list_item;
 use md_syntax::text::advance_columns;
 use md_syntax::text::consume_indent;
@@ -14,27 +16,27 @@ use md_syntax::thematic_break_marker;
 
 use super::EditDelta;
 use super::EditOp;
+use super::doc::block_context_at;
 use crate::markdown::BlockContext;
-use crate::markdown::Preview;
 use crate::selection::Selection;
 
 pub fn smart_enter(
     text: &Rope,
     selection: Selection,
     newline: &str,
-    preview: &Preview,
+    tree: &DocumentTree,
 ) -> Option<EditOp> {
     if !selection.range().is_empty() {
         return None;
     }
     let cursor = selection.cursor.min(text.byte_len());
-    let context = preview.block_context_at(cursor);
+    let context = block_context_at(tree, cursor);
     if context == BlockContext::Suppressed {
         return None;
     }
     let (line_start, line) = markdown_line_at(text, cursor);
     let line_content_end = line_start + line.len();
-    let chain = preview.line_containers(line_start..line_content_end);
+    let chain = tree.line_containers(TextRange::new(line_start, line_content_end));
 
     if let Some(started) = chain.innermost_started_container() {
         return match &started.kind {
@@ -103,13 +105,13 @@ pub fn paste_list_item(
     selection: Selection,
     leading: LeadingListItem<'_>,
     newline: &str,
-    preview: &Preview,
+    tree: &DocumentTree,
 ) -> Option<EditOp> {
     let len = text.byte_len();
     let range = selection.range();
     let start = range.start.min(len);
     let end = range.end.min(len);
-    if preview.block_context_at(start) == BlockContext::Suppressed {
+    if block_context_at(tree, start) == BlockContext::Suppressed {
         return None;
     }
 
@@ -119,7 +121,7 @@ pub fn paste_list_item(
         return None;
     }
 
-    let chain = preview.line_containers(line_start..line_content_end);
+    let chain = tree.line_containers(TextRange::new(line_start, line_content_end));
     let (target_kind, marker_start, prefix_end, target_prefix) =
         match chain.innermost_started_container() {
             Some(LineContainer {
@@ -518,13 +520,13 @@ pub fn indent_list(
     text: &Rope,
     selection: Selection,
     outdent: bool,
-    preview: &Preview,
+    tree: &DocumentTree,
 ) -> Option<EditOp> {
     let range = selection.range();
     let len = text.byte_len();
     let start = range.start.min(len);
     let end = range.end.min(len);
-    if preview.block_context_at(start) == BlockContext::Suppressed {
+    if block_context_at(tree, start) == BlockContext::Suppressed {
         return None;
     }
     let (first_line_start, _) = markdown_line_at(text, start);
@@ -550,13 +552,15 @@ pub fn indent_list(
     // maintaining a per-line footnote skipping state machine; single-line Tab
     // on a footnote-led line like `[^note]: 10. first` is still declined by
     // `starts_indentable_list_item`.
-    let first_chain =
-        preview.line_containers(first_line_start..first_line_start + md_lines[0].0.len());
+    let first_chain = tree.line_containers(TextRange::new(
+        first_line_start,
+        first_line_start + md_lines[0].0.len(),
+    ));
     if !outdent && !starts_indentable_list_item(&first_chain) {
         let mut has_list_line = false;
         let mut scan_offset = first_line_start + md_lines[0].0.len() + md_lines[0].1.len();
         for &(line, ending) in &md_lines[1..] {
-            let chain = preview.line_containers(scan_offset..scan_offset + line.len());
+            let chain = tree.line_containers(TextRange::new(scan_offset, scan_offset + line.len()));
             if starts_indentable_list_item(&chain) {
                 has_list_line = true;
                 break;
@@ -584,7 +588,8 @@ pub fn indent_list(
         let chain = if idx == 0 {
             &first_chain
         } else {
-            chain_owned = preview.line_containers(line_offset..line_offset + line.len());
+            chain_owned =
+                tree.line_containers(TextRange::new(line_offset, line_offset + line.len()));
             &chain_owned
         };
         let quote_len = chain

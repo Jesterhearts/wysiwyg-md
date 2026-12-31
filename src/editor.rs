@@ -605,24 +605,26 @@ impl Editor {
         style: context_menu::InlineStyle,
     ) {
         let tab = &self.tabs[self.active];
+        let source = tab.document.source();
+        let tree = tab.document.tree();
         let op = match style {
             context_menu::InlineStyle::Bold => {
-                editing::toggle_inline(tab.document.source(), tab.selection, "**")
+                editing::toggle_inline(source, tree, tab.selection, "**")
             }
             context_menu::InlineStyle::Italic => {
-                editing::toggle_inline(tab.document.source(), tab.selection, "*")
+                editing::toggle_inline(source, tree, tab.selection, "*")
             }
             context_menu::InlineStyle::InlineCode => {
-                editing::toggle_code(tab.document.source(), tab.selection)
+                editing::toggle_code(source, tree, tab.selection)
             }
             context_menu::InlineStyle::Strikethrough => {
-                editing::toggle_inline(tab.document.source(), tab.selection, "~~")
+                editing::toggle_inline(source, tree, tab.selection, "~~")
             }
             context_menu::InlineStyle::Underline => {
-                editing::toggle_inline(tab.document.source(), tab.selection, "++")
+                editing::toggle_inline(source, tree, tab.selection, "++")
             }
             context_menu::InlineStyle::Highlight => {
-                editing::toggle_inline(tab.document.source(), tab.selection, "==")
+                editing::toggle_inline(source, tree, tab.selection, "==")
             }
         };
         self.apply_edit(op);
@@ -982,13 +984,13 @@ impl Editor {
         if let Some(leading) = md_syntax::parse_leading_list_item(&normalized) {
             let list_op = {
                 let tab = &self.tabs[self.active];
-                let preview = tab.document.preview(&mut self.syntax);
+                let tree = tab.document.tree();
                 editing::paste_list_item(
                     &tab.document.text,
                     tab.selection,
                     leading,
                     tab.newline,
-                    preview,
+                    tree,
                 )
             };
             if let Some(op) = list_op {

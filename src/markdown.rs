@@ -20,6 +20,7 @@ mod preview;
 mod selection;
 mod syntax;
 
+pub(crate) use common::OwnedRopeSource;
 pub(crate) use common::RopeSource;
 pub(crate) use common::md_syntax_options;
 pub(crate) use common::md_syntax_options_no_frontmatter;

@@ -1454,7 +1454,6 @@ mod tests {
     fn parses_inline_and_display_math_respects_exclusions_and_styles_plain_mode() {
         use crate::markdown::BlockContext;
         use crate::markdown::ImageKind;
-        use crate::markdown::Preview;
         use crate::markdown::SyntaxCache;
         use crate::markdown::anchor;
         use crate::style::AnsiColor;
@@ -1495,10 +1494,10 @@ mod tests {
 
         assert_eq!(anchor(doc, "formula-x2"), Some(0));
 
-        let preview = Preview::new(doc, &mut cache);
+        let tree = md_syntax::DocumentTree::from_str(doc, crate::markdown::md_syntax_options());
         let inside_display = doc.find("\\sum").unwrap();
         assert_eq!(
-            preview.block_context_at(inside_display),
+            crate::editing::block_context_at(&tree, inside_display),
             BlockContext::Suppressed
         );
 
@@ -1555,31 +1554,33 @@ mod tests {
             cursor: s.len(),
             drag_reveal: None,
         };
+        let tree_of =
+            |s: &str| md_syntax::DocumentTree::from_str(s, crate::markdown::md_syntax_options());
         let code_all = apply(
             "$x$ rest",
             sel_all("$x$ rest"),
-            crate::editing::toggle_code("$x$ rest", sel_all("$x$ rest")),
+            crate::editing::toggle_code("$x$ rest", &tree_of("$x$ rest"), sel_all("$x$ rest")),
         );
         assert_eq!(code_all, "`$x$ rest`");
 
         let bold_math = apply(
             "$a * b$",
             sel_all("$a * b$"),
-            crate::editing::toggle_inline("$a * b$", sel_all("$a * b$"), "**"),
+            crate::editing::toggle_inline("$a * b$", &tree_of("$a * b$"), sel_all("$a * b$"), "**"),
         );
         assert_eq!(bold_math, "**$a * b$**");
 
         let code_math = apply(
             "$x$",
             sel_all("$x$"),
-            crate::editing::toggle_code("$x$", sel_all("$x$")),
+            crate::editing::toggle_code("$x$", &tree_of("$x$"), sel_all("$x$")),
         );
         assert_eq!(code_math, "`$x$`");
 
         let link_math = apply(
             "$a[0]$",
             sel_all("$a[0]$"),
-            crate::editing::insert_link("$a[0]$", sel_all("$a[0]$")),
+            crate::editing::insert_link("$a[0]$", &tree_of("$a[0]$"), sel_all("$a[0]$")),
         );
         assert_eq!(link_math, "[$a[0]$](url)");
 
@@ -1591,7 +1592,7 @@ mod tests {
         let partial_bold = apply(
             "$x + y$",
             partial_sel,
-            crate::editing::toggle_inline("$x + y$", partial_sel, "**"),
+            crate::editing::toggle_inline("$x + y$", &tree_of("$x + y$"), partial_sel, "**"),
         );
         assert_eq!(partial_bold, "$x + y$");
 

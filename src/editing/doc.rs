@@ -1,19 +1,28 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use md_syntax::Block;
 use md_syntax::BlockKind;
+use md_syntax::CodeBlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::Inline;
 use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNode;
+use md_syntax::InlineNodeKind;
 use md_syntax::LabelKey;
 use md_syntax::LinkDef;
 use md_syntax::LinkKind;
-use md_syntax::ListItem;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
+use md_syntax::TextRange;
+use md_syntax::TextSource;
 
 use super::EditOp;
 use crate::markdown;
+use crate::markdown::BlockContext;
 use crate::selection::Selection;
 
 #[derive(Clone, Copy)]
@@ -28,8 +37,8 @@ pub(super) struct BlockSlice<'a> {
     pub(super) body_start: usize,
     pub(super) span: &'a Range<usize>,
     pub(super) table_cell: Option<TableCellContext>,
-    pub(super) ref_links: &'a RefLinkIndex,
-    pub(super) ref_defs: &'a RefDefsIndex,
+    pub(super) inlines: &'a InlineList,
+    pub(super) ref_defs: &'a RefDefsIndex<'a>,
 }
 
 impl BlockSlice<'_> {
@@ -38,12 +47,24 @@ impl BlockSlice<'_> {
     }
 }
 
+pub(super) struct EditableBlock {
+    pub(super) target: Range<usize>,
+    pub(super) full_span: Range<usize>,
+    pub(super) inlines: InlineList,
+    pub(super) table_cell: Option<TableCellContext>,
+}
+
 pub(super) fn overlaps_atomic_interior(
     range: &Range<usize>,
-    atomics: &SpanIndex,
+    inlines: &InlineList,
 ) -> bool {
-    atomics.any_overlapping(range, false, |a| {
-        !(range.start <= a.start && a.end <= range.end)
+    any_overlapping_inline(inlines, range, false, |node| {
+        let Some(a) = atomic_range_of(node) else {
+            return false;
+        };
+        a.start < range.end
+            && a.end > range.start
+            && !(range.start <= a.start && a.end <= range.end)
     })
 }
 
@@ -394,12 +415,15 @@ pub(super) fn enclosing_open_bracket(
 pub(super) fn preserve_ref_link(
     source: &str,
     op: EditOp,
-    ref_links: &RefLinkIndex,
+    inlines: Option<&InlineList>,
 ) -> EditOp {
     if op.range.is_empty() && op.replacement.is_empty() {
         return op;
     }
-    let Some(rl) = ref_links.find_enclosing_shortcut_label(&op.range) else {
+    let Some(inlines) = inlines else {
+        return op;
+    };
+    let Some(rl) = find_enclosing_shortcut_label(inlines, &op.range) else {
         return op;
     };
     let key = &source[rl.key.clone()];
@@ -415,11 +439,15 @@ pub(super) fn preserve_ref_link(
 
 pub(super) fn crosses_inline_span(
     range: &Range<usize>,
-    inlines: &SpanIndex,
+    inlines: &InlineList,
 ) -> bool {
-    inlines.any_overlapping(range, false, |s| {
-        !(range.start <= s.start && s.end <= range.end)
-            && !(s.start < range.start && range.end < s.end)
+    any_overlapping_inline(inlines, range, false, |node| {
+        if !is_inline_span_node(node.kind()) {
+            return false;
+        }
+        let s = node.range();
+        !(range.start <= s.start() && s.end() <= range.end)
+            && !(s.start() < range.start && range.end < s.end())
     })
 }
 
@@ -438,10 +466,14 @@ pub(super) fn noop_edit(range: &Range<usize>) -> EditOp {
 
 pub(super) fn overlaps_code_interior(
     range: &Range<usize>,
-    code_spans: &SpanIndex,
+    inlines: &InlineList,
 ) -> bool {
-    code_spans.any_overlapping(range, false, |c| {
-        !(range.start <= c.start && c.end <= range.end)
+    any_overlapping_inline(inlines, range, false, |node| {
+        if !matches!(node.kind(), InlineNodeKind::CodeSpan { .. }) {
+            return false;
+        }
+        let c = node.range();
+        !(range.start <= c.start() && c.end() <= range.end)
     })
 }
 
@@ -505,198 +537,6 @@ pub(super) fn needs_leading_backslash_escape(
     bs % 2 == 1
 }
 
-pub(super) struct SpanIndex {
-    spans: Vec<Range<usize>>,
-    max_end: Vec<usize>,
-}
-
-impl SpanIndex {
-    pub(super) fn empty() -> Self {
-        Self {
-            spans: Vec::new(),
-            max_end: Vec::new(),
-        }
-    }
-
-    pub(super) fn new(mut spans: Vec<Range<usize>>) -> Self {
-        spans.sort_by_key(|r| (r.start, r.end));
-        let mut max_end = Vec::with_capacity(spans.len());
-        let mut best = 0;
-        for r in &spans {
-            best = best.max(r.end);
-            max_end.push(best);
-        }
-        Self { spans, max_end }
-    }
-
-    pub(super) fn as_slice(&self) -> &[Range<usize>] {
-        &self.spans
-    }
-
-    pub(super) fn exact_match(
-        &self,
-        target: &Range<usize>,
-    ) -> Option<&Range<usize>> {
-        let mut i = self.spans.partition_point(|s| s.start < target.start);
-        while i < self.spans.len() && self.spans[i].start == target.start {
-            if self.spans[i].end == target.end {
-                return Some(&self.spans[i]);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub(super) fn innermost_enclosing(
-        &self,
-        range: &Range<usize>,
-        min_len: usize,
-    ) -> Option<&Range<usize>> {
-        let mut i = self.spans.partition_point(|s| s.start <= range.start);
-        while i > 0 {
-            i -= 1;
-            if self.max_end[i] < range.end {
-                break;
-            }
-            let s = &self.spans[i];
-            if s.end >= range.end && s.len() >= min_len {
-                return Some(s);
-            }
-        }
-        None
-    }
-
-    pub(super) fn overlapping(
-        &self,
-        query: &Range<usize>,
-        inclusive: bool,
-    ) -> Vec<&Range<usize>> {
-        let upper = if inclusive {
-            self.spans.partition_point(|s| s.start <= query.end)
-        } else {
-            self.spans.partition_point(|s| s.start < query.end)
-        };
-        let mut out = Vec::new();
-        let mut i = upper;
-        while i > 0 {
-            i -= 1;
-            let reached = if inclusive {
-                self.max_end[i] >= query.start
-            } else {
-                self.max_end[i] > query.start
-            };
-            if !reached {
-                break;
-            }
-            let s = &self.spans[i];
-            let hits = if inclusive {
-                s.end >= query.start
-            } else {
-                s.end > query.start
-            };
-            if hits {
-                out.push(s);
-            }
-        }
-        out.reverse();
-        out
-    }
-
-    pub(super) fn any_overlapping(
-        &self,
-        query: &Range<usize>,
-        inclusive: bool,
-        mut pred: impl FnMut(&Range<usize>) -> bool,
-    ) -> bool {
-        let upper = if inclusive {
-            self.spans.partition_point(|s| s.start <= query.end)
-        } else {
-            self.spans.partition_point(|s| s.start < query.end)
-        };
-        let mut i = upper;
-        while i > 0 {
-            i -= 1;
-            let reached = if inclusive {
-                self.max_end[i] >= query.start
-            } else {
-                self.max_end[i] > query.start
-            };
-            if !reached {
-                break;
-            }
-            let s = &self.spans[i];
-            let hits = if inclusive {
-                s.end >= query.start
-            } else {
-                s.end > query.start
-            };
-            if hits && pred(s) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub(super) struct RefLinkIndex {
-    links: Vec<RefLink>,
-    max_end: Vec<usize>,
-}
-
-impl RefLinkIndex {
-    pub(super) fn new(mut links: Vec<RefLink>) -> Self {
-        links.sort_by_key(|rl| (rl.full.start, rl.full.end));
-        let mut max_end = Vec::with_capacity(links.len());
-        let mut best = 0;
-        for rl in &links {
-            best = best.max(rl.full.end);
-            max_end.push(best);
-        }
-        Self { links, max_end }
-    }
-
-    pub(super) fn overlapping(
-        &self,
-        query: &Range<usize>,
-    ) -> Vec<&RefLink> {
-        let upper = self.links.partition_point(|rl| rl.full.start < query.end);
-        let mut out = Vec::new();
-        let mut i = upper;
-        while i > 0 {
-            i -= 1;
-            if self.max_end[i] <= query.start {
-                break;
-            }
-            let rl = &self.links[i];
-            if rl.full.end > query.start {
-                out.push(rl);
-            }
-        }
-        out.reverse();
-        out
-    }
-
-    pub(super) fn find_enclosing_shortcut_label(
-        &self,
-        range: &Range<usize>,
-    ) -> Option<&RefLink> {
-        let mut i = self
-            .links
-            .partition_point(|rl| rl.full.start <= range.start);
-        while i > 0 {
-            i -= 1;
-            if self.max_end[i] < range.end {
-                break;
-            }
-            let rl = &self.links[i];
-            if !rl.explicit_key && rl.label.start <= range.start && range.end <= rl.label.end {
-                return Some(rl);
-            }
-        }
-        None
-    }
-}
-
 pub(super) struct RefLink {
     pub(super) full: Range<usize>,
     pub(super) label: Range<usize>,
@@ -705,12 +545,19 @@ pub(super) struct RefLink {
     pub(super) explicit_key: bool,
 }
 
-pub(super) struct RefDefsIndex {
+pub(super) struct RefDefsIndex<'a> {
     link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
-    footnote_defs: Arc<BTreeSet<LabelKey>>,
+    footnote_defs: &'a BTreeSet<LabelKey>,
 }
 
-impl RefDefsIndex {
+impl<'a> RefDefsIndex<'a> {
+    pub(super) fn from_tree(tree: &'a DocumentTree) -> Self {
+        Self {
+            link_defs: tree.link_defs(),
+            footnote_defs: tree.footnote_defs(),
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.link_defs.is_empty() && self.footnote_defs.is_empty()
     }
@@ -728,100 +575,14 @@ impl RefDefsIndex {
                 markdown,
                 markdown::md_syntax_options_no_frontmatter(),
                 &self.link_defs,
-                &self.footnote_defs,
+                self.footnote_defs,
             )
         }
     }
 }
 
-struct DelimiterEntry {
-    delim: Range<usize>,
-    pair: Range<usize>,
-}
-
-pub(super) struct DelimiterIndex {
-    entries: Vec<DelimiterEntry>,
-    max_end: Vec<usize>,
-}
-
-impl DelimiterIndex {
-    fn new(pairs: Vec<(Range<usize>, Range<usize>)>) -> Self {
-        let mut entries = Vec::with_capacity(pairs.len() * 2);
-        for (open, close) in pairs {
-            let pair = open.start..close.end;
-            entries.push(DelimiterEntry {
-                delim: open,
-                pair: pair.clone(),
-            });
-            entries.push(DelimiterEntry { delim: close, pair });
-        }
-        entries.sort_by_key(|e| (e.delim.start, e.delim.end));
-        let mut max_end = Vec::with_capacity(entries.len());
-        let mut best = 0usize;
-        for e in &entries {
-            best = best.max(e.delim.end);
-            max_end.push(best);
-        }
-        Self { entries, max_end }
-    }
-
-    fn any_overlapping<F>(
-        &self,
-        query: &Range<usize>,
-        inclusive: bool,
-        mut pred: F,
-    ) -> bool
-    where
-        F: FnMut(&DelimiterEntry) -> bool,
-    {
-        let upper = if inclusive {
-            self.entries.partition_point(|e| e.delim.start <= query.end)
-        } else {
-            self.entries.partition_point(|e| e.delim.start < query.end)
-        };
-        let mut i = upper;
-        while i > 0 {
-            i -= 1;
-            if inclusive {
-                if self.max_end[i] < query.start {
-                    break;
-                }
-            } else if self.max_end[i] <= query.start {
-                break;
-            }
-            let e = &self.entries[i];
-            let overlaps = if inclusive {
-                e.delim.end >= query.start
-            } else {
-                e.delim.end > query.start
-            };
-            if overlaps && pred(e) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub(super) struct ParsedDoc {
-    pub(super) blocks: Vec<Range<usize>>,
-    pub(super) block_contexts: Vec<(Range<usize>, Option<TableCellContext>)>,
-    pub(super) excluded_blocks: SpanIndex,
-    pub(super) emphasis: SpanIndex,
-    pub(super) strong: SpanIndex,
-    pub(super) strikethrough: SpanIndex,
-    pub(super) insert: SpanIndex,
-    pub(super) highlight: SpanIndex,
-    pub(super) delimiters: DelimiterIndex,
-    pub(super) code: SpanIndex,
-    pub(super) links: SpanIndex,
-    pub(super) images: SpanIndex,
-    pub(super) image_labels: Vec<(Range<usize>, Range<usize>)>,
-    pub(super) inlines: SpanIndex,
-    pub(super) atomic_inlines: SpanIndex,
-    pub(super) ref_links: RefLinkIndex,
-    pub(super) ref_defs: RefDefsIndex,
-    pub(super) empty_spans: SpanIndex,
+pub(super) fn body_start(tree: &DocumentTree) -> usize {
+    tree.frontmatter().map_or(0, |fm| fm.full_range.end())
 }
 
 pub(super) fn in_frontmatter(
@@ -834,454 +595,737 @@ pub(super) fn in_frontmatter(
             || (offset == body_start && !source[..body_start].ends_with(['\n', '\r'])))
 }
 
-impl ParsedDoc {
-    pub(super) fn parse(
-        source: &str,
-        body_start: usize,
-        selection: &Range<usize>,
-    ) -> Self {
-        enum BlockAction<'a> {
-            Enter(&'a Block),
-            EnterItem(&'a ListItem),
-            EnterCell {
-                cell: &'a md_syntax::TableCell,
-                table_cell: TableCellContext,
-            },
-            ExitCell,
-            Flush,
-        }
+pub(super) fn is_inline_span_node(kind: &InlineNodeKind) -> bool {
+    matches!(
+        kind,
+        InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Insert
+            | InlineNodeKind::Highlight
+            | InlineNodeKind::Superscript
+            | InlineNodeKind::Subscript
+            | InlineNodeKind::CodeSpan { .. }
+            | InlineNodeKind::Link { .. }
+            | InlineNodeKind::Image { .. }
+            | InlineNodeKind::InlineHtml
+            | InlineNodeKind::FootnoteReference { .. }
+            | InlineNodeKind::InlineMath { .. }
+            | InlineNodeKind::DisplayMath { .. }
+    )
+}
 
-        let tree = md_syntax::parse(
-            &source[body_start..],
-            markdown::md_syntax_options_no_frontmatter(),
-        );
-        let ref_defs = RefDefsIndex {
-            link_defs: Arc::clone(&tree.link_defs),
-            footnote_defs: Arc::clone(&tree.footnote_defs),
-        };
+pub(super) fn is_delimiter_node(kind: &InlineNodeKind) -> bool {
+    matches!(
+        kind,
+        InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Insert
+            | InlineNodeKind::Highlight
+            | InlineNodeKind::Superscript
+            | InlineNodeKind::Subscript
+            | InlineNodeKind::CodeSpan { .. }
+    )
+}
 
-        let mut blocks: Vec<Range<usize>> = Vec::new();
-        let mut block_contexts: Vec<(Range<usize>, Option<TableCellContext>)> = Vec::new();
-        let mut excluded_blocks: Vec<Range<usize>> = Vec::new();
-        let mut emphasis: Vec<Range<usize>> = Vec::new();
-        let mut strong: Vec<Range<usize>> = Vec::new();
-        let mut strikethrough: Vec<Range<usize>> = Vec::new();
-        let mut insert: Vec<Range<usize>> = Vec::new();
-        let mut highlight: Vec<Range<usize>> = Vec::new();
-        let mut delimiters: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-        let mut code: Vec<Range<usize>> = Vec::new();
-        let mut links: Vec<Range<usize>> = Vec::new();
-        let mut images: Vec<Range<usize>> = Vec::new();
-        let mut image_labels: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-        let mut inlines: Vec<Range<usize>> = Vec::new();
-        let mut atomic_inlines: Vec<Range<usize>> = Vec::new();
-        let mut ref_links: Vec<RefLink> = Vec::new();
-        let mut current: Option<Range<usize>> = None;
-        let mut active_table_cell: Option<TableCellContext> = None;
+pub(super) fn inline_matches_marker(
+    kind: &InlineNodeKind,
+    marker: &str,
+) -> bool {
+    matches!(
+        (kind, marker),
+        (InlineNodeKind::Emphasis { .. }, "*")
+            | (InlineNodeKind::Strong { .. }, "**")
+            | (InlineNodeKind::Strikethrough { marker_len: 2 }, "~~")
+            | (InlineNodeKind::Insert, "++")
+            | (InlineNodeKind::Highlight, "==")
+    )
+}
 
-        let flush = |current: &mut Option<Range<usize>>,
-                     blocks: &mut Vec<Range<usize>>,
-                     block_contexts: &mut Vec<(Range<usize>, Option<TableCellContext>)>,
-                     active_table_cell: Option<TableCellContext>| {
-            if let Some(span) = current.take() {
-                let mut start = span.start.max(selection.start);
-                if is_escaped_at(source, start) && start > span.start {
-                    start -= 1;
-                }
-                let end = span.end.min(selection.end);
-                if start < end {
-                    let trimmed = trim_range(source, &(start..end));
-                    if !trimmed.is_empty() {
-                        blocks.push(trimmed);
-                        block_contexts.push((span, active_table_cell));
-                    }
-                }
+pub(super) fn atomic_range_of(node: &InlineNode) -> Option<Range<usize>> {
+    let r = node.range();
+    let range = r.start()..r.end();
+    match node.kind() {
+        InlineNodeKind::InlineHtml
+        | InlineNodeKind::FootnoteReference { .. }
+        | InlineNodeKind::InlineMath { .. }
+        | InlineNodeKind::DisplayMath { .. } => Some(range),
+        InlineNodeKind::Link { kind, .. } | InlineNodeKind::Image { kind, .. } => match kind {
+            LinkKind::Autolink | LinkKind::EmailAutolink | LinkKind::ExtendedAutolink => {
+                Some(range)
             }
-        };
-
-        let mut visit_inlines =
-            |nodes: &[Inline],
-             current: &mut Option<Range<usize>>,
-             atomic_inlines: &mut Vec<Range<usize>>| {
-                let mut stack: Vec<&Inline> = nodes.iter().rev().collect();
-                while let Some(inl) = stack.pop() {
-                    let range = inl.range.start() + body_start..inl.range.end() + body_start;
-                    if range.start >= range.end {
-                        continue;
-                    }
-                    let record_delims =
-                        |inl: &Inline, delimiters: &mut Vec<(Range<usize>, Range<usize>)>| {
-                            if let Some((open, close)) = inl.delimiter_ranges() {
-                                delimiters.push((
-                                    open.start() + body_start..open.end() + body_start,
-                                    close.start() + body_start..close.end() + body_start,
-                                ));
-                            }
-                        };
-                    match &inl.kind {
-                        InlineKind::Emphasis { children, .. } => {
-                            emphasis.push(range.clone());
-                            inlines.push(range.clone());
-                            record_delims(inl, &mut delimiters);
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                            stack.extend(children.iter().rev());
-                        }
-                        InlineKind::Strong { children, .. } => {
-                            strong.push(range.clone());
-                            inlines.push(range.clone());
-                            record_delims(inl, &mut delimiters);
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                            stack.extend(children.iter().rev());
-                        }
-                        InlineKind::Strikethrough { children, .. }
-                        | InlineKind::Insert { children }
-                        | InlineKind::Highlight { children }
-                        | InlineKind::Superscript { children }
-                        | InlineKind::Subscript { children } => {
-                            match &inl.kind {
-                                InlineKind::Strikethrough { marker_len: 2, .. } => {
-                                    strikethrough.push(range.clone());
-                                }
-                                InlineKind::Insert { .. } => insert.push(range.clone()),
-                                InlineKind::Highlight { .. } => highlight.push(range.clone()),
-                                _ => {}
-                            }
-                            inlines.push(range.clone());
-                            record_delims(inl, &mut delimiters);
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                            stack.extend(children.iter().rev());
-                        }
-                        InlineKind::CodeSpan { .. } => {
-                            code.push(range.clone());
-                            inlines.push(range.clone());
-                            record_delims(inl, &mut delimiters);
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                        }
-                        InlineKind::Link {
-                            kind,
-                            label_range,
-                            ref_label_range,
-                            children,
-                            ..
-                        }
-                        | InlineKind::Image {
-                            kind,
-                            label_range,
-                            ref_label_range,
-                            children,
-                            ..
-                        } => {
-                            let is_image = matches!(inl.kind, InlineKind::Image { .. });
-                            if is_image {
-                                images.push(range.clone());
-                            } else {
-                                links.push(range.clone());
-                            }
-                            inlines.push(range.clone());
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                            match kind {
-                                LinkKind::Autolink
-                                | LinkKind::EmailAutolink
-                                | LinkKind::ExtendedAutolink => {
-                                    atomic_inlines.push(range.clone());
-                                }
-                                LinkKind::ShortcutReference => {
-                                    if let Some(lr) = label_range {
-                                        let label = lr.start() + body_start..lr.end() + body_start;
-                                        if is_image && !label.is_empty() {
-                                            image_labels.push((label.clone(), range.clone()));
-                                        }
-                                        ref_links.push(RefLink {
-                                            full: range.clone(),
-                                            label: label.clone(),
-                                            key: label.clone(),
-                                            close_bracket: label.end,
-                                            explicit_key: false,
-                                        });
-                                    }
-                                }
-                                LinkKind::CollapsedReference => {
-                                    if let Some(lr) = label_range {
-                                        let label = lr.start() + body_start..lr.end() + body_start;
-                                        if is_image && !label.is_empty() {
-                                            image_labels.push((label.clone(), range.clone()));
-                                        }
-                                        atomic_inlines.push(label.end..range.end);
-                                        ref_links.push(RefLink {
-                                            full: range.clone(),
-                                            label: label.clone(),
-                                            key: label.clone(),
-                                            close_bracket: label.end,
-                                            explicit_key: false,
-                                        });
-                                    }
-                                }
-                                LinkKind::Inline | LinkKind::FullReference => {
-                                    if let Some(lr) = label_range {
-                                        let label = lr.start() + body_start..lr.end() + body_start;
-                                        if is_image && !label.is_empty() {
-                                            image_labels.push((label.clone(), range.clone()));
-                                        }
-                                        atomic_inlines.push(label.end..range.end);
-                                        if *kind == LinkKind::FullReference
-                                            && let Some(rr) = ref_label_range
-                                        {
-                                            ref_links.push(RefLink {
-                                                full: range.clone(),
-                                                label,
-                                                key: rr.start() + body_start..rr.end() + body_start,
-                                                close_bracket: lr.end() + body_start,
-                                                explicit_key: true,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            stack.extend(children.iter().rev());
-                        }
-                        InlineKind::InlineHtml
-                        | InlineKind::FootnoteReference { .. }
-                        | InlineKind::InlineMath { .. }
-                        | InlineKind::DisplayMath { .. } => {
-                            atomic_inlines.push(range.clone());
-                            inlines.push(range.clone());
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                        }
-                        InlineKind::Text
-                        | InlineKind::Escape { .. }
-                        | InlineKind::Entity { .. }
-                        | InlineKind::SoftBreak
-                        | InlineKind::HardBreak { .. } => {
-                            extend_span(
-                                current,
-                                expand_leading_escape(source, range.start)..range.end,
-                            );
-                        }
-                    }
-                }
-            };
-
-        let mut stack: Vec<BlockAction<'_>> =
-            tree.blocks.iter().rev().map(BlockAction::Enter).collect();
-        while let Some(action) = stack.pop() {
-            match action {
-                BlockAction::Flush => {
-                    flush(
-                        &mut current,
-                        &mut blocks,
-                        &mut block_contexts,
-                        active_table_cell,
-                    );
-                }
-                BlockAction::ExitCell => {
-                    flush(
-                        &mut current,
-                        &mut blocks,
-                        &mut block_contexts,
-                        active_table_cell,
-                    );
-                    active_table_cell = None;
-                }
-                BlockAction::EnterCell { cell, table_cell } => {
-                    flush(
-                        &mut current,
-                        &mut blocks,
-                        &mut block_contexts,
-                        active_table_cell,
-                    );
-                    active_table_cell = Some(table_cell);
-                    visit_inlines(&cell.inlines, &mut current, &mut atomic_inlines);
-                    stack.push(BlockAction::ExitCell);
-                }
-                BlockAction::EnterItem(item) => {
-                    flush(
-                        &mut current,
-                        &mut blocks,
-                        &mut block_contexts,
-                        active_table_cell,
-                    );
-                    if let Some(task) = item.task {
-                        let tr = task.range.start() + body_start..task.range.end() + body_start;
-                        excluded_blocks.push(tr.clone());
-                        atomic_inlines.push(tr);
-                    }
-                    stack.push(BlockAction::Flush);
-                    stack.extend(item.children.iter().rev().map(BlockAction::Enter));
-                }
-                BlockAction::Enter(block) => {
-                    flush(
-                        &mut current,
-                        &mut blocks,
-                        &mut block_contexts,
-                        active_table_cell,
-                    );
-                    let br = block.range.start() + body_start..block.range.end() + body_start;
-                    match &block.kind {
-                        BlockKind::CodeBlock { .. } | BlockKind::HtmlBlock { .. } => {
-                            let mut start = br.start;
-                            while start > body_start
-                                && matches!(source.as_bytes()[start - 1], b' ' | b'\t')
-                            {
-                                start -= 1;
-                            }
-                            let trimmed_end =
-                                br.start + source[br.clone()].trim_end_matches(['\r', '\n']).len();
-                            excluded_blocks.push(start..trimmed_end);
-                        }
-                        BlockKind::Paragraph { inlines: nodes, .. } => {
-                            visit_inlines(nodes, &mut current, &mut atomic_inlines);
-                            flush(
-                                &mut current,
-                                &mut blocks,
-                                &mut block_contexts,
-                                active_table_cell,
-                            );
-                        }
-                        BlockKind::Heading {
-                            inlines: nodes,
-                            attributes,
-                            ..
-                        } => {
-                            visit_inlines(nodes, &mut current, &mut atomic_inlines);
-                            flush(
-                                &mut current,
-                                &mut blocks,
-                                &mut block_contexts,
-                                active_table_cell,
-                            );
-                            if let Some(attr) = attributes {
-                                let ar =
-                                    attr.range.start() + body_start..attr.range.end() + body_start;
-                                excluded_blocks.push(ar.clone());
-                                atomic_inlines.push(ar);
-                            }
-                        }
-                        BlockKind::BlockQuote { children, .. }
-                        | BlockKind::FootnoteDefinition { children, .. } => {
-                            stack.push(BlockAction::Flush);
-                            stack.extend(children.iter().rev().map(BlockAction::Enter));
-                        }
-                        BlockKind::List { items, .. } => {
-                            stack.push(BlockAction::Flush);
-                            stack.extend(items.iter().rev().map(BlockAction::EnterItem));
-                        }
-                        BlockKind::Table { header, rows, .. } => {
-                            stack.push(BlockAction::Flush);
-                            for row in rows.iter().rev() {
-                                let row_start = row.range.start() + body_start;
-                                for (cell_idx, cell) in row.cells.iter().enumerate().rev() {
-                                    stack.push(BlockAction::EnterCell {
-                                        cell,
-                                        table_cell: TableCellContext {
-                                            row_start,
-                                            has_pipe_before_cell: row.has_leading_pipe
-                                                || cell_idx > 0,
-                                        },
-                                    });
-                                }
-                            }
-                            let header_start = header.range.start() + body_start;
-                            for (cell_idx, cell) in header.cells.iter().enumerate().rev() {
-                                stack.push(BlockAction::EnterCell {
-                                    cell,
-                                    table_cell: TableCellContext {
-                                        row_start: header_start,
-                                        has_pipe_before_cell: header.has_leading_pipe
-                                            || cell_idx > 0,
-                                    },
-                                });
-                            }
-                        }
-                        BlockKind::Frontmatter { .. }
-                        | BlockKind::ThematicBreak { .. }
-                        | BlockKind::LinkDefinition(_) => {}
-                    }
-                }
+            LinkKind::CollapsedReference | LinkKind::Inline | LinkKind::FullReference => {
+                node.link_label_range().map(|lr| lr.end()..range.end)
             }
-        }
-        flush(
-            &mut current,
-            &mut blocks,
-            &mut block_contexts,
-            active_table_cell,
-        );
+            LinkKind::ShortcutReference => None,
+        },
+        _ => None,
+    }
+}
 
-        Self {
-            blocks,
-            block_contexts,
-            excluded_blocks: SpanIndex::new(excluded_blocks),
-            emphasis: SpanIndex::new(emphasis),
-            strong: SpanIndex::new(strong),
-            strikethrough: SpanIndex::new(strikethrough),
-            insert: SpanIndex::new(insert),
-            highlight: SpanIndex::new(highlight),
-            delimiters: DelimiterIndex::new(delimiters),
-            code: SpanIndex::new(code),
-            links: SpanIndex::new(links),
-            images: SpanIndex::new(images),
-            image_labels,
-            inlines: SpanIndex::new(inlines),
-            atomic_inlines: SpanIndex::new(atomic_inlines),
-            ref_links: RefLinkIndex::new(ref_links),
-            ref_defs,
-            empty_spans: SpanIndex::empty(),
+pub(super) fn ref_link_of(node: &InlineNode) -> Option<RefLink> {
+    let (InlineNodeKind::Link { kind, .. } | InlineNodeKind::Image { kind, .. }) = node.kind()
+    else {
+        return None;
+    };
+    let full = node.range().start()..node.range().end();
+    let lr = node.link_label_range()?;
+    let label = lr.start()..lr.end();
+    match kind {
+        LinkKind::ShortcutReference | LinkKind::CollapsedReference => Some(RefLink {
+            full,
+            label: label.clone(),
+            key: label,
+            close_bracket: lr.end(),
+            explicit_key: false,
+        }),
+        LinkKind::FullReference => {
+            let rr = node.link_ref_label_range()?;
+            Some(RefLink {
+                full,
+                label,
+                key: rr.start()..rr.end(),
+                close_bracket: lr.end(),
+                explicit_key: true,
+            })
+        }
+        LinkKind::Inline
+        | LinkKind::Autolink
+        | LinkKind::EmailAutolink
+        | LinkKind::ExtendedAutolink => None,
+    }
+}
+
+fn ranges_overlap(
+    a: TextRange,
+    query: &Range<usize>,
+    inclusive: bool,
+) -> bool {
+    if inclusive {
+        a.start() <= query.end && a.end() >= query.start
+    } else {
+        a.start() < query.end && a.end() > query.start
+    }
+}
+
+/// Visits every [`InlineNode`] in `inlines` overlapping `query` in pre-order
+/// using binary search on top-level siblings (`O(log M + overlapping)`).
+pub(super) fn walk_overlapping_inlines(
+    inlines: &InlineList,
+    query: &Range<usize>,
+    inclusive: bool,
+    mut f: impl FnMut(&InlineNode) -> ControlFlow<()>,
+) {
+    let len = inlines.len();
+    if len == 0 {
+        return;
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = inlines.get(mid).expect("in bounds").range().end();
+        let before = if inclusive {
+            end < query.start
+        } else {
+            end <= query.start
+        };
+        if before {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
-
-    pub(super) fn image_for_label(
-        &self,
-        target: &Range<usize>,
-    ) -> Option<&Range<usize>> {
-        self.image_labels
-            .iter()
-            .find(|(label, _)| label == target)
-            .map(|(_, full)| full)
-    }
-
-    pub(super) fn spans_for(
-        &self,
-        marker: &str,
-    ) -> &SpanIndex {
-        match marker {
-            "*" => &self.emphasis,
-            "**" => &self.strong,
-            "~~" => &self.strikethrough,
-            "++" => &self.insert,
-            "==" => &self.highlight,
-            _ => &self.empty_spans,
+    let mut stack: Vec<InlineNode> = Vec::new();
+    for i in lo..len {
+        let node = inlines.get(i).expect("in bounds");
+        let r = node.range();
+        let past = if inclusive {
+            r.start() > query.end
+        } else {
+            r.start() >= query.end
+        };
+        if past {
+            break;
+        }
+        if r.start() >= r.end() || !ranges_overlap(r, query, inclusive) {
+            continue;
+        }
+        stack.push(node);
+        while let Some(curr) = stack.pop() {
+            if f(&curr).is_break() {
+                return;
+            }
+            let child_count = curr.child_count();
+            for c_idx in (0..child_count).rev() {
+                let child = curr.child(c_idx).expect("child in bounds");
+                let cr = child.range();
+                if cr.start() < cr.end() && ranges_overlap(cr, query, inclusive) {
+                    stack.push(child);
+                }
+            }
         }
     }
 }
 
-pub(super) fn extend_span(
-    current: &mut Option<Range<usize>>,
-    range: Range<usize>,
-) {
-    match current {
-        Some(span) => {
-            span.start = span.start.min(range.start);
-            span.end = span.end.max(range.end);
+pub(super) fn any_overlapping_inline(
+    inlines: &InlineList,
+    query: &Range<usize>,
+    inclusive: bool,
+    mut pred: impl FnMut(&InlineNode) -> bool,
+) -> bool {
+    let mut found = false;
+    walk_overlapping_inlines(inlines, query, inclusive, |node| {
+        if pred(node) {
+            found = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        None => *current = Some(range),
+    });
+    found
+}
+
+pub(super) fn exact_inline_match(
+    inlines: &InlineList,
+    target: &Range<usize>,
+    mut pred: impl FnMut(&InlineNode) -> bool,
+) -> Option<InlineNode> {
+    let cover = inlines.covering_inline(TextRange::new(target.start, target.end))?;
+    cover.ancestors().find(|node| {
+        let r = node.range();
+        r.start() == target.start && r.end() == target.end && pred(node)
+    })
+}
+
+pub(super) fn innermost_enclosing_inline(
+    inlines: &InlineList,
+    range: &Range<usize>,
+    min_len: usize,
+    mut pred: impl FnMut(&InlineNode) -> bool,
+) -> Option<InlineNode> {
+    let cover = inlines.covering_inline(TextRange::new(range.start, range.end))?;
+    cover.ancestors().find(|node| {
+        let r = node.range();
+        r.start() <= range.start && r.end() >= range.end && r.len() >= min_len && pred(node)
+    })
+}
+
+pub(super) fn find_enclosing_shortcut_label(
+    inlines: &InlineList,
+    range: &Range<usize>,
+) -> Option<RefLink> {
+    let cover = inlines.covering_inline(TextRange::new(range.start, range.end))?;
+    for node in cover.ancestors() {
+        if let Some(rl) = ref_link_of(&node)
+            && !rl.explicit_key
+            && rl.label.start <= range.start
+            && range.end <= rl.label.end
+        {
+            return Some(rl);
+        }
     }
+    None
+}
+
+pub(super) fn overlapping_ref_links(
+    inlines: &InlineList,
+    query: &Range<usize>,
+) -> Vec<RefLink> {
+    let mut out = Vec::new();
+    walk_overlapping_inlines(inlines, query, false, |node| {
+        if let Some(rl) = ref_link_of(node) {
+            out.push(rl);
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+pub(super) fn image_for_label(
+    inlines: &InlineList,
+    target: &Range<usize>,
+) -> Option<Range<usize>> {
+    let cover = inlines.covering_inline(TextRange::new(target.start, target.end))?;
+    for node in cover.ancestors() {
+        if matches!(node.kind(), InlineNodeKind::Image { .. })
+            && let Some(lr) = node.link_label_range()
+            && !lr.is_empty()
+            && lr.start() == target.start
+            && lr.end() == target.end
+        {
+            let r = node.range();
+            return Some(r.start()..r.end());
+        }
+    }
+    None
+}
+
+pub(super) fn overlapping_images(
+    inlines: &InlineList,
+    query: &Range<usize>,
+) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    walk_overlapping_inlines(inlines, query, false, |node| {
+        if matches!(node.kind(), InlineNodeKind::Image { .. }) {
+            let r = node.range();
+            out.push(r.start()..r.end());
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+pub(super) fn overlapping_code_spans(
+    inlines: &InlineList,
+    query: &Range<usize>,
+    inclusive: bool,
+) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    walk_overlapping_inlines(inlines, query, inclusive, |node| {
+        if matches!(node.kind(), InlineNodeKind::CodeSpan { .. }) {
+            let r = node.range();
+            out.push(r.start()..r.end());
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+pub(super) fn overlapping_marker_spans(
+    inlines: &InlineList,
+    query: &Range<usize>,
+    marker: &str,
+    inclusive: bool,
+) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    walk_overlapping_inlines(inlines, query, inclusive, |node| {
+        if inline_matches_marker(node.kind(), marker) {
+            let r = node.range();
+            out.push(r.start()..r.end());
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+fn leaf_inline_span(
+    source: &str,
+    inlines: &InlineList,
+) -> Option<Range<usize>> {
+    let len = inlines.len();
+    let mut first_start = None;
+    for i in 0..len {
+        let r = inlines.get(i).expect("in bounds").range();
+        if r.start() < r.end() {
+            first_start = Some(expand_leading_escape(source, r.start()));
+            break;
+        }
+    }
+    let start = first_start?;
+    let mut last_end = start;
+    for i in (0..len).rev() {
+        let r = inlines.get(i).expect("in bounds").range();
+        if r.start() < r.end() {
+            last_end = r.end();
+            break;
+        }
+    }
+    (start < last_end).then_some(start..last_end)
+}
+
+fn push_editable_leaf(
+    source: &str,
+    selection: &Range<usize>,
+    inlines: InlineList,
+    table_cell: Option<TableCellContext>,
+    out: &mut Vec<EditableBlock>,
+) {
+    let Some(full_span) = leaf_inline_span(source, &inlines) else {
+        return;
+    };
+    let mut start = full_span.start.max(selection.start);
+    if is_escaped_at(source, start) && start > full_span.start {
+        start -= 1;
+    }
+    let end = full_span.end.min(selection.end);
+    if start < end {
+        let trimmed = trim_range(source, &(start..end));
+        if !trimmed.is_empty() {
+            out.push(EditableBlock {
+                target: trimmed,
+                full_span,
+                inlines,
+                table_cell,
+            });
+        }
+    }
+}
+
+/// Collects only the editable inline leaf blocks (`Paragraph`, `Heading`, and
+/// `TableRow` cells) overlapping `selection` directly from `tree` in
+/// `O(log N + selected_blocks)`.
+pub(super) fn collect_editable_blocks(
+    tree: &DocumentTree,
+    source: &str,
+    selection: &Range<usize>,
+) -> Vec<EditableBlock> {
+    if selection.is_empty() {
+        return Vec::new();
+    }
+    let query = TextRange::new(
+        selection.start.min(tree.doc_len()),
+        selection.end.min(tree.doc_len()),
+    );
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<SyntaxNode> = tree
+        .containers_overlapping(query)
+        .into_iter()
+        .rev()
+        .collect();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            SyntaxKind::BlockQuote
+            | SyntaxKind::List
+            | SyntaxKind::ListItem
+            | SyntaxKind::FootnoteDefinition
+            | SyntaxKind::Table => {
+                for child in node.children_overlapping(query).into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if let Some(inlines) = node.inlines() {
+                    push_editable_leaf(source, selection, inlines, None, &mut out);
+                }
+            }
+            SyntaxKind::TableRow => {
+                let row_start = node.range().start();
+                let has_leading_pipe = node.table_row_info().is_some_and(|i| i.has_leading_pipe);
+                if let Some(cells) = node.table_cells() {
+                    for (cell_idx, cell) in cells.iter().enumerate() {
+                        if cell.range.start() < selection.end
+                            && cell.range.end() > selection.start
+                            && let Some(inlines) = node.table_cell_inlines(cell_idx)
+                        {
+                            push_editable_leaf(
+                                source,
+                                selection,
+                                inlines,
+                                Some(TableCellContext {
+                                    row_start,
+                                    has_pipe_before_cell: has_leading_pipe || cell_idx > 0,
+                                }),
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+            }
+            SyntaxKind::Document
+            | SyntaxKind::Frontmatter
+            | SyntaxKind::CodeBlock
+            | SyntaxKind::HtmlBlock
+            | SyntaxKind::LinkDefinition
+            | SyntaxKind::ThematicBreak => {}
+        }
+    }
+    out
+}
+
+/// Returns true when `cursor` lies inside a non-editable region (`CodeBlock`,
+/// `HtmlBlock`, task checkbox, or heading attribute block).
+pub(super) fn is_excluded_at_cursor(
+    tree: &DocumentTree,
+    source: &str,
+    body_start: usize,
+    cursor: usize,
+) -> bool {
+    let check_node = |node: &SyntaxNode| -> bool {
+        for anc in node.ancestors() {
+            match anc.kind() {
+                SyntaxKind::CodeBlock | SyntaxKind::HtmlBlock => {
+                    let r = anc.range();
+                    let mut start = r.start();
+                    while start > body_start && matches!(source.as_bytes()[start - 1], b' ' | b'\t')
+                    {
+                        start -= 1;
+                    }
+                    let end = r.start()
+                        + source[r.start()..r.end()]
+                            .trim_end_matches(['\r', '\n'])
+                            .len();
+                    if start <= cursor && cursor <= end {
+                        return true;
+                    }
+                }
+                SyntaxKind::ListItem => {
+                    if let Some(info) = anc.list_item_info()
+                        && let Some(task) = info.task
+                        && task.range.start() <= cursor
+                        && cursor <= task.range.end()
+                    {
+                        return true;
+                    }
+                }
+                SyntaxKind::Heading => {
+                    if let Some(info) = anc.heading_info()
+                        && let Some(attr) = info.attributes
+                        && attr.range.start() <= cursor
+                        && cursor <= attr.range.end()
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+
+    let clamped = cursor.min(tree.doc_len());
+    if check_node(&tree.node_at_offset(clamped)) {
+        return true;
+    }
+    // Leading horizontal whitespace immediately before an indented/fenced code
+    // block or HTML block is excluded too; probe the first non-whitespace byte
+    // on the same line.
+    let bytes = source.as_bytes();
+    let mut probe = clamped;
+    while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t') {
+        probe += 1;
+    }
+    probe > clamped && probe <= tree.doc_len() && check_node(&tree.node_at_offset(probe))
+}
+
+/// Returns the cached [`InlineList`] of the leaf block or table cell touching
+/// `cursor`, if any.
+pub(super) fn cursor_leaf_inlines(
+    tree: &DocumentTree,
+    cursor: usize,
+) -> Option<InlineList> {
+    let clamped = cursor.min(tree.doc_len());
+    let node = tree.node_at_offset(clamped);
+    match node.kind() {
+        SyntaxKind::Paragraph | SyntaxKind::Heading => node.inlines(),
+        SyntaxKind::TableRow => {
+            let cells = node.table_cells()?;
+            let idx = cells
+                .iter()
+                .position(|c| c.range.start() <= clamped && clamped <= c.range.end())?;
+            node.table_cell_inlines(idx)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the [`BlockContext`] at `offset` directly from `tree` in
+/// `O(log N * depth)` without consulting `Preview` or cloning AST subtrees.
+pub(crate) fn block_context_at(
+    tree: &DocumentTree,
+    offset: usize,
+) -> BlockContext {
+    let len = tree.doc_len();
+    if offset > len {
+        return BlockContext::Normal;
+    }
+    let source = tree.source().as_ref();
+
+    let mut multiline_para: Option<SyntaxNode> = None;
+    let inspect_node = |node: &SyntaxNode,
+                        multiline_para: &mut Option<SyntaxNode>|
+     -> BlockContext {
+        for anc in node.ancestors() {
+            match anc.kind() {
+                SyntaxKind::Frontmatter => {
+                    if offset <= anc.range().end() {
+                        return BlockContext::Suppressed;
+                    }
+                }
+                SyntaxKind::CodeBlock => {
+                    let r = anc.range();
+                    let mut start = r.start();
+                    while start > 0 && matches!(source.byte_at(start - 1), Some(b' ' | b'\t')) {
+                        start -= 1;
+                    }
+                    let end = strip_trailing_line_end_src(source, r.start(), r.end());
+                    if offset < start || offset > end {
+                        continue;
+                    }
+                    if let Some(kind) = anc.code_block_kind() {
+                        return match kind {
+                            CodeBlockKind::Fenced { open_fence, .. } => {
+                                let after_open = line_full_end_after_src(source, open_fence.end());
+                                let body_start = (after_open > open_fence.end()
+                                    && after_open <= end)
+                                    .then_some(after_open);
+                                if body_start.is_some_and(|bs| offset >= bs) {
+                                    BlockContext::Suppressed
+                                } else {
+                                    BlockContext::FencedCodeOpening
+                                }
+                            }
+                            CodeBlockKind::Indented => BlockContext::Suppressed,
+                        };
+                    }
+                }
+                SyntaxKind::HtmlBlock => {
+                    let r = anc.range();
+                    let mut start = r.start();
+                    while start > 0 && matches!(source.byte_at(start - 1), Some(b' ' | b'\t')) {
+                        start -= 1;
+                    }
+                    let end = strip_trailing_line_end_src(source, r.start(), r.end());
+                    if offset >= start && offset <= end {
+                        return BlockContext::Suppressed;
+                    }
+                }
+                SyntaxKind::ThematicBreak => {
+                    let r = anc.range();
+                    let end = strip_trailing_line_end_src(source, r.start(), r.end());
+                    if offset >= r.start() && offset <= end {
+                        return BlockContext::Suppressed;
+                    }
+                }
+                SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                    let r = anc.range();
+                    if multiline_para.is_none()
+                        && anc.text_lines().is_some_and(|lines| lines.len() > 1)
+                        && offset >= r.start()
+                        && offset <= line_content_end_after_src(source, r.end())
+                    {
+                        *multiline_para = Some(anc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        BlockContext::Normal
+    };
+
+    let primary = tree.node_at_offset(offset);
+    let ctx = inspect_node(&primary, &mut multiline_para);
+    if ctx != BlockContext::Normal {
+        return ctx;
+    }
+
+    // Leading spaces before a code block or HTML block on the same line.
+    let mut right_probe = offset;
+    while right_probe < len && matches!(source.byte_at(right_probe), Some(b' ' | b'\t')) {
+        right_probe += 1;
+    }
+    if right_probe > offset && right_probe <= len {
+        let ctx = inspect_node(&tree.node_at_offset(right_probe), &mut multiline_para);
+        if ctx != BlockContext::Normal {
+            return ctx;
+        }
+    }
+
+    // Trailing horizontal whitespace at the end of a line can sit beyond a
+    // paragraph's parsed range while still belonging to a multiline inline
+    // code or math span's closing line.
+    if multiline_para.is_none() {
+        let mut left_probe = offset;
+        while left_probe > 0 && matches!(source.byte_at(left_probe - 1), Some(b' ' | b'\t')) {
+            left_probe -= 1;
+        }
+        if left_probe < offset {
+            let _ = inspect_node(&tree.node_at_offset(left_probe), &mut multiline_para);
+        }
+    }
+
+    if let Some(para) = multiline_para
+        && let Some(inlines) = para.inlines()
+    {
+        let offset_line_start = line_start_src(source, offset);
+        for inl in inlines.walk() {
+            let delim_width = match inl.kind() {
+                InlineNodeKind::CodeSpan { ticks, .. } => *ticks,
+                InlineNodeKind::InlineMath { latex } if !latex.trim().is_empty() => 1,
+                InlineNodeKind::DisplayMath { latex } if !latex.trim().is_empty() => 2,
+                _ => continue,
+            };
+            let r = inl.range();
+            if delim_width == 0 || r.len() <= 2 * delim_width {
+                continue;
+            }
+            let start = r.start() + delim_width;
+            if offset < start || r.end() < offset_line_start {
+                continue;
+            }
+            if source.slice_range(r).contains(['\n', '\r'])
+                && offset <= line_content_end_after_src(source, r.end())
+            {
+                return BlockContext::Suppressed;
+            }
+        }
+    }
+
+    BlockContext::Normal
+}
+
+fn strip_trailing_line_end_src(
+    source: &dyn TextSource,
+    start: usize,
+    end: usize,
+) -> usize {
+    let mut e = end.min(source.byte_len());
+    while e > start && matches!(source.byte_at(e - 1), Some(b'\r' | b'\n')) {
+        e -= 1;
+    }
+    e
+}
+
+fn line_full_end_after_src(
+    source: &dyn TextSource,
+    offset: usize,
+) -> usize {
+    let len = source.byte_len();
+    let mut i = offset.min(len);
+    while i < len {
+        match source.byte_at(i) {
+            Some(b'\r') => {
+                return if source.byte_at(i + 1) == Some(b'\n') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+            }
+            Some(b'\n') => return i + 1,
+            _ => i += 1,
+        }
+    }
+    len
+}
+
+fn line_start_src(
+    source: &dyn TextSource,
+    offset: usize,
+) -> usize {
+    let mut i = offset.min(source.byte_len());
+    while i > 0 {
+        i -= 1;
+        if matches!(source.byte_at(i), Some(b'\n' | b'\r')) {
+            return i + 1;
+        }
+    }
+    0
+}
+
+fn line_content_end_after_src(
+    source: &dyn TextSource,
+    offset: usize,
+) -> usize {
+    let len = source.byte_len();
+    let mut i = offset.min(len);
+    while i < len && !matches!(source.byte_at(i), Some(b'\n' | b'\r')) {
+        i += 1;
+    }
+    i
 }
 
 pub(super) fn trim_range(
@@ -1297,34 +1341,33 @@ pub(super) fn trim_range(
 pub(super) fn surrounding_code_span(
     source: &str,
     range: &Range<usize>,
-    code_spans: &SpanIndex,
+    inlines: &InlineList,
 ) -> Option<(Range<usize>, usize)> {
-    let spans = code_spans.as_slice();
-    let start_idx = spans.partition_point(|r| r.end <= range.start);
-    for code_range in &spans[start_idx..] {
-        if code_range.start >= range.start {
-            break;
-        }
-        if code_range.end <= range.end {
-            continue;
-        }
-        let raw = &source[code_range.clone()];
-        let ticks = raw.bytes().take_while(|&b| b == b'`').count();
-        if ticks == 0 || raw.len() < 2 * ticks {
-            continue;
-        }
-        let inner_start = code_range.start + ticks;
-        let inner_end = code_range.end - ticks;
-        let has_pad = inner_end >= inner_start + 2
-            && source.as_bytes()[inner_start] == b' '
-            && source.as_bytes()[inner_end - 1] == b' '
-            && source[inner_start..inner_end].bytes().any(|b| b != b' ');
-        let pad = usize::from(has_pad);
-        if range.start == inner_start + pad && range.end == inner_end - pad {
-            return Some((code_range.clone(), range.len()));
-        }
+    let node = innermost_enclosing_inline(inlines, range, 2, |n| {
+        matches!(n.kind(), InlineNodeKind::CodeSpan { .. })
+    })?;
+    let r = node.range();
+    let code_range = r.start()..r.end();
+    if code_range.start >= range.start || code_range.end <= range.end {
+        return None;
     }
-    None
+    let raw = &source[code_range.clone()];
+    let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+    if ticks == 0 || raw.len() < 2 * ticks {
+        return None;
+    }
+    let inner_start = code_range.start + ticks;
+    let inner_end = code_range.end - ticks;
+    let has_pad = inner_end >= inner_start + 2
+        && source.as_bytes()[inner_start] == b' '
+        && source.as_bytes()[inner_end - 1] == b' '
+        && source[inner_start..inner_end].bytes().any(|b| b != b' ');
+    let pad = usize::from(has_pad);
+    if range.start == inner_start + pad && range.end == inner_end - pad {
+        Some((code_range, range.len()))
+    } else {
+        None
+    }
 }
 
 pub(super) fn is_escaped_at(
@@ -1356,32 +1399,102 @@ pub(super) fn expand_leading_escape(
 
 pub(super) fn cursor_in_parsed_delimiter(
     cursor: usize,
-    _source: &str,
-    parsed: &ParsedDoc,
+    inlines: &InlineList,
 ) -> bool {
-    parsed
-        .delimiters
-        .any_overlapping(&(cursor..cursor), true, |e| {
-            e.delim.len() >= 2 && e.delim.start < cursor && cursor < e.delim.end
-        })
+    let Some(node) = inlines.inline_at_offset(cursor) else {
+        return false;
+    };
+    node.ancestors().any(|n| {
+        if !is_delimiter_node(n.kind()) {
+            return false;
+        }
+        let Some((open, close)) = n.delimiter_ranges() else {
+            return false;
+        };
+        (open.len() >= 2 && open.start() < cursor && cursor < open.end())
+            || (close.len() >= 2 && close.start() < cursor && cursor < close.end())
+    })
+}
+
+pub(super) fn cursor_in_atomic_inline(
+    cursor: usize,
+    inlines: &InlineList,
+) -> bool {
+    let Some(node) = inlines.inline_at_offset(cursor) else {
+        return false;
+    };
+    node.ancestors()
+        .any(|n| atomic_range_of(&n).is_some_and(|a| a.start < cursor && cursor < a.end))
+}
+
+pub(super) fn cursor_in_code_span(
+    cursor: usize,
+    inlines: &InlineList,
+) -> bool {
+    let Some(node) = inlines.inline_at_offset(cursor) else {
+        return false;
+    };
+    node.ancestors().any(|n| {
+        matches!(n.kind(), InlineNodeKind::CodeSpan { .. })
+            && n.range().start() < cursor
+            && cursor < n.range().end()
+    })
+}
+
+pub(super) fn cursor_in_link_or_image(
+    cursor: usize,
+    inlines: &InlineList,
+) -> bool {
+    let Some(node) = inlines.inline_at_offset(cursor) else {
+        return false;
+    };
+    node.ancestors().any(|n| {
+        matches!(
+            n.kind(),
+            InlineNodeKind::Link { .. } | InlineNodeKind::Image { .. }
+        ) && n.range().start() < cursor
+            && cursor < n.range().end()
+    })
 }
 
 pub(super) fn overlaps_inline_delimiter(
     target: &Range<usize>,
-    _source: &str,
-    parsed: &ParsedDoc,
+    inlines: &InlineList,
 ) -> bool {
-    parsed.delimiters.any_overlapping(target, false, |e| {
-        !(target.start <= e.pair.start && e.pair.end <= target.end)
+    any_overlapping_inline(inlines, target, false, |node| {
+        if !is_delimiter_node(node.kind()) {
+            return false;
+        }
+        let Some((open, close)) = node.delimiter_ranges() else {
+            return false;
+        };
+        let pair_start = open.start();
+        let pair_end = close.end();
+        if target.start <= pair_start && pair_end <= target.end {
+            return false;
+        }
+        (open.start() < target.end && target.start < open.end())
+            || (close.start() < target.end && target.start < close.end())
     })
 }
 
 pub(super) fn range_overlaps_parsed_delimiter(
     outer: &Range<usize>,
-    parsed: &ParsedDoc,
+    inlines: &InlineList,
 ) -> bool {
-    parsed.code.any_overlapping(outer, false, |_| true)
-        || parsed.delimiters.any_overlapping(outer, false, |_| true)
+    any_overlapping_inline(inlines, outer, false, |node| {
+        if matches!(node.kind(), InlineNodeKind::CodeSpan { .. }) {
+            return true;
+        }
+        if !is_delimiter_node(node.kind()) {
+            return false;
+        }
+        let Some((open, close)) = node.delimiter_ranges() else {
+            return false;
+        };
+        (open.start() < outer.end && outer.start < open.end())
+            || (close.start() < outer.end && outer.start < close.end())
+    })
 }
 
 pub(super) fn adjust_offset(
@@ -1470,8 +1583,11 @@ mod tests {
         for i in 0..800 {
             big_list.push_str(&format!("- item {i}\n"));
         }
+        let tree =
+            md_syntax::DocumentTree::from_str(&big_list, crate::markdown::md_syntax_options());
         let op = crate::editing::toggle_inline(
             &big_list,
+            &tree,
             Selection {
                 anchor: 0,
                 cursor: big_list.len(),
@@ -1490,8 +1606,11 @@ mod tests {
         //    indexed delimiter lookups and scoped definition stubs instead of
         //    quadratic scans.
         let big = "- **already bold** then plain\n".repeat(4000);
+        let big_tree =
+            md_syntax::DocumentTree::from_str(&big, crate::markdown::md_syntax_options());
         let op = crate::editing::toggle_inline(
             &big,
+            &big_tree,
             Selection {
                 anchor: 0,
                 cursor: big.len(),
@@ -1503,8 +1622,11 @@ mod tests {
         assert!(op.replacement.ends_with("**already bold then plain**"));
 
         let mixed = "- normal *word* then plain\n".repeat(4000);
+        let mixed_tree =
+            md_syntax::DocumentTree::from_str(&mixed, crate::markdown::md_syntax_options());
         let mixed_op = crate::editing::toggle_inline(
             &mixed,
+            &mixed_tree,
             Selection {
                 anchor: 0,
                 cursor: mixed.len(),
@@ -1527,8 +1649,11 @@ mod tests {
         for i in 1..=400 {
             footnotes.push_str(&format!("[^{i}]: note {i}\n"));
         }
+        let fn_tree =
+            md_syntax::DocumentTree::from_str(&footnotes, crate::markdown::md_syntax_options());
         let fn_op = crate::editing::toggle_inline(
             &footnotes,
+            &fn_tree,
             Selection {
                 anchor: 0,
                 cursor: footnotes.len(),
@@ -1544,8 +1669,11 @@ mod tests {
         // link across `> ` continuation markers.
         let bq_ref = "> [**foo**\n> bar]\n\n[foo bar]: https://example.com\n";
         let foo_start = bq_ref.find("foo").unwrap();
+        let bq_tree =
+            md_syntax::DocumentTree::from_str(bq_ref, crate::markdown::md_syntax_options());
         let bq_op = crate::editing::toggle_inline(
             bq_ref,
+            &bq_tree,
             Selection {
                 anchor: foo_start,
                 cursor: foo_start + 3,

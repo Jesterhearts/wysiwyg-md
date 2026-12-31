@@ -2,22 +2,31 @@ use std::ops::Range;
 
 use md_syntax::Block;
 use md_syntax::BlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::Inline;
 use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
 
 use super::EditDelta;
 use super::EditOp;
 use super::doc::BlockSlice;
-use super::doc::ParsedDoc;
-use super::doc::SpanIndex;
+use super::doc::EditableBlock;
+use super::doc::RefDefsIndex;
 use super::doc::TableCellContext;
+use super::doc::body_start;
+use super::doc::collect_editable_blocks;
 use super::doc::crosses_inline_span;
 use super::doc::enclosing_open_bracket;
+use super::doc::exact_inline_match;
+use super::doc::find_enclosing_shortcut_label;
+use super::doc::innermost_enclosing_inline;
 use super::doc::is_escaped_at;
 use super::doc::local_block_context;
 use super::doc::needs_leading_backslash_escape;
 use super::doc::neighbor_style_signature;
 use super::doc::noop_edit;
+use super::doc::overlapping_code_spans;
 use super::doc::overlaps_atomic_interior;
 use super::doc::overlaps_inline_delimiter;
 use super::doc::preserve_ref_link;
@@ -25,17 +34,17 @@ use super::doc::surrounding_code_span;
 use super::doc::trim_range;
 use super::doc::would_create_frontmatter;
 use super::inline::toggle_inline;
-use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
 pub fn toggle_code(
     source: &str,
+    tree: &DocumentTree,
     selection: Selection,
 ) -> EditOp {
     let range = selection.range();
-    let body_start = frontmatter_end(source);
+    let body_start = body_start(tree);
     if range.is_empty() {
-        return toggle_inline(source, selection, "`");
+        return toggle_inline(source, tree, selection, "`");
     }
     if range.end <= body_start {
         return EditOp {
@@ -58,8 +67,8 @@ pub fn toggle_code(
 
     // Format each inline block separately when selection spans multiple
     // paragraphs, list items, or footnote definitions.
-    let parsed = ParsedDoc::parse(source, body_start, &clipped);
-    if parsed.blocks.is_empty() {
+    let blocks = collect_editable_blocks(tree, source, &clipped);
+    if blocks.is_empty() {
         return EditOp {
             range: range.start..range.start,
             replacement: String::new(),
@@ -67,89 +76,89 @@ pub fn toggle_code(
             deltas: None,
         };
     }
-    if parsed.blocks.len() >= 2 {
-        return toggle_code_blocks(source, body_start, selection, &parsed);
+    let ref_defs = RefDefsIndex::from_tree(tree);
+    if blocks.len() >= 2 {
+        return toggle_code_blocks(source, body_start, selection, &blocks, &ref_defs);
     }
-    let (ref span, table_cell) = parsed.block_contexts[0];
+    let block = &blocks[0];
     let ctx = BlockSlice {
         source,
         body_start,
-        span,
-        table_cell,
-        ref_links: &parsed.ref_links,
-        ref_defs: &parsed.ref_defs,
+        span: &block.full_span,
+        table_cell: block.table_cell,
+        inlines: &block.inlines,
+        ref_defs: &ref_defs,
     };
-    if let Some(block) = parsed.blocks.first()
-        && *block != trimmed
-    {
+    if block.target != trimmed {
         if is_escaped_at(source, trimmed.start)
-            && block.start + 1 == trimmed.start
-            && block.end == trimmed.end
+            && block.target.start + 1 == trimmed.start
+            && block.target.end == trimmed.end
         {
-            return toggle_code_single(ctx, block, &trimmed, &parsed);
+            return toggle_code_single(ctx, &block.target, &trimmed);
         }
-        return toggle_code_single(ctx, block, block, &parsed);
+        return toggle_code_single(ctx, &block.target, &block.target);
     }
-    toggle_code_single(ctx, &clipped, &trimmed, &parsed)
+    toggle_code_single(ctx, &clipped, &trimmed)
 }
 
 fn toggle_code_single(
     ctx: BlockSlice<'_>,
     range: &Range<usize>,
     trimmed: &Range<usize>,
-    parsed: &ParsedDoc,
 ) -> EditOp {
-    let op = toggle_code_single_inner(ctx, range, trimmed, parsed);
-    preserve_ref_link(ctx.source, op, &parsed.ref_links)
+    let op = toggle_code_single_inner(ctx, range, trimmed);
+    preserve_ref_link(ctx.source, op, Some(ctx.inlines))
 }
 
 fn is_parsed_code_span(
     range: &Range<usize>,
-    code_spans: &SpanIndex,
+    inlines: &InlineList,
 ) -> bool {
-    code_spans.exact_match(range).is_some()
+    exact_inline_match(inlines, range, |n| {
+        matches!(n.kind(), InlineNodeKind::CodeSpan { .. })
+    })
+    .is_some()
 }
 
 fn toggle_code_single_inner(
     ctx: BlockSlice<'_>,
     range: &Range<usize>,
     trimmed: &Range<usize>,
-    parsed: &ParsedDoc,
 ) -> EditOp {
     let source = ctx.source;
     let selected = &source[range.clone()];
 
     // Unwrap only if the selection is an actual parsed code span in `source`,
     // not literal backticks inside a larger multi-backtick code span.
-    if is_parsed_code_span(range, &parsed.code)
+    if is_parsed_code_span(range, ctx.inlines)
         && let Some(unwrapped) = unwrap_code_span(selected)
     {
         return unwrap_code_span_in_context(ctx, range, range, unwrapped);
     }
 
     // Unwrap if a single parsed code span in `source` encloses this selection.
-    if let Some((outer, _)) = surrounding_code_span(source, range, &parsed.code) {
+    if let Some((outer, _)) = surrounding_code_span(source, range, ctx.inlines) {
         return unwrap_code_span_in_context(ctx, range, &outer, selected);
     }
 
     let inner = &source[trimmed.clone()];
-    if is_parsed_code_span(trimmed, &parsed.code)
+    if is_parsed_code_span(trimmed, ctx.inlines)
         && let Some(unwrapped) = unwrap_code_span(inner)
     {
         return unwrap_code_span_in_context(ctx, range, trimmed, unwrapped);
     }
-    if let Some((outer, _)) = surrounding_code_span(source, trimmed, &parsed.code) {
+    if let Some((outer, _)) = surrounding_code_span(source, trimmed, ctx.inlines) {
         return unwrap_code_span_in_context(ctx, range, &outer, inner);
     }
 
-    if let Some(op) = split_or_merge_code_span(ctx, range, trimmed, parsed) {
+    if let Some(op) = split_or_merge_code_span(ctx, range, trimmed) {
         return op;
     }
-    if overlaps_atomic_interior(trimmed, &parsed.atomic_inlines)
-        || overlaps_atomic_interior(range, &parsed.atomic_inlines)
-        || overlaps_inline_delimiter(trimmed, source, parsed)
-        || overlaps_inline_delimiter(range, source, parsed)
-        || crosses_inline_span(trimmed, &parsed.inlines)
+    if overlaps_atomic_interior(trimmed, ctx.inlines)
+        || overlaps_atomic_interior(range, ctx.inlines)
+        || overlaps_inline_delimiter(trimmed, ctx.inlines)
+        || overlaps_inline_delimiter(range, ctx.inlines)
+        || crosses_inline_span(trimmed, ctx.inlines)
     {
         return noop_edit(range);
     }
@@ -268,7 +277,7 @@ fn code_wrap_valid_in_context(
     before.push_str(&source[ctx.clone()]);
     before.push_str(suffix);
 
-    let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
+    let enclosing_rl = find_enclosing_shortcut_label(block.inlines, edit_range);
     let mut after =
         String::with_capacity(prefix.len() + ctx.len() + replacement.len() + suffix.len() + 16);
     after.push_str(prefix);
@@ -628,7 +637,7 @@ fn code_unwrap_valid_in_context(
     before.push_str(&source[ctx.clone()]);
     before.push_str(suffix);
 
-    let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
+    let enclosing_rl = find_enclosing_shortcut_label(block.inlines, edit_range);
     let mut after =
         String::with_capacity(prefix.len() + ctx.len() + replacement.len() + suffix.len() + 16);
     after.push_str(prefix);
@@ -820,12 +829,13 @@ fn split_or_merge_code_span(
     ctx: BlockSlice<'_>,
     orig_range: &Range<usize>,
     trimmed: &Range<usize>,
-    parsed: &ParsedDoc,
 ) -> Option<EditOp> {
     let source = ctx.source;
-    let code_spans = &parsed.code;
     // Check if `trimmed` is inside a single existing code span.
-    if let Some(code_range) = code_spans.innermost_enclosing(trimmed, 2) {
+    if let Some(code_node) = innermost_enclosing_inline(ctx.inlines, trimmed, 2, |n| {
+        matches!(n.kind(), InlineNodeKind::CodeSpan { .. })
+    }) {
+        let code_range = code_node.range().start()..code_node.range().end();
         let raw = &source[code_range.clone()];
         let ticks = raw.bytes().take_while(|&b| b == b'`').count();
         if ticks == 0 || raw.len() < 2 * ticks {
@@ -848,7 +858,10 @@ fn split_or_merge_code_span(
         if sel_start == content_start && sel_end == content_end {
             let content = &source[content_start..content_end];
             return Some(unwrap_code_span_in_context(
-                ctx, orig_range, code_range, content,
+                ctx,
+                orig_range,
+                &code_range,
+                content,
             ));
         }
         let left_raw = &source[content_start..sel_start];
@@ -887,14 +900,14 @@ fn split_or_merge_code_span(
             out.push_str(&suffix_part);
             if code_unwrap_valid_in_context(
                 ctx,
-                code_range,
+                &code_range,
                 &out,
                 &(mid_rel_start..mid_rel_end),
                 &expected,
             ) {
                 let mid_start = code_range.start + mid_rel_start;
                 return Some(EditOp {
-                    range: code_range.clone(),
+                    range: code_range,
                     replacement: out,
                     selection: Selection {
                         anchor: mid_start,
@@ -911,8 +924,7 @@ fn split_or_merge_code_span(
     // Check if `trimmed` touches or partially straddles existing code spans at
     // its endpoints. Leave code spans strictly contained inside `trimmed`
     // alone so wrapping `"code with `ticks` inside"` keeps the inner backticks.
-    let overlapping: Vec<&Range<usize>> = code_spans
-        .overlapping(trimmed, true)
+    let overlapping: Vec<Range<usize>> = overlapping_code_spans(ctx.inlines, trimmed, true)
         .into_iter()
         .filter(|c| {
             (c.start < trimmed.start && c.end >= trimmed.start)
@@ -925,9 +937,9 @@ fn split_or_merge_code_span(
     let union_start = trimmed.start.min(overlapping[0].start);
     let union_end = trimmed.end.max(overlapping[overlapping.len() - 1].end);
     let union = union_start..union_end;
-    if overlaps_atomic_interior(&union, &parsed.atomic_inlines)
-        || overlaps_inline_delimiter(&union, source, parsed)
-        || crosses_inline_span(&union, &parsed.inlines)
+    if overlaps_atomic_interior(&union, ctx.inlines)
+        || overlaps_inline_delimiter(&union, ctx.inlines)
+        || crosses_inline_span(&union, ctx.inlines)
     {
         return Some(noop_edit(orig_range));
     }
@@ -1017,39 +1029,47 @@ fn toggle_code_blocks(
     source: &str,
     body_start: usize,
     selection: Selection,
-    parsed: &ParsedDoc,
+    blocks: &[EditableBlock],
+    ref_defs: &RefDefsIndex<'_>,
 ) -> EditOp {
-    let blocks = &parsed.blocks;
-    let all_code = blocks.iter().all(|b| {
-        is_parsed_code_span(b, &parsed.code)
-            || surrounding_code_span(source, b, &parsed.code).is_some()
-            || parsed.code.innermost_enclosing(b, 2).is_some()
+    let all_code = blocks.iter().all(|block| {
+        let b = &block.target;
+        is_parsed_code_span(b, &block.inlines)
+            || surrounding_code_span(source, b, &block.inlines).is_some()
+            || innermost_enclosing_inline(&block.inlines, b, 2, |n| {
+                matches!(n.kind(), InlineNodeKind::CodeSpan { .. })
+            })
+            .is_some()
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
-    for (b, (block_ctx, table_cell)) in blocks.iter().zip(&parsed.block_contexts) {
+    for block in blocks {
+        let b = &block.target;
         let ctx = BlockSlice {
             source,
             body_start,
-            span: block_ctx,
-            table_cell: *table_cell,
-            ref_links: &parsed.ref_links,
-            ref_defs: &parsed.ref_defs,
+            span: &block.full_span,
+            table_cell: block.table_cell,
+            inlines: &block.inlines,
+            ref_defs,
         };
         if all_code {
-            let op = toggle_code_single(ctx, b, b, parsed);
+            let op = toggle_code_single(ctx, b, b);
             edits.push((op.range, op.replacement));
-        } else if is_parsed_code_span(b, &parsed.code)
-            || parsed.code.innermost_enclosing(b, 2).is_some()
+        } else if is_parsed_code_span(b, &block.inlines)
+            || innermost_enclosing_inline(&block.inlines, b, 2, |n| {
+                matches!(n.kind(), InlineNodeKind::CodeSpan { .. })
+            })
+            .is_some()
         {
             // Already formatted inside an existing code span.
             edits.push((b.clone(), source[b.clone()].to_owned()));
-        } else if let Some(op) = split_or_merge_code_span(ctx, b, b, parsed) {
-            let op = preserve_ref_link(source, op, &parsed.ref_links);
+        } else if let Some(op) = split_or_merge_code_span(ctx, b, b) {
+            let op = preserve_ref_link(source, op, Some(&block.inlines));
             edits.push((op.range, op.replacement));
-        } else if overlaps_atomic_interior(b, &parsed.atomic_inlines)
-            || overlaps_inline_delimiter(b, source, parsed)
-            || crosses_inline_span(b, &parsed.inlines)
+        } else if overlaps_atomic_interior(b, &block.inlines)
+            || overlaps_inline_delimiter(b, &block.inlines)
+            || crosses_inline_span(b, &block.inlines)
         {
             edits.push((b.clone(), source[b.clone()].to_owned()));
         } else if let Some((wrapped, _, _)) = wrap_code_in_context(ctx, b, &source[b.clone()]) {
@@ -1061,7 +1081,7 @@ fn toggle_code_blocks(
                     selection: Selection::at(b.start),
                     deltas: None,
                 },
-                &parsed.ref_links,
+                Some(&block.inlines),
             );
             edits.push((op.range, op.replacement));
         } else {
@@ -1069,8 +1089,8 @@ fn toggle_code_blocks(
         }
     }
 
-    let first_block = blocks.first().expect("non-empty blocks");
-    let last_block = blocks.last().expect("non-empty blocks");
+    let first_block = &blocks.first().expect("non-empty blocks").target;
+    let last_block = &blocks.last().expect("non-empty blocks").target;
     let span_start = edits
         .iter()
         .map(|(r, _)| r.start)

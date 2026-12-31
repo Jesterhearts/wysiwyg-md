@@ -9,6 +9,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crop::Rope;
+use md_syntax::DocumentTree;
+use md_syntax::TextEdit;
 use unicode_segmentation::GraphemeCursor;
 
 use crate::editing::EditDelta;
@@ -106,6 +108,7 @@ fn classify_edit_burst(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_coalesce_change(
     change: &mut Change,
     kind: EditBurstKind,
@@ -113,6 +116,7 @@ fn try_coalesce_change(
     range: &Range<usize>,
     insert_len: usize,
     after: &Rope,
+    after_tree: Option<DocumentTree>,
     after_selection: Selection,
 ) -> bool {
     if change.deltas.len() != 1 || change.after_selection != selection {
@@ -154,14 +158,17 @@ fn try_coalesce_change(
         }
     }
     change.after = after.clone();
+    change.after_tree = after_tree;
     change.after_selection = after_selection;
     true
 }
 
 struct Change {
     before: Rope,
+    before_tree: Option<DocumentTree>,
     selection: Selection,
     after: Rope,
+    after_tree: Option<DocumentTree>,
     after_selection: Selection,
     deltas: Vec<EditDelta>,
 }
@@ -179,6 +186,7 @@ pub struct Document {
     redo: Vec<Change>,
     edit_burst: Option<EditBurst>,
     pub(crate) source: OnceCell<String>,
+    tree: OnceCell<DocumentTree>,
     markdown: OnceCell<markdown::Preview>,
 }
 
@@ -204,12 +212,22 @@ impl Document {
             redo: Vec::new(),
             edit_burst: None,
             source: OnceCell::from(source),
+            tree: OnceCell::new(),
             markdown: OnceCell::new(),
         }
     }
 
     pub fn source(&self) -> &str {
         self.source.get_or_init(|| self.text.to_string())
+    }
+
+    pub fn tree(&self) -> &DocumentTree {
+        self.tree.get_or_init(|| {
+            DocumentTree::new(
+                markdown::OwnedRopeSource(self.text.clone()),
+                markdown::md_syntax_options(),
+            )
+        })
     }
 
     pub fn preview(
@@ -334,10 +352,14 @@ impl Document {
         direction: History,
     ) -> Option<(Selection, Vec<EditDelta>)> {
         self.edit_burst = None;
-        let (selection, adjustments) = match direction {
+        let (selection, adjustments, restored_tree) = match direction {
             History::Undo => {
-                let change = self.undo.pop_back()?;
+                let mut change = self.undo.pop_back()?;
+                if change.after_tree.is_none() {
+                    change.after_tree = self.tree.get().cloned();
+                }
                 self.text = change.before.clone();
+                let restored_tree = change.before_tree.clone();
                 let selection = change.selection;
                 let mut shift: isize = 0;
                 let mut adjustments = Vec::with_capacity(change.deltas.len());
@@ -352,18 +374,26 @@ impl Document {
                 }
                 adjustments.reverse();
                 self.redo.push(change);
-                (selection, adjustments)
+                (selection, adjustments, restored_tree)
             }
             History::Redo => {
-                let change = self.redo.pop()?;
+                let mut change = self.redo.pop()?;
+                if change.before_tree.is_none() {
+                    change.before_tree = self.tree.get().cloned();
+                }
                 self.text = change.after.clone();
+                let restored_tree = change.after_tree.clone();
                 let selection = change.after_selection;
                 let adjustments = change.deltas.iter().rev().cloned().collect();
                 self.undo.push_back(change);
-                (selection, adjustments)
+                (selection, adjustments, restored_tree)
             }
         };
         self.source.take();
+        self.tree = match restored_tree {
+            Some(tree) => OnceCell::from(tree),
+            None => OnceCell::new(),
+        };
         self.markdown.take();
         Some((selection, adjustments))
     }
@@ -476,8 +506,15 @@ impl Document {
         });
         self.edit_burst = current_burst;
         let before = self.text.clone();
+        let before_tree = self.tree.get().cloned();
         self.text.replace(range.clone(), insert);
         self.source.take();
+        if let Some(old_tree) = &before_tree {
+            let edit = TextEdit::new(range.clone(), insert.len());
+            let (next_tree, _) =
+                old_tree.apply_edit(edit, markdown::OwnedRopeSource(self.text.clone()));
+            self.tree = OnceCell::from(next_tree);
+        }
         if let Some(preview) = self.markdown.get_mut()
             && !preview.update(&before, &self.text, range.clone(), insert.len())
         {
@@ -488,6 +525,7 @@ impl Document {
             .map(|s| self.snap_selection(s))
             .unwrap_or_else(|| Selection::at(cursor));
         self.redo.clear();
+        let after_tree = self.tree.get().cloned();
         if continuing
             && let Some(burst) = current_burst
             && let Some(change) = self.undo.back_mut()
@@ -498,6 +536,7 @@ impl Document {
                 &range,
                 insert.len(),
                 &self.text,
+                after_tree.clone(),
                 final_selection,
             )
         {
@@ -515,8 +554,10 @@ impl Document {
         });
         self.undo.push_back(Change {
             before,
+            before_tree,
             selection,
             after: self.text.clone(),
+            after_tree,
             after_selection: final_selection,
             deltas,
         });
@@ -1145,5 +1186,26 @@ mod tests {
         press(&mut editor, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(editor.tabs[0].document.source(), "****");
         assert_eq!(editor.tabs[0].selection, Selection::at(2));
+    }
+
+    #[test]
+    fn document_tree_updates_incrementally_and_restores_snapshots_on_undo_redo() {
+        let mut doc = Document::new("# Heading\n\nFirst paragraph.\n\nSecond paragraph.\n".into());
+        let root0_id = doc.tree().root().id();
+        let second0_id = doc.tree().root().child(2).unwrap().id();
+
+        let pos = doc.source().find("First").unwrap();
+        doc.replace(Selection::at(pos), pos..pos + 5, "Edited", None);
+        let root1_id = doc.tree().root().id();
+        assert_ne!(root1_id, root0_id);
+        assert_eq!(doc.tree().root().child(2).unwrap().id(), second0_id);
+
+        doc.restore(History::Undo).unwrap();
+        assert_eq!(doc.tree().root().id(), root0_id);
+        assert_eq!(doc.tree().root().child(2).unwrap().id(), second0_id);
+
+        doc.restore(History::Redo).unwrap();
+        assert_eq!(doc.tree().root().id(), root1_id);
+        assert_eq!(doc.tree().root().child(2).unwrap().id(), second0_id);
     }
 }

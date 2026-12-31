@@ -2,20 +2,25 @@ use std::ops::Range;
 
 use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::HeadingStyle;
 use md_syntax::InlineKind;
-use md_syntax::SyntaxTree;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TextRange;
 
 use super::EditOp;
 use super::doc::adjust_offset;
+use super::doc::body_start;
 use super::doc::would_create_frontmatter;
 use crate::markdown;
-use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
 pub fn set_heading(
     source: &str,
+    tree: &DocumentTree,
     selection: Selection,
     level: usize,
 ) -> EditOp {
@@ -43,7 +48,7 @@ pub fn set_heading(
     } else {
         source.len()
     };
-    let body_start = frontmatter_end(source);
+    let body_start = body_start(tree);
     if line_start < body_start {
         return EditOp {
             range: cursor..cursor,
@@ -52,10 +57,9 @@ pub fn set_heading(
             deltas: None,
         };
     }
-    let tree = md_syntax::parse(source, markdown::md_syntax_options());
     if let Some(op) = set_setext_heading(
         source,
-        &tree,
+        tree,
         body_start,
         selection,
         level,
@@ -64,7 +68,7 @@ pub fn set_heading(
     ) {
         return op;
     }
-    let Some(h_ctx) = heading_content_origin(source, &tree, line_start, line_text_end, line_end)
+    let Some(h_ctx) = heading_content_origin(source, tree, line_start, line_text_end, line_end)
     else {
         return EditOp {
             range: cursor..cursor,
@@ -536,49 +540,73 @@ fn adjust_heading_toggle_off(
     }
 }
 
+fn walk_nodes_touching_line(
+    tree: &DocumentTree,
+    line_start: usize,
+    line_text_end: usize,
+    mut f: impl FnMut(&SyntaxNode) -> bool,
+) {
+    let doc_len = tree.doc_len();
+    let start = line_start.min(doc_len);
+    let end = line_text_end.min(doc_len);
+    let root = tree.root();
+    let initial = if start == end {
+        root.children_touching(start)
+    } else {
+        root.children_overlapping(TextRange::new(start, end))
+    };
+    let mut stack: Vec<SyntaxNode> = initial.into_iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        if !f(&node) {
+            return;
+        }
+        let children = if start == end {
+            node.children_touching(start)
+        } else {
+            node.children_overlapping(TextRange::new(start, end))
+        };
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+}
+
 fn set_setext_heading(
     source: &str,
-    tree: &SyntaxTree,
+    tree: &DocumentTree,
     body_start: usize,
     selection: Selection,
     level: usize,
     line_start: usize,
     line_text_end: usize,
 ) -> Option<EditOp> {
-    let mut matched: Option<&md_syntax::Block> = None;
-    md_syntax::walk_blocks(&tree.blocks, |block| {
-        if matched.is_some() {
-            return;
-        }
-        if let BlockKind::Heading {
-            style: HeadingStyle::Setext,
-            ..
-        } = &block.kind
+    let mut matched: Option<SyntaxNode> = None;
+    walk_nodes_touching_line(tree, line_start, line_text_end, |node| {
+        if let Some(info) = node.heading_info()
+            && info.style == HeadingStyle::Setext
         {
-            let trimmed = block.range.slice(source).trim_end_matches(['\r', '\n']);
-            let h_end = block.range.start() + trimmed.len();
-            if line_start <= h_end && line_text_end >= block.range.start() {
-                matched = Some(block);
+            let range = node.range();
+            let trimmed = range.slice(source).trim_end_matches(['\r', '\n']);
+            let h_end = range.start() + trimmed.len();
+            if line_start <= h_end && line_text_end >= range.start() {
+                matched = Some(node.clone());
+                return false;
             }
         }
+        true
     });
-    let block = matched?;
-    let BlockKind::Heading {
-        level: h_level,
-        marker,
-        lines,
-        inlines,
-        ..
-    } = &block.kind
-    else {
-        return None;
-    };
+    let node = matched?;
+    let info = node.heading_info()?;
+    let lines = node.text_lines()?;
+    let inlines = node.inlines()?;
+    let h_level = info.level;
+    let marker = info.marker;
+    let node_range = node.range();
     let h_start = lines
         .first()
-        .map_or(block.range.start(), |l| l.range.start());
-    let h_end = block.range.start()
-        + block
-            .range
+        .map_or(node_range.start(), |l| l.range.start());
+    let h_end = node_range.start()
+        + node_range
             .slice(source)
             .trim_end_matches(['\r', '\n'])
             .len();
@@ -679,17 +707,20 @@ fn set_setext_heading(
     if is_multiline {
         let mut code_spans = Vec::new();
         let mut hard_break_bs = Vec::new();
-        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-            InlineKind::CodeSpan { .. }
-            | InlineKind::InlineMath { .. }
-            | InlineKind::DisplayMath { .. } => {
-                code_spans.push(inl.range.start()..inl.range.end());
+        for inl in inlines.walk() {
+            match inl.kind() {
+                InlineNodeKind::CodeSpan { .. }
+                | InlineNodeKind::InlineMath { .. }
+                | InlineNodeKind::DisplayMath { .. } => {
+                    let r = inl.range();
+                    code_spans.push(r.start()..r.end());
+                }
+                InlineNodeKind::HardBreak { backslash: true } => {
+                    hard_break_bs.push(inl.range().start());
+                }
+                _ => {}
             }
-            InlineKind::HardBreak { backslash: true } => {
-                hard_break_bs.push(inl.range.start());
-            }
-            _ => {}
-        });
+        }
         let in_code = |offset: usize| {
             code_spans
                 .iter()
@@ -949,7 +980,7 @@ struct HeadingLineContext {
 
 fn heading_content_origin(
     source: &str,
-    tree: &SyntaxTree,
+    tree: &DocumentTree,
     line_start: usize,
     line_text_end: usize,
     line_end: usize,
@@ -959,17 +990,17 @@ fn heading_content_origin(
     let mut prev_hard_break_bs: Option<usize> = None;
     let mut curr_hard_break_bs: Option<usize> = None;
 
-    let check_inlines = |inlines: &[md_syntax::Inline],
+    let check_inlines = |inlines: &InlineList,
                          blocked: &mut bool,
                          prev_hb: &mut Option<usize>,
                          curr_hb: &mut Option<usize>| {
-        md_syntax::walk_inlines(inlines, |inl| {
+        for inl in inlines.walk() {
             if *blocked {
                 return;
             }
-            let r = inl.range;
-            match &inl.kind {
-                InlineKind::HardBreak { backslash: true } => {
+            let r = inl.range();
+            match inl.kind() {
+                InlineNodeKind::HardBreak { backslash: true } => {
                     if r.end() == line_start {
                         *prev_hb = Some(r.start());
                     } else if r.start() >= line_start
@@ -979,19 +1010,19 @@ fn heading_content_origin(
                         *curr_hb = Some(r.start());
                     }
                 }
-                InlineKind::Emphasis { .. }
-                | InlineKind::Strong { .. }
-                | InlineKind::Strikethrough { .. }
-                | InlineKind::Insert { .. }
-                | InlineKind::Highlight { .. }
-                | InlineKind::Superscript { .. }
-                | InlineKind::Subscript { .. }
-                | InlineKind::Link { .. }
-                | InlineKind::Image { .. }
-                | InlineKind::CodeSpan { .. }
-                | InlineKind::InlineHtml
-                | InlineKind::InlineMath { .. }
-                | InlineKind::DisplayMath { .. } => {
+                InlineNodeKind::Emphasis { .. }
+                | InlineNodeKind::Strong { .. }
+                | InlineNodeKind::Strikethrough { .. }
+                | InlineNodeKind::Insert
+                | InlineNodeKind::Highlight
+                | InlineNodeKind::Superscript
+                | InlineNodeKind::Subscript
+                | InlineNodeKind::Link { .. }
+                | InlineNodeKind::Image { .. }
+                | InlineNodeKind::CodeSpan { .. }
+                | InlineNodeKind::InlineHtml
+                | InlineNodeKind::InlineMath { .. }
+                | InlineNodeKind::DisplayMath { .. } => {
                     let crosses_start = r.start() < line_start && r.end() > line_start;
                     let crosses_end = r.start() < line_text_end && r.end() > line_text_end;
                     if crosses_start || crosses_end {
@@ -1000,64 +1031,67 @@ fn heading_content_origin(
                 }
                 _ => {}
             }
-        });
+        }
     };
 
-    md_syntax::walk_blocks(&tree.blocks, |block| {
+    walk_nodes_touching_line(tree, line_start, line_text_end, |node| {
         if blocked || atx_origin.is_some() {
-            return;
+            return false;
         }
-        match &block.kind {
-            BlockKind::CodeBlock {
-                kind: CodeBlockKind::Fenced { .. },
-                ..
-            } => {
-                let trimmed_end = block.range.start()
-                    + block
-                        .range
-                        .slice(source)
-                        .trim_end_matches(['\r', '\n'])
-                        .len();
-                if line_start <= trimmed_end && line_text_end >= block.range.start() {
-                    blocked = true;
+        let range = node.range();
+        match node.kind() {
+            SyntaxKind::CodeBlock => {
+                if matches!(node.code_block_kind(), Some(CodeBlockKind::Fenced { .. })) {
+                    let trimmed_end =
+                        range.start() + range.slice(source).trim_end_matches(['\r', '\n']).len();
+                    if line_start <= trimmed_end && line_text_end >= range.start() {
+                        blocked = true;
+                        return false;
+                    }
                 }
             }
-            BlockKind::Heading {
-                style: HeadingStyle::Atx,
-                ..
-            } if block.range.start() >= line_start && block.range.start() <= line_text_end => {
-                if existing_heading_prefix(&source[block.range.start()..line_text_end], 0).is_some()
+            SyntaxKind::Heading
+                if range.start() >= line_start && range.start() <= line_text_end =>
+            {
+                if let Some(info) = node.heading_info()
+                    && info.style == HeadingStyle::Atx
+                    && existing_heading_prefix(&source[range.start()..line_text_end], 0).is_some()
                 {
-                    let closing = block.atx_closing_range().map(|r| r.start()..r.end());
-                    atx_origin = Some((block.range.start(), closing));
+                    let closing = info.atx_closing_range().map(|r| r.start()..r.end());
+                    atx_origin = Some((range.start(), closing));
+                    return false;
                 }
             }
-            BlockKind::Paragraph { inlines, .. } => {
-                if block.range.start() <= line_text_end && block.range.end() >= line_start {
+            SyntaxKind::Paragraph => {
+                if range.start() <= line_text_end
+                    && range.end() >= line_start
+                    && let Some(inlines) = node.inlines()
+                {
                     check_inlines(
-                        inlines,
+                        &inlines,
                         &mut blocked,
                         &mut prev_hard_break_bs,
                         &mut curr_hard_break_bs,
                     );
                 }
             }
-            BlockKind::Table { header, rows, .. }
-                if block.range.start() <= line_text_end && block.range.end() >= line_start =>
-            {
-                for row in std::iter::once(header).chain(rows.iter()) {
-                    for cell in &row.cells {
-                        check_inlines(
-                            &cell.inlines,
-                            &mut blocked,
-                            &mut prev_hard_break_bs,
-                            &mut curr_hard_break_bs,
-                        );
+            SyntaxKind::TableRow if range.start() <= line_text_end && range.end() >= line_start => {
+                if let Some(info) = node.table_row_info() {
+                    for cell_idx in 0..info.cell_count {
+                        if let Some(inlines) = node.table_cell_inlines(cell_idx) {
+                            check_inlines(
+                                &inlines,
+                                &mut blocked,
+                                &mut prev_hard_break_bs,
+                                &mut curr_hard_break_bs,
+                            );
+                        }
                     }
                 }
             }
             _ => {}
         }
+        true
     });
 
     if blocked {
@@ -1073,11 +1107,7 @@ fn heading_content_origin(
         });
     }
 
-    let prefix = md_syntax::line_continuation_prefix(
-        source,
-        &tree.blocks,
-        TextRange::new(line_start, line_text_end),
-    );
+    let prefix = tree.line_continuation_prefix(TextRange::new(line_start, line_text_end));
     Some(HeadingLineContext {
         origin: prefix.content_start.min(line_text_end),
         virtual_spaces: prefix.virtual_spaces,

@@ -821,14 +821,19 @@ impl Editor {
             }
             palette::EditorCommand::InsertLink => {
                 let tab = &self.tabs[active];
-                let op = editing::insert_link(tab.document.source(), tab.selection);
+                let op =
+                    editing::insert_link(tab.document.source(), tab.document.tree(), tab.selection);
                 self.apply_edit(op);
                 self.snap_to_cursor();
             }
             palette::EditorCommand::Heading(level) => {
                 let tab = &self.tabs[active];
-                let op =
-                    editing::set_heading(tab.document.source(), tab.selection, usize::from(level));
+                let op = editing::set_heading(
+                    tab.document.source(),
+                    tab.document.tree(),
+                    tab.selection,
+                    usize::from(level),
+                );
                 self.apply_edit(op);
                 self.snap_to_cursor();
             }
@@ -2071,24 +2076,19 @@ impl Editor {
         {
             let smart = {
                 let tab = &self.tabs[active];
-                let preview = tab.document.preview(&mut self.syntax);
+                let tree = tab.document.tree();
                 match k.code {
                     KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                        editing::smart_enter(
-                            &tab.document.text,
-                            tab.selection,
-                            tab.newline,
-                            preview,
-                        )
+                        editing::smart_enter(&tab.document.text, tab.selection, tab.newline, tree)
                     }
                     KeyCode::Tab if !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                        editing::indent_list(&tab.document.text, tab.selection, false, preview)
+                        editing::indent_list(&tab.document.text, tab.selection, false, tree)
                     }
                     KeyCode::BackTab => {
-                        editing::indent_list(&tab.document.text, tab.selection, true, preview)
+                        editing::indent_list(&tab.document.text, tab.selection, true, tree)
                     }
                     KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                        editing::indent_list(&tab.document.text, tab.selection, true, preview)
+                        editing::indent_list(&tab.document.text, tab.selection, true, tree)
                     }
                     _ => None,
                 }

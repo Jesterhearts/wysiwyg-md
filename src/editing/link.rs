@@ -1,57 +1,59 @@
 use md_syntax::BlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
 use md_syntax::LinkKind;
 
 use super::EditOp;
 use super::doc::BlockSlice;
-use super::doc::ParsedDoc;
-use super::doc::SpanIndex;
+use super::doc::RefDefsIndex;
+use super::doc::any_overlapping_inline;
+use super::doc::body_start;
+use super::doc::collect_editable_blocks;
 use super::doc::crosses_inline_span;
+use super::doc::cursor_in_atomic_inline;
+use super::doc::cursor_in_code_span;
+use super::doc::cursor_in_link_or_image;
 use super::doc::cursor_in_parsed_delimiter;
+use super::doc::cursor_leaf_inlines;
+use super::doc::image_for_label;
 use super::doc::in_frontmatter;
 use super::doc::is_escaped_at;
+use super::doc::is_excluded_at_cursor;
 use super::doc::needs_leading_backslash_escape;
 use super::doc::neighbor_styles_preserved;
 use super::doc::noop_edit;
+use super::doc::overlapping_images;
 use super::doc::overlaps_atomic_interior;
 use super::doc::overlaps_code_interior;
 use super::doc::overlaps_inline_delimiter;
 use super::doc::surrounding_code_span;
 use super::doc::would_create_frontmatter;
 use crate::markdown;
-use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
 pub fn insert_link(
     source: &str,
+    tree: &DocumentTree,
     selection: Selection,
 ) -> EditOp {
     let range = selection.range();
-    let body_start = frontmatter_end(source);
+    let body_start = body_start(tree);
     if range.is_empty() {
         let start = range.start;
         if in_frontmatter(source, body_start, start) {
             return noop_edit(&range);
         }
-        let parsed = ParsedDoc::parse(source, body_start, &(start..start));
-        let start_probe = start..start;
-        if parsed
-            .excluded_blocks
-            .any_overlapping(&start_probe, true, |_| true)
+        let leaf_inlines = cursor_leaf_inlines(tree, start);
+        if is_excluded_at_cursor(tree, source, body_start, start)
             || is_escaped_at(source, start)
-            || cursor_in_parsed_delimiter(start, source, &parsed)
-            || parsed
-                .links
-                .any_overlapping(&start_probe, true, |l| l.start < start && start < l.end)
-            || parsed.images.any_overlapping(&start_probe, true, |img| {
-                img.start < start && start < img.end
+            || leaf_inlines.as_ref().is_some_and(|inlines| {
+                cursor_in_parsed_delimiter(start, inlines)
+                    || cursor_in_link_or_image(start, inlines)
+                    || cursor_in_code_span(start, inlines)
+                    || cursor_in_atomic_inline(start, inlines)
             })
-            || parsed
-                .code
-                .any_overlapping(&start_probe, true, |c| c.start < start && start < c.end)
-            || parsed
-                .atomic_inlines
-                .any_overlapping(&start_probe, true, |a| a.start < start && start < a.end)
         {
             return noop_edit(&range);
         }
@@ -76,49 +78,53 @@ pub fn insert_link(
         return noop_edit(&range);
     }
     let clipped = range.start.max(body_start)..range.end;
-    let parsed = ParsedDoc::parse(source, body_start, &clipped);
+    let blocks = collect_editable_blocks(tree, source, &clipped);
     // Links cannot span multiple Markdown blocks (such as paragraphs separated
     // by a blank line), wrap fenced/indented code blocks, or nest inside or
     // around another link.
-    if parsed.blocks.len() != 1 {
+    if blocks.len() != 1 {
         return noop_edit(&range);
     }
-    let mut target = parsed.blocks[0].clone();
+    let block = &blocks[0];
+    let mut target = block.target.clone();
     // If the selection is the full alt label of an enclosing image (such as
     // `alt` in `![alt]` or `![alt](photo.png)`), expand to wrap the entire
     // image so its reference key and image markup stay intact.
-    if let Some(img_outer) = parsed.image_for_label(&target) {
-        target = img_outer.clone();
+    if let Some(img_outer) = image_for_label(&block.inlines, &target) {
+        target = img_outer;
     }
     // If the selection is the full inner content of a code span, expand to
     // wrap the entire code span rather than injecting link syntax inside ticks.
-    if let Some((code_outer, _)) = surrounding_code_span(source, &target, &parsed.code) {
+    if let Some((code_outer, _)) = surrounding_code_span(source, &target, &block.inlines) {
         target = code_outer;
-    } else if overlaps_code_interior(&target, &parsed.code) {
+    } else if overlaps_code_interior(&target, &block.inlines) {
         return noop_edit(&range);
     }
     let selected = &source[target.clone()];
-    if parsed.links.any_overlapping(&target, false, |_| true)
-        || parsed.images.any_overlapping(&target, false, |img| {
-            !(target.start <= img.start && img.end <= target.end)
-        })
-        || overlaps_inline_delimiter(&target, source, &parsed)
-        || overlaps_atomic_interior(&target, &parsed.atomic_inlines)
-        || crosses_inline_span(&target, &parsed.inlines)
+    if any_overlapping_inline(&block.inlines, &target, false, |node| match node.kind() {
+        InlineNodeKind::Link { .. } => true,
+        InlineNodeKind::Image { .. } => {
+            let img = node.range();
+            !(target.start <= img.start() && img.end() <= target.end)
+        }
+        _ => false,
+    }) || overlaps_inline_delimiter(&target, &block.inlines)
+        || overlaps_atomic_interior(&target, &block.inlines)
+        || crosses_inline_span(&target, &block.inlines)
     {
         return noop_edit(&range);
     }
     let (edit_start, prefix) = link_boundary_prefix(source, target.start);
     let link_origin = edit_start + prefix.len();
-    let (block_span, table_cell) = &parsed.block_contexts[0];
-    let in_table = table_cell.is_some();
+    let in_table = block.table_cell.is_some();
+    let ref_defs = RefDefsIndex::from_tree(tree);
     let ctx = BlockSlice {
         source,
         body_start,
-        span: block_span,
-        table_cell: *table_cell,
-        ref_links: &parsed.ref_links,
-        ref_defs: &parsed.ref_defs,
+        span: &block.full_span,
+        table_cell: block.table_cell,
+        inlines: &block.inlines,
+        ref_defs: &ref_defs,
     };
     let is_url = selected.starts_with("http://")
         || selected.starts_with("https://")
@@ -145,7 +151,7 @@ pub fn insert_link(
             deltas: None,
         };
     }
-    let label = escape_link_label(selected, &parsed.images, target.start);
+    let label = escape_link_label(selected, &block.inlines, target.start);
     let replacement = format!("{prefix}[{label}](url)");
     let edit_range = edit_start..target.end;
     let after_excl = edit_start + prefix.len()..edit_start + replacement.len();
@@ -212,7 +218,7 @@ fn escape_link_destination(
 
 fn escape_link_label(
     label: &str,
-    parsed_images: &SpanIndex,
+    leaf_inlines: &InlineList,
     label_offset: usize,
 ) -> String {
     // Prefix with a dummy letter so `label` is always parsed in inline context
@@ -223,7 +229,7 @@ fn escape_link_label(
     let tree = md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
     let mut protected = vec![false; label.len()];
     let label_span = label_offset..label_offset + label.len();
-    for img in parsed_images.overlapping(&label_span, false) {
+    for img in overlapping_images(leaf_inlines, &label_span) {
         if label_span.start <= img.start && img.end <= label_span.end {
             for flag in &mut protected[img.start - label_offset..img.end - label_offset] {
                 *flag = true;

@@ -1,23 +1,42 @@
 use std::ops::Range;
 
 use md_syntax::BlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::Inline;
 use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
+use md_syntax::TextRange;
 
 use super::EditDelta;
 use super::EditOp;
 use super::doc::BlockSlice;
-use super::doc::ParsedDoc;
+use super::doc::EditableBlock;
+use super::doc::RefDefsIndex;
+use super::doc::any_overlapping_inline;
+use super::doc::body_start;
+use super::doc::collect_editable_blocks;
 use super::doc::crosses_inline_span;
+use super::doc::cursor_in_atomic_inline;
+use super::doc::cursor_in_code_span;
 use super::doc::cursor_in_parsed_delimiter;
+use super::doc::cursor_leaf_inlines;
 use super::doc::enclosing_open_bracket;
+use super::doc::exact_inline_match;
+use super::doc::find_enclosing_shortcut_label;
 use super::doc::in_frontmatter;
+use super::doc::inline_matches_marker;
+use super::doc::innermost_enclosing_inline;
 use super::doc::is_escaped_at;
+use super::doc::is_excluded_at_cursor;
+use super::doc::is_inline_span_node;
 use super::doc::local_block_context;
 use super::doc::needs_leading_backslash_escape;
 use super::doc::neighbor_style_signature;
 use super::doc::neighbor_styles_preserved;
 use super::doc::noop_edit;
+use super::doc::overlapping_marker_spans;
+use super::doc::overlapping_ref_links;
 use super::doc::overlaps_atomic_interior;
 use super::doc::overlaps_code_interior;
 use super::doc::overlaps_inline_delimiter;
@@ -27,7 +46,6 @@ use super::doc::surrounding_code_span;
 use super::doc::trim_range;
 use super::doc::would_create_frontmatter;
 use crate::markdown;
-use crate::markdown::frontmatter_end;
 use crate::selection::Selection;
 
 fn is_emphasis_marker(marker: &str) -> bool {
@@ -40,12 +58,13 @@ fn is_styled_marker(marker: &str) -> bool {
 
 pub fn toggle_inline(
     source: &str,
+    tree: &DocumentTree,
     selection: Selection,
     marker: &str,
 ) -> EditOp {
     let range = selection.range();
     let m = marker.len();
-    let body_start = frontmatter_end(source);
+    let body_start = body_start(tree);
     if !range.is_empty() {
         if range.end <= body_start {
             return EditOp {
@@ -65,10 +84,8 @@ pub fn toggle_inline(
                 deltas: None,
             };
         }
-        // Parse the document body once to find editable inline spans and
-        // existing emphasis/strong ranges in O(N) total time.
-        let parsed = ParsedDoc::parse(source, body_start, &clipped);
-        if parsed.blocks.is_empty() {
+        let blocks = collect_editable_blocks(tree, source, &clipped);
+        if blocks.is_empty() {
             return EditOp {
                 range: range.start..range.start,
                 replacement: String::new(),
@@ -76,24 +93,23 @@ pub fn toggle_inline(
                 deltas: None,
             };
         }
-        if parsed.blocks.len() >= 2 {
-            return toggle_inline_blocks(source, body_start, selection, &parsed, marker);
+        let ref_defs = RefDefsIndex::from_tree(tree);
+        if blocks.len() >= 2 {
+            return toggle_inline_blocks(source, body_start, selection, &blocks, &ref_defs, marker);
         }
-        let (ref span, table_cell) = parsed.block_contexts[0];
+        let block = &blocks[0];
         let ctx = BlockSlice {
             source,
             body_start,
-            span,
-            table_cell,
-            ref_links: &parsed.ref_links,
-            ref_defs: &parsed.ref_defs,
+            span: &block.full_span,
+            table_cell: block.table_cell,
+            inlines: &block.inlines,
+            ref_defs: &ref_defs,
         };
-        if let Some(block) = parsed.blocks.first()
-            && *block != trimmed
-        {
-            return toggle_inline_single(ctx, block, block, &parsed, marker);
+        if block.target != trimmed {
+            return toggle_inline_single(ctx, &block.target, &block.target, marker);
         }
-        return toggle_inline_single(ctx, &clipped, &trimmed, &parsed, marker);
+        return toggle_inline_single(ctx, &clipped, &trimmed, marker);
     }
 
     let cursor = range.start;
@@ -105,20 +121,14 @@ pub fn toggle_inline(
             deltas: None,
         };
     }
-    let parsed = ParsedDoc::parse(source, body_start, &(cursor..cursor));
-    let cursor_probe = cursor..cursor;
-    if parsed
-        .excluded_blocks
-        .any_overlapping(&cursor_probe, true, |_| true)
+    let leaf_inlines = cursor_leaf_inlines(tree, cursor);
+    if is_excluded_at_cursor(tree, source, body_start, cursor)
         || is_escaped_at(source, cursor)
-        || cursor_in_parsed_delimiter(cursor, source, &parsed)
-        || parsed
-            .atomic_inlines
-            .any_overlapping(&cursor_probe, true, |a| a.start < cursor && cursor < a.end)
-        || (is_styled_marker(marker)
-            && parsed
-                .code
-                .any_overlapping(&cursor_probe, true, |c| c.start < cursor && cursor < c.end))
+        || leaf_inlines.as_ref().is_some_and(|inlines| {
+            cursor_in_parsed_delimiter(cursor, inlines)
+                || cursor_in_atomic_inline(cursor, inlines)
+                || (is_styled_marker(marker) && cursor_in_code_span(cursor, inlines))
+        })
     {
         return EditOp {
             range: cursor..cursor,
@@ -127,7 +137,9 @@ pub fn toggle_inline(
             deltas: None,
         };
     }
-    let op = if has_surrounding_marker(source, &(cursor..cursor), &parsed, marker).is_some() {
+    let op = if has_surrounding_marker(source, &(cursor..cursor), leaf_inlines.as_ref(), marker)
+        .is_some()
+    {
         EditOp {
             range: cursor - m..cursor + m,
             replacement: String::new(),
@@ -144,7 +156,7 @@ pub fn toggle_inline(
             deltas: None,
         }
     };
-    let op = preserve_ref_link(source, op, &parsed.ref_links);
+    let op = preserve_ref_link(source, op, leaf_inlines.as_ref());
     if would_create_frontmatter(source, body_start, &op.range, &op.replacement) {
         return EditOp {
             range: cursor..cursor,
@@ -160,24 +172,22 @@ fn toggle_inline_single(
     ctx: BlockSlice<'_>,
     range: &Range<usize>,
     trimmed: &Range<usize>,
-    parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
-    let op = toggle_inline_single_inner(ctx, range, trimmed, parsed, marker);
-    preserve_ref_link(ctx.source, op, &parsed.ref_links)
+    let op = toggle_inline_single_inner(ctx, range, trimmed, marker);
+    preserve_ref_link(ctx.source, op, Some(ctx.inlines))
 }
 
 fn toggle_inline_single_inner(
     ctx: BlockSlice<'_>,
     range: &Range<usize>,
     trimmed: &Range<usize>,
-    parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
     let source = ctx.source;
     let m = marker.len();
-    if overlaps_atomic_interior(trimmed, &parsed.atomic_inlines)
-        || overlaps_atomic_interior(range, &parsed.atomic_inlines)
+    if overlaps_atomic_interior(trimmed, ctx.inlines)
+        || overlaps_atomic_interior(range, ctx.inlines)
     {
         return noop_edit(range);
     }
@@ -186,39 +196,39 @@ fn toggle_inline_single_inner(
         // delimiters or injecting markers inside backticks. If the selection
         // matches a code span's full inner content, expand to wrap/unwrap the
         // entire code span instead.
-        if let Some((code_outer, _)) = surrounding_code_span(source, trimmed, &parsed.code) {
-            return toggle_inline_single_inner(ctx, &code_outer, &code_outer, parsed, marker);
+        if let Some((code_outer, _)) = surrounding_code_span(source, trimmed, ctx.inlines) {
+            return toggle_inline_single_inner(ctx, &code_outer, &code_outer, marker);
         }
-        if overlaps_code_interior(trimmed, &parsed.code)
-            || overlaps_code_interior(range, &parsed.code)
+        if overlaps_code_interior(trimmed, ctx.inlines)
+            || overlaps_code_interior(range, ctx.inlines)
         {
             return noop_edit(range);
         }
     }
-    if has_enclosed_marker(source, range, parsed, marker) {
+    if has_enclosed_marker(source, range, ctx.inlines, marker) {
         let inner_range = range.start + m..range.end - m;
-        return unwrap_emphasis(ctx, range, range, &inner_range, parsed, marker);
+        return unwrap_emphasis(ctx, range, range, &inner_range, marker);
     }
-    if let Some(outer) = has_surrounding_marker(source, range, parsed, marker) {
-        return unwrap_emphasis(ctx, range, &outer, range, parsed, marker);
+    if let Some(outer) = has_surrounding_marker(source, range, Some(ctx.inlines), marker) {
+        return unwrap_emphasis(ctx, range, &outer, range, marker);
     }
-    if has_enclosed_marker(source, trimmed, parsed, marker) {
+    if has_enclosed_marker(source, trimmed, ctx.inlines, marker) {
         let inner_range = trimmed.start + m..trimmed.end - m;
-        return unwrap_emphasis(ctx, range, trimmed, &inner_range, parsed, marker);
+        return unwrap_emphasis(ctx, range, trimmed, &inner_range, marker);
     }
-    if let Some(outer) = has_surrounding_marker(source, trimmed, parsed, marker) {
-        return unwrap_emphasis(ctx, range, &outer, trimmed, parsed, marker);
+    if let Some(outer) = has_surrounding_marker(source, trimmed, Some(ctx.inlines), marker) {
+        return unwrap_emphasis(ctx, range, &outer, trimmed, marker);
     }
     if is_styled_marker(marker) {
-        if let Some(enclosing) = enclosing_emphasis_span(source, trimmed, parsed, marker) {
-            return split_enclosing_emphasis(ctx, range, trimmed, &enclosing, parsed, marker);
+        if let Some(enclosing) = enclosing_emphasis_span(source, trimmed, ctx.inlines, marker) {
+            return split_enclosing_emphasis(ctx, range, trimmed, &enclosing, marker);
         }
-        if let Some(op) = merge_adjacent_emphasis(ctx, trimmed, parsed, marker) {
+        if let Some(op) = merge_adjacent_emphasis(ctx, trimmed, marker) {
             return op;
         }
-        if crosses_inline_span(trimmed, &parsed.inlines)
-            || overlaps_inline_delimiter(trimmed, source, parsed)
-            || overlaps_inline_delimiter(range, source, parsed)
+        if crosses_inline_span(trimmed, ctx.inlines)
+            || overlaps_inline_delimiter(trimmed, ctx.inlines)
+            || overlaps_inline_delimiter(range, ctx.inlines)
         {
             return noop_edit(range);
         }
@@ -243,7 +253,6 @@ fn unwrap_emphasis(
     orig_range: &Range<usize>,
     outer: &Range<usize>,
     inner_range: &Range<usize>,
-    parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
     let source = ctx.source;
@@ -276,8 +285,7 @@ fn unwrap_emphasis(
     }
 
     if is_emphasis_marker(marker)
-        && let Some(op) =
-            unwrap_converting_adjacent_underscores(ctx, outer, inner_range, parsed, marker)
+        && let Some(op) = unwrap_converting_adjacent_underscores(ctx, outer, inner_range, marker)
     {
         return op;
     }
@@ -402,18 +410,20 @@ fn unwrap_converting_adjacent_underscores(
     ctx: BlockSlice<'_>,
     outer: &Range<usize>,
     inner_range: &Range<usize>,
-    parsed: &ParsedDoc,
     marker: &str,
 ) -> Option<EditOp> {
     let source = ctx.source;
     let bytes = source.as_bytes();
     let left_probe = outer.start..outer.start;
     let right_probe = outer.end..outer.end;
-    let left_em = parsed.emphasis.overlapping(&left_probe, true);
-    let left_st = parsed.strong.overlapping(&left_probe, true);
-    let left = left_em
+    let left = overlapping_marker_spans(ctx.inlines, &left_probe, "*", true)
         .into_iter()
-        .chain(left_st)
+        .chain(overlapping_marker_spans(
+            ctx.inlines,
+            &left_probe,
+            "**",
+            true,
+        ))
         .filter(|s| {
             s.end == outer.start
                 && s.start < s.end
@@ -421,11 +431,14 @@ fn unwrap_converting_adjacent_underscores(
                 && bytes[s.end - 1] == b'_'
         })
         .min_by_key(|s| s.start);
-    let right_em = parsed.emphasis.overlapping(&right_probe, true);
-    let right_st = parsed.strong.overlapping(&right_probe, true);
-    let right = right_em
+    let right = overlapping_marker_spans(ctx.inlines, &right_probe, "*", true)
         .into_iter()
-        .chain(right_st)
+        .chain(overlapping_marker_spans(
+            ctx.inlines,
+            &right_probe,
+            "**",
+            true,
+        ))
         .filter(|s| {
             s.start == outer.end
                 && s.start < s.end
@@ -436,12 +449,13 @@ fn unwrap_converting_adjacent_underscores(
 
     let inner_is_underscore = left.is_none()
         && right.is_none()
-        && (parsed
-            .emphasis
-            .any_overlapping(inner_range, false, |s| *s == *inner_range)
-            || parsed
-                .strong
-                .any_overlapping(inner_range, false, |s| *s == *inner_range))
+        && exact_inline_match(ctx.inlines, inner_range, |n| {
+            matches!(
+                n.kind(),
+                InlineNodeKind::Emphasis { .. } | InlineNodeKind::Strong { .. }
+            )
+        })
+        .is_some()
         && bytes.get(inner_range.start) == Some(&b'_')
         && inner_range.end > inner_range.start
         && bytes.get(inner_range.end - 1) == Some(&b'_');
@@ -450,9 +464,9 @@ fn unwrap_converting_adjacent_underscores(
         return None;
     }
 
-    let edit_start = left.map_or(outer.start, |s| s.start);
-    let edit_end = right.map_or(outer.end, |s| s.end);
-    let left_cands = match left {
+    let edit_start = left.as_ref().map_or(outer.start, |s| s.start);
+    let edit_end = right.as_ref().map_or(outer.end, |s| s.end);
+    let left_cands = match &left {
         Some(l) => underscore_span_star_candidates(source, l),
         None => vec![String::new()],
     };
@@ -461,7 +475,7 @@ fn unwrap_converting_adjacent_underscores(
     } else {
         vec![source[inner_range.clone()].to_owned()]
     };
-    let right_cands = match right {
+    let right_cands = match &right {
         Some(r) => underscore_span_star_candidates(source, r),
         None => vec![String::new()],
     };
@@ -522,12 +536,14 @@ fn delim_str(
 fn enclosing_emphasis_span(
     source: &str,
     range: &Range<usize>,
-    parsed: &ParsedDoc,
+    inlines: &InlineList,
     marker: &str,
 ) -> Option<EnclosingEmphasis> {
     let m = marker.len();
-    let spans = parsed.spans_for(marker);
-    let ev = spans.innermost_enclosing(range, 2 * m)?;
+    let ev_node = innermost_enclosing_inline(inlines, range, 2 * m, |n| {
+        inline_matches_marker(n.kind(), marker)
+    })?;
+    let ev = ev_node.range().start()..ev_node.range().end();
     let bytes = source.as_bytes();
     let delim_byte = bytes[ev.start];
     if bytes[ev.end - 1] != delim_byte {
@@ -538,16 +554,17 @@ fn enclosing_emphasis_span(
         let other_marker = if marker == "*" { "**" } else { "*" };
         let other_m = other_marker.len();
         let companion_target = ev.start + m..ev.end - m;
-        let companion = parsed
-            .spans_for(other_marker)
-            .exact_match(&companion_target)
-            .filter(|o| o.len() >= 2 * other_m);
+        let companion = exact_inline_match(inlines, &companion_target, |n| {
+            inline_matches_marker(n.kind(), other_marker)
+        })
+        .map(|n| n.range().start()..n.range().end())
+        .filter(|o| o.len() >= 2 * other_m);
         if let Some(other) = companion
             && bytes[other.start] == bytes[other.end - 1]
             && let Some(keep) = delim_str(bytes[other.start], other_m)
         {
             return Some(EnclosingEmphasis {
-                outer: ev.clone(),
+                outer: ev,
                 inner: other.start + other_m..other.end - other_m,
                 delim,
                 keep_outer: Some(keep),
@@ -567,7 +584,6 @@ fn split_enclosing_emphasis(
     orig_range: &Range<usize>,
     trimmed: &Range<usize>,
     enclosing: &EnclosingEmphasis,
-    parsed: &ParsedDoc,
     marker: &str,
 ) -> EditOp {
     let source = ctx.source;
@@ -582,14 +598,7 @@ fn split_enclosing_emphasis(
     }
     if sel == enclosing.inner {
         if enclosing.keep_outer.is_none() {
-            return unwrap_emphasis(
-                ctx,
-                orig_range,
-                &enclosing.outer,
-                &enclosing.inner,
-                parsed,
-                marker,
-            );
+            return unwrap_emphasis(ctx, orig_range, &enclosing.outer, &enclosing.inner, marker);
         }
         let content = &source[enclosing.inner.clone()];
         let mut keep_candidates = Vec::with_capacity(2);
@@ -627,11 +636,15 @@ fn split_enclosing_emphasis(
     // Reject splits that would bisect an inner link, image, code span, or
     // nested inline construct inside `enclosing.inner` (including reference
     // links whose definitions live in another paragraph).
-    let crosses_inner = parsed.inlines.any_overlapping(&sel, false, |s| {
-        s.start >= enclosing.inner.start
-            && s.end <= enclosing.inner.end
-            && ((s.start < sel.start && sel.start < s.end)
-                || (s.start < sel.end && sel.end < s.end))
+    let crosses_inner = any_overlapping_inline(ctx.inlines, &sel, false, |node| {
+        if !is_inline_span_node(node.kind()) {
+            return false;
+        }
+        let s = node.range();
+        s.start() >= enclosing.inner.start
+            && s.end() <= enclosing.inner.end
+            && ((s.start() < sel.start && sel.start < s.end())
+                || (s.start() < sel.end && sel.end < s.end()))
     });
     if crosses_inner {
         return noop_edit(orig_range);
@@ -719,14 +732,12 @@ fn split_enclosing_emphasis(
 fn merge_adjacent_emphasis(
     ctx: BlockSlice<'_>,
     trimmed: &Range<usize>,
-    parsed: &ParsedDoc,
     marker: &str,
 ) -> Option<EditOp> {
     let source = ctx.source;
     let m = marker.len();
-    let spans = parsed.spans_for(marker);
-    let mut overlapping: Vec<&Range<usize>> = Vec::new();
-    for s in spans.overlapping(trimmed, true) {
+    let mut overlapping: Vec<Range<usize>> = Vec::new();
+    for s in overlapping_marker_spans(ctx.inlines, trimmed, marker, true) {
         if overlapping.last().is_some_and(|prev| s.end <= prev.end) {
             continue;
         }
@@ -742,7 +753,7 @@ fn merge_adjacent_emphasis(
     let union_end = trimmed.end.max(overlapping[overlapping.len() - 1].end);
     let union = union_start..union_end;
 
-    if crosses_inline_span(&union, &parsed.inlines) {
+    if crosses_inline_span(&union, ctx.inlines) {
         return Some(noop_edit(trimmed));
     }
 
@@ -755,7 +766,7 @@ fn merge_adjacent_emphasis(
         patches.push((s.start..s.start + m, String::new()));
         patches.push((s.end - m..s.end, String::new()));
     }
-    for rl in parsed.ref_links.overlapping(&union) {
+    for rl in overlapping_ref_links(ctx.inlines, &union) {
         if !rl.explicit_key
             && union.start <= rl.full.start
             && rl.full.end <= union.end
@@ -944,7 +955,7 @@ fn edit_valid_in_context(
     before.push_str(prefix);
     before.push_str(&source[ctx.clone()]);
 
-    let enclosing_rl = block.ref_links.find_enclosing_shortcut_label(edit_range);
+    let enclosing_rl = find_enclosing_shortcut_label(block.inlines, edit_range);
     let mut after = String::with_capacity(prefix.len() + ctx.len() + replacement.len() + 16);
     after.push_str(prefix);
     after.push_str(&source[ctx.start..edit_range.start]);
@@ -1172,45 +1183,47 @@ fn toggle_inline_blocks(
     source: &str,
     body_start: usize,
     selection: Selection,
-    parsed: &ParsedDoc,
+    blocks: &[EditableBlock],
+    ref_defs: &RefDefsIndex<'_>,
     marker: &str,
 ) -> EditOp {
-    let blocks = &parsed.blocks;
     let m = marker.len();
-    let all_formatted = blocks.iter().all(|b| {
-        has_enclosed_marker(source, b, parsed, marker)
-            || has_surrounding_marker(source, b, parsed, marker).is_some()
+    let all_formatted = blocks.iter().all(|block| {
+        let b = &block.target;
+        has_enclosed_marker(source, b, &block.inlines, marker)
+            || has_surrounding_marker(source, b, Some(&block.inlines), marker).is_some()
             || (is_styled_marker(marker)
-                && enclosing_emphasis_span(source, b, parsed, marker).is_some())
+                && enclosing_emphasis_span(source, b, &block.inlines, marker).is_some())
     });
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(blocks.len());
-    for (b, (block_ctx, table_cell)) in blocks.iter().zip(&parsed.block_contexts) {
+    for block in blocks {
+        let b = &block.target;
         let ctx = BlockSlice {
             source,
             body_start,
-            span: block_ctx,
-            table_cell: *table_cell,
-            ref_links: &parsed.ref_links,
-            ref_defs: &parsed.ref_defs,
+            span: &block.full_span,
+            table_cell: block.table_cell,
+            inlines: &block.inlines,
+            ref_defs,
         };
         if all_formatted {
-            let op = toggle_inline_single(ctx, b, b, parsed, marker);
+            let op = toggle_inline_single(ctx, b, b, marker);
             edits.push((op.range, op.replacement));
         } else if is_styled_marker(marker)
-            && enclosing_emphasis_span(source, b, parsed, marker).is_some()
+            && enclosing_emphasis_span(source, b, &block.inlines, marker).is_some()
         {
             // Already formatted inside an enclosing span of the same kind.
             edits.push((b.clone(), source[b.clone()].to_owned()));
         } else if is_styled_marker(marker)
-            && let Some(op) = merge_adjacent_emphasis(ctx, b, parsed, marker)
+            && let Some(op) = merge_adjacent_emphasis(ctx, b, marker)
         {
-            let op = preserve_ref_link(source, op, &parsed.ref_links);
+            let op = preserve_ref_link(source, op, Some(&block.inlines));
             edits.push((op.range, op.replacement));
-        } else if overlaps_code_interior(b, &parsed.code)
-            || overlaps_atomic_interior(b, &parsed.atomic_inlines)
-            || overlaps_inline_delimiter(b, source, parsed)
-            || crosses_inline_span(b, &parsed.inlines)
+        } else if overlaps_code_interior(b, &block.inlines)
+            || overlaps_atomic_interior(b, &block.inlines)
+            || overlaps_inline_delimiter(b, &block.inlines)
+            || crosses_inline_span(b, &block.inlines)
         {
             edits.push((b.clone(), source[b.clone()].to_owned()));
         } else if let Some((wrapped, _, _)) = wrap_emphasis(ctx, b, marker) {
@@ -1222,7 +1235,7 @@ fn toggle_inline_blocks(
                     selection: Selection::at(b.start),
                     deltas: None,
                 },
-                &parsed.ref_links,
+                Some(&block.inlines),
             );
             edits.push((op.range, op.replacement));
         } else {
@@ -1230,8 +1243,8 @@ fn toggle_inline_blocks(
         }
     }
 
-    let first_block = blocks.first().expect("non-empty blocks");
-    let last_block = blocks.last().expect("non-empty blocks");
+    let first_block = &blocks.first().expect("non-empty blocks").target;
+    let last_block = &blocks.last().expect("non-empty blocks").target;
     let span_start = edits
         .iter()
         .map(|(r, _)| r.start)
@@ -1315,7 +1328,7 @@ fn matching_emphasis_delim(
 fn has_enclosed_marker(
     source: &str,
     range: &Range<usize>,
-    parsed: &ParsedDoc,
+    inlines: &InlineList,
     marker: &str,
 ) -> bool {
     let selected = &source[range.clone()];
@@ -1324,7 +1337,7 @@ fn has_enclosed_marker(
         return false;
     };
     if is_styled_marker(marker) {
-        if overlaps_code_interior(range, &parsed.code) || is_escaped_at(source, range.start) {
+        if overlaps_code_interior(range, inlines) || is_escaped_at(source, range.start) {
             return false;
         }
         let left_run = selected.bytes().take_while(|&b| b == delim).count();
@@ -1337,7 +1350,7 @@ fn has_enclosed_marker(
         }
         // Expand across any shared contiguous delimiter run on both sides
         // (for example `***hello***` or `___hello___`) for emphasis markers and
-        // validate in O(log N) against the pre-parsed style spans.
+        // validate in O(log M + depth) against the cached inline tree.
         let extra = if is_emphasis_marker(marker) {
             let extra_left = source[..range.start]
                 .bytes()
@@ -1356,17 +1369,17 @@ fn has_enclosed_marker(
         let full_end = range.end + extra;
         let inner_start = range.start + m;
         let inner_end = range.end - m;
-        let spans = parsed.spans_for(marker).as_slice();
-        let first = spans.partition_point(|r| r.start < full_start);
-        for ev_range in &spans[first..] {
-            if ev_range.start >= inner_start {
-                break;
-            }
-            if ev_range.end <= full_end && ev_range.end > inner_end {
-                return true;
-            }
-        }
-        return false;
+        let Some(cover) = inlines.covering_inline(TextRange::new(inner_start, inner_end)) else {
+            return false;
+        };
+        return cover.ancestors().any(|node| {
+            let r = node.range();
+            inline_matches_marker(node.kind(), marker)
+                && full_start <= r.start()
+                && r.start() < inner_start
+                && inner_end < r.end()
+                && r.end() <= full_end
+        });
     }
     true
 }
@@ -1374,13 +1387,16 @@ fn has_enclosed_marker(
 fn has_surrounding_marker(
     source: &str,
     range: &Range<usize>,
-    parsed: &ParsedDoc,
+    inlines: Option<&InlineList>,
     marker: &str,
 ) -> Option<Range<usize>> {
     if is_styled_marker(marker)
-        && parsed
-            .code
-            .any_overlapping(range, true, |c| c.start < range.start && range.end < c.end)
+        && let Some(inlines) = inlines
+        && any_overlapping_inline(inlines, range, true, |node| {
+            matches!(node.kind(), InlineNodeKind::CodeSpan { .. })
+                && node.range().start() < range.start
+                && range.end < node.range().end()
+        })
     {
         return None;
     }
@@ -1406,10 +1422,14 @@ fn has_surrounding_marker(
         }
         let outer = range.start - m..range.end + m;
         if range.is_empty() {
-            if left_run == m && right_run == m && !range_overlaps_parsed_delimiter(&outer, parsed) {
+            let overlaps_delim =
+                inlines.is_some_and(|i| range_overlaps_parsed_delimiter(&outer, i));
+            if left_run == m && right_run == m && !overlaps_delim {
                 return Some(outer);
             }
-        } else if has_enclosed_marker(source, &outer, parsed, marker) {
+        } else if let Some(inlines) = inlines
+            && has_enclosed_marker(source, &outer, inlines, marker)
+        {
             return Some(outer);
         }
     }
@@ -2760,6 +2780,10 @@ mod tests {
 
     #[test]
     fn toggle_inline_supports_strikethrough_underline_and_highlight() {
+        let toggle = |src: &str, sel: Selection, marker: &str| {
+            let tree = md_syntax::DocumentTree::from_str(src, crate::markdown::md_syntax_options());
+            super::toggle_inline(src, &tree, sel, marker)
+        };
         for (marker, literal) in [("~~", "a~~b"), ("++", "a++b"), ("==", "a==b")] {
             // Wrap and unwrap a simple selection.
             let src = "hello world";
@@ -2768,13 +2792,13 @@ mod tests {
                 cursor: 5,
                 drag_reveal: None,
             };
-            let wrapped = super::toggle_inline(src, sel, marker);
+            let wrapped = toggle(src, sel, marker);
             let mut after = src.to_owned();
             after.replace_range(wrapped.range.clone(), &wrapped.replacement);
             assert_eq!(after, format!("{marker}hello{marker} world"));
             assert_eq!(wrapped.selection.range(), 2..7);
 
-            let unwrapped = super::toggle_inline(&after, wrapped.selection, marker);
+            let unwrapped = toggle(&after, wrapped.selection, marker);
             let mut back = after.clone();
             back.replace_range(unwrapped.range.clone(), &unwrapped.replacement);
             assert_eq!(back, src);
@@ -2783,7 +2807,7 @@ mod tests {
             // Split an enclosing styled span when selecting an interior word.
             let enclosed = format!("{marker}one two three{marker}");
             let two_start = enclosed.find("two").unwrap();
-            let split = super::toggle_inline(
+            let split = toggle(
                 &enclosed,
                 Selection {
                     anchor: two_start,
@@ -2801,7 +2825,7 @@ mod tests {
 
             // Merge an adjacent styled span with trailing plain text.
             let adjacent = format!("{marker}one{marker} two");
-            let merge = super::toggle_inline(
+            let merge = toggle(
                 &adjacent,
                 Selection {
                     anchor: 2,
@@ -2821,22 +2845,21 @@ mod tests {
                 cursor: multi.len(),
                 drag_reveal: None,
             };
-            let multi_wrapped = super::toggle_inline(multi, multi_sel, marker);
+            let multi_wrapped = toggle(multi, multi_sel, marker);
             let mut multi_after = multi.to_owned();
             multi_after.replace_range(multi_wrapped.range.clone(), &multi_wrapped.replacement);
             assert_eq!(
                 multi_after,
                 format!("{marker}first{marker}\n\n{marker}second{marker}")
             );
-            let multi_unwrapped =
-                super::toggle_inline(&multi_after, multi_wrapped.selection, marker);
+            let multi_unwrapped = toggle(&multi_after, multi_wrapped.selection, marker);
             let mut multi_back = multi_after.clone();
             multi_back.replace_range(multi_unwrapped.range.clone(), &multi_unwrapped.replacement);
             assert_eq!(multi_back, multi);
 
             // Literal delimiter characters inside the selection are escaped so
             // the wrapped span parses cleanly without losing visible text.
-            let lit_op = super::toggle_inline(
+            let lit_op = toggle(
                 literal,
                 Selection {
                     anchor: 0,
@@ -2852,7 +2875,7 @@ mod tests {
 
             // Wrapping inside a code span interior is rejected as a no-op.
             let code = "`hello world`";
-            let code_op = super::toggle_inline(
+            let code_op = toggle(
                 code,
                 Selection {
                     anchor: 1,
@@ -2871,7 +2894,7 @@ mod tests {
             ("==a* b_ c==", "*", "*==a\\* b_ c==*"),
             ("**a++b**", "++", "++**a\\+\\+b**++"),
         ] {
-            let op = super::toggle_inline(
+            let op = toggle(
                 src,
                 Selection {
                     anchor: 0,

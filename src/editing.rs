@@ -10,6 +10,8 @@ mod link;
 mod list;
 
 pub use code::toggle_code;
+#[cfg(test)]
+pub(crate) use doc::block_context_at;
 pub use heading::set_heading;
 pub use inline::toggle_inline;
 pub use link::insert_link;
