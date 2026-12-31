@@ -329,7 +329,7 @@ mod tests {
         let render_lines =
             |editor: &mut crate::editor::Editor, width: u16, height: u16| -> Vec<String> {
                 let tab = &editor.tabs[0];
-                let index = tab.document.preview(&mut editor.syntax);
+                let index = tab.document.tree();
                 let view = crate::layout::View {
                     width,
                     height,
@@ -571,7 +571,7 @@ mod tests {
             "top\n<details>\n<summary>Big</summary>\n{body}</details>\nvisible after\nfinal line\n"
         );
         let rope = crop::Rope::from(text.as_str());
-        let index = crate::markdown::Preview::new(&text, &mut Default::default());
+        let index = crate::markdown::test_tree(&text);
         let view = crate::layout::View {
             width: 40,
             height: 6,

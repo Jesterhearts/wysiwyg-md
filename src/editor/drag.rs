@@ -154,8 +154,8 @@ impl Editor {
             .active
             .cloned();
         let tab = &self.tabs[active];
-        let index = tab.document.preview(&mut self.syntax);
-        index.rendered_word_range(
+        crate::markdown::rendered_word_range(
+            tab.document.tree(),
             tab.document.source(),
             offset,
             reveal.cursor,

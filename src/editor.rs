@@ -1131,7 +1131,7 @@ impl Editor {
         } else {
             let tab = &mut self.tabs[self.active];
             let cursor = tab.selection.cursor;
-            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+            let blocks = markdown::details_blocks(tab.document.tree());
             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
             let dest_id = tab.id;
             let dest_path = tab.path.clone();
@@ -1189,7 +1189,7 @@ impl Editor {
         let dragging = self.is_dragging();
         {
             let tab = &mut self.tabs[self.active];
-            let index = tab.document.preview(&mut self.syntax);
+            let tree = tab.document.tree();
             let focus = if self.follow {
                 tab.selection.cursor
             } else {
@@ -1197,7 +1197,7 @@ impl Editor {
             };
             window = view.window_with_state(
                 &tab.document.text,
-                index,
+                tree,
                 focus,
                 tab.stable_image_preview.as_ref(),
                 &tab.details_open,
@@ -1217,7 +1217,8 @@ impl Editor {
             };
             page = view.page_with_theme(
                 &window,
-                index,
+                tree,
+                Some(&self.syntax),
                 tab.selection,
                 active_highlights(&self.find, tab),
                 Some(&mut img_ctx),
@@ -1320,7 +1321,7 @@ where
     {
         let dragging = editor.is_dragging();
         let tab = &mut editor.tabs[editor.active];
-        let index = tab.document.preview(&mut editor.syntax);
+        let tree = tab.document.tree();
         let focus = if editor.follow {
             tab.selection.cursor
         } else {
@@ -1328,7 +1329,7 @@ where
         };
         window = view.window_with_state(
             &tab.document.text,
-            index,
+            tree,
             focus,
             tab.stable_image_preview.as_ref(),
             &tab.details_open,
@@ -1348,7 +1349,8 @@ where
         };
         page = view.page_with_theme(
             &window,
-            index,
+            tree,
+            Some(&editor.syntax),
             tab.selection,
             active_highlights(&editor.find, tab),
             Some(&mut img_ctx),
@@ -2414,9 +2416,9 @@ mod tests {
                 prose: ed.prose.mode(),
             };
             let tab = &ed.tabs[0];
-            let index = tab.document.preview(&mut ed.syntax);
-            let window = view.window(&tab.document.text, index, tab.top.offset);
-            let page = view.page(&window, index, tab.selection, Default::default());
+            let tree = tab.document.tree();
+            let window = view.window(&tab.document.text, tree, tab.top.offset);
+            let page = view.page(&window, tree, tab.selection, Default::default());
             let top = page.resolve(tab.top);
             page.rows[top].home()
         };
@@ -2550,8 +2552,8 @@ mod tests {
                 prose: ed.prose.mode(),
             };
             let tab = &ed.tabs[0];
-            let index = tab.document.preview(&mut ed.syntax);
-            let window = view.window(&tab.document.text, index, tab.top.offset);
+            let tree = tab.document.tree();
+            let window = view.window(&tab.document.text, tree, tab.top.offset);
             let mut ctx = crate::layout::ImageContext {
                 store: &mut ed.images,
                 base_dir: Some(dir.path()),
@@ -2563,7 +2565,7 @@ mod tests {
             };
             let page = view.page_with_images(
                 &window,
-                index,
+                tree,
                 tab.selection,
                 Default::default(),
                 Some(&mut ctx),

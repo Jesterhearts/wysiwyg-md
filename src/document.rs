@@ -187,7 +187,6 @@ pub struct Document {
     edit_burst: Option<EditBurst>,
     pub(crate) source: OnceCell<String>,
     tree: OnceCell<DocumentTree>,
-    markdown: OnceCell<markdown::Preview>,
 }
 
 impl Document {
@@ -213,7 +212,6 @@ impl Document {
             edit_burst: None,
             source: OnceCell::from(source),
             tree: OnceCell::new(),
-            markdown: OnceCell::new(),
         }
     }
 
@@ -230,20 +228,9 @@ impl Document {
         })
     }
 
-    pub fn preview(
-        &self,
-        syntax: &mut markdown::SyntaxCache,
-    ) -> &markdown::Preview {
-        self.markdown
-            .get_or_init(|| markdown::Preview::from_rope(self.text.clone(), syntax))
-    }
-
-    pub fn details_blocks_if_present(
-        &self,
-        syntax: &mut markdown::SyntaxCache,
-    ) -> Vec<markdown::DetailsBlock> {
-        if let Some(preview) = self.markdown.get() {
-            return preview.details_blocks();
+    pub fn details_blocks_if_present(&self) -> Vec<markdown::DetailsBlock> {
+        if let Some(tree) = self.tree.get() {
+            return markdown::details_blocks(tree);
         }
         let mut prefix = [0u8; 3];
         let mut filled = 0usize;
@@ -262,7 +249,7 @@ impl Document {
         }
         let has_frontmatter = filled == 3 && (prefix == *b"---" || prefix == *b"+++");
         if has_frontmatter || self.text.chunks().any(|c| c.contains('<')) {
-            return self.preview(syntax).details_blocks();
+            return markdown::details_blocks(self.tree());
         }
         Vec::new()
     }
@@ -356,10 +343,13 @@ impl Document {
             History::Undo => {
                 let mut change = self.undo.pop_back()?;
                 if change.after_tree.is_none() {
-                    change.after_tree = self.tree.get().cloned();
+                    change.after_tree = self.tree.get().map(DocumentTree::without_derived_caches);
                 }
                 self.text = change.before.clone();
-                let restored_tree = change.before_tree.clone();
+                let restored_tree = change
+                    .before_tree
+                    .as_ref()
+                    .map(DocumentTree::without_derived_caches);
                 let selection = change.selection;
                 let mut shift: isize = 0;
                 let mut adjustments = Vec::with_capacity(change.deltas.len());
@@ -379,10 +369,13 @@ impl Document {
             History::Redo => {
                 let mut change = self.redo.pop()?;
                 if change.before_tree.is_none() {
-                    change.before_tree = self.tree.get().cloned();
+                    change.before_tree = self.tree.get().map(DocumentTree::without_derived_caches);
                 }
                 self.text = change.after.clone();
-                let restored_tree = change.after_tree.clone();
+                let restored_tree = change
+                    .after_tree
+                    .as_ref()
+                    .map(DocumentTree::without_derived_caches);
                 let selection = change.after_selection;
                 let adjustments = change.deltas.iter().rev().cloned().collect();
                 self.undo.push_back(change);
@@ -394,7 +387,6 @@ impl Document {
             Some(tree) => OnceCell::from(tree),
             None => OnceCell::new(),
         };
-        self.markdown.take();
         Some((selection, adjustments))
     }
 
@@ -506,26 +498,22 @@ impl Document {
         });
         self.edit_burst = current_burst;
         let before = self.text.clone();
-        let before_tree = self.tree.get().cloned();
+        let old_tree = self.tree.take();
         self.text.replace(range.clone(), insert);
         self.source.take();
-        if let Some(old_tree) = &before_tree {
+        let before_tree = old_tree.as_ref().map(DocumentTree::without_derived_caches);
+        if let Some(old_tree) = old_tree {
             let edit = TextEdit::new(range.clone(), insert.len());
             let (next_tree, _) =
                 old_tree.apply_edit(edit, markdown::OwnedRopeSource(self.text.clone()));
             self.tree = OnceCell::from(next_tree);
-        }
-        if let Some(preview) = self.markdown.get_mut()
-            && !preview.update(&before, &self.text, range.clone(), insert.len())
-        {
-            self.markdown.take();
         }
         let cursor = self.snap_cursor(end);
         let final_selection = after_selection
             .map(|s| self.snap_selection(s))
             .unwrap_or_else(|| Selection::at(cursor));
         self.redo.clear();
-        let after_tree = self.tree.get().cloned();
+        let after_tree = self.tree.get().map(DocumentTree::without_derived_caches);
         if continuing
             && let Some(burst) = current_burst
             && let Some(change) = self.undo.back_mut()
@@ -654,7 +642,6 @@ mod tests {
         let side = "A **paragraph** with some text.\r\n\r\n".repeat(5000);
         let original = format!("{side}abc\r\n\r\n{side}");
         let mut document = Document::new(original.clone());
-        let mut syntax = Default::default();
         let view = crate::layout::View {
             width: 72,
             height: 12,
@@ -669,9 +656,9 @@ mod tests {
             KeyCode::Backspace,
             KeyCode::Backspace,
         ] {
-            let index = document.preview(&mut syntax);
-            let window = view.window(&document.text, index, selection.cursor);
-            let page = view.page(&window, index, selection, Default::default());
+            let tree = document.tree();
+            let window = view.window(&document.text, tree, selection.cursor);
+            let page = view.page(&window, tree, selection, Default::default());
             assert_eq!(page.rows[page.caret.0].hit(page.caret.1), selection.cursor);
             let Action::Replace(range, value) = key_action(
                 code,
@@ -684,7 +671,7 @@ mod tests {
                 panic!("expected an edit");
             };
             selection = Selection::at(document.replace(selection, range, &value, None));
-            document.preview(&mut syntax);
+            let _ = document.tree();
             assert!(document.source.get().is_none(), "rebuilt the whole note");
         }
         assert_eq!(document.text, original.as_str());
@@ -696,7 +683,6 @@ mod tests {
         let side = "A **paragraph** with some text.\r\n\r\n".repeat(5000);
         let original = format!("{side}hello world\r\n\r\n{side}");
         let mut document = Document::new(original);
-        let mut syntax = Default::default();
         let view = crate::layout::View {
             width: 72,
             height: 12,
@@ -709,9 +695,9 @@ mod tests {
             (KeyCode::Backspace, " world\r\n\r\n"),
             (KeyCode::Delete, "\r\n\r\n"),
         ] {
-            let index = document.preview(&mut syntax);
-            let window = view.window(&document.text, index, selection.cursor);
-            let page = view.page(&window, index, selection, Default::default());
+            let tree = document.tree();
+            let window = view.window(&document.text, tree, selection.cursor);
+            let page = view.page(&window, tree, selection, Default::default());
             let Action::Replace(range, value) = key_action(
                 code,
                 &page,
@@ -723,7 +709,7 @@ mod tests {
                 panic!("expected a word delete edit");
             };
             selection = Selection::at(document.replace(selection, range, &value, None));
-            document.preview(&mut syntax);
+            let _ = document.tree();
             assert!(document.source.get().is_none(), "rebuilt the whole note");
             let middle_end = document.text.byte_len() - side.len();
             assert_eq!(
@@ -736,9 +722,8 @@ mod tests {
     #[test]
     fn editing_a_distant_fence_and_restoring_history_updates_the_preview() {
         let mut document = Document::new(format!("```\n{}**word**", "text\n".repeat(200)));
-        let mut syntax = Default::default();
-        let mut preview = |doc: &mut Document| {
-            let index = doc.preview(&mut syntax);
+        let preview = |doc: &mut Document| {
+            let tree = doc.tree();
             let view = crate::layout::View {
                 width: 30,
                 height: 8,
@@ -746,8 +731,8 @@ mod tests {
                 explicit_width: false,
                 prose: crate::layout::ProseMode::FullWidth,
             };
-            let window = view.window(&doc.text, index, doc.text.byte_len());
-            let page = view.page(&window, index, Selection::default(), Default::default());
+            let window = view.window(&doc.text, tree, doc.text.byte_len());
+            let page = view.page(&window, tree, Selection::default(), Default::default());
             page.rows
                 .last()
                 .unwrap()

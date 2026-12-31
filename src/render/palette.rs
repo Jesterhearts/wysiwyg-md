@@ -774,8 +774,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_test_png(&dir.path().join("pic.png"), 200, 100, [40, 120, 200, 255]);
         let text = "# Heading\n\n![Pic](pic.png)\n";
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(text, &mut syntax);
+        let preview = markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let mut store = ImageStore::synchronous();
         let view = View {

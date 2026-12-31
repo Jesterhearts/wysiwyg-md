@@ -228,8 +228,7 @@ mod tests {
             "\n<details open><summary>Sumary \
              <code>codewrd</code></summary><pre>prewrd</pre></details>\n",
         );
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(text, &mut syntax);
+        let preview = markdown::test_tree(text);
         let view = View {
             width: 80,
             height: 40,
@@ -550,17 +549,25 @@ mod tests {
     fn incremental_edit_in_leading_fenced_code_clips_no_spell_without_panicking() {
         let initial = "```rust\nlet x = 1;\n```\n\n# Heading\n\nBody\n";
         let mut doc = Document::new(initial.into());
-        let mut syntax = markdown::SyntaxCache::default();
-        let _ = doc.preview(&mut syntax);
+        let _ = doc.tree();
         // Delete one byte inside the leading fenced code block so incremental
-        // Preview::update shifts the unchanged suffix by -1.
+        // DocumentTree::apply_edit updates the unchanged suffix.
         let x_pos = initial.find('x').unwrap();
         doc.replace(Selection::at(x_pos + 1), x_pos..x_pos + 1, "", None);
-        let preview = doc.preview(&mut syntax);
-        let index = preview.window(0..doc.text.byte_len());
         let text = doc.source();
+        let md = markdown::viewport_markdown(
+            doc.tree(),
+            text,
+            0..text.len(),
+            usize::MAX,
+            usize::MAX,
+            None,
+            false,
+            None,
+            &crate::theme::DEFAULT_THEME,
+        );
         let mut checker = SpellChecker::with_test_words(["heading", "body"], None);
-        let misspellings = super::misspellings_in_window(text, 0, index.no_spell(), &mut checker);
+        let misspellings = super::misspellings_in_window(text, 0, &md.no_spell, &mut checker);
         assert!(misspellings.is_empty(), "got {misspellings:?}");
     }
 
@@ -654,8 +661,7 @@ mod tests {
 
         // Collapsed `<details>` block skips hidden misspellings during layout.
         let details = "<details>\n<summary>Info</summary>\n\nhiddenwrd\n</details>\n\nviswrd\n";
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(details, &mut syntax);
+        let preview = markdown::test_tree(details);
         let rope = crop::Rope::from(details);
         let view = View {
             width: 60,
@@ -697,8 +703,7 @@ mod tests {
         // valid `isn\'t` and identifier `foo\_bar` are not flagged.
         let escaped = r"isn\'t isnn\'t well\-mispelled foo\_bar";
         let mut ed = test_editor(escaped, &["isn't", "well", "misspelled"], None, false);
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(escaped, &mut syntax);
+        let preview = markdown::test_tree(escaped);
         let rope = crop::Rope::from(escaped);
         let view = View {
             width: 80,
@@ -765,8 +770,7 @@ mod tests {
             None,
             false,
         );
-        let mut code_syntax = markdown::SyntaxCache::default();
-        let code_preview = markdown::Preview::new(html_code, &mut code_syntax);
+        let code_preview = markdown::test_tree(html_code);
         let code_rope = crop::Rope::from(html_code);
         let code_window = view.window(&code_rope, &code_preview, 0);
         let code_page = view.page_with_state(
@@ -838,8 +842,7 @@ hiddenbody
             None,
             false,
         );
-        let mut split_syntax = markdown::SyntaxCache::default();
-        let split_preview = markdown::Preview::new(split_doc, &mut split_syntax);
+        let split_preview = markdown::test_tree(split_doc);
         let split_rope = crop::Rope::from(split_doc);
         let split_window = view.window(&split_rope, &split_preview, 0);
         let split_page = view.page_with_state(

@@ -4,29 +4,6 @@ use crop::Rope;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
 
-/// Zero-copy [`TextSource`] adapter over a [`crop::Rope`].
-pub(crate) struct RopeSource<'a>(pub(crate) &'a Rope);
-
-impl TextSource for RopeSource<'_> {
-    fn byte_len(&self) -> usize {
-        self.0.byte_len()
-    }
-
-    fn byte_at(
-        &self,
-        offset: usize,
-    ) -> Option<u8> {
-        (offset < self.0.byte_len()).then(|| self.0.byte(offset))
-    }
-
-    fn slice_range(
-        &self,
-        range: TextRange,
-    ) -> Cow<'_, str> {
-        rope_slice_range(self.0, range)
-    }
-}
-
 /// Owned zero-copy [`TextSource`] snapshot backed by [`crop::Rope`].
 ///
 /// Cloning a `crop::Rope` is `O(1)` via structural sharing, so storing an
@@ -67,6 +44,10 @@ fn rope_slice_range(
         return Cow::Borrowed(first);
     }
     Cow::Owned(slice.to_string())
+}
+
+pub(crate) fn frontmatter_end(text: &str) -> usize {
+    md_syntax::frontmatter_end(text, md_syntax_options())
 }
 
 pub(crate) const fn md_syntax_options() -> md_syntax::Options {

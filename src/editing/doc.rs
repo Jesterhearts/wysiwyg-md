@@ -1194,7 +1194,7 @@ pub(crate) fn block_context_at(
                 SyntaxKind::Paragraph | SyntaxKind::Heading => {
                     let r = anc.range();
                     if multiline_para.is_none()
-                        && anc.text_lines().is_some_and(|lines| lines.len() > 1)
+                        && anc.text_line_count().is_some_and(|n| n > 1)
                         && offset >= r.start()
                         && offset <= line_content_end_after_src(source, r.end())
                     {

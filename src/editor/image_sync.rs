@@ -189,7 +189,7 @@ mod tests {
             prose: crate::layout::ProseMode::FullWidth,
         };
         let tab = &editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -235,7 +235,7 @@ mod tests {
             now,
         );
         let tab = &editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -289,7 +289,7 @@ mod tests {
         };
         {
             let tab = &editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
                 store: &mut editor.images,
@@ -341,7 +341,7 @@ mod tests {
         assert!(editor.tabs[0].stable_image_preview.is_none());
 
         let tab = &editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -447,7 +447,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = editor.tabs[0].document.preview(&mut editor.syntax);
+        let index = editor.tabs[0].document.tree();
         let window = view.window(&editor.tabs[0].document.text, index, 0);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -595,7 +595,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = editor.tabs[0].document.preview(&mut editor.syntax);
+        let index = editor.tabs[0].document.tree();
         let window = view.window(&editor.tabs[0].document.text, index, 0);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -987,7 +987,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = editor.tabs[0].document.preview(&mut editor.syntax);
+        let index = editor.tabs[0].document.tree();
         // Focus on the first line after the incomplete <img> (outside stable
         // range).
         let win = view.window_with_stable(
@@ -1748,7 +1748,7 @@ mod tests {
                 prose: crate::layout::ProseMode::FullWidth,
             };
             let tab = &mut ed.tabs[0];
-            let index = tab.document.preview(&mut ed.syntax);
+            let index = tab.document.tree();
             let win = view.window_with_stable(
                 &tab.document.text,
                 index,
@@ -2004,7 +2004,7 @@ mod tests {
             prose: crate::layout::ProseMode::FullWidth,
         };
         let tab = &mut list_editor.tabs[0];
-        let index = tab.document.preview(&mut list_editor.syntax);
+        let index = tab.document.tree();
         let win = view.window_with_stable(
             &tab.document.text,
             index,
@@ -2203,7 +2203,7 @@ mod tests {
         };
         {
             let tab = &mut editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let win = view.window_with_stable(
                 &tab.document.text,
                 index,
@@ -2261,7 +2261,7 @@ mod tests {
         // After `ab.png` fails to decode, layout must still retain `a.png`'s
         // exact working preview row count instead of jumping or collapsing.
         let tab = &mut editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let win = view.window_with_stable(
             &tab.document.text,
             index,

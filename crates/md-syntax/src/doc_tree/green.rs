@@ -195,6 +195,8 @@ impl SlotMeta {
     pub(crate) const LIST_ITEM_LEAD_GAP_BLANK: Self = Self(1 << 3);
     pub(crate) const LIST_ITEM_NON_ONE_ORDERED: Self = Self(1 << 4);
     pub(crate) const LIST_ITEM_TRAILING_BLANK: Self = Self(1 << 2);
+    pub(crate) const TABLE_ROW_BODY_HAS_BARE_CR: Self = Self(1 << 6);
+    pub(crate) const TABLE_ROW_GAP_HAS_BARE_CR: Self = Self(1 << 7);
 
     #[inline]
     pub(crate) const fn union(
@@ -210,6 +212,14 @@ impl SlotMeta {
         other: Self,
     ) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub(crate) const fn intersects(
+        self,
+        other: Self,
+    ) -> bool {
+        (self.0 & other.0) != 0
     }
 
     #[inline]
@@ -294,20 +304,6 @@ const _: () = assert!(std::mem::size_of::<ChildSlot>() == 24);
 
 impl ChildSlot {
     #[inline]
-    pub(crate) fn plain(
-        lead_gap: usize,
-        node: Arc<GreenNode>,
-    ) -> Self {
-        Self {
-            lead_gap,
-            node,
-            clean_root_gap_offset: u32::MAX,
-            clean_root_indent: u16::MAX,
-            meta: SlotMeta::EMPTY,
-        }
-    }
-
-    #[inline]
     pub(crate) fn with_meta(
         lead_gap: usize,
         node: Arc<GreenNode>,
@@ -376,6 +372,10 @@ pub(crate) struct GreenFrontmatter {
 pub(crate) struct GreenHeading {
     pub(crate) level: HeadingLevel,
     pub(crate) style: HeadingStyle,
+    /// True when the heading's `content.start()..marker.end()` slice contains
+    /// a bare `\r` (not followed by `\n`). Computed once at Phase-1 parse time
+    /// so Setext layout checks stay `O(1)` per redraw without rescanning.
+    pub(crate) has_bare_cr: bool,
     pub(crate) marker: TextRange,
     pub(crate) content: TextRange,
     pub(crate) lines: Arc<[TextLine]>,
@@ -420,6 +420,10 @@ pub(crate) struct GreenCodeBlock {
 pub(crate) struct GreenTable {
     pub(crate) alignments: Arc<[Alignment]>,
     pub(crate) delimiter_range: TextRange,
+    /// True when the bytes after the last `TableRow` (including the delimiter
+    /// row on header-only tables, or a trailing bare `\r`) contain a bare `\r`
+    /// not followed by `\n`.
+    pub(crate) tail_has_bare_cr: bool,
     /// Child 0 is the header `TableRow`; children `1..` are body `TableRow`s.
     pub(crate) rows: SumTree<ChildSlot>,
 }
@@ -628,6 +632,39 @@ pub(crate) enum GreenInlineSpans {
     },
 }
 
+/// Compact per-inline structural flags propagated bottom-up in
+/// [`GreenInlines`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineFlags(u8);
+
+impl InlineFlags {
+    pub(crate) const EMPTY: Self = Self(0);
+    /// This inline or a descendant is an `Image`, non-empty `InlineMath`, or
+    /// non-empty `DisplayMath`.
+    pub(crate) const HAS_IMAGE_OR_MATH: Self = Self(1 << 1);
+    /// This inline or a non-image-alt descendant is
+    /// `InlineNodeKind::InlineHtml`.
+    pub(crate) const HAS_INLINE_HTML: Self = Self(1 << 2);
+    /// This inline's range spans a line break (`\n` or `\r`).
+    pub(crate) const HAS_LINE_BREAK: Self = Self(1 << 0);
+
+    #[inline]
+    pub(crate) const fn union(
+        self,
+        other: Self,
+    ) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn contains(
+        self,
+        other: Self,
+    ) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
 pub(crate) struct GreenInlineEntry {
     pub(crate) range: TextRange,
     pub(crate) kind: InlineNodeKind,
@@ -635,6 +672,7 @@ pub(crate) struct GreenInlineEntry {
     pub(crate) parent: u32,
     pub(crate) children_start: u32,
     pub(crate) children_len: u32,
+    pub(crate) flags: InlineFlags,
 }
 
 /// Flat BFS-ordered inline arena with 0-based relative ranges.
@@ -645,20 +683,73 @@ pub(crate) struct GreenInlineEntry {
 pub(crate) struct GreenInlines {
     pub(crate) entries: Vec<GreenInlineEntry>,
     pub(crate) root_count: u32,
+    /// True if any inline in this arena is an `Image`, non-empty `InlineMath`,
+    /// or non-empty `DisplayMath` node. Computed once at Phase-2 construction
+    /// so viewport queries can skip image/math scans on plain formatted
+    /// paragraphs in O(1).
+    pub(crate) has_image_or_math: bool,
+}
+
+fn range_has_line_break_in_text_lines(
+    lines: &[TextLine],
+    range: TextRange,
+) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    let idx = lines.partition_point(|l| l.range.end() <= range.start());
+    !lines
+        .get(idx)
+        .is_some_and(|l| l.range.start() <= range.start() && range.end() <= l.range.end())
+}
+
+fn inline_own_flags(
+    kind: &InlineNodeKind,
+    range: TextRange,
+    lines: Option<&[TextLine]>,
+) -> InlineFlags {
+    let mut flags = InlineFlags::EMPTY;
+    if lines.is_some_and(|ls| range_has_line_break_in_text_lines(ls, range)) {
+        flags = flags.union(InlineFlags::HAS_LINE_BREAK);
+    }
+    match kind {
+        InlineNodeKind::Image { .. } => {
+            flags = flags.union(InlineFlags::HAS_IMAGE_OR_MATH);
+        }
+        InlineNodeKind::InlineMath { latex } if !latex.trim().is_empty() && range.len() > 2 => {
+            flags = flags.union(InlineFlags::HAS_IMAGE_OR_MATH);
+        }
+        InlineNodeKind::DisplayMath { latex } if !latex.trim().is_empty() && range.len() > 4 => {
+            flags = flags.union(InlineFlags::HAS_IMAGE_OR_MATH);
+        }
+        InlineNodeKind::InlineHtml => {
+            flags = flags.union(InlineFlags::HAS_INLINE_HTML);
+        }
+        _ => {}
+    }
+    flags
 }
 
 impl GreenInlines {
     /// Converts a Phase-2 `Vec<Inline>` (with 0-based ranges relative to the
     /// owning leaf block or table row) into a flat BFS [`GreenInlines`] arena
     /// iteratively without recursion.
-    pub(crate) fn from_inlines(inlines: Vec<Inline>) -> Self {
+    pub(crate) fn from_inlines(
+        inlines: Vec<Inline>,
+        lines: Option<&[TextLine]>,
+    ) -> Self {
         let mut entries = Vec::with_capacity(inlines.len());
         let mut queue: VecDeque<(usize, Vec<Inline>)> = VecDeque::new();
+        let mut has_image_or_math = false;
 
         for mut inline in inlines {
             let idx = entries.len();
             let raw_kind = std::mem::replace(&mut inline.kind, InlineKind::Text);
             let (kind, spans, children) = split_ast_inline(raw_kind);
+            let flags = inline_own_flags(&kind, inline.range, lines);
+            if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
+                has_image_or_math = true;
+            }
             entries.push(GreenInlineEntry {
                 range: inline.range,
                 kind,
@@ -666,6 +757,7 @@ impl GreenInlines {
                 parent: NO_INLINE_INDEX,
                 children_start: 0,
                 children_len: 0,
+                flags,
             });
             if !children.is_empty() {
                 queue.push_back((idx, children));
@@ -683,6 +775,10 @@ impl GreenInlines {
                 let child_idx = entries.len();
                 let raw_kind = std::mem::replace(&mut child.kind, InlineKind::Text);
                 let (kind, spans, grand_children) = split_ast_inline(raw_kind);
+                let flags = inline_own_flags(&kind, child.range, lines);
+                if flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
+                    has_image_or_math = true;
+                }
                 entries.push(GreenInlineEntry {
                     range: child.range,
                     kind,
@@ -690,6 +786,7 @@ impl GreenInlines {
                     parent: parent_idx as u32,
                     children_start: 0,
                     children_len: 0,
+                    flags,
                 });
                 if !grand_children.is_empty() {
                     queue.push_back((child_idx, grand_children));
@@ -701,9 +798,35 @@ impl GreenInlines {
             "inline arena exceeds u32 capacity"
         );
 
+        // Propagate subtree `HAS_IMAGE_OR_MATH` and `HAS_INLINE_HTML` flags
+        // bottom-up in reverse BFS order (every child lies strictly after its
+        // parent). Inline HTML inside image alt text is inactive, so `Image`
+        // nodes only propagate `HAS_IMAGE_OR_MATH` upward.
+        for idx in (0..entries.len()).rev() {
+            let parent = entries[idx].parent;
+            if parent == NO_INLINE_INDEX {
+                continue;
+            }
+            let child_flags = entries[idx].flags;
+            let mut propagate = InlineFlags::EMPTY;
+            if child_flags.contains(InlineFlags::HAS_IMAGE_OR_MATH) {
+                propagate = propagate.union(InlineFlags::HAS_IMAGE_OR_MATH);
+            }
+            if !matches!(entries[parent as usize].kind, InlineNodeKind::Image { .. })
+                && !matches!(entries[idx].kind, InlineNodeKind::Image { .. })
+                && child_flags.contains(InlineFlags::HAS_INLINE_HTML)
+            {
+                propagate = propagate.union(InlineFlags::HAS_INLINE_HTML);
+            }
+            if propagate != InlineFlags::EMPTY {
+                entries[parent as usize].flags = entries[parent as usize].flags.union(propagate);
+            }
+        }
+
         Self {
             entries,
             root_count,
+            has_image_or_math,
         }
     }
 
@@ -1009,7 +1132,7 @@ pub(crate) fn resolve_leaf_inlines(
         &ctx.footnote_defs,
         ctx.options,
     );
-    let built = Arc::new(GreenInlines::from_inlines(parsed));
+    let built = Arc::new(GreenInlines::from_inlines(parsed, Some(lines)));
 
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((cached_key, cached)) = guard.as_ref()
@@ -1054,7 +1177,7 @@ pub(crate) fn resolve_table_row_inlines(
                 &ctx.footnote_defs,
                 ctx.options,
             );
-            Arc::new(GreenInlines::from_inlines(parsed))
+            Arc::new(GreenInlines::from_inlines(parsed, None))
         })
         .collect();
     let built: Arc<[Arc<GreenInlines>]> = Arc::from(parsed_cells);
@@ -1780,6 +1903,13 @@ fn build_leaf_green(
                 a.range = rel_range(a.range, base);
                 a
             });
+            let has_bare_cr = if style == HeadingStyle::Setext {
+                let b_start = content.start().saturating_sub(base).min(raw_bytes.len());
+                let b_end = marker.end().saturating_sub(base).min(raw_bytes.len());
+                b_start < b_end && has_bare_cr_in_bytes(&raw_bytes[b_start..b_end])
+            } else {
+                false
+            };
             Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
@@ -1787,6 +1917,7 @@ fn build_leaf_green(
                 kind: GreenKind::Heading(Box::new(GreenHeading {
                     level,
                     style,
+                    has_bare_cr,
                     marker: rel_range(marker, base),
                     content: rel_range(content, base),
                     lines: Arc::from(rel_lines),
@@ -1878,16 +2009,21 @@ fn build_leaf_green(
         } => {
             let mut row_slots = Vec::with_capacity(1 + rows.len());
             let mut cursor = base;
+            let src_bytes = source.as_bytes();
 
             let h_start = header.range.start();
             let h_end = header.range.end();
             let h_gap = h_start
                 .checked_sub(cursor)
                 .expect("table header starts before table start");
+            let h_meta =
+                table_row_bare_cr_meta(&src_bytes[cursor..h_start], &src_bytes[h_start..h_end]);
             cursor = h_end;
-            row_slots.push(ChildSlot::plain(
+            row_slots.push(ChildSlot::with_meta(
                 h_gap,
                 build_table_row_green(source, header, true),
+                SlotBoundary::default(),
+                h_meta,
             ));
 
             for row in rows {
@@ -1896,13 +2032,18 @@ fn build_leaf_green(
                 let r_gap = r_start
                     .checked_sub(cursor)
                     .expect("table row starts before previous row");
+                let r_meta =
+                    table_row_bare_cr_meta(&src_bytes[cursor..r_start], &src_bytes[r_start..r_end]);
                 cursor = r_end;
-                row_slots.push(ChildSlot::plain(
+                row_slots.push(ChildSlot::with_meta(
                     r_gap,
                     build_table_row_green(source, row, false),
+                    SlotBoundary::default(),
+                    r_meta,
                 ));
             }
 
+            let tail_has_bare_cr = has_bare_cr_in_bytes(&src_bytes[cursor..base + byte_len]);
             let rows_tree = SumTree::from_items(row_slots);
             let flags = ContentFlags::TABLE.union(rows_tree.summary().flags);
             Arc::new(GreenNode {
@@ -1912,6 +2053,7 @@ fn build_leaf_green(
                 kind: GreenKind::Table(Box::new(GreenTable {
                     alignments: Arc::from(alignments),
                     delimiter_range: rel_range(delimiter_range, base),
+                    tail_has_bare_cr,
                     rows: rows_tree,
                 })),
             })
@@ -1974,6 +2116,32 @@ pub(crate) fn build_table_row_green(
             cell_inlines: Mutex::new(None),
         },
     })
+}
+
+/// Returns true if `bytes` contains a `\r` not immediately followed by `\n`.
+pub(crate) fn has_bare_cr_in_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// Computes separate lead-gap and row-body bare-`\r` flags for a table row
+/// slot so incremental table-row splices can refresh an untouched suffix row's
+/// lead gap without losing its body flag.
+#[inline]
+pub(crate) fn table_row_bare_cr_meta(
+    gap_bytes: &[u8],
+    body_bytes: &[u8],
+) -> SlotMeta {
+    let mut meta = SlotMeta::EMPTY;
+    if has_bare_cr_in_bytes(gap_bytes) {
+        meta = meta.union(SlotMeta::TABLE_ROW_GAP_HAS_BARE_CR);
+    }
+    if has_bare_cr_in_bytes(body_bytes) {
+        meta = meta.union(SlotMeta::TABLE_ROW_BODY_HAS_BARE_CR);
+    }
+    meta
 }
 
 /// Scans `bytes` in a single linear pass for lexical HTML capability flags,

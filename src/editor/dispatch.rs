@@ -501,8 +501,8 @@ impl Editor {
         let selection = tab.selection;
         let reveal_cursor = selection.drag_reveal.map_or(selection.cursor, |r| r.cursor);
         let reveal_anchor = selection.drag_reveal.map_or(selection.anchor, |r| r.anchor);
-        let preview = tab.document.preview(&mut self.syntax);
-        preview.resolve_hidden_selection(
+        crate::markdown::resolve_hidden_selection(
+            tab.document.tree(),
             tab.document.source(),
             raw_anchor,
             raw_cursor,
@@ -532,10 +532,9 @@ impl Editor {
         cursor: usize,
     ) -> layout::Window {
         let tab = &self.tabs[self.active];
-        let index = tab.document.preview(&mut self.syntax);
         view.window_with_state(
             &tab.document.text,
-            index,
+            tab.document.tree(),
             cursor,
             tab.stable_image_preview.as_ref(),
             &tab.details_open,
@@ -549,7 +548,6 @@ impl Editor {
         cursor: usize,
     ) -> layout::Page<'a> {
         let tab = &self.tabs[self.active];
-        let index = tab.document.preview(&mut self.syntax);
         let mut img_ctx = layout::ImageContext {
             store: &mut self.images,
             base_dir: tab.path.as_deref().and_then(Path::parent),
@@ -565,7 +563,8 @@ impl Editor {
         };
         let mut next = view.page_with_theme(
             window,
-            index,
+            tab.document.tree(),
+            Some(&self.syntax),
             tab.selection,
             active_highlights(&self.find, tab),
             Some(&mut img_ctx),
@@ -1394,8 +1393,8 @@ impl Editor {
                 } else {
                     self.clicks.double_click_context(m, now).and_then(|ctx| {
                         let tab = &self.tabs[active];
-                        let index = tab.document.preview(&mut self.syntax);
-                        index.rendered_word_range(
+                        crate::markdown::rendered_word_range(
+                            tab.document.tree(),
                             tab.document.source(),
                             ctx.offset,
                             ctx.reveal.cursor,
@@ -1648,7 +1647,7 @@ impl Editor {
             tab.active_match(),
             forward,
         ) {
-            let blocks = tab.document.preview(&mut self.syntax).details_blocks();
+            let blocks = crate::markdown::details_blocks(tab.document.tree());
             tab.expand_details_for(&blocks, &range);
             let snapped = tab.document.snap_range(range.clone());
             tab.selection = Selection {
@@ -1786,7 +1785,7 @@ impl Editor {
             tab.revealed_details = None;
             tab.stable_image_preview = None;
             let cursor = restored.cursor;
-            let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
+            let blocks = tab.document.details_blocks_if_present();
             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
             let line_moved = tab.document.line_distance(adjusted_origin, cursor);
             let origin = location_at(tab, adjusted_origin);
@@ -2222,7 +2221,7 @@ mod tests {
                 prose: crate::layout::ProseMode::FullWidth,
             };
             let tab = &ed.tabs[0];
-            let index = tab.document.preview(&mut ed.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
                 store: &mut ed.images,
@@ -2375,7 +2374,7 @@ mod tests {
                 prose: crate::layout::ProseMode::FullWidth,
             };
             let tab = &ed.tabs[0];
-            let index = tab.document.preview(&mut ed.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
                 store: &mut ed.images,
@@ -2471,7 +2470,7 @@ mod tests {
         };
         {
             let tab = &editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, 0);
             let mut ctx = crate::layout::ImageContext {
                 store: &mut editor.images,
@@ -2768,7 +2767,7 @@ mod tests {
             prose: crate::layout::ProseMode::FullWidth,
         };
         let tab = &editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -3207,7 +3206,7 @@ mod tests {
         // stable_image_preview.
         {
             let tab = &mut editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let win = view.window_with_stable(
                 &tab.document.text,
                 index,
@@ -3243,7 +3242,7 @@ mod tests {
         // error fallback label (no empty loading slices retained).
         {
             let tab = &mut editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let win = view.window_with_stable(
                 &tab.document.text,
                 index,

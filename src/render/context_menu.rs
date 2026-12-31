@@ -178,8 +178,7 @@ mod tests {
     #[test]
     fn misspelled_words_render_red_underline_curly_escapes_and_popup_menu() {
         let text = "# Helo\nwrld ok";
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(text, &mut syntax);
+        let preview = markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let view = View {
             width: 50,
@@ -342,8 +341,7 @@ mod tests {
     #[test]
     fn scaled_heading_exclusion_uses_full_double_width_glyph_span() {
         let text = "# 界a\nbody";
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(text, &mut syntax);
+        let preview = markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let view = View {
             width: 40,
@@ -410,8 +408,7 @@ mod tests {
     #[test]
     fn popup_menu_resets_underlying_document_modifiers_and_underline_colors() {
         let text = "line0\n~~wrdx~~ `code` wrdx";
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(text, &mut syntax);
+        let preview = markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let view = View {
             width: 40,
@@ -461,8 +458,7 @@ mod tests {
     #[test]
     fn popup_menu_clears_wide_glyph_crossing_left_edge_so_border_renders() {
         let text = "top\n界a";
-        let mut syntax = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(text, &mut syntax);
+        let preview = markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let view = View {
             width: 30,

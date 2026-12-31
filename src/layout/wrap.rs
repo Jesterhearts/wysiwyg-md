@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use md_syntax::DocumentTree;
+
 use super::BreakHighlight;
 use super::ColumnLayout;
 use super::DetailsContext;
@@ -24,9 +26,9 @@ use super::image::plan_images;
 use super::row_scale;
 use super::table;
 use crate::find::Highlights;
+use crate::markdown;
 use crate::markdown::Formats;
-use crate::markdown::Index;
-use crate::markdown::Preview;
+use crate::markdown::SyntaxCache;
 use crate::markdown::Visibility;
 use crate::selection::Selection;
 use crate::spell::SpellChecker;
@@ -530,7 +532,7 @@ struct LayoutContext<'a> {
     misspellings: &'a [Range<usize>],
     follow_active: Option<&'a Range<usize>>,
     drag_reveal_active: bool,
-    preview: Option<&'a Preview>,
+    tree: &'a DocumentTree,
 }
 
 /// Mutable output accumulated across Stage 2 block layout functions.
@@ -763,14 +765,17 @@ fn layout_wide_block<'a>(
         WideBlockKind::CodeBlock {
             range: cb_range, ..
         } => {
-            // Bounded scan up to MAX_CACHED_WINDOW_CODE_BYTES with early exit
+            // Bounded scan up to MAX_MEASURED_CODE_BLOCK_BYTES with early exit
             // at full_limit (no cache). Code blocks above that byte limit
             // return full_limit so they render at full terminal width (column
             // 0), keeping edits O(viewport) and preventing horizontal shifts
             // on scroll.
-            let full_max = ctx.preview.map_or(0, |prev| {
-                prev.code_block_width(cb_range, ctx.full_view.explicit_width, ctx.cols.full_limit)
-            });
+            let full_max = markdown::code_block_width(
+                ctx.tree.source().as_ref(),
+                cb_range,
+                ctx.full_view.explicit_width,
+                ctx.cols.full_limit,
+            );
             full_max.max(window_max).min(ctx.cols.full_limit)
         }
         WideBlockKind::DisplayMath { .. } | WideBlockKind::FallbackTable => {
@@ -936,8 +941,8 @@ pub(super) fn rows<'a>(
     selection: Selection,
     highlights: Highlights<'_>,
     view: View,
-    index: &Index,
-    preview: Option<&Preview>,
+    tree: &DocumentTree,
+    syntax: Option<&SyntaxCache>,
     window: Range<usize>,
     images: Option<&mut ImageContext<'_>>,
     details: Option<&DetailsContext<'_>>,
@@ -954,19 +959,22 @@ pub(super) fn rows<'a>(
     let rest = &highlights.matches[first..];
     let count = rest.partition_point(|r| r.start < window.end);
     let window_matches = &rest[..count];
-    let markdown = index.formats_for_selection_with_theme(
+    let markdown = markdown::viewport_markdown(
+        tree,
         text,
         window.clone(),
         reveal_cursor,
         reveal_anchor,
         highlights.active,
         view.kitty,
+        syntax,
         theme,
     );
     let formats = markdown.formats;
     let links = markdown.links;
     let tasks = markdown.tasks;
     let code_blocks = markdown.code_blocks;
+    let no_spell = markdown.no_spell;
     let cols = ColumnLayout::new(view.width, view.prose);
     let full_view = View {
         prose: ProseMode::FullWidth,
@@ -990,9 +998,9 @@ pub(super) fn rows<'a>(
     let misspellings = match spell {
         Some(checker) if checker.is_enabled() => {
             if planned_details.hidden_ranges.is_empty() {
-                misspellings_in_window(text, window.start, index.no_spell(), checker)
+                misspellings_in_window(text, window.start, &no_spell, checker)
             } else {
-                let merged = merge_sorted_ranges(index.no_spell(), &planned_details.hidden_ranges);
+                let merged = merge_sorted_ranges(&no_spell, &planned_details.hidden_ranges);
                 misspellings_in_window(text, window.start, &merged, checker)
             }
         }
@@ -1064,7 +1072,7 @@ pub(super) fn rows<'a>(
         misspellings: &misspellings,
         follow_active,
         drag_reveal_active: selection.drag_reveal.is_some(),
-        preview,
+        tree,
     };
     let mut out = LayoutOutput {
         rows: Vec::new(),
@@ -1229,7 +1237,7 @@ mod tests {
         }
         assert_eq!(editor.tabs[0].selection, Selection::at(5));
         let tab = &editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let view = crate::layout::View {
             width: 10,
             height: 19,
@@ -1278,7 +1286,7 @@ mod tests {
         }
         assert_eq!(editor.tabs[0].selection, Selection::at(5));
         let tab = &editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let view = crate::layout::View {
             width: 10,
             height: 19,
@@ -1324,7 +1332,7 @@ mod tests {
         }
         assert_eq!(dbl.tabs[0].selection.range(), 0..5);
         let tab = &dbl.tabs[0];
-        let index = tab.document.preview(&mut dbl.syntax);
+        let index = tab.document.tree();
         let view = crate::layout::View {
             width: 6,
             height: 1,
@@ -1746,7 +1754,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = crate::markdown::Preview::new(&text, &mut Default::default());
+        let index = crate::markdown::test_tree(&text);
         let full = layout(&text, 0, view.width, view.height, true);
         let rope = crop::Rope::from(text.as_str());
         for i in (0..full.rows.len()).step_by(2) {
@@ -1815,7 +1823,7 @@ mod tests {
             explicit_width: false,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let page = view.page(
             &window,
@@ -2114,8 +2122,7 @@ mod tests {
             "---\n",
             "<details>\n<summary>More info</summary>\nHidden body\n</details>\n",
         );
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let open = HashMap::new();
         let details_ctx = DetailsContext {
@@ -2194,7 +2201,7 @@ mod tests {
                 wrap_width: NonZeroU16::new(5).unwrap(),
             },
         };
-        let tiny_preview = crate::markdown::Preview::new("# Hi", &mut cache);
+        let tiny_preview = crate::markdown::test_tree("# Hi");
         let tiny_rope = crop::Rope::from("# Hi");
         let tiny_w = tiny_view.window(&tiny_rope, &tiny_preview, 4);
         let tiny_p = tiny_view.page(&tiny_w, &tiny_preview, Selection::at(4), Default::default());
@@ -2246,8 +2253,7 @@ mod tests {
             },
         };
         // Screen 100, prose wrap 30 -> prose margin = (100 - 30) / 2 = 35.
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let mut store = crate::images::ImageStore::synchronous();
         let mut img_ctx = crate::layout::ImageContext {
@@ -2402,8 +2408,7 @@ mod tests {
             },
         };
         // Prose margin = (80 - 20) / 2 = 30.
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let open = HashMap::new();
         let details_ctx = DetailsContext {
@@ -2489,7 +2494,6 @@ mod tests {
                 wrap_width: NonZeroU16::new(30).unwrap(),
             },
         };
-        let mut cache = crate::markdown::SyntaxCache::default();
         let mut doc = crate::document::Document::new(doc_text.clone());
 
         // Full-width layout keeps all code block rows at column 0.
@@ -2498,7 +2502,7 @@ mod tests {
             ..view
         };
         {
-            let preview = doc.preview(&mut cache);
+            let preview = doc.tree();
             let full_window = full_view.window(&doc.text, preview, 0);
             let full_page =
                 full_view.page(&full_window, preview, Selection::at(0), Default::default());
@@ -2507,7 +2511,7 @@ mod tests {
 
         let expected_x = (100 - 70) / 2;
         {
-            let preview = doc.preview(&mut cache);
+            let preview = doc.tree();
             // Top window does not include line 56 (the 70-col line).
             let top_window = view.window(&doc.text, preview, 0);
             assert!(!top_window.text.contains("very_wide_code_line"));
@@ -2549,7 +2553,7 @@ mod tests {
 
         // Editing prose above the code block preserves centered alignment.
         doc.replace(Selection::at(4), 4..4, " updated", None);
-        let preview = doc.preview(&mut cache);
+        let preview = doc.tree();
         let shifted_window = view.window(&doc.text, preview, 0);
         let shifted_page = view.page(
             &shifted_window,
@@ -2568,7 +2572,7 @@ mod tests {
         giant.push_str("```\n");
         assert!(giant.len() > 16 * 1024);
         let giant_doc = crate::document::Document::new(giant);
-        let giant_preview = giant_doc.preview(&mut cache);
+        let giant_preview = giant_doc.tree();
         let giant_top_window = view.window(&giant_doc.text, giant_preview, 0);
         let giant_top_page = view.page(
             &giant_top_window,
@@ -2622,8 +2626,7 @@ mod tests {
             },
         };
         // Screen 20, wrap 2 -> margin = 9, prose_limit = 2 (columns 9..11).
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let open = HashMap::new();
         let details_ctx = DetailsContext {
@@ -2724,8 +2727,7 @@ mod tests {
                 wrap_width: NonZeroU16::new(25).unwrap(),
             },
         };
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let window = view.window(&rope, &preview, 0);
         let page = view.page(&window, &preview, Selection::at(0), highlights);
@@ -2766,8 +2768,7 @@ mod tests {
                 wrap_width: NonZeroU16::new(30).unwrap(),
             },
         };
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(&text, &mut cache);
+        let preview = crate::markdown::test_tree(&text);
         let rope = crop::Rope::from(text.as_str());
         let window = view.window(&rope, &preview, 0);
         // Cursor at 0 (outside math) so `$$` delimiters are hidden.
@@ -2825,8 +2826,7 @@ mod tests {
                 wrap_width: NonZeroU16::new(10).unwrap(),
             },
         };
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let window = view.window(&rope, &preview, 0);
         let mut store = crate::images::ImageStore::synchronous();

@@ -6,7 +6,6 @@ use super::nav_ops::tab_location;
 use super::update_stable_preview;
 use crate::editing::EditDelta;
 use crate::find;
-use crate::markdown;
 use crate::navigation::NavigationHistory;
 use crate::selection::Selection;
 use crate::tabs::Tab;
@@ -46,7 +45,6 @@ pub fn apply_find(
     active: &mut usize,
     first_visible: &mut Option<usize>,
     find: &mut find::Find,
-    syntax: &mut markdown::SyntaxCache,
     follow: &mut bool,
     scrolled: &mut bool,
 ) {
@@ -56,7 +54,6 @@ pub fn apply_find(
         active,
         first_visible,
         find,
-        syntax,
         follow,
         scrolled,
         None,
@@ -71,7 +68,6 @@ pub(super) fn apply_find_with_history(
     active: &mut usize,
     first_visible: &mut Option<usize>,
     find: &mut find::Find,
-    syntax: &mut markdown::SyntaxCache,
     follow: &mut bool,
     scrolled: &mut bool,
     mut history: Option<&mut NavigationHistory>,
@@ -94,7 +90,7 @@ pub(super) fn apply_find_with_history(
                 .map_or(usize::MAX, |cur| {
                     tab.document.line_distance(cur, origin.offset)
                 });
-            let blocks = tab.document.details_blocks_if_present(syntax);
+            let blocks = tab.document.details_blocks_if_present();
             tab.expand_details_for(&blocks, &range);
             let snapped = tab.document.snap_range(range.clone());
             tab.selection = Selection {
@@ -177,7 +173,6 @@ pub(super) fn apply_find_with_history(
                 active,
                 first_visible,
                 find,
-                syntax,
                 follow,
                 scrolled,
                 history,
@@ -199,7 +194,6 @@ impl Editor {
             &mut self.active,
             &mut self.first_visible,
             &mut self.find,
-            &mut self.syntax,
             &mut self.follow,
             &mut self.scrolled,
             Some(&mut self.history),
@@ -551,7 +545,6 @@ mod tests {
             &mut active,
             &mut first_visible,
             &mut find,
-            &mut Default::default(),
             &mut follow,
             &mut scrolled,
         );
@@ -581,7 +574,6 @@ mod tests {
             &mut active,
             &mut first_visible,
             &mut find,
-            &mut Default::default(),
             &mut follow,
             &mut scrolled,
         );
@@ -603,7 +595,7 @@ mod tests {
         let now = Instant::now();
         let render_lines = |editor: &mut crate::editor::Editor| -> Vec<String> {
             let tab = &editor.tabs[editor.active];
-            let index = tab.document.preview(&mut editor.syntax);
+            let tree = tab.document.tree();
             let view = crate::layout::View {
                 width: 40,
                 height: 6,
@@ -611,10 +603,10 @@ mod tests {
                 explicit_width: false,
                 prose: crate::layout::ProseMode::FullWidth,
             };
-            let window = view.window(&tab.document.text, index, tab.selection.cursor);
+            let window = view.window(&tab.document.text, tree, tab.selection.cursor);
             let page = view.page(
                 &window,
-                index,
+                tree,
                 tab.selection,
                 crate::editor::active_highlights(&editor.find, tab),
             );

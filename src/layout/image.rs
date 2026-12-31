@@ -1400,7 +1400,7 @@ mod tests {
         };
         {
             let tab = &editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let mut ctx = crate::layout::ImageContext {
                 store: &mut editor.images,
@@ -1669,10 +1669,9 @@ mod tests {
         // transitions from "b" (width 2) to "[Image: b]" (width 10) during
         // admission.
         let mut store = crate::images::ImageStore::with_limits(1, 16 * 1024 * 1024);
-        let mut cache = crate::markdown::SyntaxCache::default();
         let doc = "![a](a.png)\n\n![b](b.png)\n";
         let b_start = doc.find("![b]").unwrap();
-        let preview = crate::markdown::Preview::new(doc, &mut cache);
+        let preview = crate::markdown::test_tree(doc);
         let rope = Rope::from(doc);
         let view = crate::layout::View {
             width: 60,
@@ -1685,7 +1684,7 @@ mod tests {
         // First decode b.png so plan_geometry initially plans it as Ready with
         // short caption "b" (width 2).
         let b_only_doc = "![b](b.png)\n";
-        let b_preview = crate::markdown::Preview::new(b_only_doc, &mut cache);
+        let b_preview = crate::markdown::test_tree(b_only_doc);
         let b_rope = Rope::from(b_only_doc);
         let b_window = view.window(&b_rope, &b_preview, 0);
         {
@@ -1777,7 +1776,6 @@ mod tests {
         // offscreen thumbnails ahead of repl.png were admitted first, repl.png
         // would be deferred indefinitely.
         let mut store = crate::images::ImageStore::with_limits(2, 16 * 1024 * 1024);
-        let mut cache = crate::markdown::SyntaxCache::default();
         let short_view = crate::layout::View {
             width: 60,
             height: 4,
@@ -1791,7 +1789,7 @@ mod tests {
         // offscreen).
         let orig_doc = "![t0](off0.png)\n\n![t1](off1.png)\n\n![edit](orig.png)\n";
         let edit_pos = orig_doc.find("![edit]").unwrap();
-        let orig_preview = crate::markdown::Preview::new(orig_doc, &mut cache);
+        let orig_preview = crate::markdown::test_tree(orig_doc);
         let orig_rope = Rope::from(orig_doc);
         let orig_win = short_view.window(&orig_rope, &orig_preview, edit_pos);
         let orig_stable;
@@ -1834,7 +1832,7 @@ mod tests {
         // retained slices are visible while the caption row is strictly
         // offscreen below row 4.
         let repl_doc = "![t0](off0.png)\n\n![t1](off1.png)\n\n![edit](repl.png)\n";
-        let repl_preview = crate::markdown::Preview::new(repl_doc, &mut cache);
+        let repl_preview = crate::markdown::test_tree(repl_doc);
         let repl_rope = Rope::from(repl_doc);
         let repl_win =
             short_view.window_with_stable(&repl_rope, &repl_preview, edit_pos, Some(&orig_stable));
@@ -1919,7 +1917,7 @@ mod tests {
             prose: crate::layout::ProseMode::FullWidth,
         };
         let b_only = "![b](off1.png)\n";
-        let b_prev = crate::markdown::Preview::new(b_only, &mut cache);
+        let b_prev = crate::markdown::test_tree(b_only);
         let b_rope = Rope::from(b_only);
         let b_win = sel_view.window(&b_rope, &b_prev, 0);
         {
@@ -1949,7 +1947,7 @@ mod tests {
 
         let both_doc = "![a](off0.png)\n\n![b](off1.png)\n";
         let b_start = both_doc.find("![b]").unwrap();
-        let both_prev = crate::markdown::Preview::new(both_doc, &mut cache);
+        let both_prev = crate::markdown::test_tree(both_doc);
         let both_rope = Rope::from(both_doc);
         let both_win = sel_view.window(&both_rope, &both_prev, 0);
         let mut ctx = crate::layout::ImageContext {
@@ -1998,7 +1996,6 @@ mod tests {
     #[test]
     fn visible_image_slices_take_priority_over_caption_only_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let mut syntax = crate::markdown::SyntaxCache::default();
 
         // Visible image slices take priority over an offscreen image whose
         // caption happens to be at the top of the viewport.
@@ -2008,7 +2005,7 @@ mod tests {
         write_test_png(&img_b, 40, 40, [30, 200, 30, 255]);
         let cap_doc = "![First](cap_first.png)\n\n![Second](vis_second.png)\n";
         let mut cap_store = crate::images::ImageStore::with_limits(1, 32 * 1024 * 1024);
-        let cap_preview = crate::markdown::Preview::new(cap_doc, &mut syntax);
+        let cap_preview = crate::markdown::test_tree(cap_doc);
         let cap_rope = crop::Rope::from(cap_doc);
         let cap_view = crate::layout::View {
             width: 60,
@@ -2287,7 +2284,7 @@ mod tests {
         assert_eq!(editor.tabs[0].revealed_inline_image, Some(2));
         {
             let tab = &editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let view = crate::layout::View {
                 width: 40,
                 height: 9,
@@ -2340,7 +2337,7 @@ mod tests {
         );
         {
             let tab = &bed.tabs[0];
-            let index = tab.document.preview(&mut bed.syntax);
+            let index = tab.document.tree();
             let view = crate::layout::View {
                 width: 60,
                 height: 19,
@@ -2395,7 +2392,7 @@ mod tests {
         );
         {
             let tab = &bed.tabs[0];
-            let index = tab.document.preview(&mut bed.syntax);
+            let index = tab.document.tree();
             let view = crate::layout::View {
                 width: 60,
                 height: 19,
@@ -2467,7 +2464,7 @@ mod tests {
         );
         {
             let tab = &bed.tabs[0];
-            let index = tab.document.preview(&mut bed.syntax);
+            let index = tab.document.tree();
             let view = crate::layout::View {
                 width: 60,
                 height: 19,
@@ -2603,7 +2600,7 @@ mod tests {
             );
             let (valid_rows, valid_top) = {
                 let tab = &ed.tabs[0];
-                let index = tab.document.preview(&mut ed.syntax);
+                let index = tab.document.tree();
                 let window = view.window_with_state(
                     &tab.document.text,
                     index,
@@ -2643,7 +2640,7 @@ mod tests {
             }
             let (err_rows, err_top) = {
                 let tab = &ed.tabs[0];
-                let index = tab.document.preview(&mut ed.syntax);
+                let index = tab.document.tree();
                 let window = view.window_with_state(
                     &tab.document.text,
                     index,
@@ -2699,7 +2696,7 @@ mod tests {
             );
             let (inc_rows, inc_top) = {
                 let tab = &ed.tabs[0];
-                let index = tab.document.preview(&mut ed.syntax);
+                let index = tab.document.tree();
                 let window = view.window_with_state(
                     &tab.document.text,
                     index,

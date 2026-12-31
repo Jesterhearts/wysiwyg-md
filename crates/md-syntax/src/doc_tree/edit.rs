@@ -43,7 +43,9 @@ use super::green::compute_slot_boundary;
 use super::green::find_clean_root_in_gap;
 use super::green::fresh_defs_key;
 use super::green::gap_has_blank_line;
+use super::green::has_bare_cr_in_bytes;
 use super::green::rebuild_top_level_list_green;
+use super::green::table_row_bare_cr_meta;
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::LinkDef;
@@ -477,28 +479,44 @@ fn try_splice_table_rows(
         let abs_start = dirty_line_start + (row.range.start() - prefix_len);
         let abs_end = dirty_line_start + (row.range.end() - prefix_len);
         let lead_gap = abs_start.checked_sub(cursor)?;
+        let gap_slice = new_source.slice_range(TextRange::new(cursor, abs_start));
+        let body_slice = new_source.slice_range(TextRange::new(abs_start, abs_end));
+        let meta = table_row_bare_cr_meta(gap_slice.as_bytes(), body_slice.as_bytes());
         cursor = abs_end;
         let node = build_table_row_green(&synthetic, row, false);
-        new_row_slots.push(ChildSlot::plain(lead_gap, node));
+        new_row_slots.push(ChildSlot::with_meta(
+            lead_gap,
+            node,
+            SlotBoundary::default(),
+            meta,
+        ));
     }
 
+    let new_table_byte_len =
+        usize::try_from(table_slot.node.byte_len as isize + dirty.delta).ok()?;
     let mut new_rows = table.rows.clone();
-    let splice_end = if row_hi < table.rows.len() {
+    let (splice_end, tail_has_bare_cr) = if row_hi < table.rows.len() {
         let (hi_prefix, hi_slot) = table.rows.get_with_prefix(row_hi)?;
         let old_hi_start = table_base + hi_prefix.byte_len + hi_slot.lead_gap;
         let new_hi_start = usize::try_from(old_hi_start as isize + dirty.delta).ok()?;
         let new_hi_gap = new_hi_start.checked_sub(cursor)?;
         let mut adjusted = hi_slot.clone();
         adjusted.lead_gap = new_hi_gap;
+        let gap_slice = new_source.slice_range(TextRange::new(cursor, new_hi_start));
+        if has_bare_cr_in_bytes(gap_slice.as_bytes()) {
+            adjusted.meta = adjusted.meta.union(SlotMeta::TABLE_ROW_GAP_HAS_BARE_CR);
+        } else {
+            adjusted.meta = adjusted.meta.without(SlotMeta::TABLE_ROW_GAP_HAS_BARE_CR);
+        }
         new_row_slots.push(adjusted);
-        row_hi + 1
+        (row_hi + 1, table.tail_has_bare_cr)
     } else {
-        row_hi
+        let tail_slice =
+            new_source.slice_range(TextRange::new(cursor, table_base + new_table_byte_len));
+        (row_hi, has_bare_cr_in_bytes(tail_slice.as_bytes()))
     };
     new_rows.splice_discard(row_lo..splice_end, new_row_slots);
 
-    let new_table_byte_len =
-        usize::try_from(table_slot.node.byte_len as isize + dirty.delta).ok()?;
     let new_table_node = Arc::new(GreenNode {
         id: NodeId::fresh(),
         byte_len: new_table_byte_len,
@@ -506,6 +524,7 @@ fn try_splice_table_rows(
         kind: GreenKind::Table(Box::new(GreenTable {
             alignments: Arc::clone(&table.alignments),
             delimiter_range: table.delimiter_range,
+            tail_has_bare_cr,
             rows: new_rows,
         })),
     });

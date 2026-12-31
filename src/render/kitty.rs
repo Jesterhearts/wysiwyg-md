@@ -793,7 +793,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = editor.tabs[0].document.preview(&mut editor.syntax);
+        let index = editor.tabs[0].document.tree();
         let window = view.window(&editor.tabs[0].document.text, index, 0);
         let mut ctx = crate::layout::ImageContext {
             store: &mut editor.images,
@@ -983,7 +983,7 @@ mod tests {
         type GlyphSnapshot = (u16, u16, Option<u8>, String);
         let layout_now = |ed: &mut crate::editor::Editor| -> (Vec<GlyphSnapshot>, (usize, u16)) {
             let tab = &mut ed.tabs[0];
-            let index = tab.document.preview(&mut ed.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let page = view.page(&window, index, tab.selection, Default::default());
             let row0 = page.rows[0]
@@ -1121,7 +1121,7 @@ mod tests {
         // leaves Screen cells blank where OSC 66 draws.
         editor.tabs[0].selection = Selection::at(t_offset);
         let tab = &mut editor.tabs[0];
-        let index = tab.document.preview(&mut editor.syntax);
+        let index = tab.document.tree();
         let window = view.window(&tab.document.text, index, tab.selection.cursor);
         let page = view.page(&window, index, tab.selection, Default::default());
         let bar = crate::render::TabBar::default();
@@ -1446,31 +1446,36 @@ mod tests {
         // Windowed multiline scripts preserve preview fallback and combining-
         // mark delimiter decisions even when the trigger lies outside the
         // layout window.
-        let mut cache = crate::markdown::SyntaxCache::default();
         let multi_preview = "x ^$2$\nline 1\nline 2\nend^";
         let tail_start = multi_preview.find("end^").unwrap();
-        let preview_idx = crate::markdown::Preview::new(multi_preview, &mut cache);
-        let tail_md = preview_idx
-            .window(tail_start..multi_preview.len())
-            .formats_with_text_sizing(
-                &multi_preview[tail_start..],
-                tail_start..multi_preview.len(),
-                usize::MAX,
-                None,
-                true,
-            );
+        let preview_tree = crate::markdown::test_tree(multi_preview);
+        let tail_md = crate::markdown::viewport_markdown(
+            &preview_tree,
+            &multi_preview[tail_start..],
+            tail_start..multi_preview.len(),
+            usize::MAX,
+            usize::MAX,
+            None,
+            true,
+            None,
+            &crate::theme::DEFAULT_THEME,
+        );
         assert!(!tail_md.formats[multi_preview.len() - 1].is_hidden());
         assert_eq!(tail_md.formats[tail_start].script, None);
 
         let multi_comb = "x^line 1\nline 2\nend^\u{301}z";
         let head_end = multi_comb.find('\n').unwrap();
-        let comb_idx = crate::markdown::Preview::new(multi_comb, &mut cache);
-        let head_md = comb_idx.window(0..head_end).formats_with_text_sizing(
+        let comb_tree = crate::markdown::test_tree(multi_comb);
+        let head_md = crate::markdown::viewport_markdown(
+            &comb_tree,
             &multi_comb[..head_end],
             0..head_end,
             usize::MAX,
+            usize::MAX,
             None,
             true,
+            None,
+            &crate::theme::DEFAULT_THEME,
         );
         assert!(!head_md.formats[1].is_hidden());
         assert_eq!(

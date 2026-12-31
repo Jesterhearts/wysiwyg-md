@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -6,6 +5,7 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use md_syntax::CodeLines;
+use md_syntax::NodeId;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
 use syntect::easy::ScopeRangeIterator;
@@ -37,15 +37,14 @@ const MAX_CACHE_ENTRIES: usize = 4096;
 const SYNTAX_ENTRY_OVERHEAD: usize =
     std::mem::size_of::<((&'static str, String), Arc<[TokenRun]>)>() + 64;
 
-/// Maximum memory retained across per-document source-mapped fence caches.
-const MAX_FENCE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum memory retained across `NodeId`-keyed source-mapped fence runs.
+const MAX_NODE_RUNS_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum number of entries retained in [`FenceRunsCache`].
-const MAX_FENCE_CACHE_ENTRIES: usize = 4096;
+/// Maximum number of `NodeId`-keyed entries retained in [`SyntaxCache`].
+const MAX_NODE_RUNS_ENTRIES: usize = 4096;
 
-/// Estimated fixed per-entry memory overhead (tree slot + Arc header) for
-/// [`FenceRunsCache`].
-const FENCE_ENTRY_OVERHEAD: usize = std::mem::size_of::<((usize, usize), Arc<[TokenRun]>)>() + 64;
+/// Estimated fixed per-entry memory overhead for `node_runs`.
+const NODE_RUNS_OVERHEAD: usize = std::mem::size_of::<(NodeId, Arc<[TokenRun]>)>() + 64;
 
 #[derive(Clone, Copy)]
 struct TokenRun {
@@ -55,112 +54,55 @@ struct TokenRun {
 }
 
 #[derive(Default)]
-struct FenceRunsInner {
-    /// Source-mapped syntax token runs keyed by `(block_range.start,
-    /// block_range.end)` with offsets relative to `block_range.start`, sorted
-    /// and non-overlapping.
-    entries: BTreeMap<(usize, usize), Arc<[TokenRun]>>,
-    bytes: usize,
-}
-
-/// Per-document cache of source-mapped syntax token runs keyed by exact block
-/// range so scrolling through large (16-256 KiB) recognized code fences slices
-/// only the visible viewport without rebuilding normalized code or line maps.
-#[derive(Default)]
-pub(super) struct FenceRunsCache(Mutex<FenceRunsInner>);
-
-impl FenceRunsCache {
-    fn entry_bytes(rel_runs: &[TokenRun]) -> usize {
-        FENCE_ENTRY_OVERHEAD + std::mem::size_of_val(rel_runs)
-    }
-
-    fn get(
-        &self,
-        range: &Range<usize>,
-    ) -> Option<Arc<[TokenRun]>> {
-        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        guard.entries.get(&(range.start, range.end)).map(Arc::clone)
-    }
-
-    fn insert(
-        &self,
-        range: Range<usize>,
-        rel_runs: Arc<[TokenRun]>,
-    ) {
-        let entry_bytes = Self::entry_bytes(&rel_runs);
-        if entry_bytes > MAX_FENCE_CACHE_BYTES {
-            return;
-        }
-        let key = (range.start, range.end);
-        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.entries.contains_key(&key) {
-            return;
-        }
-        if guard.entries.len() >= MAX_FENCE_CACHE_ENTRIES
-            || guard.bytes.saturating_add(entry_bytes) > MAX_FENCE_CACHE_BYTES
-        {
-            guard.entries.clear();
-            guard.bytes = 0;
-        }
-        guard.bytes = guard.bytes.saturating_add(entry_bytes);
-        guard.entries.insert(key, rel_runs);
-    }
-
-    /// Invalidates cached fences touched by an edit or reparsed range and
-    /// shifts surviving fences after the edit.
-    pub(super) fn apply_edit(
-        &self,
-        edited: &Range<usize>,
-        delta: isize,
-        new_replaced: &Range<usize>,
-    ) {
-        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.entries.is_empty() {
-            return;
-        }
-        let prev = std::mem::take(&mut guard.entries);
-        let mut kept_bytes = 0usize;
-        let mut next = BTreeMap::new();
-        for ((start, end), rel_runs) in prev {
-            let untouched_old = end <= edited.start || start >= edited.end;
-            if !untouched_old {
-                continue;
-            }
-            let (new_start, new_end) = if start >= edited.end {
-                let (Some(s), Some(e)) = (
-                    start.checked_add_signed(delta),
-                    end.checked_add_signed(delta),
-                ) else {
-                    continue;
-                };
-                (s, e)
-            } else {
-                (start, end)
-            };
-            let overlaps_new = new_start < new_replaced.end && new_end > new_replaced.start;
-            if overlaps_new {
-                continue;
-            }
-            kept_bytes = kept_bytes.saturating_add(Self::entry_bytes(&rel_runs));
-            next.insert((new_start, new_end), rel_runs);
-        }
-        guard.entries = next;
-        guard.bytes = kept_bytes;
-    }
-}
-
-#[derive(Default)]
 struct SyntaxCacheInner {
     entries: HashMap<(&'static str, String), Arc<[TokenRun]>>,
     bytes: usize,
+    /// Source-mapped syntax token runs keyed by immutable green `NodeId` with
+    /// offsets relative to the node's start byte. Untouched code fences and
+    /// frontmatter blocks keep the same `NodeId` across edits, shifts, undo,
+    /// and redo, so scrolling large fences slices directly with zero offset
+    /// shifting.
+    node_runs: HashMap<NodeId, Arc<[TokenRun]>>,
+    node_runs_bytes: usize,
 }
 
 /// Shared bounded cache of theme-independent syntax token runs keyed by
-/// `(syntax_name, normalized_code)`.
+/// `(syntax_name, normalized_code)` and immutable green `NodeId`.
 #[derive(Clone, Default)]
 pub struct SyntaxCache(Arc<Mutex<SyntaxCacheInner>>);
 
 impl SyntaxCache {
+    fn get_node_runs(
+        &self,
+        id: NodeId,
+    ) -> Option<Arc<[TokenRun]>> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.node_runs.get(&id).map(Arc::clone)
+    }
+
+    fn insert_node_runs(
+        &self,
+        id: NodeId,
+        rel_runs: Arc<[TokenRun]>,
+    ) {
+        let entry_bytes = NODE_RUNS_OVERHEAD + std::mem::size_of_val(&*rel_runs);
+        if entry_bytes > MAX_NODE_RUNS_BYTES {
+            return;
+        }
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.node_runs.contains_key(&id) {
+            return;
+        }
+        if guard.node_runs.len() >= MAX_NODE_RUNS_ENTRIES
+            || guard.node_runs_bytes.saturating_add(entry_bytes) > MAX_NODE_RUNS_BYTES
+        {
+            guard.node_runs.clear();
+            guard.node_runs_bytes = 0;
+        }
+        guard.node_runs_bytes = guard.node_runs_bytes.saturating_add(entry_bytes);
+        guard.node_runs.insert(id, rel_runs);
+    }
+
     fn get_or_parse(
         &self,
         syntax: &'static SyntaxReference,
@@ -389,6 +331,7 @@ fn emit_relative_runs(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn highlight_code_lines(
+    node_id: NodeId,
     info: &str,
     source: &dyn TextSource,
     block_range: Range<usize>,
@@ -396,7 +339,6 @@ pub(super) fn highlight_code_lines(
     clip: Option<&Range<usize>>,
     formats: &mut Index,
     cache: &SyntaxCache,
-    fence_cache: Option<&FenceRunsCache>,
 ) {
     if lines.is_empty()
         || block_range.len() > MAX_HIGHLIGHT_CODE_BYTES
@@ -404,9 +346,7 @@ pub(super) fn highlight_code_lines(
     {
         return;
     }
-    if let Some(fc) = fence_cache
-        && let Some(rel_runs) = fc.get(&block_range)
-    {
+    if let Some(rel_runs) = cache.get_node_runs(node_id) {
         emit_relative_runs(&rel_runs, block_range.start, clip, formats);
         return;
     }
@@ -443,19 +383,17 @@ pub(super) fn highlight_code_lines(
     let rel_runs: Arc<[TokenRun]> =
         map_runs_to_relative_source(&runs, &maps, block_range.start).into();
     emit_relative_runs(&rel_runs, block_range.start, clip, formats);
-    if let Some(fc) = fence_cache {
-        fc.insert(block_range, rel_runs);
-    }
+    cache.insert_node_runs(node_id, rel_runs);
 }
 
 pub(super) fn highlight_raw_slice(
+    node_id: NodeId,
     language: &str,
     source: &dyn TextSource,
     body: Range<usize>,
     clip: Option<&Range<usize>>,
     formats: &mut Index,
     cache: &SyntaxCache,
-    fence_cache: Option<&FenceRunsCache>,
 ) {
     if body.is_empty()
         || body.len() > MAX_HIGHLIGHT_CODE_BYTES
@@ -463,9 +401,7 @@ pub(super) fn highlight_raw_slice(
     {
         return;
     }
-    if let Some(fc) = fence_cache
-        && let Some(rel_runs) = fc.get(&body)
-    {
+    if let Some(rel_runs) = cache.get_node_runs(node_id) {
         emit_relative_runs(&rel_runs, body.start, clip, formats);
         return;
     }
@@ -510,9 +446,7 @@ pub(super) fn highlight_raw_slice(
     let runs = cache.get_or_parse(syntax, code);
     let rel_runs: Arc<[TokenRun]> = map_runs_to_relative_source(&runs, &maps, body.start).into();
     emit_relative_runs(&rel_runs, body.start, clip, formats);
-    if let Some(fc) = fence_cache {
-        fc.insert(body, rel_runs);
-    }
+    cache.insert_node_runs(node_id, rel_runs);
 }
 
 fn parse_runs(
@@ -658,22 +592,29 @@ mod tests {
 
     #[test]
     fn fence_runs_cache_slices_visible_window_and_tracks_edits() {
-        let mut cache = crate::markdown::SyntaxCache::default();
+        let cache = crate::markdown::SyntaxCache::default();
         let fence_line = "let value: usize = 42;\n";
-        let body = fence_line.repeat(900); // ~20 KiB: above window-clip threshold, below 256 KiB cap
+        let body = fence_line.repeat(900); // ~20 KiB: below 256 KiB cap
         let prefix = "intro paragraph\n\n";
         let initial = format!("{prefix}```rs\n{body}```\n");
-        let mut preview = crate::markdown::Preview::new(&initial, &mut cache);
+        let tree =
+            md_syntax::DocumentTree::from_str(&initial, crate::markdown::md_syntax_options());
+        let fence_id = tree.root().child(1).unwrap().id();
 
         // First viewport query near the top of the large fence populates the
-        // per-fence run cache and colors only visible tokens.
+        // NodeId-keyed run cache and colors only visible tokens.
         let top_start = initial.find("let value").unwrap();
         let top_end = top_start + fence_line.len() * 2;
-        let top_md = preview.window(top_start..top_end).formats(
-            &initial,
+        let top_md = crate::markdown::viewport_markdown(
+            &tree,
+            &initial[top_start..top_end],
             top_start..top_end,
             usize::MAX,
+            usize::MAX,
             None,
+            false,
+            Some(&cache),
+            &crate::theme::DEFAULT_THEME,
         );
         assert_eq!(
             top_md.formats[top_start].foreground.explicit(),
@@ -683,53 +624,69 @@ mod tests {
         // Scrolling deeper into the same fence slices the cached runs directly.
         let deep_start = top_start + fence_line.len() * 500;
         let deep_end = deep_start + fence_line.len() * 2;
-        let deep_md = preview.window(deep_start..deep_end).formats(
-            &initial,
+        let deep_md = crate::markdown::viewport_markdown(
+            &tree,
+            &initial[deep_start..deep_end],
             deep_start..deep_end,
             usize::MAX,
+            usize::MAX,
             None,
+            false,
+            Some(&cache),
+            &crate::theme::DEFAULT_THEME,
         );
         assert_eq!(
             deep_md.formats[deep_start].foreground.explicit(),
             Some(AnsiColor::Magenta.into())
         );
 
-        // An edit before the fence shifts the cached fence range cleanly.
-        let before_rope = crop::Rope::from(initial.as_str());
+        // An edit before the fence preserves its immutable green NodeId and
+        // shifts its cached runs automatically with zero manual shifting.
         let inserted = "added header\n\n";
         let shifted = format!("{inserted}{initial}");
-        let shifted_rope = crop::Rope::from(shifted.as_str());
-        preview.update(&before_rope, &shifted_rope, 0..0, inserted.len());
+        let (shifted_tree, _) = tree.apply_edit(
+            md_syntax::TextEdit::new(0..0, inserted.len()),
+            shifted.clone(),
+        );
+        assert_eq!(shifted_tree.root().child(2).unwrap().id(), fence_id);
         let shifted_deep = deep_start + inserted.len();
         let shifted_range = shifted_deep..shifted_deep + fence_line.len();
-        let shifted_md = preview.window(shifted_range.clone()).formats(
-            &shifted,
+        let shifted_md = crate::markdown::viewport_markdown(
+            &shifted_tree,
+            &shifted[shifted_range.clone()],
             shifted_range,
             usize::MAX,
+            usize::MAX,
             None,
+            false,
+            Some(&cache),
+            &crate::theme::DEFAULT_THEME,
         );
         assert_eq!(
             shifted_md.formats[shifted_deep].foreground.explicit(),
             Some(AnsiColor::Magenta.into())
         );
 
-        // Editing inside the fence invalidates its cached runs and recolors.
+        // Editing inside the fence produces a fresh NodeId and recolors.
         let comment_edit = shifted_deep;
         let mut commented = shifted.clone();
         commented.insert_str(comment_edit, "// ");
-        let commented_rope = crop::Rope::from(commented.as_str());
-        preview.update(
-            &shifted_rope,
-            &commented_rope,
-            comment_edit..comment_edit,
-            3,
+        let (commented_tree, _) = shifted_tree.apply_edit(
+            md_syntax::TextEdit::new(comment_edit..comment_edit, 3),
+            commented.clone(),
         );
+        assert_ne!(commented_tree.root().child(2).unwrap().id(), fence_id);
         let commented_range = comment_edit..comment_edit + fence_line.len() + 3;
-        let commented_md = preview.window(commented_range.clone()).formats(
-            &commented,
+        let commented_md = crate::markdown::viewport_markdown(
+            &commented_tree,
+            &commented[commented_range.clone()],
             commented_range,
             usize::MAX,
+            usize::MAX,
             None,
+            false,
+            Some(&cache),
+            &crate::theme::DEFAULT_THEME,
         );
         assert_eq!(
             commented_md.formats[comment_edit + 3].foreground.explicit(),

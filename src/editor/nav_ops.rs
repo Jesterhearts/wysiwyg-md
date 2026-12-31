@@ -100,7 +100,7 @@ impl Editor {
         let tab = &mut self.tabs[self.active];
         tab.jump(offset);
         let cursor = tab.selection.cursor;
-        let blocks = tab.document.details_blocks_if_present(&mut self.syntax);
+        let blocks = tab.document.details_blocks_if_present();
         tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
     }
 

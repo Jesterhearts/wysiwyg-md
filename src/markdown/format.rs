@@ -472,6 +472,12 @@ impl Index {
             .filter(|d| d.range.end > base && d.range.start < window.end)
             .cloned()
             .collect();
+        let first_no_spell = self.no_spell.partition_point(|r| r.end <= base);
+        let no_spell = self.no_spell[first_no_spell..]
+            .iter()
+            .take_while(|r| r.start < window.end)
+            .cloned()
+            .collect();
         Markdown {
             formats: Formats {
                 start: base,
@@ -484,6 +490,7 @@ impl Index {
             code_blocks,
             details,
             hidden_lines,
+            no_spell,
         }
     }
 
@@ -1473,7 +1480,7 @@ mod tests {
         };
         let rendered_line = |editor: &mut crate::editor::Editor, row_idx: usize| -> String {
             let tab = &mut editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let page = view.page(&window, index, tab.selection, Default::default());
             page.rows[row_idx]
@@ -1572,7 +1579,7 @@ mod tests {
                             row_idx: usize|
          -> (String, Option<crate::style::Color>) {
             let tab = &mut editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let index = tab.document.tree();
             let window = view.window(&tab.document.text, index, tab.selection.cursor);
             let page = view.page(&window, index, tab.selection, Default::default());
             let line: String = page.rows[row_idx].glyphs.iter().map(|g| g.text).collect();
@@ -1944,13 +1951,17 @@ mod tests {
         // Window starting on line 2 of a multiline Setext heading keeps its
         // heading styling and hides the underline.
         let line2_start = quoted.find("> Line 2").unwrap();
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let prev = crate::markdown::Preview::new(quoted, &mut cache);
-        let win_md = prev.window(line2_start..quoted.len()).formats(
+        let prev = crate::markdown::test_tree(quoted);
+        let win_md = crate::markdown::viewport_markdown(
+            &prev,
             &quoted[line2_start..],
             line2_start..quoted.len(),
             quoted.len(),
+            quoted.len(),
             None,
+            false,
+            None,
+            &crate::theme::DEFAULT_THEME,
         );
         assert_eq!(win_md.formats[line2_start].heading, Some(1));
         assert_eq!(win_md.hidden_lines.len(), 1);
@@ -1982,7 +1993,7 @@ mod tests {
         // H1 or H2 falls back to normal scale (plain mode or narrow Kitty).
         let many: String = (0..40).map(|i| format!("H{i}\n===\n")).collect();
         let rope = crop::Rope::from(many.as_str());
-        let many_prev = crate::markdown::Preview::new(&many, &mut cache);
+        let many_prev = crate::markdown::test_tree(&many);
         for (width, kitty) in [(60, false), (6, true)] {
             let view = crate::layout::View {
                 width,
@@ -2003,28 +2014,35 @@ mod tests {
 
         // Setext headings inside a collapsed `<details>` block are not counted
         // twice when sizing the viewport window, and bare-CR Setext headings
-        // return identical counts before and after warming the window cache.
+        // return consistent counts.
         let in_details = "<details><summary>S</summary>\n\nInner\n===\n\n</details>\n";
-        let details_prev = crate::markdown::Preview::new(in_details, &mut cache);
+        let details_prev = crate::markdown::test_tree(in_details);
         assert_eq!(
-            details_prev.extra_setext_lines_in(0..in_details.len(), &Default::default()),
+            crate::markdown::extra_setext_lines_in(
+                &details_prev,
+                0..in_details.len(),
+                &Default::default(),
+            ),
             0
         );
         let bare_cr_setext = "Title\n===\r\n";
         let cr_only_setext = "Title\n===\r";
-        let cr_prev = crate::markdown::Preview::new(cr_only_setext, &mut cache);
+        let cr_prev = crate::markdown::test_tree(cr_only_setext);
         assert_eq!(
-            cr_prev.extra_setext_lines_in(0..cr_only_setext.len(), &Default::default()),
+            crate::markdown::extra_setext_lines_in(
+                &cr_prev,
+                0..cr_only_setext.len(),
+                &Default::default(),
+            ),
             0
         );
-        let _ = cr_prev.window(0..cr_only_setext.len());
+        let crlf_prev = crate::markdown::test_tree(bare_cr_setext);
         assert_eq!(
-            cr_prev.extra_setext_lines_in(0..cr_only_setext.len(), &Default::default()),
-            0
-        );
-        let crlf_prev = crate::markdown::Preview::new(bare_cr_setext, &mut cache);
-        assert_eq!(
-            crlf_prev.extra_setext_lines_in(0..bare_cr_setext.len(), &Default::default()),
+            crate::markdown::extra_setext_lines_in(
+                &crlf_prev,
+                0..bare_cr_setext.len(),
+                &Default::default(),
+            ),
             1
         );
     }
@@ -2426,10 +2444,11 @@ mod tests {
         // escapes while keeping Markdown delimiters and multi-digit list
         // numbers intact as boundaries.
         let word_doc = "clich&eacute; isn&apos;t a &mdash; b a\\*b abc**def**";
-        let word_prev = crate::markdown::Preview::new(word_doc, &mut cache);
+        let word_prev = crate::markdown::test_tree(word_doc);
         let eacute = word_doc.find("&eacute;").unwrap();
         assert_eq!(
-            word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &word_prev,
                 word_doc,
                 0,
                 word_doc.len(),
@@ -2441,7 +2460,8 @@ mod tests {
             Some(0.."clich&eacute;".len())
         );
         assert_eq!(
-            word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &word_prev,
                 word_doc,
                 eacute,
                 word_doc.len(),
@@ -2455,7 +2475,8 @@ mod tests {
         let apos = word_doc.find("&apos;").unwrap();
         let isnt_start = word_doc.find("isn").unwrap();
         assert_eq!(
-            word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &word_prev,
                 word_doc,
                 apos,
                 word_doc.len(),
@@ -2468,7 +2489,8 @@ mod tests {
         );
         let mdash = word_doc.find("&mdash;").unwrap();
         assert_eq!(
-            word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &word_prev,
                 word_doc,
                 mdash,
                 word_doc.len(),
@@ -2481,7 +2503,8 @@ mod tests {
         );
         let esc_star = word_doc.find("\\*").unwrap();
         assert_eq!(
-            word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &word_prev,
                 word_doc,
                 esc_star,
                 word_doc.len(),
@@ -2494,7 +2517,8 @@ mod tests {
         );
         let abc_start = word_doc.find("abc").unwrap();
         assert_eq!(
-            word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &word_prev,
                 word_doc,
                 abc_start,
                 word_doc.len(),
@@ -2507,10 +2531,11 @@ mod tests {
         );
 
         let list_word_doc = "1. first\n99. clich&eacute; _foo caf&eacute;_ foo_bar";
-        let list_word_prev = crate::markdown::Preview::new(list_word_doc, &mut cache);
+        let list_word_prev = crate::markdown::test_tree(list_word_doc);
         let ninety_nine = list_word_doc.find("99").unwrap();
         assert_eq!(
-            list_word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &list_word_prev,
                 list_word_doc,
                 ninety_nine,
                 list_word_doc.len(),
@@ -2523,7 +2548,8 @@ mod tests {
         );
         let em_cafe = list_word_doc.find("caf&eacute;").unwrap();
         assert_eq!(
-            list_word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &list_word_prev,
                 list_word_doc,
                 em_cafe,
                 list_word_doc.len(),
@@ -2536,7 +2562,8 @@ mod tests {
         );
         let snake = list_word_doc.find("foo_bar").unwrap();
         assert_eq!(
-            list_word_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &list_word_prev,
                 list_word_doc,
                 snake,
                 list_word_doc.len(),
@@ -2553,14 +2580,24 @@ mod tests {
         // `^clich&eacute;^`, `&eacute;` is revealed so double-clicking `eacute`
         // selects `eacute`.
         let script_word = "^clich&eacute;^";
-        let script_prev = crate::markdown::Preview::new(script_word, &mut cache);
+        let script_prev = crate::markdown::test_tree(script_word);
         let eacute_word = script_word.find("eacute").unwrap();
         assert_eq!(
-            script_prev.rendered_word_range(script_word, eacute_word, 2, 2, None, true, None),
+            crate::markdown::rendered_word_range(
+                &script_prev,
+                script_word,
+                eacute_word,
+                2,
+                2,
+                None,
+                true,
+                None,
+            ),
             Some(eacute_word..eacute_word + "eacute".len())
         );
         assert_eq!(
-            script_prev.rendered_word_range(
+            crate::markdown::rendered_word_range(
+                &script_prev,
                 script_word,
                 script_word.find("&eacute;").unwrap(),
                 2,
@@ -3184,26 +3221,28 @@ mod tests {
             Some(crate::markdown::Script::Superscript)
         );
 
-        // Incremental Preview::update updates HTML formatting accurately.
-        let mut cache = crate::markdown::SyntaxCache::default();
+        // Incremental DocumentTree edit updates HTML formatting accurately.
         let before_str = "<b>bold</b> text";
-        let mut preview_state = crate::markdown::Preview::new(before_str, &mut cache);
-        let before_rope = crop::Rope::from(before_str);
-        let mut after_rope = before_rope.clone();
+        let mut doc = Document::new(before_str.into());
+        let _ = doc.tree();
         let insert_at = before_str.len();
-        after_rope.insert(insert_at, " <i>ital</i>");
-        assert!(preview_state.update(
-            &before_rope,
-            &after_rope,
+        doc.replace(
+            Selection::at(insert_at),
             insert_at..insert_at,
-            " <i>ital</i>".len(),
-        ));
-        let after_str = after_rope.to_string();
-        let md = preview_state.window(0..after_str.len()).formats(
-            &after_str,
+            " <i>ital</i>",
+            None,
+        );
+        let after_str = doc.source();
+        let md = crate::markdown::viewport_markdown(
+            doc.tree(),
+            after_str,
             0..after_str.len(),
             after_str.len(),
+            after_str.len(),
             None,
+            false,
+            None,
+            &crate::theme::DEFAULT_THEME,
         );
         let ital_start = after_str.find("ital").unwrap();
         assert!(md.formats[ital_start].modifiers.contains(Effects::ITALIC));

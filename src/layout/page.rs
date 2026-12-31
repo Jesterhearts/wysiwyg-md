@@ -1066,7 +1066,6 @@ mod tests {
         // visual rows.
         let text = "![0](p0.png) ![1](p1.png) ![2](p2.png) ![3](p3.png) ![4](p4.png) ![5](p5.png)";
         let mut store = crate::images::ImageStore::with_limits(2, 32 * 1024 * 1024);
-        let mut cache = crate::markdown::SyntaxCache::default();
         let view = crate::layout::View {
             width: 15,
             height: 1,
@@ -1074,7 +1073,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = crate::markdown::Preview::new(text, &mut cache);
+        let index = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let window = view.window(&rope, &index, 0);
         let mut ctx = crate::layout::ImageContext {
@@ -1129,8 +1128,7 @@ mod tests {
         }
 
         let doc = "![b0](bad0.png)\n\n![b1](bad1.png)\n\n![b2](bad2.png)\n\n![b3](bad3.png)";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(doc, &mut cache);
+        let preview = crate::markdown::test_tree(doc);
         let rope = Rope::from(doc);
         let view = crate::layout::View {
             width: 60,
@@ -1213,7 +1211,7 @@ mod tests {
             many_doc.push_str(&format!("![g{i}](good{i}.png)\n\n"));
         }
         let mut prune_store = crate::images::ImageStore::default();
-        let many_preview = crate::markdown::Preview::new(&many_doc, &mut cache);
+        let many_preview = crate::markdown::test_tree(&many_doc);
         let many_rope = Rope::from(many_doc.as_str());
         let many_window = view.window(&many_rope, &many_preview, 0);
         {
@@ -1238,7 +1236,7 @@ mod tests {
         assert!(prune_store.has_pending());
 
         let empty_doc = "Just plain text with no images";
-        let empty_preview = crate::markdown::Preview::new(empty_doc, &mut cache);
+        let empty_preview = crate::markdown::test_tree(empty_doc);
         let empty_rope = Rope::from(empty_doc);
         let empty_window = view.window(&empty_rope, &empty_preview, 0);
         {
@@ -1289,8 +1287,7 @@ mod tests {
         std::fs::write(dir.path().join("bad.png"), &corrupt_png).unwrap();
 
         let doc = "![Bad](bad.png)\n\nLine 1\nLine 2\nLine 3\nLine 4\nLine 5\n";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(doc, &mut cache);
+        let preview = crate::markdown::test_tree(doc);
         let rope = Rope::from(doc);
         let view = crate::layout::View {
             width: 60,
@@ -1381,7 +1378,7 @@ mod tests {
             "{}[jump][id]\r\n\r\n[id]: target.md\r\n",
             "1. item\r\n".repeat(10000)
         );
-        let index = crate::markdown::Preview::new(&text, &mut Default::default());
+        let index = crate::markdown::test_tree(&text);
         let view = crate::layout::View {
             width: 30,
             height: 8,
@@ -1441,7 +1438,7 @@ mod tests {
             explicit_width: true,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let index = crate::markdown::Preview::new(&text, &mut Default::default());
+        let index = crate::markdown::test_tree(&text);
         let full = layout(&text, 0, view.width, view.height, true);
         let rope = crop::Rope::from(text.as_str());
         for i in (0..full.rows.len()).step_by(3) {
@@ -1612,12 +1609,11 @@ mod tests {
                 wrap_width: NonZeroU16::new(30).unwrap(),
             },
         };
-        let mut cache = crate::markdown::SyntaxCache::default();
 
         // 1. Corrupt block image: initially narrow (x = 35), then Failed label
         //    grows past 64 cols and recenters instead of truncating at 99 - 35.
         let img_doc = "Intro\n\n![bad_img_caption_12](bad.png)\n";
-        let preview = crate::markdown::Preview::new(img_doc, &mut cache);
+        let preview = crate::markdown::test_tree(img_doc);
         let rope = Rope::from(img_doc);
         let window = view.window(&rope, &preview, 0);
         let mut store = crate::images::ImageStore::synchronous();
@@ -1671,7 +1667,7 @@ mod tests {
         //    ...]` label that recenters across the full terminal width.
         let expr = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11}";
         let math_doc = format!("Intro\n\n$$\n{expr}\n$$\n");
-        let math_preview = crate::markdown::Preview::new(&math_doc, &mut cache);
+        let math_preview = crate::markdown::test_tree(&math_doc);
         let math_rope = Rope::from(math_doc.as_str());
         let math_window = view.window(&math_rope, &math_preview, 0);
         let mut zero_budget = crate::images::ImageStore::with_limits(0, 16 * 1024 * 1024);
@@ -1741,8 +1737,7 @@ mod tests {
         assert!(!multi_page.is_selected_at(5, 1, 0, 10));
 
         // Centered prose mode excludes left/right margins.
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(text, &mut cache);
+        let preview = crate::markdown::test_tree(text);
         let rope = crop::Rope::from(text);
         let centered_view = crate::layout::View {
             width: 40,

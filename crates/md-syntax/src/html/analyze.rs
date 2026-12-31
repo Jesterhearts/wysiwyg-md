@@ -62,6 +62,15 @@ pub struct HtmlInlineStyle {
     pub open_tag: TextRange,
     pub close_tag: TextRange,
     pub style: HtmlStyleAttrs,
+    /// True when the element's inner span (`open_tag.end()..close_tag.start()`)
+    /// spans a line break (`\n` or `\r`).
+    pub inner_has_line_break: bool,
+    /// True when either `open_tag` or `close_tag` spans a line break.
+    pub tags_have_line_break: bool,
+    /// True when the element's inner span contains a rendered HTML `<img>`,
+    /// Markdown image, or non-empty Markdown math span (outside headings and
+    /// tables).
+    pub inner_has_image_or_math: bool,
 }
 
 /// Common HTML block container tag recognized by [`analyze_html`].
@@ -148,6 +157,15 @@ pub struct HtmlLink {
     pub close_tag: TextRange,
     pub href: Arc<str>,
     pub style: HtmlStyleAttrs,
+    /// True when `range` spans a line break (`\n` or `\r`).
+    pub is_multiline: bool,
+    /// True when either `open_tag` or `close_tag` spans a line break.
+    pub tags_have_line_break: bool,
+    /// True when at least one of `open_tag` or `close_tag` is standalone on a
+    /// clean LF content line and the inner content consists exclusively of
+    /// rendered images/math and ASCII whitespace (with at least one image or
+    /// math element).
+    pub is_standalone_image_wrapper: bool,
 }
 
 /// Matched HTML `<h1>...</h1>` through `<h6>...</h6>` heading with exact
@@ -169,6 +187,10 @@ pub struct HtmlHeading {
     /// Full container-stripped `HtmlBlock` line range when this heading is the
     /// sole non-whitespace content on a single HTML block line.
     pub standalone_line: Option<TextRange>,
+    /// True when `range` spans a line break (`\n` or `\r`).
+    pub is_multiline: bool,
+    /// True when either `open_tag` or `close_tag` spans a line break.
+    pub tags_have_line_break: bool,
 }
 
 /// HTML `<hr>` horizontal rule void tag with exact source byte range and
@@ -413,6 +435,9 @@ pub fn analyze_html(
                     }
                     BlockKind::HtmlBlock { lines, .. } => {
                         if heading_depth == 0 && table_depth == 0 {
+                            let images_before = scanner.doc.images.len();
+                            let styles_before = scanner.doc.inline_styles.len();
+                            let links_before = scanner.doc.links.len();
                             let headings_before = scanner.doc.headings.len();
                             let rules_before = scanner.doc.rules.len();
                             let norm = normalize_html_lines(source, lines);
@@ -429,6 +454,14 @@ pub fn analyze_html(
                                 rule.standalone_line =
                                     standalone_html_line(source, lines, rule.range);
                             }
+                            finalize_html_block_elements(
+                                source,
+                                lines,
+                                &scanner.doc.images[images_before..],
+                                &mut scanner.doc.inline_styles[styles_before..],
+                                &mut scanner.doc.links[links_before..],
+                                &mut scanner.doc.headings[headings_before..],
+                            );
                         }
                     }
                     BlockKind::Table { header, rows, .. } => {
@@ -446,6 +479,8 @@ pub fn analyze_html(
                     } => {
                         heading_depth += 1;
                         stack.push(Action::ExitHeading);
+                        let styles_before = scanner.doc.inline_styles.len();
+                        let links_before = scanner.doc.links.len();
                         visit_text_block(
                             source,
                             lines,
@@ -453,6 +488,15 @@ pub fn analyze_html(
                             ScanScope::StateOnly,
                             &mut scanner,
                             &mut html_spans_buf,
+                        );
+                        finalize_text_block_elements(
+                            source,
+                            lines,
+                            &[],
+                            false,
+                            &mut scanner.doc.inline_styles[styles_before..],
+                            &mut scanner.doc.links[links_before..],
+                            &mut [],
                         );
                         if scanner.suppresses_images()
                             && let Some(attrs) = attributes
@@ -468,6 +512,9 @@ pub fn analyze_html(
                         } else {
                             ScanScope::StateOnly
                         };
+                        let images_before = scanner.doc.images.len();
+                        let styles_before = scanner.doc.inline_styles.len();
+                        let links_before = scanner.doc.links.len();
                         let headings_before = scanner.doc.headings.len();
                         let breaks_before = scanner.doc.breaks.len();
                         visit_text_block(
@@ -504,6 +551,27 @@ pub fn analyze_html(
                                 heading.text = text;
                             }
                         }
+                        let need_images = scope.collects_content()
+                            && (scanner.doc.inline_styles.len() > styles_before
+                                || scanner.doc.links.len() > links_before);
+                        let block_images = if need_images {
+                            collect_ast_paragraph_images(
+                                &scanner,
+                                &scanner.doc.images[images_before..],
+                                inlines,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        finalize_text_block_elements(
+                            source,
+                            lines,
+                            &block_images,
+                            scope.collects_content(),
+                            &mut scanner.doc.inline_styles[styles_before..],
+                            &mut scanner.doc.links[links_before..],
+                            &mut scanner.doc.headings[headings_before..],
+                        );
                     }
                     BlockKind::BlockQuote { children, .. } => {
                         quote_depth += 1;
@@ -818,4 +886,344 @@ fn standalone_line_in(
         return None;
     }
     Some(line)
+}
+
+pub(super) fn finalize_html_block_elements(
+    source: &dyn TextSource,
+    lines: &[HtmlLine],
+    html_images: &[HtmlImage],
+    styles: &mut [HtmlInlineStyle],
+    links: &mut [HtmlLink],
+    headings: &mut [HtmlHeading],
+) {
+    if styles.is_empty() && links.is_empty() && headings.is_empty() {
+        return;
+    }
+    let image_ranges: Vec<TextRange> = html_images.iter().map(|img| img.range).collect();
+    let line_at = |i: usize| lines[i].range;
+    finalize_elements_in_lines(
+        source,
+        lines.len(),
+        line_at,
+        &image_ranges,
+        true,
+        styles,
+        links,
+        headings,
+    );
+}
+
+pub(super) fn finalize_text_block_elements(
+    source: &dyn TextSource,
+    lines: &[TextLine],
+    block_images: &[TextRange],
+    collect_images: bool,
+    styles: &mut [HtmlInlineStyle],
+    links: &mut [HtmlLink],
+    headings: &mut [HtmlHeading],
+) {
+    if styles.is_empty() && links.is_empty() && headings.is_empty() {
+        return;
+    }
+    let line_at = |i: usize| lines[i].range;
+    finalize_elements_in_lines(
+        source,
+        lines.len(),
+        line_at,
+        block_images,
+        collect_images,
+        styles,
+        links,
+        headings,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_elements_in_lines(
+    source: &dyn TextSource,
+    line_count: usize,
+    line_at: impl Fn(usize) -> TextRange,
+    block_images: &[TextRange],
+    collect_images: bool,
+    styles: &mut [HtmlInlineStyle],
+    links: &mut [HtmlLink],
+    headings: &mut [HtmlHeading],
+) {
+    for style in styles {
+        let inner = TextRange::new(style.open_tag.end(), style.close_tag.start());
+        style.inner_has_line_break = range_has_line_break_in_lines(line_count, &line_at, inner);
+        style.tags_have_line_break =
+            range_has_line_break_in_lines(line_count, &line_at, style.open_tag)
+                || range_has_line_break_in_lines(line_count, &line_at, style.close_tag);
+        style.inner_has_image_or_math = collect_images && any_range_overlaps(block_images, inner);
+    }
+    for heading in headings {
+        heading.is_multiline = range_has_line_break_in_lines(line_count, &line_at, heading.range);
+        heading.tags_have_line_break =
+            range_has_line_break_in_lines(line_count, &line_at, heading.open_tag)
+                || range_has_line_break_in_lines(line_count, &line_at, heading.close_tag);
+    }
+    for link in links {
+        link.is_multiline = range_has_line_break_in_lines(line_count, &line_at, link.range);
+        link.tags_have_line_break =
+            range_has_line_break_in_lines(line_count, &line_at, link.open_tag)
+                || range_has_line_break_in_lines(line_count, &line_at, link.close_tag);
+        link.is_standalone_image_wrapper = collect_images
+            && check_standalone_image_wrapper(source, line_count, &line_at, block_images, link);
+    }
+}
+
+fn collect_ast_paragraph_images(
+    scanner: &HtmlScanner,
+    html_images: &[HtmlImage],
+    inlines: &[Inline],
+) -> Vec<TextRange> {
+    let mut ranges: Vec<TextRange> = html_images.iter().map(|img| img.range).collect();
+    let had_html = !ranges.is_empty();
+    let mut stack: Vec<&Inline> = inlines.iter().rev().collect();
+    let mut added_md = false;
+    while let Some(inl) = stack.pop() {
+        let r = inl.range;
+        match &inl.kind {
+            InlineKind::Image { .. } => {
+                if !scanner.is_offset_image_suppressed(r.start()) {
+                    ranges.push(r);
+                    added_md = true;
+                }
+            }
+            InlineKind::InlineMath { latex } => {
+                if !scanner.is_offset_image_suppressed(r.start())
+                    && !latex.trim().is_empty()
+                    && r.len() > 2
+                {
+                    ranges.push(r);
+                    added_md = true;
+                }
+            }
+            InlineKind::DisplayMath { latex } => {
+                if !scanner.is_offset_image_suppressed(r.start())
+                    && !latex.trim().is_empty()
+                    && r.len() > 4
+                {
+                    ranges.push(r);
+                    added_md = true;
+                }
+            }
+            InlineKind::Emphasis { children, .. }
+            | InlineKind::Strong { children, .. }
+            | InlineKind::Strikethrough { children, .. }
+            | InlineKind::Superscript { children }
+            | InlineKind::Subscript { children }
+            | InlineKind::Insert { children }
+            | InlineKind::Highlight { children }
+            | InlineKind::Link { children, .. } => {
+                for child in children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    if had_html && added_md {
+        ranges.sort_by_key(|r| r.start());
+    }
+    ranges
+}
+
+fn find_first_line_ending_after(
+    line_count: usize,
+    line_at: &impl Fn(usize) -> TextRange,
+    offset: usize,
+) -> usize {
+    let mut lo = 0usize;
+    let mut hi = line_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if line_at(mid).end() <= offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn find_first_line_ending_at_or_after(
+    line_count: usize,
+    line_at: &impl Fn(usize) -> TextRange,
+    offset: usize,
+) -> usize {
+    let mut lo = 0usize;
+    let mut hi = line_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if line_at(mid).end() < offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn range_has_line_break_in_lines(
+    line_count: usize,
+    line_at: &impl Fn(usize) -> TextRange,
+    range: TextRange,
+) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    let idx = find_first_line_ending_after(line_count, line_at, range.start());
+    if idx >= line_count {
+        return true;
+    }
+    let line = line_at(idx);
+    !(line.start() <= range.start() && range.end() <= line.end())
+}
+
+fn any_range_overlaps(
+    ranges: &[TextRange],
+    target: TextRange,
+) -> bool {
+    if target.is_empty() || ranges.is_empty() {
+        return false;
+    }
+    let idx = ranges.partition_point(|r| r.end() <= target.start());
+    ranges.get(idx).is_some_and(|r| r.start() < target.end())
+}
+
+fn is_standalone_tag_in_lines(
+    source: &dyn TextSource,
+    line_count: usize,
+    line_at: &impl Fn(usize) -> TextRange,
+    tag: TextRange,
+) -> bool {
+    let first = find_first_line_ending_after(line_count, line_at, tag.start());
+    if first >= line_count {
+        return false;
+    }
+    let start_line = line_at(first);
+    if tag.start() < start_line.start() {
+        return false;
+    }
+    let last = if tag.end() <= start_line.end() {
+        first
+    } else {
+        find_first_line_ending_at_or_after(line_count, line_at, tag.end())
+    };
+    if last >= line_count {
+        return false;
+    }
+    let end_line = line_at(last);
+    if tag.end() < end_line.start() || tag.end() > end_line.end() {
+        return false;
+    }
+    if !is_ascii_ws_rev(source, start_line.start(), tag.start())
+        || !is_ascii_ws(source, tag.end(), end_line.end())
+    {
+        return false;
+    }
+    is_clean_lf_line(source, start_line) && (last == first || is_clean_lf_line(source, end_line))
+}
+
+fn check_standalone_image_wrapper(
+    source: &dyn TextSource,
+    line_count: usize,
+    line_at: &impl Fn(usize) -> TextRange,
+    images: &[TextRange],
+    link: &HtmlLink,
+) -> bool {
+    let inner = TextRange::new(link.open_tag.end(), link.close_tag.start());
+    if !any_range_overlaps(images, inner) {
+        return false;
+    }
+    if !is_standalone_tag_in_lines(source, line_count, line_at, link.open_tag)
+        && !is_standalone_tag_in_lines(source, line_count, line_at, link.close_tag)
+    {
+        return false;
+    }
+    let first_line = find_first_line_ending_after(line_count, line_at, inner.start());
+    let mut img_idx = images.partition_point(|img| img.end() <= inner.start());
+    let mut saw_image = false;
+    for line_idx in first_line..line_count {
+        let line = line_at(line_idx);
+        if line.start() >= inner.end() {
+            break;
+        }
+        let seg_start = line.start().max(inner.start());
+        let seg_end = line.end().min(inner.end());
+        if seg_start >= seg_end {
+            continue;
+        }
+        while images
+            .get(img_idx)
+            .is_some_and(|img| img.end() <= seg_start)
+        {
+            img_idx += 1;
+        }
+        let mut pos = seg_start;
+        while let Some(&img) = images.get(img_idx) {
+            if img.start() >= seg_end {
+                break;
+            }
+            saw_image = true;
+            if img.start() > pos && !is_ascii_ws(source, pos, img.start()) {
+                return false;
+            }
+            pos = pos.max(img.end().min(seg_end));
+            if img.end() <= seg_end {
+                img_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if pos < seg_end && !is_ascii_ws(source, pos, seg_end) {
+            return false;
+        }
+    }
+    saw_image
+}
+
+fn is_ascii_ws(
+    source: &dyn TextSource,
+    start: usize,
+    end: usize,
+) -> bool {
+    (start..end).all(|i| source.byte_at(i).is_some_and(|b| b.is_ascii_whitespace()))
+}
+
+fn is_ascii_ws_rev(
+    source: &dyn TextSource,
+    start: usize,
+    end: usize,
+) -> bool {
+    (start..end)
+        .rev()
+        .all(|i| source.byte_at(i).is_some_and(|b| b.is_ascii_whitespace()))
+}
+
+fn is_clean_lf_line(
+    source: &dyn TextSource,
+    line: TextRange,
+) -> bool {
+    let mut i = line.start().min(source.byte_len());
+    while i > 0 {
+        i -= 1;
+        match source.byte_at(i) {
+            Some(b'\n') => break,
+            Some(b'\r') => return false,
+            _ => {}
+        }
+    }
+    let len = source.byte_len();
+    let mut j = line.end().min(len);
+    while j < len {
+        match source.byte_at(j) {
+            Some(b'\n') => return true,
+            Some(b'\r') => return source.byte_at(j + 1) == Some(b'\n'),
+            _ => j += 1,
+        }
+    }
+    true
 }

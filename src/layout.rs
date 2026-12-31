@@ -4,14 +4,16 @@ use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::ops::Range;
 
+use md_syntax::DocumentTree;
 use unicode_width::UnicodeWidthStr;
 
 use crate::find::Highlights;
 use crate::images::DecodeKey;
+use crate::markdown;
 use crate::markdown::DecodedText;
 use crate::markdown::Link;
-use crate::markdown::Preview;
 use crate::markdown::Script;
+use crate::markdown::SyntaxCache;
 use crate::markdown::Task;
 use crate::selection::Selection;
 use crate::spell::SpellChecker;
@@ -511,29 +513,29 @@ impl View {
     pub fn window(
         self,
         text: &crop::Rope,
-        index: &Preview,
+        tree: &DocumentTree,
         focus: usize,
     ) -> Window {
         let empty = HashMap::new();
-        self.window_with_state(text, index, focus, None, &empty)
+        self.window_with_state(text, tree, focus, None, &empty)
     }
 
     #[cfg(test)]
     pub fn window_with_stable(
         self,
         text: &crop::Rope,
-        index: &Preview,
+        tree: &DocumentTree,
         focus: usize,
         stable_preview: Option<&StableBlockPreview>,
     ) -> Window {
         let empty = HashMap::new();
-        self.window_with_state(text, index, focus, stable_preview, &empty)
+        self.window_with_state(text, tree, focus, stable_preview, &empty)
     }
 
     pub fn window_with_state(
         self,
         text: &crop::Rope,
-        index: &Preview,
+        tree: &DocumentTree,
         focus: usize,
         stable_preview: Option<&StableBlockPreview>,
         details_open: &HashMap<usize, bool>,
@@ -541,9 +543,9 @@ impl View {
         // Leave space on both sides for a wheel step and vertical movement.
         // Include whole tables because column widths depend on every row.
         let margin = usize::from(self.height) + 4;
-        let center_table = index.table_at(focus);
-        let center_image = index.image_at(focus);
-        let center_details = index.details_at(focus, details_open);
+        let center_table = markdown::table_at(tree, focus);
+        let center_image = markdown::image_at(tree, focus);
+        let center_details = markdown::details_at(tree, focus, details_open);
         let mut center_start = center_table
             .start
             .min(center_image.start)
@@ -554,7 +556,7 @@ impl View {
             .max(center_details.end);
         // Keep the full source range of an active multi-line block image in the
         // editing window even if deleting its closing delimiter drops it from
-        // the Markdown index.
+        // the Markdown tree.
         if let Some(stable) = stable_preview
             && stable.line_start <= stable.line_end
             && (stable.line_start..=stable.line_end).contains(&focus)
@@ -580,28 +582,38 @@ impl View {
             let start_byte = text.byte_of_line(first);
             let end_byte = line_end_byte(text, last);
             if start_byte < scanned_above {
-                extra_above += index.extra_image_lines_ending_in(text, start_byte..scanned_above);
-                extra_above += index.extra_details_lines_ending_in(
+                extra_above +=
+                    markdown::extra_image_lines_ending_in(tree, text, start_byte..scanned_above);
+                extra_above += markdown::extra_details_lines_ending_in(
+                    tree,
                     text,
                     start_byte..scanned_above,
                     details_open,
                 );
                 if count_setext {
-                    extra_above +=
-                        index.extra_setext_lines_in(start_byte..scanned_above, details_open);
+                    extra_above += markdown::extra_setext_lines_in(
+                        tree,
+                        start_byte..scanned_above,
+                        details_open,
+                    );
                 }
                 scanned_above = start_byte;
             }
             if end_byte > scanned_below {
-                extra_below += index.extra_image_lines_starting_in(text, scanned_below..end_byte);
-                extra_below += index.extra_details_lines_starting_in(
+                extra_below +=
+                    markdown::extra_image_lines_starting_in(tree, text, scanned_below..end_byte);
+                extra_below += markdown::extra_details_lines_starting_in(
+                    tree,
                     text,
                     scanned_below..end_byte,
                     details_open,
                 );
                 if count_setext {
-                    extra_below +=
-                        index.extra_setext_lines_in(scanned_below..end_byte, details_open);
+                    extra_below += markdown::extra_setext_lines_in(
+                        tree,
+                        scanned_below..end_byte,
+                        details_open,
+                    );
                 }
                 scanned_below = end_byte;
             }
@@ -617,9 +629,9 @@ impl View {
         // Exclude the last terminator so layout does not start another row
         // that could belong to a table outside the window.
         let end = line_end_byte(text, last);
-        let table_start = index.table_at(start).start;
-        let image_start = index.image_at(start).start;
-        let details_start = index.details_at(start, details_open).start;
+        let table_start = markdown::table_at(tree, start).start;
+        let image_start = markdown::image_at(tree, start).start;
+        let details_start = markdown::details_at(tree, start, details_open).start;
         let mut start = if image_start < table_start {
             text.byte_of_line(text.line_of_byte(image_start))
         } else {
@@ -628,9 +640,9 @@ impl View {
         if details_start < start {
             start = text.byte_of_line(text.line_of_byte(details_start));
         }
-        let table_end = index.table_at(end).end;
-        let image_end = index.image_at(end).end;
-        let details_end = index.details_at(end, details_open).end;
+        let table_end = markdown::table_at(tree, end).end;
+        let image_end = markdown::image_at(tree, end).end;
+        let details_end = markdown::details_at(tree, end, details_open).end;
         let mut end = if image_end > table_end {
             let line = text.line_of_byte(image_end);
             line_end_byte(text, line).max(image_end)
@@ -665,23 +677,23 @@ impl View {
     pub fn page<'a>(
         self,
         window: &'a Window,
-        index: &Preview,
+        tree: &DocumentTree,
         selection: Selection,
         highlights: Highlights<'_>,
     ) -> Page<'a> {
-        self.page_with_images(window, index, selection, highlights, None)
+        self.page_with_images(window, tree, selection, highlights, None)
     }
 
     #[cfg(test)]
     pub fn page_with_images<'a>(
         self,
         window: &'a Window,
-        index: &Preview,
+        tree: &DocumentTree,
         selection: Selection,
         highlights: Highlights<'_>,
         images: Option<&mut ImageContext<'_>>,
     ) -> Page<'a> {
-        self.page_with_state(window, index, selection, highlights, images, None, None)
+        self.page_with_state(window, tree, selection, highlights, images, None, None)
     }
 
     #[cfg(test)]
@@ -689,16 +701,18 @@ impl View {
     pub fn page_with_state<'a>(
         self,
         window: &'a Window,
-        index: &Preview,
+        tree: &DocumentTree,
         selection: Selection,
         highlights: Highlights<'_>,
         images: Option<&mut ImageContext<'_>>,
         details: Option<&DetailsContext<'_>>,
         spell: Option<&mut SpellChecker>,
     ) -> Page<'a> {
+        let syntax = SyntaxCache::default();
         self.page_with_theme(
             window,
-            index,
+            tree,
+            Some(&syntax),
             selection,
             highlights,
             images,
@@ -712,7 +726,8 @@ impl View {
     pub fn page_with_theme<'a>(
         self,
         window: &'a Window,
-        index: &Preview,
+        tree: &DocumentTree,
+        syntax: Option<&SyntaxCache>,
         selection: Selection,
         highlights: Highlights<'_>,
         images: Option<&mut ImageContext<'_>>,
@@ -726,8 +741,8 @@ impl View {
             selection,
             highlights,
             self,
-            &index.window(range.clone()),
-            Some(index),
+            tree,
+            syntax,
             range,
             images,
             details,
@@ -764,7 +779,7 @@ pub fn layout_with_images<'a>(
     cache: &mut crate::markdown::SyntaxCache,
     mut images: Option<&mut ImageContext<'_>>,
 ) -> Page<'a> {
-    let index = crate::markdown::parse(text, cache);
+    let tree = DocumentTree::from_str(text, markdown::md_syntax_options());
     let mut page = rows(
         text,
         selection,
@@ -776,8 +791,8 @@ pub fn layout_with_images<'a>(
             explicit_width: kitty,
             prose: ProseMode::FullWidth,
         },
-        &index,
-        None,
+        &tree,
+        Some(cache),
         0..text.len(),
         images.as_deref_mut(),
         None,
@@ -848,8 +863,8 @@ pub(crate) fn test_layout_with_caps(
     kitty: bool,
     explicit_width: bool,
 ) -> Page<'_> {
-    let mut cache = crate::markdown::SyntaxCache::default();
-    let index = crate::markdown::parse(text, &mut cache);
+    let cache = crate::markdown::SyntaxCache::default();
+    let tree = DocumentTree::from_str(text, markdown::md_syntax_options());
     rows(
         text,
         Selection::at(cursor),
@@ -861,8 +876,8 @@ pub(crate) fn test_layout_with_caps(
             explicit_width,
             prose: crate::layout::ProseMode::FullWidth,
         },
-        &index,
-        None,
+        &tree,
+        Some(&cache),
         0..text.len(),
         None,
         None,

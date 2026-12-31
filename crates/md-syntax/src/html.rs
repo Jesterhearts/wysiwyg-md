@@ -427,6 +427,19 @@ impl HtmlScanner {
         self.mode.is_suppressed()
     }
 
+    /// Returns true when `offset` is suppressed by either an already-closed
+    /// HTML suppression interval or an active unclosed comment/CDATA/raw-text
+    /// region.
+    pub(super) fn is_offset_image_suppressed(
+        &self,
+        offset: usize,
+    ) -> bool {
+        if self.sup_start.is_some_and(|start| offset >= start) {
+            return true;
+        }
+        self.doc.is_image_suppressed(offset)
+    }
+
     fn suppresses_spell(&self) -> bool {
         self.sup_start.is_some()
             || self.wrappers.code > 0
@@ -796,6 +809,9 @@ impl HtmlScanner {
                                 close_tag,
                                 href,
                                 style,
+                                is_multiline: false,
+                                tags_have_line_break: false,
+                                is_standalone_image_wrapper: false,
                             });
                         }
                     } else if name == b"pre" {
@@ -893,6 +909,9 @@ impl HtmlScanner {
                                             open_tag: open.open_tag,
                                             close_tag,
                                             style: open.style,
+                                            inner_has_line_break: false,
+                                            tags_have_line_break: false,
+                                            inner_has_image_or_math: false,
                                         });
                                     }
                                     break;
@@ -918,6 +937,8 @@ impl HtmlScanner {
                             style: open.style,
                             text: String::new(),
                             standalone_line: None,
+                            is_multiline: false,
+                            tags_have_line_break: false,
                         });
                     }
                 }

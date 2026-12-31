@@ -2,25 +2,24 @@ use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
-use md_syntax::Block;
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::FrontmatterKind;
 use md_syntax::FrontmatterSpan;
 use md_syntax::HeadingStyle;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNode;
+use md_syntax::InlineNodeKind;
 use md_syntax::LinkKind;
-use md_syntax::ListItem;
 use md_syntax::ListKind;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
 use md_syntax::html::HtmlDocument;
 use md_syntax::html::HtmlImage;
-use md_syntax::html::analyze_html;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::BlockSpan;
 use super::Callout;
 use super::DecodedText;
 use super::DetailsBlock;
@@ -33,14 +32,10 @@ use super::Script;
 use super::Style;
 use super::SyntaxCache;
 use super::Target;
+#[cfg(test)]
 use super::md_syntax_options;
 use super::syntax;
-use super::syntax::FenceRunsCache;
 use crate::style::Effects;
-
-pub(crate) fn frontmatter_end(text: &str) -> usize {
-    md_syntax::frontmatter_end(text, md_syntax_options())
-}
 
 pub(super) fn frontmatter_details_block(fm: FrontmatterSpan) -> DetailsBlock {
     DetailsBlock {
@@ -54,37 +49,37 @@ pub(super) fn frontmatter_details_block(fm: FrontmatterSpan) -> DetailsBlock {
 }
 
 #[cfg(test)]
-pub fn parse(
+pub(crate) fn parse(
     text: &str,
     cache: &mut SyntaxCache,
 ) -> Index {
-    let tree = md_syntax::parse(text, md_syntax_options());
-    build_index_from_blocks(&text, &tree.blocks, None, Some(cache), None)
+    let tree = DocumentTree::from_str(text, md_syntax_options());
+    build_viewport_index(&tree, 0..text.len(), Some(cache))
 }
 
-pub(super) fn build_index_from_blocks(
-    source: &dyn TextSource,
-    blocks: &[Block],
-    clip_window: Option<Range<usize>>,
+/// Builds ephemeral viewport styling spans directly by walking
+/// `tree.containers_overlapping(viewport)` and `tree.html_in_range(viewport)`
+/// without cloning AST subtrees or maintaining full-document caches.
+pub(super) fn build_viewport_index(
+    tree: &DocumentTree,
+    viewport: Range<usize>,
     cache: Option<&SyntaxCache>,
-    fence_cache: Option<&FenceRunsCache>,
 ) -> Index {
-    let html_doc = analyze_html(source, blocks);
-    build_index_from_blocks_with_html(source, blocks, html_doc, clip_window, cache, fence_cache)
-}
+    let doc_len = tree.doc_len();
+    let start = viewport.start.min(doc_len);
+    let end = viewport.end.min(doc_len);
+    if start >= end {
+        return Index::default();
+    }
+    let clamped = start..end;
+    let clip_range = TextRange::new(start, end);
+    let source = tree.source().as_ref();
+    let html_doc = tree.html_in_range(clip_range);
 
-pub(super) fn build_index_from_blocks_with_html(
-    source: &dyn TextSource,
-    blocks: &[Block],
-    html_doc: HtmlDocument,
-    clip_window: Option<Range<usize>>,
-    cache: Option<&SyntaxCache>,
-    fence_cache: Option<&FenceRunsCache>,
-) -> Index {
-    enum Action<'a> {
-        Enter(&'a Block),
+    enum Action {
+        Enter(SyntaxNode),
         EnterItem {
-            item: &'a ListItem,
+            item: SyntaxNode,
             bullet_depth: Option<u8>,
             number: Option<u64>,
         },
@@ -94,7 +89,6 @@ pub(super) fn build_index_from_blocks_with_html(
     }
 
     let mut result = Index::default();
-    let mut frontmatter: Option<DetailsBlock> = None;
     let mut spellable: Vec<Range<usize>> = html_doc
         .summary_text
         .iter()
@@ -107,10 +101,12 @@ pub(super) fn build_index_from_blocks_with_html(
     let mut script_candidates: Vec<ScriptCandidate> = Vec::new();
     let mut content_lines: Vec<TextRange> = Vec::new();
 
-    let mut stack: Vec<Action<'_>> = Vec::with_capacity(blocks.len());
-    for block in blocks.iter().rev() {
-        stack.push(Action::Enter(block));
-    }
+    let mut stack: Vec<Action> = tree
+        .containers_overlapping(clip_range)
+        .into_iter()
+        .rev()
+        .map(Action::Enter)
+        .collect();
 
     while let Some(action) = stack.pop() {
         match action {
@@ -128,37 +124,35 @@ pub(super) fn build_index_from_blocks_with_html(
                 bullet_depth: b_depth,
                 number,
             } => {
-                if let Some(d) = b_depth {
-                    let mr = item.marker.start()..item.marker.end();
-                    if clip_overlaps(clip_window.as_ref(), &mr) {
-                        result.push(mr, Style::Bullet(d));
+                if let Some(info) = item.list_item_info() {
+                    if let Some(d) = b_depth {
+                        let mr = info.marker.start()..info.marker.end();
+                        if clip_overlaps(&clamped, &mr) {
+                            result.push(mr, Style::Bullet(d));
+                        }
+                    } else if let Some(num) = number {
+                        let digits = info.marker.start()..info.marker.end().saturating_sub(1);
+                        if !digits.is_empty() && clip_overlaps(&clamped, &digits) {
+                            result.push(digits, Style::Number(num));
+                        }
                     }
-                } else if let Some(num) = number {
-                    let digits = item.marker.start()..item.marker.end().saturating_sub(1);
-                    if !digits.is_empty() && clip_overlaps(clip_window.as_ref(), &digits) {
-                        result.push(digits, Style::Number(num));
+                    if let Some(task) = info.task {
+                        let tr = task.range.start()..task.range.end();
+                        if clip_overlaps(&clamped, &tr) {
+                            result.push(tr, Style::Task(task.state));
+                        }
                     }
                 }
-                if let Some(task) = item.task {
-                    let tr = task.range.start()..task.range.end();
-                    if clip_overlaps(clip_window.as_ref(), &tr) {
-                        result.push(tr, Style::Task(task.state));
-                    }
-                }
-                for child in item.children.iter().rev() {
+                for child in item.children_overlapping(clip_range).into_iter().rev() {
                     stack.push(Action::Enter(child));
                 }
             }
-            Action::Enter(block) => {
-                let br = block.range.start()..block.range.end();
-                match &block.kind {
-                    BlockKind::Frontmatter { .. } => {
-                        let fm = block.as_frontmatter().expect("frontmatter block");
-                        result.suppressed_blocks.push(BlockSpan {
-                            start: 0,
-                            body_start: Some(0),
-                            end: fm.range.end(),
-                        });
+            Action::Enter(node) => {
+                let nr = node.range();
+                let br = nr.start()..nr.end();
+                match node.kind() {
+                    SyntaxKind::Frontmatter => {
+                        let fm = node.as_frontmatter().expect("frontmatter node");
                         result.no_image(0..fm.full_range.end());
                         if let Some(cache) = cache {
                             let lang = match fm.kind {
@@ -166,110 +160,86 @@ pub(super) fn build_index_from_blocks_with_html(
                                 FrontmatterKind::Toml => "toml",
                             };
                             syntax::highlight_raw_slice(
+                                node.id(),
                                 lang,
                                 source,
                                 fm.body.start()..fm.body.end(),
-                                clip_window.as_ref(),
+                                Some(&clamped),
                                 &mut result,
                                 cache,
-                                fence_cache,
                             );
                         }
-                        frontmatter = Some(frontmatter_details_block(fm));
                     }
-                    BlockKind::CodeBlock { kind, lines } => {
+                    SyntaxKind::CodeBlock => {
                         let trimmed_end = strip_trailing_line_end(source, br.start, br.end);
                         let line_start = line_start_source(source, br.start);
                         result.code_blocks.push(line_start..trimmed_end);
                         result.no_image(br.clone());
-                        match kind {
-                            CodeBlockKind::Fenced {
-                                open_fence, info, ..
-                            } => {
-                                let after_open = line_full_end_after(source, open_fence.end());
-                                let body_start = (after_open > open_fence.end()
-                                    && after_open <= trimmed_end)
-                                    .then_some(after_open);
-                                result.suppressed_blocks.push(BlockSpan {
-                                    start: br.start,
-                                    body_start,
-                                    end: trimmed_end,
-                                });
-                                if let Some(cache) = cache {
-                                    syntax::highlight_code_lines(
-                                        info,
-                                        source,
-                                        br.clone(),
-                                        lines,
-                                        clip_window.as_ref(),
-                                        &mut result,
-                                        cache,
-                                        fence_cache,
-                                    );
-                                }
-                            }
-                            CodeBlockKind::Indented => {
-                                result.suppressed_blocks.push(BlockSpan {
-                                    start: br.start,
-                                    body_start: Some(br.start),
-                                    end: trimmed_end,
-                                });
-                            }
+                        if let Some(CodeBlockKind::Fenced { info, .. }) = node.code_block_kind()
+                            && let Some(cache) = cache
+                            && let Some(lines) = node.code_lines()
+                        {
+                            syntax::highlight_code_lines(
+                                node.id(),
+                                &info,
+                                source,
+                                br,
+                                &lines,
+                                Some(&clamped),
+                                &mut result,
+                                cache,
+                            );
                         }
                     }
-                    BlockKind::HtmlBlock { lines, .. } => {
-                        let trimmed_end = strip_trailing_line_end(source, br.start, br.end);
-                        result.suppressed_blocks.push(BlockSpan {
-                            start: br.start,
-                            body_start: Some(br.start),
-                            end: trimmed_end,
-                        });
-                        content_lines.extend(lines.iter().map(|l| l.range));
+                    SyntaxKind::HtmlBlock => {
+                        if let Some(lines) = node.html_lines_in_range(clip_range) {
+                            content_lines.extend(lines.into_iter().map(|l| l.range));
+                        }
                     }
-                    BlockKind::Table { header, rows, .. } => {
+                    SyntaxKind::Table => {
                         table_depth += 1;
                         result.no_image(br.clone());
-                        if let Some(table_range) = clean_top_level_table_range(source, block) {
+                        if let Some(table_range) = clean_top_level_table_range_node(source, &node) {
                             result.tables.push(table_range);
                         }
                         stack.push(Action::ExitTable);
-                        for row in std::iter::once(header).chain(rows.iter()) {
-                            for cell in &row.cells {
-                                visit_inlines(
-                                    source,
-                                    &cell.inlines,
-                                    false,
-                                    heading_depth,
-                                    table_depth,
-                                    &html_doc,
-                                    &mut html_img_cursor,
-                                    &mut spellable,
-                                    &mut script_candidates,
-                                    &mut result,
-                                );
+                        for row in node.children_overlapping(clip_range) {
+                            if let Some(cells) = row.table_cells() {
+                                for (cell_idx, cell) in cells.iter().enumerate() {
+                                    if cell.range.end() > clamped.start
+                                        && cell.range.start() < clamped.end
+                                        && let Some(inlines) = row.table_cell_inlines(cell_idx)
+                                    {
+                                        visit_inlines(
+                                            tree,
+                                            &inlines,
+                                            &clamped,
+                                            heading_depth,
+                                            table_depth,
+                                            &html_doc,
+                                            &mut html_img_cursor,
+                                            &mut spellable,
+                                            &mut script_candidates,
+                                            &mut result,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
-                    BlockKind::Heading {
-                        level,
-                        style,
-                        marker,
-                        content,
-                        lines,
-                        closing_marker,
-                        attributes,
-                        inlines,
-                    } => {
+                    SyntaxKind::Heading => {
+                        let info = node.heading_info().expect("heading node");
                         heading_depth += 1;
                         result.no_image(br.clone());
-                        match style {
+                        match info.style {
                             HeadingStyle::Atx => {
-                                if let Some(open) = block.atx_opening_range()
-                                    && open.len() > marker.len()
+                                if let Some(open) = info.atx_opening_range()
+                                    && open.len() > info.marker.len()
                                 {
-                                    let close = if closing_marker.is_some() || attributes.is_some()
+                                    let close = if info.closing_marker.is_some()
+                                        || info.attributes.is_some()
                                     {
-                                        let cs = content.end().min(br.end);
+                                        let cs = info.content.end().min(br.end);
                                         (cs < br.end).then_some((cs, br.end))
                                     } else {
                                         None
@@ -277,7 +247,7 @@ pub(super) fn build_index_from_blocks_with_html(
                                     result.push(
                                         br.clone(),
                                         Style::Heading {
-                                            level: level.as_usize(),
+                                            level: info.level.as_usize(),
                                             open_end: open.end(),
                                             close,
                                         },
@@ -285,15 +255,13 @@ pub(super) fn build_index_from_blocks_with_html(
                                 }
                             }
                             HeadingStyle::Setext => {
-                                if !lines.is_empty()
-                                    && let Some(clean) =
-                                        clean_setext_heading(source, *content, *marker)
+                                if info.line_count > 0
+                                    && let Some(clean) = clean_setext_heading(source, &info)
                                 {
-                                    result.setext_underlines.push(clean.underline_start);
                                     result.push(
                                         clean.first_line_start..clean.underline_end,
                                         Style::SetextHeading {
-                                            level: level.as_usize(),
+                                            level: info.level.as_usize(),
                                             content_start: clean.content_start,
                                             content_end: clean.content_end,
                                             underline_start: clean.underline_start,
@@ -304,59 +272,64 @@ pub(super) fn build_index_from_blocks_with_html(
                             }
                         }
                         stack.push(Action::ExitHeading);
-                        content_lines.extend(lines.iter().map(|l| l.range));
-                        visit_inlines(
-                            source,
-                            inlines,
-                            lines.len() > 1,
-                            heading_depth,
-                            table_depth,
-                            &html_doc,
-                            &mut html_img_cursor,
-                            &mut spellable,
-                            &mut script_candidates,
-                            &mut result,
-                        );
+                        if let Some(lines) = node.text_lines_in_range(clip_range) {
+                            content_lines.extend(lines.into_iter().map(|l| l.range));
+                        }
+                        if let Some(inlines) = node.inlines() {
+                            visit_inlines(
+                                tree,
+                                &inlines,
+                                &clamped,
+                                heading_depth,
+                                table_depth,
+                                &html_doc,
+                                &mut html_img_cursor,
+                                &mut spellable,
+                                &mut script_candidates,
+                                &mut result,
+                            );
+                        }
                     }
-                    BlockKind::Paragraph { lines, inlines } => {
-                        content_lines.extend(lines.iter().map(|l| l.range));
-                        visit_inlines(
-                            source,
-                            inlines,
-                            lines.len() > 1,
-                            heading_depth,
-                            table_depth,
-                            &html_doc,
-                            &mut html_img_cursor,
-                            &mut spellable,
-                            &mut script_candidates,
-                            &mut result,
-                        );
+                    SyntaxKind::Paragraph => {
+                        if let Some(lines) = node.text_lines_in_range(clip_range) {
+                            content_lines.extend(lines.into_iter().map(|l| l.range));
+                        }
+                        if let Some(inlines) = node.inlines() {
+                            visit_inlines(
+                                tree,
+                                &inlines,
+                                &clamped,
+                                heading_depth,
+                                table_depth,
+                                &html_doc,
+                                &mut html_img_cursor,
+                                &mut spellable,
+                                &mut script_candidates,
+                                &mut result,
+                            );
+                        }
                     }
-                    BlockKind::BlockQuote {
-                        marker_ranges,
-                        alert,
-                        children,
-                    } => {
+                    SyntaxKind::BlockQuote => {
+                        let alert = node.blockquote_alert();
                         let callout = alert.map(|a| Callout::from_alert(a.kind));
-                        for m in marker_ranges {
-                            let mr = m.start()..m.end();
-                            if clip_overlaps(clip_window.as_ref(), &mr) {
-                                result.push(mr, Style::QuoteBar(callout));
+                        if let Some(markers) = node.blockquote_marker_ranges_in_range(clip_range) {
+                            for m in markers {
+                                result.push(m.start()..m.end(), Style::QuoteBar(callout));
                             }
                         }
                         if let (Some(a), Some(c)) = (alert, callout) {
                             let ar = a.marker.start()..a.marker.end();
-                            if clip_overlaps(clip_window.as_ref(), &ar) {
+                            if clip_overlaps(&clamped, &ar) {
                                 result.push(ar, Style::AlertTag(c));
                             }
                         }
-                        for child in children.iter().rev() {
+                        for child in node.children_overlapping(clip_range).into_iter().rev() {
                             stack.push(Action::Enter(child));
                         }
                     }
-                    BlockKind::List { kind, items, .. } => {
-                        let (is_bullet, start_num) = match *kind {
+                    SyntaxKind::List => {
+                        let info = node.list_info().expect("list node");
+                        let (is_bullet, start_num) = match info.kind {
                             ListKind::Bullet { .. } => (true, 0),
                             ListKind::Ordered { start, .. } => (false, start),
                         };
@@ -368,7 +341,8 @@ pub(super) fn build_index_from_blocks_with_html(
                         } else {
                             None
                         };
-                        for (idx, item) in items.iter().enumerate().rev() {
+                        for item in node.children_overlapping(clip_range).into_iter().rev() {
+                            let idx = item.index_in_parent().unwrap_or(0);
                             stack.push(Action::EnterItem {
                                 item,
                                 bullet_depth: item_b_depth,
@@ -377,29 +351,28 @@ pub(super) fn build_index_from_blocks_with_html(
                             });
                         }
                     }
-                    BlockKind::FootnoteDefinition {
-                        label,
-                        marker_range,
-                        children,
-                        ..
-                    } => {
-                        let mr = marker_range.start()..marker_range.end();
-                        if clip_overlaps(clip_window.as_ref(), &mr) {
-                            result.link(IndexLink::new(mr, None, Target::Reference(label.clone())));
+                    SyntaxKind::FootnoteDefinition => {
+                        if let Some(info) = node.footnote_def_info() {
+                            let mr = info.marker_range.start()..info.marker_range.end();
+                            if clip_overlaps(&clamped, &mr) {
+                                result.link(IndexLink::new(
+                                    mr,
+                                    None,
+                                    Target::Reference(info.label.to_string()),
+                                ));
+                            }
                         }
-                        for child in children.iter().rev() {
+                        for child in node.children_overlapping(clip_range).into_iter().rev() {
                             stack.push(Action::Enter(child));
                         }
                     }
-                    BlockKind::ThematicBreak { .. } => {
-                        result.suppressed_blocks.push(BlockSpan {
-                            start: br.start,
-                            body_start: Some(br.start),
-                            end: br.end,
-                        });
+                    SyntaxKind::ThematicBreak => {
                         result.push(br, Style::Rule);
                     }
-                    BlockKind::LinkDefinition(_) => {}
+                    SyntaxKind::LinkDefinition
+                    | SyntaxKind::Document
+                    | SyntaxKind::ListItem
+                    | SyntaxKind::TableRow => {}
                 }
             }
         }
@@ -412,25 +385,33 @@ pub(super) fn build_index_from_blocks_with_html(
         &mut result,
     );
     super::html::apply_html_elements(
+        tree,
         source,
         &html_doc,
         &content_lines,
         &mut script_candidates,
         &mut result,
     );
-    emit_script_candidates(source, &content_lines, script_candidates, &mut result);
+    emit_script_candidates(
+        tree,
+        source,
+        &clamped,
+        &content_lines,
+        script_candidates,
+        &mut result,
+    );
 
     result.sort_spans();
-    let mut details: Vec<DetailsBlock> =
-        Vec::with_capacity(html_doc.details.len() + usize::from(frontmatter.is_some()));
-    if let Some(fm) = frontmatter {
-        details.push(fm);
+    let mut details = Vec::with_capacity(html_doc.details.len() + 1);
+    if let Some(fm) = tree.frontmatter()
+        && fm.range.end() > clamped.start
+        && fm.range.start() < clamped.end
+    {
+        details.push(frontmatter_details_block(fm));
     }
     details.extend(html_doc.details.into_iter().map(DetailsBlock::from));
     result.details = details;
-    result.has_cross_block_html = html_doc.has_cross_block_html;
-    let spell_scope = clip_window.unwrap_or(0..source.byte_len());
-    result.set_no_spell_from_spellable_in_range(spell_scope, spellable);
+    result.set_no_spell_from_spellable_in_range(clamped, spellable);
     result
 }
 
@@ -440,13 +421,16 @@ pub(super) struct ScriptCandidate {
     pub(super) open: TextRange,
     pub(super) close: TextRange,
     pub(super) kind: Script,
+    pub(super) is_multiline: bool,
+    pub(super) tags_have_line_break: bool,
+    pub(super) contains_image: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn visit_inlines(
-    source: &dyn TextSource,
-    inlines: &[Inline],
-    may_be_multiline: bool,
+    tree: &DocumentTree,
+    inlines: &InlineList,
+    viewport: &Range<usize>,
     heading_depth: usize,
     table_depth: usize,
     html_doc: &HtmlDocument,
@@ -455,8 +439,34 @@ fn visit_inlines(
     script_candidates: &mut Vec<ScriptCandidate>,
     result: &mut Index,
 ) {
-    enum Step<'a> {
-        Enter(&'a Inline),
+    let source = tree.source().as_ref();
+    let total = inlines.len();
+    if total == 0 {
+        return;
+    }
+    // Binary-search top-level inlines so giant paragraphs only visit inlines
+    // overlapping the visible viewport.
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if inlines.get(mid).expect("in bounds").range().end() <= viewport.start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut end_idx = lo;
+    while end_idx < total && inlines.get(end_idx).expect("in bounds").range().start() < viewport.end
+    {
+        end_idx += 1;
+    }
+    if lo >= end_idx {
+        return;
+    }
+
+    enum Step {
+        Enter(InlineNode),
         ExitAutolink,
         ExitImage,
         AppendAlt(&'static str),
@@ -464,7 +474,10 @@ fn visit_inlines(
 
     let mut image_stack: Vec<usize> = Vec::new();
     let mut autolink_depth = 0usize;
-    let mut stack: Vec<Step<'_>> = inlines.iter().rev().map(Step::Enter).collect();
+    let mut stack: Vec<Step> = (lo..end_idx)
+        .rev()
+        .map(|i| Step::Enter(inlines.get(i).expect("in bounds")))
+        .collect();
 
     while let Some(step) = stack.pop() {
         match step {
@@ -478,79 +491,111 @@ fn visit_inlines(
                 append_image_alt(&image_stack, result, text);
             }
             Step::Enter(inl) => {
-                let r = inl.range.start()..inl.range.end();
+                let inl_range = inl.range();
+                let r = inl_range.start()..inl_range.end();
+                let push_all_children = |node: &InlineNode, stack: &mut Vec<Step>| {
+                    for c_idx in (0..node.child_count()).rev() {
+                        stack.push(Step::Enter(node.child(c_idx).expect("child in bounds")));
+                    }
+                };
+                let push_visible_children = |node: &InlineNode, stack: &mut Vec<Step>| {
+                    push_overlapping_inline_children(node, viewport, |child| {
+                        stack.push(Step::Enter(child));
+                    });
+                };
 
                 if !image_stack.is_empty() {
-                    match &inl.kind {
-                        InlineKind::Text => {
+                    let has_active_caption = image_stack.iter().any(|&idx| idx != usize::MAX);
+                    let push_img_children = |node: &InlineNode, stack: &mut Vec<Step>| {
+                        if has_active_caption {
+                            push_all_children(node, stack);
+                        } else {
+                            push_visible_children(node, stack);
+                        }
+                    };
+                    match inl.kind() {
+                        InlineNodeKind::Text => {
                             push_unsuppressed_spellable(r, &html_doc.suppressed_spell, spellable);
-                            append_image_alt(&image_stack, result, &source.slice_range(inl.range));
+                            if has_active_caption {
+                                append_image_alt(
+                                    &image_stack,
+                                    result,
+                                    &source.slice_range(inl_range),
+                                );
+                            }
                         }
-                        InlineKind::Escape { ch } => {
+                        InlineNodeKind::Escape { ch } => {
                             push_unsuppressed_spellable(r, &html_doc.suppressed_spell, spellable);
-                            let mut buf = [0u8; 4];
-                            append_image_alt(&image_stack, result, ch.encode_utf8(&mut buf));
+                            if has_active_caption {
+                                let mut buf = [0u8; 4];
+                                append_image_alt(&image_stack, result, ch.encode_utf8(&mut buf));
+                            }
                         }
-                        InlineKind::Entity { decoded } => {
+                        InlineNodeKind::Entity { decoded } => {
                             push_unsuppressed_spellable(r, &html_doc.suppressed_spell, spellable);
-                            append_image_alt(&image_stack, result, decoded);
+                            if has_active_caption {
+                                append_image_alt(&image_stack, result, decoded);
+                            }
                         }
-                        InlineKind::CodeSpan { value, .. } => {
-                            append_image_alt(&image_stack, result, value);
+                        InlineNodeKind::CodeSpan { value, .. } => {
+                            if has_active_caption {
+                                append_image_alt(&image_stack, result, value);
+                            }
                         }
-                        InlineKind::InlineMath { latex } | InlineKind::DisplayMath { latex } => {
-                            append_image_alt(&image_stack, result, latex);
+                        InlineNodeKind::InlineMath { latex }
+                        | InlineNodeKind::DisplayMath { latex } => {
+                            if has_active_caption {
+                                append_image_alt(&image_stack, result, latex);
+                            }
                         }
-                        InlineKind::SoftBreak | InlineKind::HardBreak { .. } => {
-                            append_image_alt(&image_stack, result, " ");
+                        InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => {
+                            if has_active_caption {
+                                append_image_alt(&image_stack, result, " ");
+                            }
                         }
-                        InlineKind::Superscript { children } => {
+                        InlineNodeKind::Superscript => {
                             // Keep `^` delimiters in image captions because
                             // terminal cells cannot render raised text.
-                            append_image_alt(&image_stack, result, "^");
-                            stack.push(Step::AppendAlt("^"));
-                            for child in children.iter().rev() {
-                                stack.push(Step::Enter(child));
+                            if has_active_caption {
+                                append_image_alt(&image_stack, result, "^");
+                                stack.push(Step::AppendAlt("^"));
                             }
+                            push_img_children(&inl, &mut stack);
                         }
-                        InlineKind::Subscript { children } => {
+                        InlineNodeKind::Subscript => {
                             // Keep `~` delimiters in image captions because
                             // terminal cells cannot render lowered text.
-                            append_image_alt(&image_stack, result, "~");
-                            stack.push(Step::AppendAlt("~"));
-                            for child in children.iter().rev() {
-                                stack.push(Step::Enter(child));
+                            if has_active_caption {
+                                append_image_alt(&image_stack, result, "~");
+                                stack.push(Step::AppendAlt("~"));
                             }
+                            push_img_children(&inl, &mut stack);
                         }
-                        InlineKind::Emphasis { children, .. }
-                        | InlineKind::Strong { children, .. }
-                        | InlineKind::Strikethrough { children, .. }
-                        | InlineKind::Insert { children }
-                        | InlineKind::Highlight { children }
-                        | InlineKind::Link { children, .. } => {
-                            for child in children.iter().rev() {
-                                stack.push(Step::Enter(child));
-                            }
+                        InlineNodeKind::Emphasis { .. }
+                        | InlineNodeKind::Strong { .. }
+                        | InlineNodeKind::Strikethrough { .. }
+                        | InlineNodeKind::Insert
+                        | InlineNodeKind::Highlight
+                        | InlineNodeKind::Link { .. } => {
+                            push_img_children(&inl, &mut stack);
                         }
-                        InlineKind::Image { children, .. } => {
+                        InlineNodeKind::Image { .. } => {
                             image_stack.push(usize::MAX);
                             stack.push(Step::ExitImage);
-                            for child in children.iter().rev() {
-                                stack.push(Step::Enter(child));
-                            }
+                            push_img_children(&inl, &mut stack);
                         }
-                        InlineKind::FootnoteReference { .. } | InlineKind::InlineHtml => {}
+                        InlineNodeKind::FootnoteReference { .. } | InlineNodeKind::InlineHtml => {}
                     }
                     continue;
                 }
 
-                match &inl.kind {
-                    InlineKind::Text => {
+                match inl.kind() {
+                    InlineNodeKind::Text => {
                         if autolink_depth == 0 {
                             push_unsuppressed_spellable(r, &html_doc.suppressed_spell, spellable);
                         }
                     }
-                    InlineKind::Escape { ch } => {
+                    InlineNodeKind::Escape { ch } => {
                         if autolink_depth == 0 {
                             push_unsuppressed_spellable(
                                 r.clone(),
@@ -568,7 +613,7 @@ fn visit_inlines(
                             result.push(r, Style::Escape);
                         }
                     }
-                    InlineKind::Entity { decoded } => {
+                    InlineNodeKind::Entity { decoded } => {
                         if autolink_depth == 0 {
                             push_unsuppressed_spellable(
                                 r.clone(),
@@ -576,13 +621,13 @@ fn visit_inlines(
                                 spellable,
                             );
                         }
-                        if !html_doc.is_image_suppressed(r.start)
-                            && let Some(text) = renderable_entity(source, inl.range, decoded)
+                        if !tree.is_html_image_suppressed(r.start)
+                            && let Some(text) = renderable_entity(source, inl_range, decoded)
                         {
                             result.push(r, Style::Entity(text));
                         }
                     }
-                    InlineKind::HardBreak { backslash } => {
+                    InlineNodeKind::HardBreak { backslash } => {
                         if *backslash
                             && source.byte_at(r.start) == Some(b'\\')
                             && is_standalone_delimiter(source, TextRange::new(r.start, r.start + 1))
@@ -593,73 +638,75 @@ fn visit_inlines(
                             result.push(r.start..r.start + 1, Style::HardBreak);
                         }
                     }
-                    InlineKind::SoftBreak | InlineKind::InlineHtml => {}
-                    InlineKind::Emphasis { children, .. } => {
-                        push_delimited_style(inl, Effects::ITALIC, result);
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                    InlineNodeKind::SoftBreak | InlineNodeKind::InlineHtml => {}
+                    InlineNodeKind::Emphasis { .. } => {
+                        push_delimited_style(&inl, Effects::ITALIC, result);
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Strong { children, .. } => {
-                        push_delimited_style(inl, Effects::BOLD, result);
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                    InlineNodeKind::Strong { .. } => {
+                        push_delimited_style(&inl, Effects::BOLD, result);
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Strikethrough { children, .. } => {
-                        push_delimited_style(inl, Effects::STRIKETHROUGH, result);
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                    InlineNodeKind::Strikethrough { .. } => {
+                        push_delimited_style(&inl, Effects::STRIKETHROUGH, result);
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Insert { children } => {
-                        push_delimited_style(inl, Effects::UNDERLINE, result);
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                    InlineNodeKind::Insert => {
+                        push_delimited_style(&inl, Effects::UNDERLINE, result);
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Highlight { children } => {
-                        push_delimited_style(inl, Effects::INVERT, result);
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                    InlineNodeKind::Highlight => {
+                        push_delimited_style(&inl, Effects::INVERT, result);
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Superscript { children } => {
+                    InlineNodeKind::Superscript => {
                         if let Some((open, close)) = inl.delimiter_ranges() {
+                            let inner = TextRange::new(open.end(), close.start());
                             script_candidates.push(ScriptCandidate {
-                                range: inl.range,
+                                range: inl_range,
                                 open,
                                 close,
                                 kind: Script::Superscript,
+                                is_multiline: inl.is_multiline(),
+                                tags_have_line_break: false,
+                                contains_image: inline_script_contains_rendered_image(
+                                    tree,
+                                    html_doc,
+                                    viewport,
+                                    &inl,
+                                    inner,
+                                    heading_depth,
+                                    table_depth,
+                                ),
                             });
                         }
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Subscript { children } => {
+                    InlineNodeKind::Subscript => {
                         if let Some((open, close)) = inl.delimiter_ranges() {
+                            let inner = TextRange::new(open.end(), close.start());
                             script_candidates.push(ScriptCandidate {
-                                range: inl.range,
+                                range: inl_range,
                                 open,
                                 close,
                                 kind: Script::Subscript,
+                                is_multiline: inl.is_multiline(),
+                                tags_have_line_break: false,
+                                contains_image: inline_script_contains_rendered_image(
+                                    tree,
+                                    html_doc,
+                                    viewport,
+                                    &inl,
+                                    inner,
+                                    heading_depth,
+                                    table_depth,
+                                ),
                             });
                         }
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::CodeSpan { ticks, .. } => {
+                    InlineNodeKind::CodeSpan { ticks, .. } => {
                         if *ticks > 0 && r.len() >= 2 * *ticks {
-                            if may_be_multiline && source.slice_range(inl.range).contains('\n') {
-                                record_multiline_inline_suppression(
-                                    source,
-                                    r.clone(),
-                                    *ticks,
-                                    result,
-                                );
-                            }
                             result.push(
                                 r,
                                 Style::InlineCode {
@@ -669,14 +716,12 @@ fn visit_inlines(
                             );
                         }
                     }
-                    InlineKind::InlineMath { latex } => {
-                        if !html_doc.is_image_suppressed(r.start) {
+                    InlineNodeKind::InlineMath { latex } => {
+                        if !tree.is_html_image_suppressed(r.start) {
                             record_math(
-                                latex.clone(),
+                                latex.to_string(),
                                 false,
-                                inl.range,
-                                may_be_multiline,
-                                source,
+                                inl_range,
                                 heading_depth,
                                 table_depth,
                                 html_doc,
@@ -685,14 +730,12 @@ fn visit_inlines(
                             );
                         }
                     }
-                    InlineKind::DisplayMath { latex } => {
-                        if !html_doc.is_image_suppressed(r.start) {
+                    InlineNodeKind::DisplayMath { latex } => {
+                        if !tree.is_html_image_suppressed(r.start) {
                             record_math(
-                                latex.clone(),
+                                latex.to_string(),
                                 true,
-                                inl.range,
-                                may_be_multiline,
-                                source,
+                                inl_range,
                                 heading_depth,
                                 table_depth,
                                 html_doc,
@@ -701,23 +744,20 @@ fn visit_inlines(
                             );
                         }
                     }
-                    InlineKind::Link {
-                        kind,
-                        label_range,
-                        destination,
-                        children,
-                        ..
+                    InlineNodeKind::Link {
+                        kind, destination, ..
                     } => {
                         let clickable = !matches!(kind, LinkKind::ExtendedAutolink)
-                            || (html_doc.link_href_at(r.start).is_none()
-                                && !html_doc.is_image_suppressed(r.start)
+                            || (tree.html_link_wrap_at(r.start).is_none()
+                                && !tree.is_html_image_suppressed(r.start)
                                 && destination.split_once(':').is_some_and(|(scheme, _)| {
                                     scheme.eq_ignore_ascii_case("http")
                                         || scheme.eq_ignore_ascii_case("https")
                                         || scheme.eq_ignore_ascii_case("mailto")
                                 }));
                         if clickable {
-                            let label = label_range
+                            let label = inl
+                                .link_label_range()
                                 .filter(|lr| !lr.is_empty())
                                 .map(|lr| lr.start()..lr.end());
                             result.link(IndexLink::new(
@@ -735,19 +775,13 @@ fn visit_inlines(
                             autolink_depth += 1;
                             stack.push(Step::ExitAutolink);
                         }
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+                        push_visible_children(&inl, &mut stack);
                     }
-                    InlineKind::Image {
-                        destination,
-                        children,
-                        ..
-                    } => {
-                        if heading_depth > 0
+                    InlineNodeKind::Image { destination, .. } => {
+                        let suppressed = heading_depth > 0
                             || table_depth > 0
-                            || html_doc.is_image_suppressed(r.start)
-                        {
+                            || tree.is_html_image_suppressed(r.start);
+                        if suppressed {
                             image_stack.push(usize::MAX);
                         } else {
                             flush_html_images_before(
@@ -767,16 +801,60 @@ fn visit_inlines(
                             image_stack.push(idx);
                         }
                         stack.push(Step::ExitImage);
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
+                        if suppressed {
+                            push_visible_children(&inl, &mut stack);
+                        } else {
+                            push_all_children(&inl, &mut stack);
                         }
                     }
-                    InlineKind::FootnoteReference { label } => {
-                        result.link(IndexLink::new(r, None, Target::Definition(label.clone())));
+                    InlineNodeKind::FootnoteReference { label } => {
+                        result.link(IndexLink::new(
+                            r,
+                            None,
+                            Target::Definition(label.to_string()),
+                        ));
                     }
                 }
             }
         }
+    }
+}
+
+/// Pushes child inlines of `node` whose byte ranges overlap `range` in reverse
+/// source order (ready for a LIFO traversal stack) using binary search in
+/// `O(log C + overlapping)`.
+pub(super) fn push_overlapping_inline_children(
+    node: &InlineNode,
+    range: &Range<usize>,
+    mut push: impl FnMut(InlineNode),
+) {
+    let count = node.child_count();
+    if count == 0 {
+        return;
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if node.child(mid).expect("child in bounds").range().end() <= range.start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut end_idx = lo;
+    while end_idx < count
+        && node
+            .child(end_idx)
+            .expect("child in bounds")
+            .range()
+            .start()
+            < range.end
+    {
+        end_idx += 1;
+    }
+    for c_idx in (lo..end_idx).rev() {
+        push(node.child(c_idx).expect("child in bounds"));
     }
 }
 
@@ -812,13 +890,14 @@ fn push_unsuppressed_spellable(
 }
 
 fn push_delimited_style(
-    inl: &Inline,
+    inl: &InlineNode,
     modifier: Effects,
     result: &mut Index,
 ) {
     if let Some((open, close)) = inl.delimiter_ranges() {
+        let r = inl.range();
         result.push(
-            inl.range.start()..inl.range.end(),
+            r.start()..r.end(),
             Style::Inline {
                 open: open.len(),
                 close: close.len(),
@@ -828,8 +907,266 @@ fn push_delimited_style(
     }
 }
 
+fn inline_script_contains_rendered_image(
+    tree: &DocumentTree,
+    html_doc: &HtmlDocument,
+    viewport: &Range<usize>,
+    inl: &InlineNode,
+    inner: TextRange,
+    heading_depth: usize,
+    table_depth: usize,
+) -> bool {
+    if heading_depth > 0 || table_depth > 0 || inner.is_empty() {
+        return false;
+    }
+    let has_md = inl.has_image_or_math();
+    let has_html = inl.has_inline_html();
+    if !has_md && !has_html {
+        return false;
+    }
+    if has_md && !tree.html_image_suppression_overlaps(inner) {
+        return true;
+    }
+    if has_md {
+        let mut stack = Vec::new();
+        for i in (0..inl.child_count()).rev() {
+            if let Some(child) = inl.child(i)
+                && child.has_image_or_math()
+            {
+                stack.push(child);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            let r = node.range();
+            match node.kind() {
+                InlineNodeKind::Image { .. } => {
+                    if !tree.is_html_image_suppressed(r.start()) {
+                        return true;
+                    }
+                }
+                InlineNodeKind::InlineMath { latex } => {
+                    if !tree.is_html_image_suppressed(r.start())
+                        && !latex.trim().is_empty()
+                        && r.len() > 2
+                    {
+                        return true;
+                    }
+                }
+                InlineNodeKind::DisplayMath { latex } => {
+                    if !tree.is_html_image_suppressed(r.start())
+                        && !latex.trim().is_empty()
+                        && r.len() > 4
+                    {
+                        return true;
+                    }
+                }
+                InlineNodeKind::Emphasis { .. }
+                | InlineNodeKind::Strong { .. }
+                | InlineNodeKind::Strikethrough { .. }
+                | InlineNodeKind::Superscript
+                | InlineNodeKind::Subscript
+                | InlineNodeKind::Insert
+                | InlineNodeKind::Highlight
+                | InlineNodeKind::Link { .. } => {
+                    for i in (0..node.child_count()).rev() {
+                        if let Some(child) = node.child(i)
+                            && child.has_image_or_math()
+                        {
+                            stack.push(child);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_html {
+        return false;
+    }
+    let idx = html_doc
+        .images
+        .partition_point(|img| img.range.end() <= inner.start());
+    if html_doc
+        .images
+        .get(idx)
+        .is_some_and(|img| img.range.start() < inner.end())
+    {
+        return true;
+    }
+    if inner.start() >= viewport.start && inner.end() <= viewport.end {
+        return false;
+    }
+    tree.has_html_image_in(inner)
+}
+
+/// Resolves any offscreen script candidates (`end <= viewport.start`) that
+/// overlap a cross-viewport script candidate so precedence (`active_end`)
+/// across overlapping HTML `<sup>`/`<sub>` and Markdown `^`/`~` spans is
+/// identical to full-document formatting.
+fn collect_overlapping_prefix_scripts(
+    tree: &DocumentTree,
+    viewport: &Range<usize>,
+    candidates: &mut Vec<ScriptCandidate>,
+) {
+    if !tree.has_html_syntax() {
+        return;
+    }
+    let Some(initial_min) = candidates
+        .iter()
+        .filter(|c| {
+            !(c.open.is_empty() && c.close.is_empty())
+                && c.open.end() < c.close.start()
+                && c.range.start() < viewport.start
+        })
+        .map(|c| c.range.start())
+        .min()
+    else {
+        return;
+    };
+
+    let doc_len = tree.doc_len();
+    let mut earliest = initial_min;
+    loop {
+        let mut next = earliest;
+        if earliest < doc_len {
+            let probe = TextRange::new(earliest, earliest + 1);
+            let probe_html = tree.html_in_range(probe);
+            for style in &probe_html.inline_styles {
+                if matches!(
+                    style.kind,
+                    md_syntax::html::HtmlInlineKind::Superscript
+                        | md_syntax::html::HtmlInlineKind::Subscript
+                ) && style.open_tag.end() < style.close_tag.start()
+                    && style.range.start() < next
+                    && style.range.end() > earliest
+                {
+                    next = style.range.start();
+                }
+            }
+            let leaf = tree.node_at_offset(earliest);
+            if matches!(leaf.kind(), SyntaxKind::Paragraph | SyntaxKind::Heading)
+                && let Some(inlines) = leaf.inlines()
+                && let Some(hit) = inlines.inline_at_offset(earliest)
+            {
+                for anc in hit.ancestors() {
+                    if matches!(
+                        anc.kind(),
+                        InlineNodeKind::Superscript | InlineNodeKind::Subscript
+                    ) && let Some((open, close)) = anc.delimiter_ranges()
+                        && open.end() < close.start()
+                        && anc.range().start() < next
+                        && anc.range().end() > earliest
+                    {
+                        next = anc.range().start();
+                    }
+                }
+            }
+        }
+        if next == earliest {
+            break;
+        }
+        earliest = next;
+    }
+
+    if earliest == initial_min {
+        return;
+    }
+
+    let prefix_range = TextRange::new(earliest, viewport.start);
+    let prefix_html = tree.html_in_range(prefix_range);
+    for style in &prefix_html.inline_styles {
+        if style.range.end() > viewport.start || style.open_tag.end() >= style.close_tag.start() {
+            continue;
+        }
+        let kind = match style.kind {
+            md_syntax::html::HtmlInlineKind::Superscript => Script::Superscript,
+            md_syntax::html::HtmlInlineKind::Subscript => Script::Subscript,
+            _ => continue,
+        };
+        candidates.push(ScriptCandidate {
+            range: style.range,
+            open: style.open_tag,
+            close: style.close_tag,
+            kind,
+            is_multiline: style.inner_has_line_break,
+            tags_have_line_break: style.tags_have_line_break,
+            contains_image: style.inner_has_image_or_math,
+        });
+    }
+
+    // Scripts never cross block boundaries, so every Markdown script in
+    // `earliest..viewport.start` lives in the single leaf block at `earliest`.
+    let leaf = tree.node_at_offset(earliest);
+    let heading_depth = usize::from(leaf.kind() == SyntaxKind::Heading);
+    if matches!(leaf.kind(), SyntaxKind::Paragraph | SyntaxKind::Heading)
+        && let Some(inlines) = leaf.inlines()
+    {
+        let prefix_std = earliest..viewport.start;
+        let total = inlines.len();
+        let mut lo = 0usize;
+        let mut hi = total;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if inlines.get(mid).expect("in bounds").range().end() <= earliest {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut end_idx = lo;
+        while end_idx < total
+            && inlines.get(end_idx).expect("in bounds").range().start() < viewport.start
+        {
+            end_idx += 1;
+        }
+        let mut stack: Vec<InlineNode> = (lo..end_idx)
+            .rev()
+            .map(|i| inlines.get(i).expect("in bounds"))
+            .collect();
+        while let Some(inl) = stack.pop() {
+            if matches!(inl.kind(), InlineNodeKind::Image { .. }) {
+                continue;
+            }
+            if matches!(
+                inl.kind(),
+                InlineNodeKind::Superscript | InlineNodeKind::Subscript
+            ) && inl.range().end() <= viewport.start
+                && let Some((open, close)) = inl.delimiter_ranges()
+                && open.end() < close.start()
+            {
+                let inner = TextRange::new(open.end(), close.start());
+                let kind = if matches!(inl.kind(), InlineNodeKind::Superscript) {
+                    Script::Superscript
+                } else {
+                    Script::Subscript
+                };
+                candidates.push(ScriptCandidate {
+                    range: inl.range(),
+                    open,
+                    close,
+                    kind,
+                    is_multiline: inl.is_multiline(),
+                    tags_have_line_break: false,
+                    contains_image: inline_script_contains_rendered_image(
+                        tree,
+                        &prefix_html,
+                        &prefix_std,
+                        &inl,
+                        inner,
+                        heading_depth,
+                        0,
+                    ),
+                });
+            }
+            push_overlapping_inline_children(&inl, &prefix_std, |child| stack.push(child));
+        }
+    }
+}
+
 fn emit_script_candidates(
+    tree: &DocumentTree,
     source: &dyn TextSource,
+    viewport: &Range<usize>,
     content_lines: &[TextRange],
     mut candidates: Vec<ScriptCandidate>,
     result: &mut Index,
@@ -837,6 +1174,7 @@ fn emit_script_candidates(
     if candidates.is_empty() {
         return;
     }
+    collect_overlapping_prefix_scripts(tree, viewport, &mut candidates);
     candidates.sort_by_key(|c| (c.range.start(), Reverse(c.range.end())));
     let mut active_end = 0usize;
     for cand in candidates {
@@ -847,19 +1185,22 @@ fn emit_script_candidates(
         {
             continue;
         }
-        let inner = TextRange::new(cand.open.end(), cand.close.start());
-        if has_image_in(&result.images, inner) {
+        if cand.contains_image {
             // Reserve the outer span so nested scripts inside an image-bearing
             // script stay literal rather than rendering independently.
             active_end = cand.range.end();
             continue;
         }
-        let hide_delimiters = !has_line_break(source, cand.open)
-            && !has_line_break(source, cand.close)
+        active_end = cand.range.end();
+        if cand.range.end() <= viewport.start {
+            continue;
+        }
+        let inner = TextRange::new(cand.open.end(), cand.close.start());
+        let hide_delimiters = !cand.tags_have_line_break
             && is_standalone_delimiter(source, cand.open)
             && is_standalone_delimiter(source, cand.close);
         let range = cand.range.start()..cand.range.end();
-        if !has_line_break(source, inner) {
+        if !cand.is_multiline {
             result.push(
                 range,
                 Style::Script {
@@ -882,31 +1223,31 @@ fn emit_script_candidates(
             // Clip multiline script styling to container-stripped content lines
             // so continuation prefixes (blockquote bars, list indentation,
             // footnotes) stay at baseline height.
-            for_each_content_segment(source, content_lines, inner.start()..inner.end(), |seg| {
+            for_each_content_segment(content_lines, inner.start()..inner.end(), true, |seg| {
                 result.push(seg, Style::ScriptRun(cand.kind));
             });
         }
-        active_end = cand.range.end();
     }
 }
 
 /// Yields each non-empty subrange of `range` that lies inside a
 /// container-stripped content line.
 ///
-/// Single-line ranges are yielded directly so elements inside blocks that do
-/// not populate `content_lines` (such as single-line table cells) keep
-/// working. Every multiline HTML element, script, or image comes from an
-/// `HtmlBlock`, `Paragraph`, or `Heading`, which all populate `content_lines`.
+/// Single-line ranges (`!is_multiline`) are yielded directly so elements inside
+/// blocks that do not populate `content_lines` (such as single-line table
+/// cells) keep working without reading source bytes. Every multiline HTML
+/// element, script, or image comes from an `HtmlBlock`, `Paragraph`, or
+/// `Heading`, which all populate `content_lines`.
 pub(super) fn for_each_content_segment(
-    source: &dyn TextSource,
     content_lines: &[TextRange],
     range: Range<usize>,
+    is_multiline: bool,
     mut f: impl FnMut(Range<usize>),
 ) {
     if range.is_empty() {
         return;
     }
-    if !has_line_break(source, TextRange::new(range.start, range.end)) {
+    if !is_multiline {
         f(range);
         return;
     }
@@ -950,23 +1291,6 @@ pub(super) fn for_each_unsuppressed_segment(
     if cur < range.end {
         f(cur..range.end);
     }
-}
-
-pub(super) fn has_line_break(
-    source: &dyn TextSource,
-    range: TextRange,
-) -> bool {
-    source.slice_range(range).contains(['\n', '\r'])
-}
-
-pub(super) fn has_image_in(
-    images: &[Image],
-    inner: TextRange,
-) -> bool {
-    let idx = images.partition_point(|img| img.range.end <= inner.start());
-    images
-        .get(idx)
-        .is_some_and(|img| img.range.start < inner.end())
 }
 
 pub(super) fn is_clean_lf_line(
@@ -1075,10 +1399,10 @@ fn is_grapheme_boundary_in_source(
 }
 
 fn clip_overlaps(
-    clip: Option<&Range<usize>>,
+    clip: &Range<usize>,
     range: &Range<usize>,
 ) -> bool {
-    clip.is_none_or(|w| range.end > w.start && range.start < w.end)
+    range.end > clip.start && range.start < clip.end
 }
 
 fn append_image_alt(
@@ -1094,34 +1418,11 @@ fn append_image_alt(
     }
 }
 
-fn record_multiline_inline_suppression(
-    source: &dyn TextSource,
-    range: Range<usize>,
-    delim_width: usize,
-    result: &mut Index,
-) {
-    let start = range.start + delim_width;
-    let end = line_content_end_after(source, range.end);
-    if let Some(prev) = result.suppressed_blocks.last_mut()
-        && prev.end >= start
-    {
-        prev.end = prev.end.max(end);
-    } else {
-        result.suppressed_blocks.push(BlockSpan {
-            start,
-            body_start: Some(start),
-            end,
-        });
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn record_math(
     latex: String,
     display: bool,
     range: TextRange,
-    may_be_multiline: bool,
-    source: &dyn TextSource,
     heading_depth: usize,
     table_depth: usize,
     html_doc: &HtmlDocument,
@@ -1133,9 +1434,6 @@ fn record_math(
         return;
     }
     let r = range.start()..range.end();
-    if may_be_multiline && source.slice_range(range).contains('\n') {
-        record_multiline_inline_suppression(source, r.clone(), delim_width, result);
-    }
     result.push(r.clone(), Style::Math { display });
     if heading_depth == 0 && table_depth == 0 {
         flush_html_images_before(&html_doc.images, html_img_cursor, r.start, result);
@@ -1146,29 +1444,19 @@ fn record_math(
     }
 }
 
-pub(super) fn clean_top_level_table_range(
+pub(super) fn clean_top_level_table_range_node(
     source: &dyn TextSource,
-    block: &Block,
+    node: &SyntaxNode,
 ) -> Option<Range<usize>> {
-    if !matches!(block.kind, BlockKind::Table { .. }) {
+    if node.kind() != SyntaxKind::Table || node.table_has_bare_cr() != Some(false) {
         return None;
     }
-    let start = line_start_source(source, block.range.start());
-    if !source
-        .slice_range(TextRange::new(start, block.range.start()))
-        .trim()
-        .is_empty()
-    {
+    let range = node.range();
+    let start = line_start_source(source, range.start());
+    if !(start..range.start()).all(|i| source.byte_at(i).is_some_and(|b| b.is_ascii_whitespace())) {
         return None;
     }
-    let raw = source.slice_range(block.range);
-    if raw
-        .split_inclusive('\n')
-        .any(|line| line.trim_end_matches("\r\n").contains('\r'))
-    {
-        return None;
-    }
-    let end = block.range.start() + raw.trim_end_matches(['\r', '\n']).len();
+    let end = strip_trailing_line_end(source, range.start(), range.end());
     Some(start..end)
 }
 
@@ -1197,26 +1485,22 @@ pub(super) struct CleanSetext {
 
 pub(super) fn clean_setext_heading(
     source: &dyn TextSource,
-    content: TextRange,
-    marker: TextRange,
+    info: &md_syntax::HeadingInfo,
 ) -> Option<CleanSetext> {
+    // Reject any bare `\r` (not followed by `\n`) inside the heading body so
+    // Setext layout stays aligned with LF-delimited wrapper rows without
+    // rescanning the body on each redraw.
+    if info.has_bare_cr {
+        return None;
+    }
+    let content = info.content;
+    let marker = info.marker;
     let first_line_start = lf_line_start_strict(source, content.start())?;
     let underline_start = lf_line_start_strict(source, marker.start())?;
     if underline_start <= content.end() {
         return None;
     }
     let (underline_end, underline_full_end) = lf_line_end_strict(source, marker.end())?;
-    // Reject any bare `\r` (not followed by `\n`) inside the heading so
-    // Setext layout stays aligned with LF-delimited wrapper rows.
-    let body = source.slice_range(TextRange::new(first_line_start, underline_end));
-    let bytes = body.as_bytes();
-    if bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
-    {
-        return None;
-    }
     Some(CleanSetext {
         first_line_start,
         content_start: content.start(),
@@ -1259,40 +1543,6 @@ fn lf_line_end_strict(
         }
     }
     Some((len, len))
-}
-
-pub(super) fn line_content_end_after(
-    source: &dyn TextSource,
-    offset: usize,
-) -> usize {
-    let len = source.byte_len();
-    let mut i = offset.min(len);
-    while i < len {
-        if source.byte_at(i) == Some(b'\n') {
-            break;
-        }
-        i += 1;
-    }
-    if i > offset && source.byte_at(i - 1) == Some(b'\r') {
-        i - 1
-    } else {
-        i
-    }
-}
-
-pub(super) fn line_full_end_after(
-    source: &dyn TextSource,
-    offset: usize,
-) -> usize {
-    let len = source.byte_len();
-    if offset >= len {
-        return len;
-    }
-    match source.byte_at(offset) {
-        Some(b'\r') if source.byte_at(offset + 1) == Some(b'\n') => offset + 2,
-        Some(b'\n' | b'\r') => offset + 1,
-        _ => offset,
-    }
 }
 
 pub(super) fn strip_trailing_line_end(
@@ -1339,10 +1589,10 @@ mod tests {
         };
         let render = |editor: &mut crate::editor::Editor| -> Vec<String> {
             let tab = &mut editor.tabs[0];
-            let index = tab.document.preview(&mut editor.syntax);
+            let tree = tab.document.tree();
             let window = view.window_with_state(
                 &tab.document.text,
-                index,
+                tree,
                 tab.selection.cursor,
                 tab.stable_image_preview.as_ref(),
                 &tab.details_open,
@@ -1353,7 +1603,7 @@ mod tests {
             };
             let page = view.page_with_state(
                 &window,
-                index,
+                tree,
                 tab.selection,
                 Default::default(),
                 None,
@@ -1428,12 +1678,10 @@ mod tests {
         // on local edits.
         let mid = "intro\n\n---\n\nmiddle\n\n---\n\nend";
         let mut doc = Document::new(mid.into());
-        let mut syntax = Default::default();
-        let _ = doc.preview(&mut syntax);
+        let _ = doc.tree();
         let edit_at = mid.find("middle").unwrap();
         doc.replace(Selection::at(edit_at), edit_at..edit_at, "x", None);
-        let idx = doc.preview(&mut syntax);
-        assert!(idx.details_blocks().is_empty());
+        assert!(crate::markdown::details_blocks(doc.tree()).is_empty());
     }
 
     #[test]
@@ -1527,14 +1775,21 @@ mod tests {
         assert!(!match_revealed.formats[inline_range.end - 1].is_hidden());
 
         let mut inc_doc = Document::new("Intro\n\nValue $x^2$ here.\n\nOutro".into());
-        let _ = inc_doc.preview(&mut cache);
+        let _ = inc_doc.tree();
         let pos = inc_doc.source().find("x^2").unwrap();
         inc_doc.replace(Selection::at(pos), pos..pos + 3, "y^3", None);
-        let updated = inc_doc.preview(&mut cache);
         let src = inc_doc.source().to_owned();
-        let updated_md = updated
-            .window(0..src.len())
-            .formats(&src, 0..src.len(), usize::MAX, None);
+        let updated_md = crate::markdown::viewport_markdown(
+            inc_doc.tree(),
+            &src,
+            0..src.len(),
+            usize::MAX,
+            usize::MAX,
+            None,
+            false,
+            Some(&cache),
+            &crate::theme::DEFAULT_THEME,
+        );
         assert_eq!(
             updated_md.images[0].kind,
             ImageKind::Math {
@@ -1698,49 +1953,39 @@ mod tests {
 
     #[test]
     fn incremental_html_suppression_links_source_order_and_trailing_cr_image() {
-        use crop::Rope;
-
-        use crate::markdown::Preview;
         use crate::markdown::SyntaxCache;
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
-        let mut cache = SyntaxCache::default();
+        let cache = SyntaxCache::default();
+        let fmt_doc = |doc: &Document, range: std::ops::Range<usize>| {
+            let src = doc.source();
+            crate::markdown::viewport_markdown(
+                doc.tree(),
+                &src[range.clone()],
+                range,
+                usize::MAX,
+                usize::MAX,
+                None,
+                false,
+                Some(&cache),
+                &crate::theme::DEFAULT_THEME,
+            )
+        };
 
         // Incremental edit inserting an unclosed `<script>` hides later images.
         let mut document = Document::new("Intro\n\n<img src=\"photo.png\">\n\nTail".into());
-        let before = document.preview(&mut cache);
-        let before_src = document.source().to_owned();
-        let before_md = before.window(0..before_src.len()).formats(
-            &before_src,
-            0..before_src.len(),
-            usize::MAX,
-            None,
-        );
+        let before_md = fmt_doc(&document, 0..document.text.byte_len());
         assert_eq!(before_md.images.len(), 1);
 
         document.replace(Selection::at(5), 5..5, " <script>", None);
-        let after = document.preview(&mut cache);
-        let after_src = document.source().to_owned();
-        let after_md = after.window(0..after_src.len()).formats(
-            &after_src,
-            0..after_src.len(),
-            usize::MAX,
-            None,
-        );
+        let after_md = fmt_doc(&document, 0..document.text.byte_len());
         assert!(after_md.images.is_empty());
 
         // Incrementally closing `<a href="#title">` removes the inherited link.
         let mut linked_doc =
             Document::new("<a href=\"#title\">\n\n<img src=\"photo.png\">\n\nTail".into());
-        let linked_before = linked_doc.preview(&mut cache);
-        let linked_before_src = linked_doc.source().to_owned();
-        let linked_before_md = linked_before.window(0..linked_before_src.len()).formats(
-            &linked_before_src,
-            0..linked_before_src.len(),
-            usize::MAX,
-            None,
-        );
+        let linked_before_md = fmt_doc(&linked_doc, 0..linked_doc.text.byte_len());
         assert_eq!(linked_before_md.images.len(), 1);
         assert_eq!(linked_before_md.links.len(), 1);
         assert_eq!(
@@ -1750,14 +1995,7 @@ mod tests {
 
         let open_end = "<a href=\"#title\">".len();
         linked_doc.replace(Selection::at(open_end), open_end..open_end, "</a>", None);
-        let closed = linked_doc.preview(&mut cache);
-        let closed_src = linked_doc.source().to_owned();
-        let closed_md = closed.window(0..closed_src.len()).formats(
-            &closed_src,
-            0..closed_src.len(),
-            usize::MAX,
-            None,
-        );
+        let closed_md = fmt_doc(&linked_doc, 0..linked_doc.text.byte_len());
         assert_eq!(closed_md.images.len(), 1);
         assert!(closed_md.links.is_empty());
 
@@ -1772,17 +2010,11 @@ mod tests {
              alt=\"Second\">\n<img src=\"third.png\" alt=\"Third\">\n</a>\n</div>\n",
         );
         let doc_shared = Document::new(source.clone());
-        let preview = doc_shared.preview(&mut cache);
         let top_end = source.find("<p>filler line 0").unwrap();
-        let top_md = preview
-            .window(0..top_end)
-            .formats(&source, 0..top_end, usize::MAX, None);
+        let top_md = fmt_doc(&doc_shared, 0..top_end);
         assert_eq!(top_md.images.len(), 1);
         assert_eq!(top_md.images[0].file_src(), "first.png");
-        let full_md =
-            preview
-                .window(0..source.len())
-                .formats(&source, 0..source.len(), usize::MAX, None);
+        let full_md = fmt_doc(&doc_shared, 0..source.len());
         assert_eq!(full_md.images.len(), 3);
         assert_eq!(full_md.links.len(), 2);
         match (&full_md.links[0].target, &full_md.links[1].target) {
@@ -1797,10 +2029,8 @@ mod tests {
         // covering both inline images without duplicate per-image links.
         let inline_imgs =
             "<a href=\"https://example.com/inline\"><img src=\"a.png\"><img src=\"b.png\"></a>";
-        let inline_md = Document::new(inline_imgs.into())
-            .preview(&mut cache)
-            .window(0..inline_imgs.len())
-            .formats(inline_imgs, 0..inline_imgs.len(), usize::MAX, None);
+        let inline_doc = Document::new(inline_imgs.into());
+        let inline_md = fmt_doc(&inline_doc, 0..inline_imgs.len());
         assert_eq!(inline_md.images.len(), 2);
         assert_eq!(inline_md.links.len(), 1);
         assert_eq!(
@@ -1811,24 +2041,16 @@ mod tests {
         // Cross-block CDATA updates incrementally in place on trailing edits.
         let cdata_src =
             "<svg>\n<![CDATA[\n\n<img src='hide.png'>\n\n]]>\n</svg>\n\n![other](second.png)";
-        let mut cdata_preview = Preview::new(cdata_src, &mut cache);
-        let cdata_before = Rope::from(cdata_src);
+        let mut cdata_doc = Document::new(cdata_src.into());
+        let _ = cdata_doc.tree();
         let edit_pos = cdata_src.find("second.png").unwrap();
-        let mut cdata_after = cdata_before.clone();
-        cdata_after.replace(edit_pos..edit_pos + "second.png".len(), "third.png");
-        assert!(cdata_preview.update(
-            &cdata_before,
-            &cdata_after,
+        cdata_doc.replace(
+            Selection::at(edit_pos),
             edit_pos..edit_pos + "second.png".len(),
-            "third.png".len(),
-        ));
-        let cdata_updated = cdata_after.to_string();
-        let cdata_md = cdata_preview.window(0..cdata_updated.len()).formats(
-            &cdata_updated,
-            0..cdata_updated.len(),
-            usize::MAX,
+            "third.png",
             None,
         );
+        let cdata_md = fmt_doc(&cdata_doc, 0..cdata_doc.text.byte_len());
         assert_eq!(
             cdata_md
                 .images

@@ -20,22 +20,37 @@ mod format;
 mod html;
 mod index;
 mod list_selection;
-mod preview;
+mod query;
 mod selection;
 mod syntax;
 
 pub(crate) use common::OwnedRopeSource;
-pub(crate) use common::RopeSource;
+pub(crate) use common::frontmatter_end;
 pub(crate) use common::md_syntax_options;
 pub(crate) use common::md_syntax_options_no_frontmatter;
 pub use details::DetailsBlock;
 pub use details::is_details_open;
-pub(crate) use index::frontmatter_end;
 #[cfg(test)]
-pub use index::parse;
+pub(crate) use index::parse;
+#[cfg(test)]
+pub(crate) fn test_tree(text: &str) -> DocumentTree {
+    DocumentTree::from_str(text, md_syntax_options())
+}
 pub use list_selection::list_item_selection_bounds_at;
 pub use md_syntax::TaskState;
-pub use preview::Preview;
+pub use query::code_block_width;
+pub use query::details_at;
+pub use query::details_blocks;
+pub use query::extra_details_lines_ending_in;
+pub use query::extra_details_lines_starting_in;
+pub use query::extra_image_lines_ending_in;
+pub use query::extra_image_lines_starting_in;
+pub use query::extra_setext_lines_in;
+pub use query::image_at;
+pub use query::rendered_word_range;
+pub use query::resolve_hidden_selection;
+pub use query::table_at;
+pub use query::viewport_markdown;
 pub use syntax::SyntaxCache;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -474,6 +489,7 @@ pub struct Markdown {
     pub code_blocks: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
     pub hidden_lines: Vec<Range<usize>>,
+    pub no_spell: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,26 +599,16 @@ pub enum BlockContext {
     Suppressed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BlockSpan {
-    pub start: usize,
-    pub body_start: Option<usize>,
-    pub end: usize,
-}
-
 #[derive(Default)]
-pub struct Index {
+pub(crate) struct Index {
     spans: Vec<Span>,
     links: Vec<IndexLink>,
     images: Vec<Image>,
     no_images: Vec<Range<usize>>,
     no_spell: Vec<Range<usize>>,
-    pub(crate) suppressed_blocks: Vec<BlockSpan>,
-    pub(crate) setext_underlines: Vec<usize>,
     pub tables: Vec<Range<usize>>,
     pub code_blocks: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
-    pub(crate) has_cross_block_html: bool,
 }
 
 impl Index {
@@ -611,6 +617,7 @@ impl Index {
         self.spans.len()
     }
 
+    #[cfg(test)]
     pub fn no_spell(&self) -> &[Range<usize>] {
         &self.no_spell
     }
@@ -630,27 +637,6 @@ impl Index {
         } else {
             self.no_images.push(range);
         }
-    }
-
-    fn push_no_spell(
-        &mut self,
-        range: Range<usize>,
-    ) {
-        if range.is_empty() {
-            return;
-        }
-        if let Some(last) = self.no_spell.last_mut()
-            && range.start >= last.start
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            self.no_spell.push(range);
-        }
-    }
-
-    fn finalize_no_spell(&mut self) {
-        merge_ranges(&mut self.no_spell);
     }
 
     fn finalize_no_images(&mut self) {

@@ -948,8 +948,7 @@ mod tests {
         // separator after a details block must be consumed rather than
         // rendered as `?` or a spurious row.
         let cr_details = "intro\r\r<details>\r<summary>X</summary>\rbody\r</details>\rtail";
-        let mut cache = SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(cr_details, &mut cache);
+        let preview = crate::markdown::test_tree(cr_details);
         let view = crate::layout::View {
             width: 80,
             height: 10,
@@ -968,7 +967,7 @@ mod tests {
             "<details>\r<summary>A</summary>\rbody1\r</details>\r",
             "<details>\r<summary>B</summary>\rbody2\r</details>",
         );
-        let adj_prev = crate::markdown::Preview::new(adj_cr_details, &mut cache);
+        let adj_prev = crate::markdown::test_tree(adj_cr_details);
         let adj_rope = crop::Rope::from(adj_cr_details);
         let adj_win = view.window(&adj_rope, &adj_prev, 0);
         let adj_page = view.page(&adj_win, &adj_prev, Selection::at(0), Default::default());

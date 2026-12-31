@@ -15,9 +15,11 @@ use super::green::GreenInlineSpans;
 use super::green::GreenInlines;
 use super::green::GreenKind;
 use super::green::GreenNode;
+use super::green::InlineFlags;
 use super::green::InlineNodeKind;
 use super::green::NO_INLINE_INDEX;
 use super::green::NodeId;
+use super::green::SlotMeta;
 use super::green::TreeContext;
 use super::green::resolve_leaf_inlines;
 use super::green::resolve_table_row_inlines;
@@ -77,6 +79,11 @@ pub struct HeadingInfo {
     pub content: TextRange,
     pub closing_marker: Option<TextRange>,
     pub attributes: Option<HeadingAttributes>,
+    /// Number of logical content lines in this heading (`O(1)`).
+    pub line_count: usize,
+    /// True when the heading's `content.start()..marker.end()` span contains
+    /// a bare `\r` not followed by `\n` (`O(1)`).
+    pub has_bare_cr: bool,
 }
 
 impl HeadingInfo {
@@ -587,7 +594,20 @@ impl SyntaxNode {
             content: h.content.offset_by(base),
             closing_marker: h.closing_marker.map(|r| r.offset_by(base)),
             attributes,
+            line_count: h.lines.len(),
+            has_bare_cr: h.has_bare_cr,
         })
+    }
+
+    /// Returns the number of `TextLine` entries for a `Paragraph` or `Heading`
+    /// in `O(1)` without allocating.
+    #[inline]
+    pub fn text_line_count(&self) -> Option<usize> {
+        match &self.inner.green.kind {
+            GreenKind::Paragraph { lines, .. } => Some(lines.len()),
+            GreenKind::Heading(h) => Some(h.lines.len()),
+            _ => None,
+        }
     }
 
     /// Returns all `TextLine` entries with absolute byte ranges for a
@@ -879,6 +899,17 @@ impl SyntaxNode {
             return None;
         };
         Some(t.delimiter_range.offset_by(self.inner.base))
+    }
+
+    /// Returns true when any line break inside this `Table` is a bare `\r`
+    /// (not followed by `\n`) in `O(1)` via the table's `SumTree` summary.
+    pub fn table_has_bare_cr(&self) -> Option<bool> {
+        let GreenKind::Table(t) = &self.inner.green.kind else {
+            return None;
+        };
+        let cr_bits =
+            SlotMeta::TABLE_ROW_BODY_HAS_BARE_CR.union(SlotMeta::TABLE_ROW_GAP_HAS_BARE_CR);
+        Some(t.tail_has_bare_cr || t.rows.summary().meta.intersects(cr_bits))
     }
 
     /// Returns the header `TableRow` child of a `Table` in `O(log N)`.
@@ -1619,6 +1650,13 @@ impl InlineList {
         }
     }
 
+    /// Returns true if any inline in this list is an `Image`, `InlineMath`, or
+    /// `DisplayMath` node in `O(1)`.
+    #[inline]
+    pub fn has_image_or_math(&self) -> bool {
+        self.green.has_image_or_math
+    }
+
     /// Returns the deepest [`InlineNode`] touching `offset` in
     /// `O(log M * depth)`.
     pub fn inline_at_offset(
@@ -1731,6 +1769,27 @@ impl InlineNode {
     #[inline]
     fn entry(&self) -> &GreenInlineEntry {
         &self.green.entries[self.index as usize]
+    }
+
+    /// Returns true when this inline's byte range spans a line break (`\n` or
+    /// `\r`) in `O(1)`.
+    #[inline]
+    pub fn is_multiline(&self) -> bool {
+        self.entry().flags.contains(InlineFlags::HAS_LINE_BREAK)
+    }
+
+    /// Returns true when this inline or any descendant is an `Image`,
+    /// non-empty `InlineMath`, or non-empty `DisplayMath` in `O(1)`.
+    #[inline]
+    pub fn has_image_or_math(&self) -> bool {
+        self.entry().flags.contains(InlineFlags::HAS_IMAGE_OR_MATH)
+    }
+
+    /// Returns true when this inline or any non-image-alt descendant is an
+    /// `InlineHtml` node in `O(1)`.
+    #[inline]
+    pub fn has_inline_html(&self) -> bool {
+        self.entry().flags.contains(InlineFlags::HAS_INLINE_HTML)
     }
 
     #[inline]

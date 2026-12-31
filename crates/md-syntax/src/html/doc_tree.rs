@@ -22,7 +22,9 @@ use super::HtmlDocument;
 use super::HtmlScanner;
 use super::LocalEntryState;
 use super::ScanScope;
+use super::analyze::finalize_html_block_elements;
 use super::analyze::finalize_html_block_headings;
+use super::analyze::finalize_text_block_elements;
 use super::analyze::standalone_html_line;
 use super::analyze::standalone_text_line;
 use super::analyze::visit_inline_html_region;
@@ -55,10 +57,10 @@ use crate::doc_tree::green::GreenNode;
 use crate::source::TextSource;
 use crate::span::TextRange;
 
-/// Minimum byte length before a Set B `HtmlBlock` caches its own
-/// [`IndexedHtml`] on [`crate::doc_tree::green::TreeContext`] so repeated
-/// narrow viewport queries inside large local-only HTML blocks perform zero
-/// source reads.
+/// Minimum byte length before a Set B HTML leaf (`HtmlBlock`, `Paragraph`,
+/// `Heading`, or `TableRow`) caches its own [`IndexedHtml`] on
+/// [`crate::doc_tree::green::TreeContext`] so repeated narrow viewport queries
+/// inside large local-only blocks perform zero source reads.
 const LARGE_LOCAL_HTML_BLOCK_BYTES: usize = 4096;
 
 /// Static max-end segment tree over a `start`-sorted slice of ranges, enabling
@@ -350,6 +352,159 @@ pub(crate) fn analyze_tree_html_in_range(
     let local = scan_local_viewport(root, viewport, Some(index));
     merge_local_into_doc(&mut doc, local);
     doc
+}
+
+/// Returns true if any rendered HTML `<img>` overlaps `range` without
+/// allocating a sliced [`HtmlDocument`] when cached indexes already cover
+/// `range`.
+pub(crate) fn analyze_tree_html_has_image_in_range(
+    root: &SyntaxNode,
+    range: TextRange,
+) -> bool {
+    if range.is_empty() || !root.content_flags().contains(ContentFlags::MAY_HAVE_HTML) {
+        return false;
+    }
+    let has_img = |images: &[super::HtmlImage]| {
+        let i = images.partition_point(|img| img.range.end() <= range.start());
+        images
+            .get(i)
+            .is_some_and(|img| img.range.start() < range.end())
+    };
+    if let Some(full) = root.ctx().html_doc.get() {
+        return has_img(&full.doc.images);
+    }
+    let index = if root
+        .content_flags()
+        .contains(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML)
+    {
+        let idx = root
+            .ctx()
+            .cross_block_index
+            .get_or_init(|| Arc::new(build_cross_block_index(root)));
+        if has_img(&idx.indexed.doc.images) {
+            return true;
+        }
+        if !root
+            .content_flags()
+            .contains(ContentFlags::HAS_LOCAL_ONLY_HTML)
+        {
+            return false;
+        }
+        Some(idx)
+    } else {
+        None
+    };
+
+    let Some(bounds) = root_bounds(root) else {
+        return false;
+    };
+    let req_flag = if index.is_some() {
+        ContentFlags::HAS_LOCAL_ONLY_HTML
+    } else {
+        ContentFlags::MAY_HAVE_HTML
+    };
+    let clamped_start = range.start().max(bounds.start());
+    let clamped_end = range.end().min(bounds.end());
+    if clamped_start >= clamped_end {
+        return false;
+    }
+    let suppressed = index.map(|idx| idx.indexed.doc.suppressed_images.as_slice());
+    if suppressed.is_some_and(|s| is_covered_by_suppressed(s, clamped_start, clamped_end)) {
+        return false;
+    }
+
+    let source: &dyn TextSource = root.ctx().source.as_ref();
+    let mut html_spans_buf: Vec<(TextRange, usize)> = Vec::new();
+    let mut stack: Vec<(SyntaxNode, usize)> =
+        vec![(root.clone(), initial_child_index(root, range))];
+
+    while let Some((node, next_idx)) = stack.pop() {
+        let Some(tree) = node.green().child_tree() else {
+            continue;
+        };
+        let total = tree.len();
+        if next_idx >= total {
+            continue;
+        }
+        let container_base = node.base();
+        let found = tree.find_first_with_prefix_from(
+            next_idx,
+            |prefix, summary| {
+                let sub_start = container_base + prefix.byte_len;
+                if sub_start >= range.end() || !summary.flags.contains(req_flag) {
+                    return false;
+                }
+                let sub_end = sub_start + summary.byte_len;
+                !suppressed.is_some_and(|s| is_covered_by_suppressed(s, sub_start, sub_end))
+            },
+            |prefix, slot| {
+                let item_start = container_base + prefix.byte_len + slot.lead_gap;
+                if item_start >= range.end() || !slot.node.flags.contains(req_flag) {
+                    return false;
+                }
+                let item_end = item_start + slot.node.byte_len;
+                !suppressed.is_some_and(|s| is_covered_by_suppressed(s, item_start, item_end))
+            },
+        );
+        let Some((found_idx, prefix, slot)) = found else {
+            continue;
+        };
+        if found_idx + 1 < total {
+            stack.push((node.clone(), found_idx + 1));
+        }
+        let child_base = container_base + prefix.byte_len + slot.lead_gap;
+        let child = node.make_child(found_idx, child_base, Arc::clone(&slot.node));
+        let child_range = child.range();
+        if !child_range.overlaps(range) {
+            continue;
+        }
+        if child.green().child_tree().is_some() {
+            let child_start = initial_child_index(&child, range);
+            stack.push((child, child_start));
+            continue;
+        }
+        let state = if let Some(idx) = index {
+            if idx.contains_leaf(child_range.start()) {
+                continue;
+            }
+            let st = idx.state_before(child_range.start());
+            if st.is_some_and(|s| s.suppressed) {
+                continue;
+            }
+            st
+        } else {
+            None
+        };
+        if matches!(
+            child.green().kind,
+            GreenKind::HtmlBlock { .. }
+                | GreenKind::Paragraph { .. }
+                | GreenKind::Heading(_)
+                | GreenKind::TableRow { .. }
+        ) && child_range.len() >= LARGE_LOCAL_HTML_BLOCK_BYTES
+        {
+            let indexed = get_or_build_large_local_html_leaf(
+                source,
+                &child,
+                bounds,
+                state,
+                &mut html_spans_buf,
+            );
+            if has_img(&indexed.doc.images) {
+                return true;
+            }
+            continue;
+        }
+        let mut scanner = HtmlScanner::new(bounds);
+        if let Some(st) = state {
+            scanner.set_local_entry_state(st);
+        }
+        visit_leaf_node(source, &child, &mut scanner, &mut html_spans_buf);
+        if has_img(&scanner.doc.images) {
+            return true;
+        }
+    }
+    false
 }
 
 enum WalkItem {
@@ -660,10 +815,23 @@ fn scan_local_viewport(
             None
         };
 
-        if matches!(child.green().kind, GreenKind::HtmlBlock { .. })
-            && child_range.len() >= LARGE_LOCAL_HTML_BLOCK_BYTES
+        if matches!(
+            child.green().kind,
+            GreenKind::HtmlBlock { .. }
+                | GreenKind::Paragraph { .. }
+                | GreenKind::Heading(_)
+                | GreenKind::TableRow { .. }
+        ) && child_range.len() >= LARGE_LOCAL_HTML_BLOCK_BYTES
         {
-            visit_large_local_html_block(source, &child, bounds, state, viewport, &mut out);
+            visit_large_local_html_leaf(
+                source,
+                &child,
+                bounds,
+                state,
+                viewport,
+                &mut html_spans_buf,
+                &mut out,
+            );
             continue;
         }
 
@@ -678,37 +846,48 @@ fn scan_local_viewport(
     out
 }
 
-/// Caches an overlap-indexed [`IndexedHtml`] on `TreeContext` for huge Set B
-/// `HtmlBlock`s (`>= 4096` bytes) so repeated narrow viewport queries inside
-/// them perform zero `TextSource` reads without adding any cache state to
-/// immutable `GreenNode`s.
-fn visit_large_local_html_block(
+fn get_or_build_large_local_html_leaf(
     source: &dyn TextSource,
     node: &SyntaxNode,
     bounds: TextRange,
     state: Option<&LocalEntryState>,
-    viewport: TextRange,
-    out: &mut HtmlDocument,
-) {
+    html_spans_buf: &mut Vec<(TextRange, usize)>,
+) -> Arc<IndexedHtml> {
     let cache = &node.ctx().large_local_html_blocks;
     let cached = {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&node.id()).map(Arc::clone)
     };
-    let indexed = match cached {
+    match cached {
         Some(hit) => hit,
         None => {
             let mut local_scanner = HtmlScanner::new(bounds);
             if let Some(st) = state {
                 local_scanner.set_local_entry_state(st);
             }
-            visit_html_block_node(source, node, &mut local_scanner);
+            visit_leaf_node(source, node, &mut local_scanner, html_spans_buf);
             let (doc, _, _) = local_scanner.finish(bounds.end(), false);
             let built = Arc::new(IndexedHtml::new(doc));
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(guard.entry(node.id()).or_insert_with(|| Arc::clone(&built)))
         }
-    };
+    }
+}
+
+/// Caches an overlap-indexed [`IndexedHtml`] on `TreeContext` for huge Set B
+/// HTML leaves (`>= 4096` bytes) so repeated narrow viewport queries inside
+/// them perform zero `TextSource` reads without adding any cache state to
+/// immutable `GreenNode`s.
+fn visit_large_local_html_leaf(
+    source: &dyn TextSource,
+    node: &SyntaxNode,
+    bounds: TextRange,
+    state: Option<&LocalEntryState>,
+    viewport: TextRange,
+    html_spans_buf: &mut Vec<(TextRange, usize)>,
+    out: &mut HtmlDocument,
+) {
+    let indexed = get_or_build_large_local_html_leaf(source, node, bounds, state, html_spans_buf);
     indexed.append_overlapping_local(viewport, out);
 }
 
@@ -899,6 +1078,9 @@ fn visit_html_block_node(
     let Some(lines) = node.html_lines() else {
         return;
     };
+    let images_before = scanner.doc.images.len();
+    let styles_before = scanner.doc.inline_styles.len();
+    let links_before = scanner.doc.links.len();
     let headings_before = scanner.doc.headings.len();
     let rules_before = scanner.doc.rules.len();
     let norm = normalize_html_lines(source, &lines);
@@ -914,6 +1096,14 @@ fn visit_html_block_node(
     for rule in &mut scanner.doc.rules[rules_before..] {
         rule.standalone_line = standalone_html_line(source, &lines, rule.range);
     }
+    finalize_html_block_elements(
+        source,
+        &lines,
+        &scanner.doc.images[images_before..],
+        &mut scanner.doc.inline_styles[styles_before..],
+        &mut scanner.doc.links[links_before..],
+        &mut scanner.doc.headings[headings_before..],
+    );
 }
 
 fn visit_heading_node(
@@ -925,6 +1115,8 @@ fn visit_heading_node(
     let Some(lines) = node.text_lines() else {
         return;
     };
+    let styles_before = scanner.doc.inline_styles.len();
+    let links_before = scanner.doc.links.len();
     if let Some(inlines) = node.inlines() {
         visit_text_node_inlines(
             source,
@@ -935,6 +1127,15 @@ fn visit_heading_node(
             html_spans_buf,
         );
     }
+    finalize_text_block_elements(
+        source,
+        &lines,
+        &[],
+        false,
+        &mut scanner.doc.inline_styles[styles_before..],
+        &mut scanner.doc.links[links_before..],
+        &mut [],
+    );
     if scanner.suppresses_images()
         && let Some(info) = node.heading_info()
         && let Some(attrs) = info.attributes
@@ -957,6 +1158,9 @@ fn visit_paragraph_node(
     let Some(inlines) = node.inlines() else {
         return;
     };
+    let images_before = scanner.doc.images.len();
+    let styles_before = scanner.doc.inline_styles.len();
+    let links_before = scanner.doc.links.len();
     let headings_before = scanner.doc.headings.len();
     let breaks_before = scanner.doc.breaks.len();
     visit_text_node_inlines(
@@ -990,6 +1194,96 @@ fn visit_paragraph_node(
             heading.text = text;
         }
     }
+    let need_images =
+        scanner.doc.inline_styles.len() > styles_before || scanner.doc.links.len() > links_before;
+    let block_images = if need_images {
+        collect_inline_list_paragraph_images(
+            scanner,
+            &scanner.doc.images[images_before..],
+            &inlines,
+        )
+    } else {
+        Vec::new()
+    };
+    finalize_text_block_elements(
+        source,
+        &lines,
+        &block_images,
+        true,
+        &mut scanner.doc.inline_styles[styles_before..],
+        &mut scanner.doc.links[links_before..],
+        &mut scanner.doc.headings[headings_before..],
+    );
+}
+
+fn collect_inline_list_paragraph_images(
+    scanner: &HtmlScanner,
+    html_images: &[super::HtmlImage],
+    inlines: &InlineList,
+) -> Vec<TextRange> {
+    let mut ranges: Vec<TextRange> = html_images.iter().map(|img| img.range).collect();
+    if !inlines.has_image_or_math() {
+        return ranges;
+    }
+    let had_html = !ranges.is_empty();
+    let mut added_md = false;
+    let mut stack: Vec<InlineNode> = (0..inlines.len())
+        .rev()
+        .filter_map(|i| {
+            let n = inlines.get(i)?;
+            n.has_image_or_math().then_some(n)
+        })
+        .collect();
+    while let Some(inl) = stack.pop() {
+        let r = inl.range();
+        match inl.kind() {
+            InlineNodeKind::Image { .. } => {
+                if !scanner.is_offset_image_suppressed(r.start()) {
+                    ranges.push(r);
+                    added_md = true;
+                }
+            }
+            InlineNodeKind::InlineMath { latex } => {
+                if !scanner.is_offset_image_suppressed(r.start())
+                    && !latex.trim().is_empty()
+                    && r.len() > 2
+                {
+                    ranges.push(r);
+                    added_md = true;
+                }
+            }
+            InlineNodeKind::DisplayMath { latex } => {
+                if !scanner.is_offset_image_suppressed(r.start())
+                    && !latex.trim().is_empty()
+                    && r.len() > 4
+                {
+                    ranges.push(r);
+                    added_md = true;
+                }
+            }
+            InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Superscript
+            | InlineNodeKind::Subscript
+            | InlineNodeKind::Insert
+            | InlineNodeKind::Highlight
+            | InlineNodeKind::Link { .. } => {
+                for i in (0..inl.child_count()).rev() {
+                    if let Some(child) = inl.child(i)
+                        && child.has_image_or_math()
+                    {
+                        stack.push(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if had_html && added_md {
+        ranges.sort_by_key(|r| r.start());
+    }
+    ranges
 }
 
 fn visit_text_node_inlines(

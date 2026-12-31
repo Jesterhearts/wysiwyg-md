@@ -58,6 +58,7 @@ use crate::html::HtmlDetailsBlock;
 use crate::html::HtmlDocument;
 use crate::html::doc_tree::IndexedHtml;
 use crate::html::doc_tree::analyze_tree_html;
+use crate::html::doc_tree::analyze_tree_html_has_image_in_range;
 use crate::html::doc_tree::analyze_tree_html_in_range;
 use crate::html::doc_tree::build_cross_block_index;
 use crate::incremental::EditSummary;
@@ -172,6 +173,44 @@ impl DocumentTree {
         new_source: Arc<dyn TextSource + Send + Sync>,
     ) -> (Self, EditSummary) {
         edit::apply_edit_arc(self, edit, new_source)
+    }
+
+    /// Returns an `O(1)` snapshot sharing this tree's immutable green nodes,
+    /// source, and reference definitions, with lazily populated derived caches
+    /// (document-wide HTML indexes, large local HTML block caches, and
+    /// separately rebuilt shifted `link_defs` maps) detached.
+    ///
+    /// Use this when storing historical snapshots (such as undo/redo stacks)
+    /// so retained history does not hold separate document-wide HTML indexes,
+    /// and when reactivating a stored snapshot so subsequent queries populate
+    /// only the live tree's caches.
+    pub fn without_derived_caches(&self) -> Self {
+        let abs_link_defs = OnceLock::new();
+        if self
+            .ctx
+            .abs_link_defs
+            .get()
+            .is_some_and(|abs| Arc::ptr_eq(abs, &self.ctx.link_defs))
+        {
+            let _ = abs_link_defs.set(Arc::clone(&self.ctx.link_defs));
+        }
+        let ctx = Arc::new(TreeContext {
+            defs_key: self.ctx.defs_key,
+            options: self.ctx.options,
+            source: Arc::clone(&self.ctx.source),
+            link_defs: Arc::clone(&self.ctx.link_defs),
+            abs_link_defs,
+            footnote_defs: Arc::clone(&self.ctx.footnote_defs),
+            html_doc: OnceLock::new(),
+            cross_block_index: OnceLock::new(),
+            large_local_html_blocks: Mutex::new(HashMap::new()),
+        });
+        Self {
+            root: Arc::clone(&self.root),
+            ctx,
+            unclosed_frontmatter: self.unclosed_frontmatter,
+            trailing_clean_root_offset: self.trailing_clean_root_offset,
+        }
     }
 
     /// Returns the parser options configured at construction.
@@ -360,8 +399,8 @@ impl DocumentTree {
     /// entry in [`Self::html_document`], including cross-block HTML opened
     /// before `range.start()` or closed after `range.end()`.
     ///
-    /// Warm queries over indexed cross-block HTML or large local `HtmlBlock`
-    /// leaves perform zero source reads and `O((K + 1) log M)` overlap lookups.
+    /// Warm queries over indexed cross-block HTML or large local HTML leaves
+    /// perform zero source reads and `O((K + 1) log M)` overlap lookups.
     pub fn html_in_range(
         &self,
         range: TextRange,
@@ -373,6 +412,105 @@ impl DocumentTree {
             self.doc_len()
         );
         analyze_tree_html_in_range(&self.root(), range)
+    }
+
+    /// Returns true when `offset` lies inside an HTML comment, CDATA section,
+    /// or raw-text element that suppresses Markdown images and math.
+    ///
+    /// Runs in `O(1)` without reading the source when
+    /// [`Self::may_have_cross_block_html`] is false, and in `O(log M)` against
+    /// the cached document-wide HTML or cross-block index otherwise.
+    pub fn is_html_image_suppressed(
+        &self,
+        offset: usize,
+    ) -> bool {
+        if !self.may_have_cross_block_html() {
+            return false;
+        }
+        if let Some(full) = self.ctx.html_doc.get() {
+            return full.doc.is_image_suppressed(offset);
+        }
+        let idx = self
+            .ctx
+            .cross_block_index
+            .get_or_init(|| Arc::new(build_cross_block_index(&self.root())));
+        idx.indexed.doc.is_image_suppressed(offset)
+    }
+
+    /// Returns true when any HTML image/math suppression interval overlaps
+    /// `range`.
+    ///
+    /// Runs in `O(1)` without reading the source when
+    /// [`Self::may_have_cross_block_html`] is false, and in `O(log M)` against
+    /// the cached document-wide HTML or cross-block index otherwise.
+    pub fn html_image_suppression_overlaps(
+        &self,
+        range: TextRange,
+    ) -> bool {
+        if range.is_empty() || !self.may_have_cross_block_html() {
+            return false;
+        }
+        let check = |ranges: &[TextRange]| {
+            let i = ranges.partition_point(|r| r.end() <= range.start());
+            ranges.get(i).is_some_and(|r| r.start() < range.end())
+        };
+        if let Some(full) = self.ctx.html_doc.get() {
+            return check(&full.doc.suppressed_images);
+        }
+        let idx = self
+            .ctx
+            .cross_block_index
+            .get_or_init(|| Arc::new(build_cross_block_index(&self.root())));
+        check(&idx.indexed.doc.suppressed_images)
+    }
+
+    /// Returns the enclosing `<a href="...">` wrap interval and URL target at
+    /// `offset`, if any (and not inside an image-suppressed HTML region).
+    ///
+    /// Runs in `O(1)` without reading the source when
+    /// [`Self::may_have_cross_block_html`] is false, and in `O(log M)` against
+    /// the cached document-wide HTML or cross-block index otherwise.
+    pub fn html_link_wrap_at(
+        &self,
+        offset: usize,
+    ) -> Option<(TextRange, Arc<str>)> {
+        if !self.may_have_cross_block_html() {
+            return None;
+        }
+        let lookup = |doc: &HtmlDocument| {
+            if doc.is_image_suppressed(offset) {
+                return None;
+            }
+            let i = doc.link_wraps.partition_point(|(r, _)| r.end() <= offset);
+            doc.link_wraps
+                .get(i)
+                .filter(|(r, _)| r.start() <= offset)
+                .map(|(r, href)| (*r, Arc::clone(href)))
+        };
+        if let Some(full) = self.ctx.html_doc.get() {
+            return lookup(&full.doc);
+        }
+        let idx = self
+            .ctx
+            .cross_block_index
+            .get_or_init(|| Arc::new(build_cross_block_index(&self.root())));
+        lookup(&idx.indexed.doc)
+    }
+
+    /// Returns true when any rendered HTML `<img>` overlaps `range`, reusing
+    /// cached document-wide, cross-block, or large-leaf HTML indexes without
+    /// re-reading the source or building a sliced [`HtmlDocument`].
+    pub fn has_html_image_in(
+        &self,
+        range: TextRange,
+    ) -> bool {
+        assert!(
+            range.end() <= self.doc_len(),
+            "query range end ({}) exceeds document length ({})",
+            range.end(),
+            self.doc_len()
+        );
+        analyze_tree_html_has_image_in_range(&self.root(), range)
     }
 
     /// Resolves the active container chain, previous sibling list item,
@@ -1356,6 +1494,28 @@ mod tests {
         assert_eq!(b_src.read_count(), 0);
         assert_eq!(b_src.byte_at_count(), 0);
 
+        let mut big_set_b_para = String::new();
+        for i in 0..500 {
+            big_set_b_para.push_str(&format!(
+                "Line {i} with <em>emph {i}</em> and <img src=\"p{i}.png\"><br>\n"
+            ));
+        }
+        let p_src = CountingSource::new(big_set_b_para.clone());
+        let p_tree = DocumentTree::from_arc(Arc::clone(&p_src) as _, Options::extended());
+        assert!(!p_tree.may_have_cross_block_html());
+        let l200 = big_set_b_para.find("Line 200").unwrap();
+        let l200_end = big_set_b_para[l200..].find('\n').unwrap() + l200;
+        let _ = p_tree.html_in_range(TextRange::new(l200, l200_end));
+        p_src.reset_reads();
+        let l400 = big_set_b_para.find("Line 400").unwrap();
+        let l400_end = big_set_b_para[l400..].find('\n').unwrap() + l400;
+        let pq = p_tree.html_in_range(TextRange::new(l400, l400_end));
+        assert_eq!(pq.inline_styles.len(), 1);
+        assert_eq!(pq.images.len(), 1);
+        assert_eq!(pq.breaks.len(), 1);
+        assert_eq!(p_src.read_count(), 0);
+        assert_eq!(p_src.byte_at_count(), 0);
+
         // 5. details_blocks() after html_document() shares one Arc slice.
         let det_doc = "<details><summary>One</summary>\n\nbody\n\n</details>\n";
         let det_tree = DocumentTree::from_str(det_doc, Options::extended());
@@ -1540,5 +1700,123 @@ mod tests {
             h_node.heading_anchor().as_deref(),
             Some(crate::heading_anchor(bq_doc, inlines).as_str())
         );
+    }
+
+    #[test]
+    fn without_derived_caches_detaches_html_indexes_while_sharing_green_tree() {
+        let doc = "<details>\n<summary>Info</summary>\n\nBody with [ref].\n\n</details>\n\n[ref]: https://example.com\n";
+        let options = Options::extended();
+        let tree = DocumentTree::from_str(doc, options);
+
+        // Shift the link definition without touching it so `abs_link_defs`
+        // must be rebuilt into a separate allocation when queried.
+        let shifted_doc = format!("Lead\n\n{doc}");
+        let (shifted, _) =
+            tree.apply_edit(crate::TextEdit::new(0..0, 6), Arc::<str>::from(shifted_doc));
+        let _ = shifted.link_defs();
+        let _ = shifted.html_in_range(TextRange::new(0, 16));
+        let _ = shifted.html_document();
+        assert!(shifted.ctx.cross_block_index.get().is_some());
+        assert!(shifted.ctx.html_doc.get().is_some());
+        assert!(shifted.ctx.abs_link_defs.get().is_some());
+        assert!(!Arc::ptr_eq(
+            shifted.ctx.abs_link_defs.get().unwrap(),
+            &shifted.ctx.link_defs
+        ));
+
+        let parked = shifted.without_derived_caches();
+        assert!(Arc::ptr_eq(&shifted.root, &parked.root));
+        assert!(Arc::ptr_eq(&shifted.ctx.link_defs, &parked.ctx.link_defs));
+        assert!(Arc::ptr_eq(
+            &shifted.ctx.footnote_defs,
+            &parked.ctx.footnote_defs
+        ));
+        assert_eq!(shifted.ctx.defs_key, parked.ctx.defs_key);
+        assert!(parked.ctx.cross_block_index.get().is_none());
+        assert!(parked.ctx.html_doc.get().is_none());
+        assert!(parked.ctx.abs_link_defs.get().is_none());
+        assert!(
+            parked
+                .ctx
+                .large_local_html_blocks
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Activating a copy from the parked snapshot and querying it must not
+        // populate the parked snapshot's derived caches.
+        let live = parked.without_derived_caches();
+        let html = live.html_in_range(TextRange::new(0, live.doc_len()));
+        assert_eq!(html.details.len(), 1);
+        assert!(live.ctx.cross_block_index.get().is_some());
+        assert!(parked.ctx.cross_block_index.get().is_none());
+        assert!(parked.ctx.html_doc.get().is_none());
+    }
+
+    #[test]
+    fn table_row_splice_tracks_bare_cr_across_interior_and_tail_edits() {
+        let options = Options::extended();
+        let mut text = String::from("| A | B |\n| - | - |\n");
+        for i in 0..8 {
+            text.push_str(&format!("| r{i} | v{i} |\n"));
+        }
+        let tree = DocumentTree::from_str(&text, options);
+        assert_eq!(
+            tree.root().child(0).unwrap().table_has_bare_cr(),
+            Some(false)
+        );
+
+        // Replace the newline after row 6 (strictly inside the table) with a
+        // bare `\r` so row 7's lead gap contains a bare `\r`.
+        let r6_nl = text.find("| r6 | v6 |\n").unwrap() + "| r6 | v6 |".len();
+        let mut with_cr = text.clone();
+        with_cr.replace_range(r6_nl..r6_nl + 1, "\r");
+        let (tree_cr, _) = tree.apply_edit(
+            crate::TextEdit::new(r6_nl..r6_nl + 1, 1),
+            Arc::<str>::from(with_cr.as_str()),
+        );
+        assert_eq!(
+            tree_cr.root().child(0).unwrap().table_has_bare_cr(),
+            Some(true)
+        );
+
+        // Edit an unrelated row (row 3) inside the same table via
+        // `try_splice_table_rows` and verify bare-`\r` tracking stays true.
+        let r3_pos = with_cr.find("r3").unwrap();
+        let mut edited_r3 = with_cr.clone();
+        edited_r3.replace_range(r3_pos..r3_pos + 2, "x3");
+        let (tree_edited, _) = tree_cr.apply_edit(
+            crate::TextEdit::new(r3_pos..r3_pos + 2, 2),
+            Arc::<str>::from(edited_r3.as_str()),
+        );
+        assert_eq!(
+            tree_edited.root().child(0).unwrap().table_has_bare_cr(),
+            Some(true)
+        );
+
+        // Replace the bare `\r` back with `\n` and verify tracking clears.
+        let mut clean = edited_r3.clone();
+        clean.replace_range(r6_nl..r6_nl + 1, "\n");
+        let (tree_clean, _) = tree_edited.apply_edit(
+            crate::TextEdit::new(r6_nl..r6_nl + 1, 1),
+            Arc::<str>::from(clean.as_str()),
+        );
+        assert_eq!(
+            tree_clean.root().child(0).unwrap().table_has_bare_cr(),
+            Some(false)
+        );
+
+        let img_tree = DocumentTree::from_str("![<b>x</b>](foo)\n", options);
+        let img_inl = img_tree
+            .root()
+            .child(0)
+            .unwrap()
+            .inlines()
+            .unwrap()
+            .first()
+            .unwrap();
+        assert!(!img_inl.has_inline_html());
+        assert!(img_inl.has_image_or_math());
     }
 }

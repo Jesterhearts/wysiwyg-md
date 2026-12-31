@@ -706,8 +706,8 @@ mod tests {
         let mut theme = parse_helix_theme("catppuccin_mocha", toml).unwrap();
 
         let src = "# Title\n`code` [link](https://example.com)\n```rs\nlet x = 1;\n```\n";
-        let mut cache = markdown::SyntaxCache::default();
-        let preview = markdown::Preview::new(src, &mut cache);
+        let cache = markdown::SyntaxCache::default();
+        let tree = markdown::test_tree(src);
         let rope = crop::Rope::from(src);
         let view = View {
             width: 40,
@@ -716,10 +716,11 @@ mod tests {
             explicit_width: false,
             prose: ProseMode::FullWidth,
         };
-        let window = view.window(&rope, &preview, src.len());
+        let window = view.window(&rope, &tree, src.len());
         let page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             Default::default(),
             None,
@@ -817,7 +818,8 @@ mod tests {
         let default_theme = crate::theme::Theme::default_ansi();
         let default_page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             Default::default(),
             None,
@@ -940,8 +942,8 @@ mod tests {
         )
         .unwrap();
         let src = "hello";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(src, &mut cache);
+        let cache = crate::markdown::SyntaxCache::default();
+        let tree = crate::markdown::test_tree(src);
         let rope = crop::Rope::from(src);
         let view = crate::layout::View {
             width: 20,
@@ -950,7 +952,7 @@ mod tests {
             explicit_width: false,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let window = view.window(&rope, &preview, src.len());
+        let window = view.window(&rope, &tree, src.len());
         let match_range = 0..5;
         let highlights = crate::find::Highlights {
             matches: std::slice::from_ref(&match_range),
@@ -958,7 +960,8 @@ mod tests {
         };
         let page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(5),
             highlights,
             None,
@@ -995,8 +998,8 @@ mod tests {
         )
         .unwrap();
         let src = "`code` <code>html</code>";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(src, &mut cache);
+        let cache = crate::markdown::SyntaxCache::default();
+        let tree = crate::markdown::test_tree(src);
         let rope = crop::Rope::from(src);
         let view = crate::layout::View {
             width: 40,
@@ -1005,10 +1008,11 @@ mod tests {
             explicit_width: false,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let window = view.window(&rope, &preview, src.len());
+        let window = view.window(&rope, &tree, src.len());
         let page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             Default::default(),
             None,
@@ -1052,7 +1056,8 @@ mod tests {
         sel.cursor = 5;
         let sel_page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             sel,
             Default::default(),
             None,
@@ -1104,8 +1109,8 @@ mod tests {
         .unwrap();
         let src = "# Heading\n[link](https://a) `code`\n> quote\n- item\n```rs\n// note\nlet x = \
                    1;\n```\n";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(src, &mut cache);
+        let cache = crate::markdown::SyntaxCache::default();
+        let tree = crate::markdown::test_tree(src);
         let rope = crop::Rope::from(src);
         let view = crate::layout::View {
             width: 60,
@@ -1114,7 +1119,7 @@ mod tests {
             explicit_width: false,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let window = view.window(&rope, &preview, src.len());
+        let window = view.window(&rope, &tree, src.len());
         let code_pos = src.find("code").unwrap();
         let match_range = code_pos..code_pos + 4;
         let highlights = crate::find::Highlights {
@@ -1123,7 +1128,8 @@ mod tests {
         };
         let page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             highlights,
             None,
@@ -1197,7 +1203,8 @@ mod tests {
         .unwrap();
         let ul_page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             highlights,
             None,
@@ -1279,8 +1286,8 @@ mod tests {
     #[test]
     fn ordered_list_digits_apply_helix_list_colors_for_original_and_renumbered_items() {
         let src = "10. first\n1. second\n";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(src, &mut cache);
+        let cache = crate::markdown::SyntaxCache::default();
+        let tree = crate::markdown::test_tree(src);
         let rope = crop::Rope::from(src);
         let view = crate::layout::View {
             width: 40,
@@ -1289,7 +1296,7 @@ mod tests {
             explicit_width: false,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let window = view.window(&rope, &preview, src.len());
+        let window = view.window(&rope, &tree, src.len());
         let empty = crate::find::Highlights {
             matches: &[],
             active: None,
@@ -1305,7 +1312,8 @@ mod tests {
         .unwrap();
         let page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             empty,
             None,
@@ -1349,7 +1357,8 @@ mod tests {
         .unwrap();
         let reset_page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             empty,
             None,
@@ -1382,8 +1391,8 @@ mod tests {
         )
         .unwrap();
         let src = "> # Quote ATX\n\n- # Bullet ATX\n\n1. # Number ATX\n\n> Setext\n> ===\n";
-        let mut cache = crate::markdown::SyntaxCache::default();
-        let preview = crate::markdown::Preview::new(src, &mut cache);
+        let cache = crate::markdown::SyntaxCache::default();
+        let tree = crate::markdown::test_tree(src);
         let rope = crop::Rope::from(src);
         let view = crate::layout::View {
             width: 40,
@@ -1392,14 +1401,15 @@ mod tests {
             explicit_width: false,
             prose: crate::layout::ProseMode::FullWidth,
         };
-        let window = view.window(&rope, &preview, src.len());
+        let window = view.window(&rope, &tree, src.len());
         let empty = crate::find::Highlights {
             matches: &[],
             active: None,
         };
         let page = view.page_with_theme(
             &window,
-            &preview,
+            &tree,
+            Some(&cache),
             Selection::at(src.len()),
             empty,
             None,
