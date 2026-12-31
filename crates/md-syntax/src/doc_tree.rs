@@ -48,8 +48,12 @@ use self::green::fresh_defs_key;
 use crate::ast::FrontmatterSpan;
 use crate::ast::LinkDef;
 use crate::ast::SyntaxTree;
+use crate::block::LineContainerChain;
+use crate::block::LineContainerPrefix;
 use crate::block::UnclosedFrontmatter;
+use crate::block::line_chain::resolve_tree_line_container_chain;
 use crate::block::parse_blocks_from_lines_with_status;
+use crate::block::resolve_tree_line_continuation_prefix;
 use crate::html::HtmlDetailsBlock;
 use crate::html::HtmlDocument;
 use crate::html::doc_tree::IndexedHtml;
@@ -369,6 +373,50 @@ impl DocumentTree {
             self.doc_len()
         );
         analyze_tree_html_in_range(&self.root(), range)
+    }
+
+    /// Resolves the active container chain, previous sibling list item,
+    /// continuation prefixes, and indentation guides for `line` in
+    /// `O(log N * depth + prefix_bytes)` without parsing inlines or cloning
+    /// AST blocks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line.end() > self.doc_len()`.
+    #[track_caller]
+    pub fn line_containers(
+        &self,
+        line: TextRange,
+    ) -> LineContainerChain {
+        assert!(
+            line.end() <= self.doc_len(),
+            "query range end ({}) exceeds document length ({})",
+            line.end(),
+            self.doc_len()
+        );
+        resolve_tree_line_container_chain(&self.root(), line)
+    }
+
+    /// Resolves the container prefix (content start byte, visual column,
+    /// virtual tab spaces, and blockquote depth) for `line` in
+    /// `O(log N * depth + prefix_bytes)`, including trailing blank lines
+    /// continuing an open list item or footnote definition.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line.end() > self.doc_len()`.
+    #[track_caller]
+    pub fn line_continuation_prefix(
+        &self,
+        line: TextRange,
+    ) -> LineContainerPrefix {
+        assert!(
+            line.end() <= self.doc_len(),
+            "query range end ({}) exceeds document length ({})",
+            line.end(),
+            self.doc_len()
+        );
+        resolve_tree_line_continuation_prefix(&self.root(), line)
     }
 
     /// Materializes a complete legacy [`SyntaxTree`] from this `DocumentTree`
@@ -1360,5 +1408,109 @@ mod tests {
         assert_eq!(mc_q.inline_styles.len(), 1);
         assert_eq!(mc_src.read_count(), 0);
         assert_eq!(mc_src.byte_at_count(), 0);
+    }
+
+    #[test]
+    fn line_containers_and_continuation_prefix_match_full_parse_and_stay_local() {
+        let docs = [
+            "- one\n- two\n  - nested\n    \n> - quoted\n>   1. ordered\n>   1. auto\n\n[^fn]: \
+             foot\n    cont\n    \npara\n-\n10. custom\n01. next\n",
+            "> > nested quote\n> > - [x] task\n> >   \n> \n- empty\n\n  after blank\n",
+            "para line\n2. pending\n- [ ] \n",
+        ];
+        let options = Options::extended();
+        for doc in docs {
+            let tree = DocumentTree::from_str(doc, options);
+            let full = crate::parse(doc, options);
+            let mut line_start = 0;
+            for raw_line in doc.split_inclusive('\n') {
+                let line_end = line_start + raw_line.trim_end_matches(['\r', '\n']).len();
+                let range = TextRange::new(line_start, line_end);
+                assert_eq!(
+                    tree.line_containers(range),
+                    crate::line_container_chain_with_options(&doc, &full.blocks, range, options),
+                    "line_containers mismatch at {range:?} in {doc:?}"
+                );
+                assert_eq!(
+                    tree.line_continuation_prefix(range),
+                    crate::line_continuation_prefix(doc, &full.blocks, range),
+                    "line_continuation_prefix mismatch at {range:?} in {doc:?}"
+                );
+                line_start += raw_line.len();
+            }
+        }
+
+        // Locality on a 10,000-item list: querying line 5,000 reads only the
+        // target line and immediate marker metadata.
+        let mut big_list = String::new();
+        for i in 1..=10_000 {
+            big_list.push_str(&format!("{i}. item {i}\n"));
+        }
+        let src = CountingSource::new(big_list.clone());
+        let tree = DocumentTree::from_arc(Arc::clone(&src) as _, options);
+        src.reset_reads();
+        let start = big_list.find("5000. item 5000").unwrap();
+        let end = start + "5000. item 5000".len();
+        let chain = tree.line_containers(TextRange::new(start, end));
+        assert_eq!(chain.next_list_item_prefix.as_deref(), Some("5001. "));
+        assert!(chain.previous_sibling.is_some());
+        let pfx = tree.line_continuation_prefix(TextRange::new(start, end));
+        assert_eq!(pfx.content_start, start + "5000. ".len());
+        assert!(
+            src.total_bytes_read() <= 256,
+            "line queries on 10k-item list read {} bytes",
+            src.total_bytes_read()
+        );
+
+        // Locality on a 100 KB single line: both `line_containers` and
+        // `line_continuation_prefix` only inspect prefix bytes, never the body.
+        let long_line = format!("> - {}\n", "a".repeat(100_000));
+        let long_src = CountingSource::new(long_line.clone());
+        let long_tree = DocumentTree::from_arc(Arc::clone(&long_src) as _, options);
+        long_src.reset_reads();
+        let line_range = TextRange::new(0, long_line.len() - 1);
+        let lpfx = long_tree.line_continuation_prefix(line_range);
+        assert_eq!(lpfx.content_start, 4);
+        assert_eq!(lpfx.quote_depth, 1);
+        let lchain = long_tree.line_containers(line_range);
+        assert_eq!(lchain.containers.len(), 2);
+        assert!(
+            long_src.total_bytes_read() <= 64 && long_src.byte_at_count() <= 64,
+            "long-line queries read {} slice bytes and {} byte_at calls",
+            long_src.total_bytes_read(),
+            long_src.byte_at_count()
+        );
+
+        // Deeply nested list + long indented continuation line: each leading
+        // whitespace byte is scanned at most once rather than O(depth *
+        // indent).
+        let mut nested = String::new();
+        for depth in 0..16 {
+            nested.push_str(&"  ".repeat(depth));
+            nested.push_str("- item\n");
+        }
+        let cont_start = nested.len();
+        nested.push_str(&" ".repeat(2_000));
+        nested.push_str("tail\n");
+        let cont_end = nested.len() - 1;
+        let nested_src = CountingSource::new(nested.clone());
+        let nested_tree = DocumentTree::from_arc(Arc::clone(&nested_src) as _, options);
+        let nested_full = crate::parse(&nested, options);
+        nested_src.reset_reads();
+        let npfx = nested_tree.line_continuation_prefix(TextRange::new(cont_start, cont_end));
+        assert_eq!(
+            npfx,
+            crate::line_continuation_prefix(
+                &nested,
+                &nested_full.blocks,
+                TextRange::new(cont_start, cont_end),
+            )
+        );
+        assert!(
+            nested_src.total_bytes_read() == 0 && nested_src.byte_at_count() <= 2_100,
+            "nested continuation line read {} slice bytes and {} byte_at calls",
+            nested_src.total_bytes_read(),
+            nested_src.byte_at_count()
+        );
     }
 }

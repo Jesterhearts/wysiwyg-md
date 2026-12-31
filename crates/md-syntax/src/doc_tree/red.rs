@@ -457,6 +457,50 @@ impl SyntaxNode {
         out
     }
 
+    /// Returns the last direct child whose absolute start byte is `<= limit`
+    /// in `O(log N)`.
+    pub(crate) fn last_child_starting_at_or_before(
+        &self,
+        limit: usize,
+    ) -> Option<Self> {
+        let tree = self.inner.green.child_tree()?;
+        if tree.is_empty() || limit < self.inner.base {
+            return None;
+        }
+        let rel = limit - self.inner.base;
+        let (idx, prefix) = tree.partition_point(|s| s.byte_len <= rel);
+        if let Some(slot) = tree.get(idx) {
+            let start = prefix.byte_len + slot.lead_gap;
+            if start <= rel {
+                return Some(self.make_child(idx, self.inner.base + start, Arc::clone(&slot.node)));
+            }
+        }
+        let prev = idx.checked_sub(1)?;
+        self.child(prev)
+    }
+
+    /// Returns the last direct child whose absolute start byte is `< limit`
+    /// in `O(log N)`.
+    pub(crate) fn last_child_starting_before(
+        &self,
+        limit: usize,
+    ) -> Option<Self> {
+        let tree = self.inner.green.child_tree()?;
+        if tree.is_empty() || limit <= self.inner.base {
+            return None;
+        }
+        let rel = limit - self.inner.base;
+        let (idx, prefix) = tree.partition_point(|s| s.byte_len < rel);
+        if let Some(slot) = tree.get(idx) {
+            let start = prefix.byte_len + slot.lead_gap;
+            if start < rel {
+                return Some(self.make_child(idx, self.inner.base + start, Arc::clone(&slot.node)));
+            }
+        }
+        let prev = idx.checked_sub(1)?;
+        self.child(prev)
+    }
+
     /// Returns the deepest descendant touching `offset` in `O(log N * depth)`
     /// without intermediate `Vec` allocations.
     ///

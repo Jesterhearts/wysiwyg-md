@@ -5,6 +5,8 @@ use crate::ast::BlockKind;
 use crate::ast::ListKind;
 use crate::ast::TaskMarker;
 use crate::ast::TaskState;
+use crate::doc_tree::SyntaxNode;
+use crate::doc_tree::green::GreenKind;
 use crate::source::TextSource;
 use crate::span::TextRange;
 use crate::text::advance_columns;
@@ -774,6 +776,266 @@ fn resolve_line_container_prefix(
                     cursor.consume_columns(4);
                 }
                 cur_blocks = children;
+            }
+            _ => break,
+        }
+    }
+
+    LineContainerPrefix {
+        content_start: cursor.byte,
+        content_col: cursor.col,
+        virtual_spaces: cursor.virtual_spaces,
+        quote_depth,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SourceLineCursor<'a> {
+    source: &'a dyn TextSource,
+    byte: usize,
+    content_end: usize,
+    col: usize,
+    virtual_spaces: usize,
+    /// Cached `(ws_end_byte, ws_end_col, is_blank)` for the current contiguous
+    /// whitespace run starting at or before `self.byte`, avoiding rescanning
+    /// long indentation runs across nested containers.
+    ws_cache: Option<(usize, usize, bool)>,
+}
+
+impl<'a> SourceLineCursor<'a> {
+    fn new(
+        source: &'a dyn TextSource,
+        line_start: usize,
+        content_end: usize,
+    ) -> Self {
+        Self {
+            source,
+            byte: line_start,
+            content_end,
+            col: 0,
+            virtual_spaces: 0,
+            ws_cache: None,
+        }
+    }
+
+    fn ensure_ws_cache(&mut self) -> (usize, usize, bool) {
+        if let Some(cached) = self.ws_cache
+            && self.byte <= cached.0
+        {
+            return cached;
+        }
+        let mut col = self.col + self.virtual_spaces;
+        let mut i = self.byte;
+        let mut is_blank = true;
+        while i < self.content_end {
+            match self.source.byte_at(i) {
+                Some(b' ') => {
+                    col += 1;
+                    i += 1;
+                }
+                Some(b'\t') => {
+                    col = (col / 4 + 1) * 4;
+                    i += 1;
+                }
+                Some(b'\n' | b'\r') | None => break,
+                Some(_) => {
+                    is_blank = false;
+                    break;
+                }
+            }
+        }
+        let cached = (i, col, is_blank);
+        self.ws_cache = Some(cached);
+        cached
+    }
+
+    fn peek_indent(&mut self) -> (usize, usize) {
+        let (end_byte, end_col, _) = self.ensure_ws_cache();
+        (end_byte, end_col - self.col)
+    }
+
+    fn is_blank(&mut self) -> bool {
+        self.ensure_ws_cache().2
+    }
+
+    fn consume_columns(
+        &mut self,
+        max_cols: usize,
+    ) -> usize {
+        let mut consumed = 0;
+        if self.virtual_spaces > 0 {
+            let take = self.virtual_spaces.min(max_cols);
+            self.virtual_spaces -= take;
+            self.col += take;
+            consumed += take;
+        }
+        while self.byte < self.content_end && consumed < max_cols {
+            match self.source.byte_at(self.byte) {
+                Some(b' ') => {
+                    self.byte += 1;
+                    self.col += 1;
+                    consumed += 1;
+                }
+                Some(b'\t') => {
+                    let tab_width = 4 - (self.col % 4);
+                    let remaining = max_cols - consumed;
+                    if tab_width <= remaining {
+                        self.byte += 1;
+                        self.col += tab_width;
+                        consumed += tab_width;
+                    } else {
+                        self.byte += 1;
+                        self.col += remaining;
+                        self.virtual_spaces = tab_width - remaining;
+                        return max_cols;
+                    }
+                }
+                _ => break,
+            }
+        }
+        consumed
+    }
+
+    fn skip_ws(&mut self) {
+        let (end_byte, end_col, _) = self.ensure_ws_cache();
+        self.byte = end_byte;
+        self.col = end_col;
+        self.virtual_spaces = 0;
+    }
+
+    fn advance_to(
+        &mut self,
+        target: usize,
+    ) {
+        self.col += self.virtual_spaces;
+        self.virtual_spaces = 0;
+        if target > self.byte {
+            let span = self.source.slice_range(TextRange::new(self.byte, target));
+            self.col = advance_columns(self.col, &span);
+            self.byte = target;
+            self.ws_cache = None;
+        }
+    }
+
+    fn try_consume_blockquote(&mut self) -> Option<TextRange> {
+        let (non_ws, indent) = self.peek_indent();
+        if indent > 3 || non_ws >= self.content_end || self.source.byte_at(non_ws) != Some(b'>') {
+            return None;
+        }
+        self.skip_ws();
+        let marker = TextRange::new(self.byte, self.byte + 1);
+        self.byte += 1;
+        self.col += 1;
+        self.ws_cache = None;
+        self.consume_columns(1);
+        Some(marker)
+    }
+}
+
+pub(crate) fn resolve_tree_line_continuation_prefix(
+    root: &SyntaxNode,
+    line: TextRange,
+) -> LineContainerPrefix {
+    let source = root.ctx().source.as_ref();
+    let line_start = line.start();
+    let mut content_end = line.end().min(source.byte_len());
+    while content_end > line_start && matches!(source.byte_at(content_end - 1), Some(b'\n' | b'\r'))
+    {
+        content_end -= 1;
+    }
+    let mut cursor = SourceLineCursor::new(source, line_start, content_end);
+    let mut quote_depth = 0usize;
+    let mut cur = root.clone();
+
+    while let Some(node) = cur.last_child_starting_at_or_before(content_end) {
+        let range = node.range();
+        let covers_line =
+            range.end() > line_start && (range.start() < content_end || range.start() < line_start);
+        let base = node.base();
+        match &node.green().kind {
+            GreenKind::BlockQuote { marker_ranges, .. } if covers_line => {
+                let saved = cursor;
+                let Some(consumed) = cursor.try_consume_blockquote() else {
+                    break;
+                };
+                if marker_ranges
+                    .binary_search_by_key(&consumed.start(), |m| m.start() + base)
+                    .is_err()
+                {
+                    cursor = saved;
+                    break;
+                }
+                quote_depth += 1;
+                cur = node;
+            }
+            GreenKind::List { .. }
+                if covers_line || (cursor.is_blank() && range.start() < line_start) =>
+            {
+                let Some(item_node) = node.last_child_starting_at_or_before(content_end) else {
+                    break;
+                };
+                let GreenKind::ListItem(item) = &item_node.green().kind else {
+                    break;
+                };
+                let item_base = item_node.base();
+                let item_range = item_node.range();
+                let item_marker = item.marker.offset_by(item_base);
+                let item_covers_line = item_range.end() > line_start
+                    && (item_range.start() < content_end || item_range.start() < line_start);
+                if item_covers_line {
+                    if item_marker.start() >= cursor.byte && item_marker.end() <= content_end {
+                        cursor.advance_to(item_marker.end());
+                        let pad = item.content_col.saturating_sub(cursor.col);
+                        cursor.consume_columns(pad);
+                    } else if item_marker.start() < line_start {
+                        if cursor.is_blank() || cursor.peek_indent().1 >= item.indent_cols {
+                            cursor.consume_columns(item.indent_cols);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else if cursor.is_blank() && item_range.start() < line_start {
+                    if item.children.is_empty()
+                        && item.task.is_none()
+                        && !empty_list_item_allows_next_line_source(source, item_range, line_start)
+                    {
+                        break;
+                    }
+                    if cursor.peek_indent().1 < item.indent_cols {
+                        break;
+                    }
+                    cursor.consume_columns(item.indent_cols);
+                } else {
+                    break;
+                }
+                cur = item_node;
+            }
+            GreenKind::FootnoteDefinition(fd)
+                if covers_line || (cursor.is_blank() && range.start() < line_start) =>
+            {
+                let marker_range = fd.marker_range.offset_by(base);
+                if covers_line {
+                    if marker_range.start() >= cursor.byte && marker_range.end() <= content_end {
+                        cursor.advance_to(marker_range.end());
+                        cursor.skip_ws();
+                    } else if marker_range.start() < line_start {
+                        if cursor.is_blank() || cursor.peek_indent().1 >= 4 {
+                            cursor.consume_columns(4);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    if cursor.peek_indent().1 < 4 {
+                        break;
+                    }
+                    cursor.consume_columns(4);
+                }
+                cur = node;
             }
             _ => break,
         }

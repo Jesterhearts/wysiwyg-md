@@ -26,6 +26,7 @@ pub use container::parse_leading_list_item;
 pub use container::parse_list_marker;
 pub use container::parse_task_marker;
 pub use container::rebase_list_item;
+pub(crate) use container::resolve_tree_line_continuation_prefix;
 pub use container::starts_footnote_def;
 #[cfg(test)]
 use container::strip_list_container_prefix;
