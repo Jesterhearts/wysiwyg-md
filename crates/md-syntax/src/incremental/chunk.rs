@@ -8,8 +8,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 
-use super::sum_tree::Item;
-use super::sum_tree::Summary;
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::CodeBlockKind;
@@ -27,6 +25,8 @@ use crate::inline::populate_block_inlines;
 use crate::options::Options;
 use crate::source::TextSource;
 use crate::span::TextRange;
+use crate::sum_tree::Item;
+use crate::sum_tree::Summary;
 use crate::text::LabelKey;
 use crate::text::LineSpan;
 use crate::text::advance_columns;

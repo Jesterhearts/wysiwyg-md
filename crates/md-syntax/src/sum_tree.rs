@@ -1,13 +1,16 @@
-//! Balanced B-tree (sum-tree) indexed by aggregated subtree summaries.
+//! Persistent balanced B-tree (sum-tree) indexed by aggregated subtree
+//! summaries.
 //!
-//! Each leaf holds a bounded slice of items and each internal node caches the
-//! monoid summary of its subtree plus its item count. Lookups by item index or
-//! monotone summary predicate, range summary queries, filtered traversals, and
-//! range splices all run in `O(log N)` (plus work proportional to the touched
-//! range).
+//! Internal and leaf nodes are stored behind `Arc` so cloning a [`SumTree`] is
+//! `O(1)` with structural sharing across snapshots (for example undo/redo
+//! history). Mutations (`split_at`, `concat`, `splice_discard`, `update_at`,
+//! `visit_where_mut`) use copy-on-write via `Arc::make_mut` /
+//! `Arc::unwrap_or_clone`: unshared trees mutate in place, while shared trees
+//! copy only the `O(log N)` spine nodes along the modified path.
 
 use std::ops::ControlFlow;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Minimum number of items in a non-root leaf or children in a non-root
 /// internal node.
@@ -25,7 +28,7 @@ pub(crate) trait Summary: Copy + Default {
 }
 
 /// Element stored in the leaves of a [`SumTree`].
-pub(crate) trait Item {
+pub(crate) trait Item: Clone {
     type Summary: Summary;
 
     fn summary(&self) -> Self::Summary;
@@ -67,12 +70,12 @@ enum Node<T: Item> {
     },
     Internal {
         meta: NodeMeta<T::Summary>,
-        children: Vec<Node<T>>,
+        children: Vec<Arc<Node<T>>>,
     },
 }
 
 impl<T: Item> Node<T> {
-    fn new_leaf(items: Vec<T>) -> Self {
+    fn new_leaf(items: Vec<T>) -> Arc<Self> {
         let mut summary = T::Summary::default();
         for item in &items {
             summary = summary.add(item.summary());
@@ -81,15 +84,15 @@ impl<T: Item> Node<T> {
             item_count: items.len(),
             summary,
         };
-        Self::Leaf { meta, items }
+        Arc::new(Self::Leaf { meta, items })
     }
 
-    fn new_internal(children: Vec<Self>) -> Self {
+    fn new_internal(children: Vec<Arc<Self>>) -> Arc<Self> {
         let mut meta = NodeMeta::default();
         for child in &children {
             meta = meta.add(child.meta());
         }
-        Self::Internal { meta, children }
+        Arc::new(Self::Internal { meta, children })
     }
 
     fn meta(&self) -> NodeMeta<T::Summary> {
@@ -127,7 +130,7 @@ impl<T: Item> Node<T> {
         }
     }
 
-    fn split_half(&mut self) -> Self {
+    fn split_half(&mut self) -> Arc<Self> {
         match self {
             Self::Leaf { items, .. } => {
                 let mid = items.len() / 2;
@@ -146,9 +149,9 @@ impl<T: Item> Node<T> {
 
     fn append_same_height(
         &mut self,
-        other: Self,
+        other: Arc<Self>,
     ) {
-        match (self, other) {
+        match (self, Arc::unwrap_or_clone(other)) {
             (
                 Self::Leaf {
                     meta,
@@ -181,9 +184,9 @@ impl<T: Item> Node<T> {
 
     fn prepend_same_height(
         &mut self,
-        other: Self,
+        other: Arc<Self>,
     ) {
-        match (self, other) {
+        match (self, Arc::unwrap_or_clone(other)) {
             (
                 Self::Leaf {
                     meta,
@@ -218,16 +221,16 @@ impl<T: Item> Node<T> {
 
     #[cfg(test)]
     fn into_items_into(
-        self,
+        self: Arc<Self>,
         out: &mut Vec<T>,
     ) {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
-            match node {
-                Self::Leaf { items, .. } => out.extend(items),
+            match node.as_ref() {
+                Self::Leaf { items, .. } => out.extend(items.iter().cloned()),
                 Self::Internal { children, .. } => {
-                    for child in children.into_iter().rev() {
-                        stack.push(child);
+                    for child in children.iter().rev() {
+                        stack.push(Arc::clone(child));
                     }
                 }
             }
@@ -235,13 +238,24 @@ impl<T: Item> Node<T> {
     }
 }
 
-/// Balanced B-tree storing items of type `T` with cached [`Summary`] values.
-#[derive(Clone)]
+/// Persistent balanced B-tree storing items of type `T` with cached [`Summary`]
+/// values.
+///
+/// Cloning a `SumTree` is `O(1)` via structural sharing of `Arc` nodes.
 pub(crate) struct SumTree<T: Item> {
-    root: Option<Node<T>>,
+    root: Option<Arc<Node<T>>>,
     /// Height of `root`: `0` for an empty tree or a single leaf, `>= 1` for
     /// internal roots.
     height: usize,
+}
+
+impl<T: Item> Clone for SumTree<T> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.as_ref().map(Arc::clone),
+            height: self.height,
+        }
+    }
 }
 
 impl<T: Item> Default for SumTree<T> {
@@ -261,7 +275,7 @@ impl<T: Item> SumTree<T> {
     /// Builds a balanced tree from `items` in `O(N)` time.
     pub(crate) fn from_items(items: impl IntoIterator<Item = T>) -> Self {
         let mut iter = items.into_iter();
-        let mut leaves: Vec<Node<T>> = Vec::new();
+        let mut leaves: Vec<Arc<Node<T>>> = Vec::new();
         loop {
             let mut chunk = Vec::with_capacity(MAX_DEGREE);
             for _ in 0..MAX_DEGREE {
@@ -330,7 +344,7 @@ impl<T: Item> SumTree<T> {
         &self,
         index: usize,
     ) -> Option<(T::Summary, &T)> {
-        let mut node = self.root.as_ref()?;
+        let mut node = self.root.as_deref()?;
         if index >= node.meta().item_count {
             return None;
         }
@@ -349,7 +363,7 @@ impl<T: Item> SumTree<T> {
                     for child in children {
                         let meta = child.meta();
                         if remaining < meta.item_count {
-                            next = Some(child);
+                            next = Some(child.as_ref());
                             break;
                         }
                         remaining -= meta.item_count;
@@ -381,7 +395,7 @@ impl<T: Item> SumTree<T> {
     where
         F: FnMut(T::Summary) -> bool,
     {
-        let Some(mut node) = self.root.as_ref() else {
+        let Some(mut node) = self.root.as_deref() else {
             return (0, T::Summary::default());
         };
         let mut index = 0usize;
@@ -409,7 +423,7 @@ impl<T: Item> SumTree<T> {
                             prefix = next;
                             index += meta.item_count;
                         } else {
-                            descended = Some(child);
+                            descended = Some(child.as_ref());
                             break;
                         }
                     }
@@ -437,7 +451,7 @@ impl<T: Item> SumTree<T> {
         if range.is_empty() {
             return T::Summary::default();
         }
-        let Some(root) = self.root.as_ref() else {
+        let Some(root) = self.root.as_deref() else {
             return T::Summary::default();
         };
         summary_of_range_in_node(root, range.start, range.end)
@@ -476,7 +490,7 @@ impl<T: Item> SumTree<T> {
         P: FnMut(T::Summary, T::Summary) -> bool,
         Q: FnMut(T::Summary, &T) -> bool,
     {
-        let root = self.root.as_ref()?;
+        let root = self.root.as_deref()?;
         if start >= root.meta().item_count {
             return None;
         }
@@ -523,7 +537,7 @@ impl<T: Item> SumTree<T> {
         P: FnMut(T::Summary, T::Summary) -> bool,
         Q: FnMut(T::Summary, &T) -> bool,
     {
-        let root = self.root.as_ref()?;
+        let root = self.root.as_deref()?;
         let clamped_end = end.min(root.meta().item_count);
         if clamped_end == 0 {
             return None;
@@ -548,7 +562,7 @@ impl<T: Item> SumTree<T> {
         P: FnMut(T::Summary) -> bool,
         V: FnMut(usize, T::Summary, &T),
     {
-        let Some(root) = self.root.as_ref() else {
+        let Some(root) = self.root.as_deref() else {
             return;
         };
         if !subtree_may_match(root.meta().summary) {
@@ -574,7 +588,7 @@ impl<T: Item> SumTree<T> {
                     for child in children {
                         let meta = child.meta();
                         if subtree_may_match(meta.summary) {
-                            to_push.push((child_idx, prefix, child));
+                            to_push.push((child_idx, prefix, child.as_ref()));
                         }
                         child_idx += meta.item_count;
                         prefix = prefix.add(meta.summary);
@@ -599,7 +613,7 @@ impl<T: Item> SumTree<T> {
         P: FnMut(T::Summary) -> bool,
         V: FnMut(usize, T::Summary, &T) -> ControlFlow<()>,
     {
-        let Some(root) = self.root.as_ref() else {
+        let Some(root) = self.root.as_deref() else {
             return;
         };
         if start_idx >= root.meta().item_count || !subtree_may_match(root.meta().summary) {
@@ -628,7 +642,7 @@ impl<T: Item> SumTree<T> {
                         let meta = child.meta();
                         let child_end = child_idx + meta.item_count;
                         if child_end > start_idx && subtree_may_match(meta.summary) {
-                            to_push.push((child_idx, prefix, child));
+                            to_push.push((child_idx, prefix, child.as_ref()));
                         }
                         child_idx = child_end;
                         prefix = prefix.add(meta.summary);
@@ -643,7 +657,7 @@ impl<T: Item> SumTree<T> {
 
     /// Mutably visits every item in document order whose ancestor subtrees
     /// satisfy `subtree_may_match`, skipping non-matching subtrees in
-    /// `O(log N)`.
+    /// `O(log N)` using copy-on-write on shared nodes.
     ///
     /// Callers must not mutate fields that change `item.summary()`.
     pub(crate) fn visit_where_mut<P, V>(
@@ -655,13 +669,13 @@ impl<T: Item> SumTree<T> {
         V: FnMut(&mut T),
         T::Summary: PartialEq + std::fmt::Debug,
     {
-        let Some(root) = self.root.as_mut() else {
+        let Some(root_arc) = self.root.as_mut() else {
             return;
         };
-        if !subtree_may_match(root.meta().summary) {
+        if !subtree_may_match(root_arc.meta().summary) {
             return;
         }
-        let mut stack: Vec<&mut Node<T>> = vec![root];
+        let mut stack: Vec<&mut Node<T>> = vec![Arc::make_mut(root_arc)];
         while let Some(node) = stack.pop() {
             match node {
                 Node::Leaf { items, .. } => {
@@ -681,7 +695,7 @@ impl<T: Item> SumTree<T> {
                     let mut to_push = Vec::new();
                     for child in children.iter_mut() {
                         if subtree_may_match(child.meta().summary) {
-                            to_push.push(child);
+                            to_push.push(Arc::make_mut(child));
                         }
                     }
                     for entry in to_push.into_iter().rev() {
@@ -715,7 +729,7 @@ impl<T: Item> SumTree<T> {
         }
         let mut stack: Vec<(&Node<T>, usize)> = Vec::with_capacity(self.height + 1);
         let mut prefix = T::Summary::default();
-        if let Some(mut node) = self.root.as_ref() {
+        if let Some(mut node) = self.root.as_deref() {
             let mut remaining = range.start;
             loop {
                 match node {
@@ -751,7 +765,8 @@ impl<T: Item> SumTree<T> {
         }
     }
 
-    /// Splits `self` into `(0..index, index..self.len())` in `O(log N)`.
+    /// Splits `self` into `(0..index, index..self.len())` in `O(log N)`,
+    /// sharing untouched subtrees via `Arc`.
     pub(crate) fn split_at(
         mut self,
         index: usize,
@@ -787,7 +802,7 @@ impl<T: Item> SumTree<T> {
         if left.height == right.height {
             if left_root.degree() + right_root.degree() <= MAX_DEGREE {
                 let mut merged = left_root;
-                merged.append_same_height(right_root);
+                Arc::make_mut(&mut merged).append_same_height(right_root);
                 return Self {
                     root: Some(merged),
                     height: left.height,
@@ -829,8 +844,6 @@ impl<T: Item> SumTree<T> {
         }
     }
 
-    /// Replaces `range` with `replacement` in `O(log N + deleted + inserted)`
-    /// and returns the removed items in document order.
     /// Replaces `range` with `replacement` in `O(log N + K)` and drops the
     /// removed subtree directly without flattening its items into a vector.
     pub(crate) fn splice_discard(
@@ -851,6 +864,21 @@ impl<T: Item> SumTree<T> {
         let (_removed, right) = rest.split_at(range.end - range.start);
         let middle = Self::from_items(replacement);
         *self = Self::concat(Self::concat(left, middle), right);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_at(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut T),
+    ) {
+        let len = self.len();
+        assert!(
+            index < len,
+            "update_at index {index} exceeds tree len {len}"
+        );
+        let root = self.root.as_mut().expect("non-empty tree");
+        update_at_in_node(root, index, f);
     }
 
     #[cfg(test)]
@@ -889,11 +917,84 @@ impl<T: Item> SumTree<T> {
     where
         T::Summary: PartialEq + std::fmt::Debug,
     {
-        let Some(root) = self.root.as_ref() else {
+        let Some(root) = self.root.as_deref() else {
             assert_eq!(self.height, 0);
             return;
         };
         assert_node_invariants(root, self.height, true);
+    }
+
+    #[cfg(test)]
+    fn shared_leaf_count(
+        &self,
+        other: &Self,
+    ) -> usize {
+        let mut other_ptrs = std::collections::HashSet::new();
+        if let Some(root) = other.root.as_ref() {
+            collect_leaf_ptrs(root, &mut other_ptrs);
+        }
+        let mut shared = 0usize;
+        if let Some(root) = self.root.as_ref() {
+            let mut my_ptrs = std::collections::HashSet::new();
+            collect_leaf_ptrs(root, &mut my_ptrs);
+            for p in my_ptrs {
+                if other_ptrs.contains(&p) {
+                    shared += 1;
+                }
+            }
+        }
+        shared
+    }
+}
+
+#[cfg(test)]
+fn collect_leaf_ptrs<T: Item>(
+    node: &Arc<Node<T>>,
+    out: &mut std::collections::HashSet<usize>,
+) {
+    match node.as_ref() {
+        Node::Leaf { .. } => {
+            out.insert(Arc::as_ptr(node) as usize);
+        }
+        Node::Internal { children, .. } => {
+            for child in children {
+                collect_leaf_ptrs(child, out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn update_at_in_node<T: Item>(
+    node: &mut Arc<Node<T>>,
+    index: usize,
+    f: impl FnOnce(&mut T),
+) {
+    match Arc::make_mut(node) {
+        Node::Leaf { meta, items } => {
+            f(&mut items[index]);
+            let mut summary = T::Summary::default();
+            for item in items.iter() {
+                summary = summary.add(item.summary());
+            }
+            meta.summary = summary;
+        }
+        Node::Internal { meta, children } => {
+            let mut remaining = index;
+            for child in children.iter_mut() {
+                let count = child.meta().item_count;
+                if remaining < count {
+                    update_at_in_node(child, remaining, f);
+                    break;
+                }
+                remaining -= count;
+            }
+            let mut total = NodeMeta::default();
+            for child in children.iter() {
+                total = total.add(child.meta());
+            }
+            *meta = total;
+        }
     }
 }
 
@@ -1079,8 +1180,6 @@ where
             last_match
         }
         Node::Internal { children, .. } => {
-            // Compute child offsets and prefixes left-to-right up to `end`,
-            // then search right-to-left so we stop at the first match.
             let mut child_idx = base_idx;
             let mut prefix = base_prefix;
             let mut candidates = Vec::with_capacity(children.len());
@@ -1090,7 +1189,7 @@ where
                 }
                 let child_meta = child.meta();
                 if subtree_may_match(prefix, child_meta.summary) {
-                    candidates.push((child_idx, prefix, child));
+                    candidates.push((child_idx, prefix, child.as_ref()));
                 }
                 child_idx += child_meta.item_count;
                 prefix = prefix.add(child_meta.summary);
@@ -1109,7 +1208,7 @@ where
 
 /// Ensures the final node in `nodes` has at least `MIN_DEGREE` elements when
 /// `nodes.len() >= 2` by redistributing with its predecessor.
-fn rebalance_tail_nodes<T: Item>(nodes: &mut [Node<T>]) {
+fn rebalance_tail_nodes<T: Item>(nodes: &mut [Arc<Node<T>>]) {
     let len = nodes.len();
     if len < 2 {
         return;
@@ -1123,8 +1222,8 @@ fn rebalance_tail_nodes<T: Item>(nodes: &mut [Node<T>]) {
     let target_left = total / 2;
     let move_count = prev_deg - target_left;
     let (head, tail) = nodes.split_at_mut(len - 1);
-    let left = &mut head[len - 2];
-    let right = &mut tail[0];
+    let left = Arc::make_mut(&mut head[len - 2]);
+    let right = Arc::make_mut(&mut tail[0]);
     match (left, right) {
         (Node::Leaf { items: l, .. }, Node::Leaf { items: r, .. }) => {
             let split_at = l.len() - move_count;
@@ -1140,16 +1239,16 @@ fn rebalance_tail_nodes<T: Item>(nodes: &mut [Node<T>]) {
         }
         _ => unreachable!("mismatched sibling kinds"),
     }
-    nodes[len - 2].recompute_meta();
-    nodes[len - 1].recompute_meta();
+    Arc::make_mut(&mut nodes[len - 2]).recompute_meta();
+    Arc::make_mut(&mut nodes[len - 1]).recompute_meta();
 }
 
 /// Ensures both `left` and `right` (same height, combined degree `>
 /// MAX_DEGREE`) have at least `MIN_DEGREE` elements.
 fn balance_pair<T: Item>(
-    mut left: Node<T>,
-    mut right: Node<T>,
-) -> (Node<T>, Node<T>) {
+    mut left: Arc<Node<T>>,
+    mut right: Arc<Node<T>>,
+) -> (Arc<Node<T>>, Arc<Node<T>>) {
     let left_deg = left.degree();
     let right_deg = right.degree();
     debug_assert!(left_deg + right_deg > MAX_DEGREE);
@@ -1159,7 +1258,7 @@ fn balance_pair<T: Item>(
     let target_left = (left_deg + right_deg) / 2;
     if left_deg < MIN_DEGREE {
         let borrow = target_left - left_deg;
-        match (&mut left, &mut right) {
+        match (Arc::make_mut(&mut left), Arc::make_mut(&mut right)) {
             (Node::Leaf { items: l, .. }, Node::Leaf { items: r, .. }) => {
                 l.extend(r.drain(..borrow));
             }
@@ -1170,7 +1269,7 @@ fn balance_pair<T: Item>(
         }
     } else {
         let give = left_deg - target_left;
-        match (&mut left, &mut right) {
+        match (Arc::make_mut(&mut left), Arc::make_mut(&mut right)) {
             (Node::Leaf { items: l, .. }, Node::Leaf { items: r, .. }) => {
                 let split_at = l.len() - give;
                 let mut moved = l.split_off(split_at);
@@ -1186,21 +1285,22 @@ fn balance_pair<T: Item>(
             _ => unreachable!("mismatched node kinds"),
         }
     }
-    left.recompute_meta();
-    right.recompute_meta();
+    Arc::make_mut(&mut left).recompute_meta();
+    Arc::make_mut(&mut right).recompute_meta();
     (left, right)
 }
 
 fn concat_right<T: Item>(
-    mut left: Node<T>,
+    mut left: Arc<Node<T>>,
     left_height: usize,
-    right: Node<T>,
+    right: Arc<Node<T>>,
     right_height: usize,
-) -> (Node<T>, Option<Node<T>>) {
+) -> (Arc<Node<T>>, Option<Arc<Node<T>>>) {
     debug_assert!(left_height > right_height);
+    let left_mut = Arc::make_mut(&mut left);
     let Node::Internal {
         ref mut children, ..
-    } = left
+    } = *left_mut
     else {
         unreachable!("left_height > right_height implies internal node");
     };
@@ -1209,7 +1309,7 @@ fn concat_right<T: Item>(
         let last = children.pop().expect("non-empty internal node");
         if last.degree() + right.degree() <= MAX_DEGREE {
             let mut merged = last;
-            merged.append_same_height(right);
+            Arc::make_mut(&mut merged).append_same_height(right);
             children.push(merged);
         } else {
             let (l, r) = balance_pair(last, right);
@@ -1226,24 +1326,25 @@ fn concat_right<T: Item>(
     }
 
     if children.len() > MAX_DEGREE {
-        let right_split = left.split_half();
+        let right_split = left_mut.split_half();
         (left, Some(right_split))
     } else {
-        left.recompute_meta();
+        left_mut.recompute_meta();
         (left, None)
     }
 }
 
 fn concat_left<T: Item>(
-    left: Node<T>,
+    left: Arc<Node<T>>,
     left_height: usize,
-    mut right: Node<T>,
+    mut right: Arc<Node<T>>,
     right_height: usize,
-) -> (Node<T>, Option<Node<T>>) {
+) -> (Arc<Node<T>>, Option<Arc<Node<T>>>) {
     debug_assert!(right_height > left_height);
+    let right_mut = Arc::make_mut(&mut right);
     let Node::Internal {
         ref mut children, ..
-    } = right
+    } = *right_mut
     else {
         unreachable!("right_height > left_height implies internal node");
     };
@@ -1252,7 +1353,7 @@ fn concat_left<T: Item>(
         let first = children.remove(0);
         if left.degree() + first.degree() <= MAX_DEGREE {
             let mut merged = first;
-            merged.prepend_same_height(left);
+            Arc::make_mut(&mut merged).prepend_same_height(left);
             children.insert(0, merged);
         } else {
             let (l, r) = balance_pair(left, first);
@@ -1269,16 +1370,16 @@ fn concat_left<T: Item>(
     }
 
     if children.len() > MAX_DEGREE {
-        let right_split = right.split_half();
+        let right_split = right_mut.split_half();
         (right, Some(right_split))
     } else {
-        right.recompute_meta();
+        right_mut.recompute_meta();
         (right, None)
     }
 }
 
 fn tree_from_children<T: Item>(
-    mut children: Vec<Node<T>>,
+    mut children: Vec<Arc<Node<T>>>,
     child_height: usize,
 ) -> SumTree<T> {
     if children.is_empty() {
@@ -1297,67 +1398,92 @@ fn tree_from_children<T: Item>(
 }
 
 fn split_node<T: Item>(
-    node: Node<T>,
+    node: Arc<Node<T>>,
     height: usize,
     index: usize,
 ) -> (SumTree<T>, SumTree<T>) {
-    match node {
-        Node::Leaf { mut items, .. } => {
+    match Arc::try_unwrap(node) {
+        Ok(Node::Leaf { mut items, .. }) => {
             let right_items = items.split_off(index);
-            let left = if items.is_empty() {
-                SumTree::new()
-            } else {
-                SumTree {
-                    root: Some(Node::new_leaf(items)),
-                    height: 0,
-                }
-            };
-            let right = if right_items.is_empty() {
-                SumTree::new()
-            } else {
-                SumTree {
-                    root: Some(Node::new_leaf(right_items)),
-                    height: 0,
-                }
-            };
-            (left, right)
+            split_leaf_items(items, right_items)
         }
-        Node::Internal { children, .. } => {
-            let mut remaining = index;
-            let mut left_children = Vec::new();
-            let mut right_children = Vec::new();
-            let mut mid_child: Option<(Node<T>, usize)> = None;
-
-            for child in children {
-                if mid_child.is_some() {
-                    right_children.push(child);
-                    continue;
-                }
-                let count = child.meta().item_count;
-                if remaining == 0 {
-                    right_children.push(child);
-                } else if remaining >= count {
-                    remaining -= count;
-                    left_children.push(child);
-                } else {
-                    mid_child = Some((child, remaining));
-                    remaining = 0;
-                }
-            }
-
-            let left_prefix = tree_from_children(left_children, height - 1);
-            let right_suffix = tree_from_children(right_children, height - 1);
-            match mid_child {
-                Some((mid, mid_idx)) => {
-                    let (mid_left, mid_right) = split_node(mid, height - 1, mid_idx);
-                    (
-                        SumTree::concat(left_prefix, mid_left),
-                        SumTree::concat(mid_right, right_suffix),
-                    )
-                }
-                None => (left_prefix, right_suffix),
-            }
+        Err(shared) if matches!(shared.as_ref(), Node::Leaf { .. }) => {
+            let Node::Leaf { items, .. } = shared.as_ref() else {
+                unreachable!()
+            };
+            split_leaf_items(items[..index].to_vec(), items[index..].to_vec())
         }
+        Ok(Node::Internal { children, .. }) => split_internal_children(children, height, index),
+        Err(shared) => {
+            let Node::Internal { children, .. } = shared.as_ref() else {
+                unreachable!()
+            };
+            split_internal_children(children.clone(), height, index)
+        }
+    }
+}
+
+fn split_leaf_items<T: Item>(
+    left_items: Vec<T>,
+    right_items: Vec<T>,
+) -> (SumTree<T>, SumTree<T>) {
+    let left = if left_items.is_empty() {
+        SumTree::new()
+    } else {
+        SumTree {
+            root: Some(Node::new_leaf(left_items)),
+            height: 0,
+        }
+    };
+    let right = if right_items.is_empty() {
+        SumTree::new()
+    } else {
+        SumTree {
+            root: Some(Node::new_leaf(right_items)),
+            height: 0,
+        }
+    };
+    (left, right)
+}
+
+fn split_internal_children<T: Item>(
+    children: Vec<Arc<Node<T>>>,
+    height: usize,
+    index: usize,
+) -> (SumTree<T>, SumTree<T>) {
+    let mut remaining = index;
+    let mut left_children = Vec::new();
+    let mut right_children = Vec::new();
+    let mut mid_child: Option<(Arc<Node<T>>, usize)> = None;
+
+    for child in children {
+        if mid_child.is_some() {
+            right_children.push(child);
+            continue;
+        }
+        let count = child.meta().item_count;
+        if remaining == 0 {
+            right_children.push(child);
+        } else if remaining >= count {
+            remaining -= count;
+            left_children.push(child);
+        } else {
+            mid_child = Some((child, remaining));
+            remaining = 0;
+        }
+    }
+
+    let left_prefix = tree_from_children(left_children, height - 1);
+    let right_suffix = tree_from_children(right_children, height - 1);
+    match mid_child {
+        Some((mid, mid_idx)) => {
+            let (mid_left, mid_right) = split_node(mid, height - 1, mid_idx);
+            (
+                SumTree::concat(left_prefix, mid_left),
+                SumTree::concat(mid_right, right_suffix),
+            )
+        }
+        None => (left_prefix, right_suffix),
     }
 }
 
@@ -1420,6 +1546,7 @@ mod tests {
         blocks: usize,
         flag: bool,
         all_true: bool,
+        tag: u32,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1475,6 +1602,75 @@ mod tests {
     }
 
     #[test]
+    fn persistent_snapshots_share_untouched_subtrees_across_splices_and_updates() {
+        let initial: Vec<TestItem> = (0..500)
+            .map(|i| TestItem {
+                len: (i % 7) + 1,
+                blocks: 1,
+                flag: i % 13 == 0,
+                all_true: true,
+                tag: i as u32,
+            })
+            .collect();
+        let snapshot = SumTree::from_items(initial.clone());
+        let mut edited = snapshot.clone();
+
+        // Splice in the middle of `edited`; `snapshot` must stay untouched and
+        // share most leaf allocations with `edited`.
+        edited.splice_discard(
+            240..250,
+            [TestItem {
+                len: 99,
+                blocks: 2,
+                flag: true,
+                all_true: false,
+                tag: 9999,
+            }],
+        );
+        snapshot.assert_invariants();
+        edited.assert_invariants();
+
+        assert_eq!(snapshot.len(), 500);
+        assert_eq!(snapshot.summary(), slice_summary(&initial));
+        assert_eq!(edited.len(), 491);
+        assert!(
+            snapshot.shared_leaf_count(&edited) >= 20,
+            "expected structural sharing of untouched leaves"
+        );
+
+        // `update_at` mutates one leaf along a shared spine via copy-on-write.
+        let before_update = edited.clone();
+        edited.update_at(10, |it| it.len = 777);
+        before_update.assert_invariants();
+        edited.assert_invariants();
+        assert_ne!(before_update.get(10).unwrap().len, 777);
+        assert_eq!(edited.get(10).unwrap().len, 777);
+        assert!(before_update.shared_leaf_count(&edited) >= 20);
+
+        // `visit_where_mut` mutates only matching items in `edited` while
+        // preserving prior snapshots via copy-on-write.
+        let before_visit = edited.clone();
+        edited.visit_where_mut(
+            |s| s.any_flag,
+            |it| {
+                it.tag = it.tag.wrapping_add(100_000);
+            },
+        );
+        before_visit.assert_invariants();
+        edited.assert_invariants();
+        assert_eq!(before_visit.summary(), edited.summary());
+        for i in 0..edited.len() {
+            let old = before_visit.get(i).unwrap();
+            let new = edited.get(i).unwrap();
+            if old.flag {
+                assert_eq!(new.tag, old.tag.wrapping_add(100_000));
+            } else {
+                assert_eq!(new.tag, old.tag);
+            }
+        }
+    }
+
+    #[test]
     fn randomized_splices_and_queries_match_reference_vec() {
         let mut seed: u64 = 0x517c_c1b7_2722_0a95;
         let mut next_u64 = || {
@@ -1489,6 +1685,7 @@ mod tests {
             blocks: (rng() % 3) as usize,
             flag: rng().is_multiple_of(11),
             all_true: !rng().is_multiple_of(5),
+            tag: 0,
         };
 
         let initial: Vec<TestItem> = (0..120).map(|_| make_item(&mut next_u64)).collect();
@@ -1508,6 +1705,14 @@ mod tests {
             };
             let repl: Vec<TestItem> = (0..repl_len).map(|_| make_item(&mut next_u64)).collect();
 
+            // Retain a snapshot on every 10th step to exercise copy-on-write
+            // splits and concats on shared nodes as well as unshared ones.
+            let saved = if step % 10 == 0 {
+                Some((tree.clone(), reference.clone()))
+            } else {
+                None
+            };
+
             let expected_removed: Vec<TestItem> =
                 reference.splice(start..end, repl.iter().copied()).collect();
             let actual_removed = tree.splice(start..end, repl);
@@ -1516,8 +1721,16 @@ mod tests {
             assert_eq!(tree.len(), reference.len(), "step {step}");
             assert_eq!(tree.summary(), slice_summary(&reference), "step {step}");
 
-            // Check random range summary, partition_point, find_first_from,
-            // visit_where, and iter_range.
+            if let Some((snap_tree, snap_ref)) = saved {
+                snap_tree.assert_invariants();
+                assert_eq!(snap_tree.len(), snap_ref.len(), "snapshot step {step}");
+                assert_eq!(
+                    snap_tree.summary(),
+                    slice_summary(&snap_ref),
+                    "snapshot summary step {step}"
+                );
+            }
+
             let new_len = reference.len();
             if new_len > 0 {
                 let q1 = (next_u64() as usize) % (new_len + 1);

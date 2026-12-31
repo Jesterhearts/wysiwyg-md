@@ -9,6 +9,7 @@ pub mod inline;
 pub mod options;
 pub mod source;
 pub mod span;
+pub(crate) mod sum_tree;
 pub mod text;
 pub mod tree;
 

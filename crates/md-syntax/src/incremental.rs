@@ -46,7 +46,6 @@
 //! `ListItem`.
 
 mod chunk;
-mod sum_tree;
 #[cfg(test)]
 mod tests;
 
@@ -87,7 +86,6 @@ use self::chunk::semantic_link_defs_equal;
 use self::chunk::try_assign_def_order_keys;
 use self::chunk::unit_len;
 use self::chunk::utf8_char_width;
-use self::sum_tree::SumTree;
 use crate::ast::Block;
 use crate::ast::BlockKind;
 use crate::ast::FrontmatterSpan;
@@ -102,6 +100,7 @@ use crate::options::Options;
 use crate::source::TextSource;
 use crate::span::TextEdit;
 use crate::span::TextRange;
+use crate::sum_tree::SumTree;
 use crate::text::LabelKey;
 use crate::text::split_lines;
 
