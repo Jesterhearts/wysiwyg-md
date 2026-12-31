@@ -866,6 +866,31 @@ impl<T: Item> SumTree<T> {
         *self = Self::concat(Self::concat(left, middle), right);
     }
 
+    /// Drains all items from uniquely owned subtrees iteratively into `out`,
+    /// skipping shared subtrees (`Arc::strong_count > 1`) in `O(1)`.
+    pub(crate) fn drain_unique_items_into(
+        mut self,
+        out: &mut Vec<T>,
+    ) {
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let Ok(owned) = Arc::try_unwrap(node) else {
+                continue;
+            };
+            match owned {
+                Node::Leaf { items, .. } => out.extend(items),
+                Node::Internal { children, .. } => {
+                    for child in children.into_iter().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn update_at(
         &mut self,

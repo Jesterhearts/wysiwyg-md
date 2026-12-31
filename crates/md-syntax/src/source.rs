@@ -76,23 +76,23 @@ impl TextSource for String {
     }
 }
 
-impl TextSource for Arc<str> {
+impl<T: TextSource + ?Sized> TextSource for Arc<T> {
     fn byte_len(&self) -> usize {
-        self.len()
+        (**self).byte_len()
     }
 
     fn byte_at(
         &self,
         offset: usize,
     ) -> Option<u8> {
-        self.as_bytes().get(offset).copied()
+        (**self).byte_at(offset)
     }
 
     fn slice_range(
         &self,
         range: TextRange,
     ) -> Cow<'_, str> {
-        Cow::Borrowed(range.slice(self))
+        (**self).slice_range(range)
     }
 }
 
