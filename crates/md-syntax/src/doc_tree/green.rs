@@ -44,8 +44,8 @@ use crate::block::parse_delimiter_row;
 use crate::html::doc_tree::CrossBlockIndex;
 use crate::html::doc_tree::IndexedHtml;
 use crate::html::is_cross_block_tag_name;
-use crate::inline::parse_inlines;
-use crate::inline::parse_table_cell_inlines;
+use crate::inline::parse_inlines_with_extra_defs;
+use crate::inline::parse_table_cell_inlines_with_extra_defs;
 use crate::options::Options;
 use crate::source::TextSource;
 use crate::span::TextRange;
@@ -177,6 +177,8 @@ pub(crate) struct TreeContext {
     /// returned by [`crate::doc_tree::DocumentTree::link_defs`].
     pub(crate) abs_link_defs: OnceLock<Arc<BTreeMap<LabelKey, LinkDef>>>,
     pub(crate) footnote_defs: Arc<BTreeSet<LabelKey>>,
+    pub(crate) extra_link_defs: Option<Arc<BTreeMap<LabelKey, LinkDef>>>,
+    pub(crate) extra_footnote_defs: Option<Arc<BTreeSet<LabelKey>>>,
     pub(crate) html_doc: OnceLock<Arc<IndexedHtml>>,
     pub(crate) cross_block_index: OnceLock<Arc<CrossBlockIndex>>,
     pub(crate) large_local_html_blocks: Mutex<HashMap<NodeId, Arc<IndexedHtml>>>,
@@ -830,35 +832,60 @@ impl GreenInlines {
         }
     }
 
-    /// Reconstructs an owned `Vec<Inline>` with absolute ranges shifted by
-    /// `base` iteratively without recursion.
-    pub(crate) fn to_inlines(
+    /// Reconstructs an owned `Vec<Inline>` for the sibling slice
+    /// `start..start + len` with absolute ranges shifted by `base` iteratively
+    /// without recursion, allocating only for the requested subtree.
+    pub(crate) fn to_inlines_slice(
         &self,
         base: usize,
+        start: usize,
+        len: usize,
     ) -> Vec<Inline> {
-        if self.entries.is_empty() {
+        if len == 0 || self.entries.is_empty() {
             return Vec::new();
         }
-        let mut built: Vec<Option<Inline>> = vec![None; self.entries.len()];
-        // BFS places every child strictly after its parent (`children_start >
-        // idx`), so iterating in reverse guarantees every child is already
-        // materialized before its parent consumes it.
-        for idx in (0..self.entries.len()).rev() {
-            let entry = &self.entries[idx];
+        // Collect only the requested sibling slice and its descendants in BFS
+        // order so unrelated sibling subtrees are never allocated or visited.
+        let mut order: Vec<usize> = Vec::with_capacity(len);
+        order.extend(start..start + len);
+        let mut child_starts: Vec<usize> = Vec::with_capacity(len);
+        let mut cursor = 0usize;
+        while cursor < order.len() {
+            let entry = &self.entries[order[cursor]];
             let c_start = entry.children_start as usize;
             let c_end = c_start + entry.children_len as usize;
-            let mut children = Vec::with_capacity(entry.children_len as usize);
-            for slot in &mut built[c_start..c_end] {
+            child_starts.push(order.len());
+            order.extend(c_start..c_end);
+            cursor += 1;
+        }
+        // Every parent's children sit strictly after the parent in `order`, so
+        // iterating in reverse materializes every child before its parent.
+        let mut built: Vec<Option<Inline>> = vec![None; order.len()];
+        for pos in (0..order.len()).rev() {
+            let entry = &self.entries[order[pos]];
+            let c_len = entry.children_len as usize;
+            let c_pos = child_starts[pos];
+            let mut children = Vec::with_capacity(c_len);
+            for slot in &mut built[c_pos..c_pos + c_len] {
                 children.push(slot.take().expect("BFS child materialized before parent"));
             }
-            built[idx] = Some(Inline {
+            built[pos] = Some(Inline {
                 range: entry.range.offset_by(base),
                 kind: entry.to_ast_kind(base, children),
             });
         }
-        (0..self.root_count as usize)
-            .map(|i| built[i].take().expect("root inline materialized"))
+        (0..len)
+            .map(|i| built[i].take().expect("slice inline materialized"))
             .collect()
+    }
+
+    /// Reconstructs an owned `Vec<Inline>` for the top-level roots with
+    /// absolute ranges shifted by `base` iteratively without recursion.
+    pub(crate) fn to_inlines(
+        &self,
+        base: usize,
+    ) -> Vec<Inline> {
+        self.to_inlines_slice(base, 0, self.root_count as usize)
     }
 }
 
@@ -1125,11 +1152,13 @@ pub(crate) fn resolve_leaf_inlines(
     let slice = ctx
         .source
         .slice_range(TextRange::new(leaf_base, leaf_base + leaf_byte_len));
-    let parsed = parse_inlines(
+    let parsed = parse_inlines_with_extra_defs(
         &slice,
         lines,
         &ctx.link_defs,
         &ctx.footnote_defs,
+        ctx.extra_link_defs.as_deref(),
+        ctx.extra_footnote_defs.as_deref(),
         ctx.options,
     );
     let built = Arc::new(GreenInlines::from_inlines(parsed, Some(lines)));
@@ -1170,11 +1199,13 @@ pub(crate) fn resolve_table_row_inlines(
     let parsed_cells: Vec<Arc<GreenInlines>> = cells
         .iter()
         .map(|cell| {
-            let parsed = parse_table_cell_inlines(
+            let parsed = parse_table_cell_inlines_with_extra_defs(
                 &slice,
                 cell.content,
                 &ctx.link_defs,
                 &ctx.footnote_defs,
+                ctx.extra_link_defs.as_deref(),
+                ctx.extra_footnote_defs.as_deref(),
                 ctx.options,
             );
             Arc::new(GreenInlines::from_inlines(parsed, None))

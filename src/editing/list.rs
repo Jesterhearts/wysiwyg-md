@@ -887,14 +887,11 @@ mod tests {
         press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. one\n   1. two");
         let count_lists = |src: &str| {
-            let tree = md_syntax::parse(src, crate::markdown::md_syntax_options());
-            let mut n = 0usize;
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if matches!(b.kind, md_syntax::BlockKind::List { .. }) {
-                    n += 1;
-                }
-            });
-            n
+            let tree = md_syntax::DocumentTree::from_str(src, crate::markdown::md_syntax_options());
+            tree.root()
+                .walk()
+                .filter(|b| b.kind() == md_syntax::SyntaxKind::List)
+                .count()
         };
         assert_eq!(count_lists(editor.tabs[0].document.source()), 2);
         press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -1052,16 +1049,15 @@ mod tests {
         editor.tabs[0].selection = Selection::at(padded.len());
         press(&mut editor, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "-   parent\n    - child");
-        let tree = md_syntax::parse(
+        let tree = md_syntax::DocumentTree::from_str(
             editor.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        let mut list_count = 0usize;
-        md_syntax::walk_blocks(&tree.blocks, |b| {
-            if matches!(b.kind, md_syntax::BlockKind::List { .. }) {
-                list_count += 1;
-            }
-        });
+        let list_count = tree
+            .root()
+            .walk()
+            .filter(|b| b.kind() == md_syntax::SyntaxKind::List)
+            .count();
         assert_eq!(list_count, 2);
     }
 
@@ -1677,18 +1673,18 @@ mod tests {
             fn_editor.tabs[0].document.source(),
             "[^note]: 1. first\n       continued\n    1. "
         );
-        let parsed = md_syntax::parse(
+        let parsed = md_syntax::DocumentTree::from_str(
             fn_editor.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        let md_syntax::BlockKind::FootnoteDefinition { children, .. } = &parsed.blocks[0].kind
-        else {
-            panic!("expected footnote definition");
-        };
-        let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
-            panic!("expected list inside footnote");
-        };
-        assert_eq!(items.len(), 2);
+        let fn_def = parsed
+            .root()
+            .child(0)
+            .expect("expected footnote definition");
+        assert_eq!(fn_def.kind(), md_syntax::SyntaxKind::FootnoteDefinition);
+        let list = fn_def.child(0).expect("expected list inside footnote");
+        assert_eq!(list.kind(), md_syntax::SyntaxKind::List);
+        assert_eq!(list.child_count(), 2);
 
         // Verify tab-indented nested quote inside a footnote produces a sibling
         // list item rather than a Setext heading, indents on a second Enter,
@@ -2095,26 +2091,30 @@ mod tests {
             for ch in "- child".chars() {
                 press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
             }
-            let parsed = md_syntax::parse(
+            let parsed = md_syntax::DocumentTree::from_str(
                 editor.tabs[0].document.source(),
                 crate::markdown::md_syntax_options(),
             );
-            let md_syntax::BlockKind::BlockQuote { children, .. } = &parsed.blocks[0].kind else {
-                panic!("expected blockquote for {initial:?}");
-            };
-            let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
-                panic!("expected outer list for {initial:?}");
-            };
+            let quote = parsed
+                .root()
+                .child(0)
+                .unwrap_or_else(|| panic!("expected blockquote for {initial:?}"));
+            assert_eq!(quote.kind(), md_syntax::SyntaxKind::BlockQuote);
+            let list = quote
+                .child(0)
+                .unwrap_or_else(|| panic!("expected outer list for {initial:?}"));
+            assert_eq!(list.kind(), md_syntax::SyntaxKind::List);
             assert_eq!(
-                items.len(),
+                list.child_count(),
                 1,
                 "expected nested child, not sibling for {initial:?}"
             );
             assert!(
-                items[0]
-                    .children
+                list.child(0)
+                    .unwrap()
+                    .children()
                     .iter()
-                    .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+                    .any(|b| b.kind() == md_syntax::SyntaxKind::List),
                 "expected nested list inside first item for {initial:?}"
             );
         }
@@ -2377,16 +2377,14 @@ mod tests {
         for ch in "more".chars() {
             press(&mut nq_editor, KeyCode::Char(ch), KeyModifiers::NONE);
         }
-        let nq_parsed = md_syntax::parse(
+        let nq_parsed = md_syntax::DocumentTree::from_str(
             nq_editor.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        let mut has_code_block = false;
-        md_syntax::walk_blocks(&nq_parsed.blocks, |b| {
-            if matches!(b.kind, md_syntax::BlockKind::CodeBlock { .. }) {
-                has_code_block = true;
-            }
-        });
+        let has_code_block = nq_parsed
+            .root()
+            .walk()
+            .any(|b| b.kind() == md_syntax::SyntaxKind::CodeBlock);
         assert!(
             !has_code_block,
             "quoted continuation should stay a blockquote, not turn into code"
@@ -2405,14 +2403,14 @@ mod tests {
         tab_editor.tabs[0].selection = Selection::at(same_line_nested.len());
         press(&mut tab_editor, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(tab_editor.tabs[0].document.source(), "  - 10. test");
-        let tab_parsed = md_syntax::parse(
+        let tab_parsed = md_syntax::DocumentTree::from_str(
             tab_editor.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        assert!(matches!(
-            tab_parsed.blocks[0].kind,
-            md_syntax::BlockKind::List { .. }
-        ));
+        assert_eq!(
+            tab_parsed.root().child(0).map(|b| b.kind()),
+            Some(md_syntax::SyntaxKind::List)
+        );
 
         // Tab on a tab-separated quoted list (`>\t10. a\n>\t- b`) accounts for
         // tab expansion and indents by 4 spaces to nest under `10. a`.
@@ -2427,22 +2425,22 @@ mod tests {
         tq_editor.tabs[0].selection = Selection::at(tab_quote_list.len());
         press(&mut tq_editor, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(tq_editor.tabs[0].document.source(), ">\t10. a\n>\t    - b");
-        let tq_parsed = md_syntax::parse(
+        let tq_parsed = md_syntax::DocumentTree::from_str(
             tq_editor.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        let md_syntax::BlockKind::BlockQuote { children, .. } = &tq_parsed.blocks[0].kind else {
-            panic!("expected blockquote");
-        };
-        let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
-            panic!("expected outer ordered list");
-        };
-        assert_eq!(items.len(), 1);
+        let tq_quote = tq_parsed.root().child(0).expect("expected blockquote");
+        assert_eq!(tq_quote.kind(), md_syntax::SyntaxKind::BlockQuote);
+        let tq_list = tq_quote.child(0).expect("expected outer ordered list");
+        assert_eq!(tq_list.kind(), md_syntax::SyntaxKind::List);
+        assert_eq!(tq_list.child_count(), 1);
         assert!(
-            items[0]
-                .children
+            tq_list
+                .child(0)
+                .unwrap()
+                .children()
                 .iter()
-                .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+                .any(|b| b.kind() == md_syntax::SyntaxKind::List),
             "expected `- b` nested inside `10. a`"
         );
 
@@ -2476,15 +2474,17 @@ mod tests {
         for ch in "more".chars() {
             press(&mut cnq, KeyCode::Char(ch), KeyModifiers::NONE);
         }
-        let cnq_parsed = md_syntax::parse(
+        let cnq_parsed = md_syntax::DocumentTree::from_str(
             cnq.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        let md_syntax::BlockKind::BlockQuote { children, .. } = &cnq_parsed.blocks[0].kind else {
-            panic!("expected outer blockquote");
-        };
+        let cnq_quote = cnq_parsed
+            .root()
+            .child(0)
+            .expect("expected outer blockquote");
+        assert_eq!(cnq_quote.kind(), md_syntax::SyntaxKind::BlockQuote);
         assert_eq!(
-            children.len(),
+            cnq_quote.child_count(),
             1,
             "inner quote continuation should remain inside the list item"
         );
@@ -2553,22 +2553,26 @@ mod tests {
             fnc.tabs[0].document.source(),
             "[^abc]: 10. first\n          - child"
         );
-        let fnc_parsed = md_syntax::parse(
+        let fnc_parsed = md_syntax::DocumentTree::from_str(
             fnc.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        let md_syntax::BlockKind::FootnoteDefinition { children, .. } = &fnc_parsed.blocks[0].kind
-        else {
-            panic!("expected footnote definition");
-        };
-        let md_syntax::BlockKind::List { items, .. } = &children[0].kind else {
-            panic!("expected outer ordered list inside footnote");
-        };
+        let fnc_def = fnc_parsed
+            .root()
+            .child(0)
+            .expect("expected footnote definition");
+        assert_eq!(fnc_def.kind(), md_syntax::SyntaxKind::FootnoteDefinition);
+        let fnc_list = fnc_def
+            .child(0)
+            .expect("expected outer ordered list inside footnote");
+        assert_eq!(fnc_list.kind(), md_syntax::SyntaxKind::List);
         assert!(
-            items[0]
-                .children
+            fnc_list
+                .child(0)
+                .unwrap()
+                .children()
                 .iter()
-                .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+                .any(|b| b.kind() == md_syntax::SyntaxKind::List),
             "expected `- child` to remain a nested list item after Tab"
         );
 
@@ -2648,12 +2652,13 @@ mod tests {
             wide_ed.tabs[0].selection = Selection::at(src.len());
             press(&mut wide_ed, KeyCode::Tab, KeyModifiers::NONE);
             assert_eq!(wide_ed.tabs[0].document.source(), expected, "{src:?}");
-            let parsed = md_syntax::parse(
+            let parsed = md_syntax::DocumentTree::from_str(
                 wide_ed.tabs[0].document.source(),
                 crate::markdown::md_syntax_options(),
             );
-            assert!(
-                matches!(parsed.blocks[0].kind, md_syntax::BlockKind::List { .. }),
+            assert_eq!(
+                parsed.root().child(0).map(|b| b.kind()),
+                Some(md_syntax::SyntaxKind::List),
                 "expected {expected:?} to remain a list item"
             );
         }
@@ -2735,19 +2740,22 @@ mod tests {
             ind_p.tabs[0].selection = Selection::at(src.len());
             press(&mut ind_p, KeyCode::Tab, KeyModifiers::NONE);
             assert_eq!(ind_p.tabs[0].document.source(), expected, "{src:?}");
-            let parsed = md_syntax::parse(
+            let parsed = md_syntax::DocumentTree::from_str(
                 ind_p.tabs[0].document.source(),
                 crate::markdown::md_syntax_options(),
             );
-            let md_syntax::BlockKind::List { items, .. } = &parsed.blocks[0].kind else {
-                panic!("expected outer list for {expected:?}");
-            };
-            assert_eq!(items.len(), 1);
+            let list = parsed
+                .root()
+                .child(0)
+                .unwrap_or_else(|| panic!("expected outer list for {expected:?}"));
+            assert_eq!(list.kind(), md_syntax::SyntaxKind::List);
+            assert_eq!(list.child_count(), 1);
             assert!(
-                items[0]
-                    .children
+                list.child(0)
+                    .unwrap()
+                    .children()
                     .iter()
-                    .any(|b| matches!(b.kind, md_syntax::BlockKind::List { .. })),
+                    .any(|b| b.kind() == md_syntax::SyntaxKind::List),
                 "expected child to nest under indented parent in {expected:?}"
             );
         }
@@ -2766,15 +2774,13 @@ mod tests {
         egt.tabs[0].selection = Selection::at(empty_gap_tab.len());
         press(&mut egt, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(egt.tabs[0].document.source(), "10.\n\n  - child");
-        let egt_parsed = md_syntax::parse(
+        let egt_parsed = md_syntax::DocumentTree::from_str(
             egt.tabs[0].document.source(),
             crate::markdown::md_syntax_options(),
         );
-        assert!(
-            matches!(
-                egt_parsed.blocks.last().map(|b| &b.kind),
-                Some(md_syntax::BlockKind::List { .. })
-            ),
+        assert_eq!(
+            egt_parsed.root().children().last().map(|b| b.kind()),
+            Some(md_syntax::SyntaxKind::List),
             "expected `- child` to stay a list item instead of becoming indented code"
         );
 
@@ -2829,18 +2835,21 @@ mod tests {
             press(&mut nested_fn, KeyCode::Tab, KeyModifiers::NONE);
             assert_eq!(nested_fn.tabs[0].document.source(), expected, "{src:?}");
             assert_eq!(nested_fn.tabs[0].selection.cursor, expected.len());
-            let parsed = md_syntax::parse(
+            let parsed = md_syntax::DocumentTree::from_str(
                 nested_fn.tabs[0].document.source(),
                 crate::markdown::md_syntax_options(),
             );
-            let md_syntax::BlockKind::List { items, .. } = &parsed.blocks[0].kind else {
-                panic!("expected outer list for {expected:?}");
-            };
+            let list = parsed
+                .root()
+                .child(0)
+                .unwrap_or_else(|| panic!("expected outer list for {expected:?}"));
+            assert_eq!(list.kind(), md_syntax::SyntaxKind::List);
             assert!(
-                items[0]
-                    .children
+                list.child(0)
+                    .unwrap()
+                    .children()
                     .iter()
-                    .any(|b| matches!(b.kind, md_syntax::BlockKind::FootnoteDefinition { .. })),
+                    .any(|b| b.kind() == md_syntax::SyntaxKind::FootnoteDefinition),
                 "expected footnote definition to stay nested inside list item in {expected:?}"
             );
         }
@@ -2862,16 +2871,15 @@ mod tests {
             press(&mut cq_tab, KeyCode::Tab, KeyModifiers::NONE);
             assert_eq!(cq_tab.tabs[0].document.source(), expected, "{src:?}");
             assert_eq!(cq_tab.tabs[0].selection.cursor, expected.len());
-            let parsed = md_syntax::parse(
+            let parsed = md_syntax::DocumentTree::from_str(
                 cq_tab.tabs[0].document.source(),
                 crate::markdown::md_syntax_options(),
             );
-            let mut list_count = 0usize;
-            md_syntax::walk_blocks(&parsed.blocks, |b| {
-                if matches!(b.kind, md_syntax::BlockKind::List { .. }) {
-                    list_count += 1;
-                }
-            });
+            let list_count = parsed
+                .root()
+                .walk()
+                .filter(|b| b.kind() == md_syntax::SyntaxKind::List)
+                .count();
             assert_eq!(
                 list_count, 2,
                 "expected compact quoted child to nest inside parent in {expected:?}"

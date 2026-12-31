@@ -1,27 +1,27 @@
 //! Inline AST-to-Markdown rendering and link reference collection.
 //!
 //! Architectural rationale:
-//! HTML character references (`InlineKind::Entity`) are intentionally preserved
-//! verbatim from source rather than decoded and re-escaped. This keeps
-//! formatting focused on Markdown structure while avoiding entity-flanking,
-//! boundary-space, and CR/LF re-encoding edge cases.
+//! HTML character references (`InlineNodeKind::Entity`) are intentionally
+//! preserved verbatim from source rather than decoded and re-escaped. This
+//! keeps formatting focused on Markdown structure while avoiding
+//! entity-flanking, boundary-space, and CR/LF re-encoding edge cases.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use md_syntax::AlertKind;
-use md_syntax::BlockKind;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
+use md_syntax::DocumentTree;
+use md_syntax::InlineList;
+use md_syntax::InlineNode;
+use md_syntax::InlineNodeKind;
 use md_syntax::LabelKey;
 use md_syntax::LinkDef;
 use md_syntax::LinkKind;
-use md_syntax::SyntaxTree;
+use md_syntax::SyntaxKind;
 use md_syntax::TextLine;
 use md_syntax::TextRange;
 use md_syntax::slice_in_lines;
 use md_syntax::unescape_table_pipes;
-use md_syntax::walk_blocks;
 
 use super::escape::TextPiece;
 use super::escape::escape_text_run;
@@ -36,7 +36,7 @@ use super::wrap::InlineBuf;
 impl Renderer<'_> {
     pub(super) fn render_inlines(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         lines: &[TextLine],
         ctx: InlineContext,
         guard_leading_task_shortcut: bool,
@@ -46,7 +46,7 @@ impl Renderer<'_> {
 
     fn render_inlines_with_delim(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         lines: &[TextLine],
         ctx: InlineContext,
         guard_leading_task_shortcut: bool,
@@ -55,8 +55,8 @@ impl Renderer<'_> {
         let mut buf = InlineBuf::new();
 
         let mut i = 0usize;
-        while i < inlines.len() {
-            if is_text_run_inline(&inlines[i]) {
+        while let Some(inline) = inlines.get(i) {
+            if is_text_run_inline(&inline) {
                 let (escaped, next_idx) =
                     self.render_text_run_at(inlines, i, ctx, enclosing_ext_delim);
                 i = next_idx;
@@ -69,13 +69,12 @@ impl Renderer<'_> {
             }
 
             let is_first = i == 0;
-            let inline = &inlines[i];
             i += 1;
             let allow_shortcut =
                 !self.next_starts_with_link_tail(inlines, i, ctx, enclosing_ext_delim);
             let guard_task_shortcut = guard_leading_task_shortcut && is_first;
             self.render_single_inline(
-                inline,
+                &inline,
                 lines,
                 ctx,
                 allow_shortcut,
@@ -89,17 +88,19 @@ impl Renderer<'_> {
 
     fn render_text_run_at(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         start: usize,
         ctx: InlineContext,
         enclosing_ext_delim: Option<char>,
     ) -> (String, usize) {
         let mut i = start;
         let mut pieces = Vec::new();
-        while i < inlines.len() && is_text_run_inline(&inlines[i]) {
-            match &inlines[i].kind {
-                InlineKind::Text => {
-                    let raw = inlines[i].range.slice(self.source);
+        while let Some(inline) = inlines.get(i)
+            && is_text_run_inline(&inline)
+        {
+            match inline.kind() {
+                InlineNodeKind::Text => {
+                    let raw = inline.range().slice(self.source);
                     let text = if ctx == InlineContext::TableCell {
                         unescape_table_pipes(raw).into_owned()
                     } else {
@@ -110,7 +111,7 @@ impl Renderer<'_> {
                         from_escape: false,
                     });
                 }
-                InlineKind::Escape { ch } => pieces.push(TextPiece {
+                InlineNodeKind::Escape { ch } => pieces.push(TextPiece {
                     text: ch.to_string(),
                     from_escape: true,
                 }),
@@ -118,27 +119,30 @@ impl Renderer<'_> {
             }
             i += 1;
         }
-        let next_is_link = inlines
-            .get(i)
-            .is_some_and(|n| matches!(n.kind, InlineKind::Link { .. }));
-        let followed_by_bracket = inlines.get(i).is_some_and(|n| {
+        let next_inline = inlines.get(i);
+        let next_is_link = next_inline
+            .as_ref()
+            .is_some_and(|n| matches!(n.kind(), InlineNodeKind::Link { .. }));
+        let followed_by_bracket = next_inline.as_ref().is_some_and(|n| {
             matches!(
-                &n.kind,
-                InlineKind::Link {
+                n.kind(),
+                InlineNodeKind::Link {
                     kind: LinkKind::Inline
                         | LinkKind::FullReference
                         | LinkKind::CollapsedReference
                         | LinkKind::ShortcutReference,
                     ..
-                } | InlineKind::FootnoteReference { .. }
+                } | InlineNodeKind::FootnoteReference { .. }
             )
         });
         let prev_ext_delim = if start > 0 {
-            ext_delim_of_inline(&inlines[start - 1])
+            inlines
+                .get(start - 1)
+                .and_then(|prev| ext_delim_of_inline(&prev))
         } else {
             enclosing_ext_delim
         };
-        let next_ext_delim = if let Some(next) = inlines.get(i) {
+        let next_ext_delim = if let Some(next) = next_inline.as_ref() {
             ext_delim_of_inline(next)
         } else {
             enclosing_ext_delim
@@ -147,7 +151,7 @@ impl Renderer<'_> {
         let escaped = escape_text_run(
             &pieces,
             self.used_refs,
-            &self.tree.footnote_defs,
+            self.tree.footnote_defs(),
             next_is_link,
             followed_by_bracket,
             prev_ext_delim,
@@ -157,12 +161,12 @@ impl Renderer<'_> {
         (escaped, i)
     }
 
-    /// Returns true if the rendered output starting at `inlines[next_idx]`
+    /// Returns true if the rendered output starting at `inlines.get(next_idx)`
     /// begins with `[`, `(`, or `:`, which would cause a preceding shortcut
     /// reference link `[foo]` to merge with it or parse as a link definition.
     fn next_starts_with_link_tail(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         next_idx: usize,
         ctx: InlineContext,
         enclosing_ext_delim: Option<char>,
@@ -170,8 +174,8 @@ impl Renderer<'_> {
         let Some(next) = inlines.get(next_idx) else {
             return false;
         };
-        match &next.kind {
-            InlineKind::Link {
+        match next.kind() {
+            InlineNodeKind::Link {
                 kind:
                     LinkKind::Inline
                     | LinkKind::FullReference
@@ -179,8 +183,8 @@ impl Renderer<'_> {
                     | LinkKind::ShortcutReference,
                 ..
             }
-            | InlineKind::FootnoteReference { .. } => true,
-            InlineKind::Text | InlineKind::Escape { .. } => {
+            | InlineNodeKind::FootnoteReference { .. } => true,
+            InlineNodeKind::Text | InlineNodeKind::Escape { .. } => {
                 let (escaped, _) =
                     self.render_text_run_at(inlines, next_idx, ctx, enclosing_ext_delim);
                 escaped.starts_with('[') || escaped.starts_with('(') || escaped.starts_with(':')
@@ -191,18 +195,18 @@ impl Renderer<'_> {
 
     fn render_single_inline(
         &self,
-        inline: &Inline,
+        inline: &InlineNode,
         lines: &[TextLine],
         ctx: InlineContext,
         allow_shortcut: bool,
         guard_task_shortcut: bool,
         buf: &mut InlineBuf,
     ) {
-        match &inline.kind {
-            InlineKind::Text | InlineKind::Escape { .. } => {
+        match inline.kind() {
+            InlineNodeKind::Text | InlineNodeKind::Escape { .. } => {
                 unreachable!("handled in coalesced text run")
             }
-            InlineKind::SoftBreak => {
+            InlineNodeKind::SoftBreak => {
                 // Reflow paragraph soft breaks (including next to images) into
                 // wrap points without coalescing adjacent text runs, matching
                 // upstream `mdformat` so boundary delimiters (`*`, `_`, `<`)
@@ -216,81 +220,86 @@ impl Renderer<'_> {
                     buf.push_atom(" ");
                 }
             }
-            InlineKind::Entity { .. } => {
+            InlineNodeKind::Entity { .. } => {
                 // Keep HTML character references verbatim from source.
-                let raw = slice_in_lines_for_ctx(self.source, lines, inline.range, ctx);
+                let raw = slice_in_lines_for_ctx(self.source, lines, inline.range(), ctx);
                 buf.push_atom(&raw);
             }
-            InlineKind::HardBreak { .. } => {
+            InlineNodeKind::HardBreak { .. } => {
                 if ctx == InlineContext::Heading {
                     buf.push_atom("<br /> ");
                 } else {
                     buf.push_atom("\\\n");
                 }
             }
-            InlineKind::CodeSpan { value, .. } => {
+            InlineNodeKind::CodeSpan { value, .. } => {
                 buf.push_atom(&render_code_span(value));
             }
-            InlineKind::Emphasis { marker, children } => {
+            InlineNodeKind::Emphasis { marker } => {
                 let delim = (*marker as char).to_string();
+                let children = inline.children_list();
                 buf.push_atom(&delim);
-                let inner = self.render_inlines(children, lines, ctx, false);
+                let inner = self.render_inlines(&children, lines, ctx, false);
                 buf.extend_from(inner);
                 buf.push_atom(&delim);
             }
-            InlineKind::Strong { marker, children } => {
+            InlineNodeKind::Strong { marker } => {
                 let delim = if *marker == b'_' { "__" } else { "**" };
+                let children = inline.children_list();
                 buf.push_atom(delim);
-                let inner = self.render_inlines(children, lines, ctx, false);
+                let inner = self.render_inlines(&children, lines, ctx, false);
                 buf.extend_from(inner);
                 buf.push_atom(delim);
             }
-            InlineKind::Strikethrough { children, .. } => {
+            InlineNodeKind::Strikethrough { .. } => {
+                let children = inline.children_list();
                 buf.push_atom("~~");
-                let inner = self.render_inlines(children, lines, ctx, false);
+                let inner = self.render_inlines(&children, lines, ctx, false);
                 buf.extend_from(inner);
                 buf.push_atom("~~");
             }
-            InlineKind::Superscript { children } => {
+            InlineNodeKind::Superscript => {
+                let children = inline.children_list();
                 buf.push_atom("^");
-                let inner = self.render_inlines(children, lines, ctx, false);
+                let inner = self.render_inlines(&children, lines, ctx, false);
                 buf.extend_from(inner);
                 buf.push_atom("^");
             }
-            InlineKind::Subscript { children } => {
+            InlineNodeKind::Subscript => {
+                let children = inline.children_list();
                 buf.push_atom("~");
-                let inner = self.render_inlines(children, lines, ctx, false);
+                let inner = self.render_inlines(&children, lines, ctx, false);
                 buf.extend_from(inner);
                 buf.push_atom("~");
             }
-            InlineKind::Insert { children } => {
+            InlineNodeKind::Insert => {
+                let children = inline.children_list();
                 buf.push_atom("++");
-                let inner = self.render_inlines_with_delim(children, lines, ctx, false, Some('+'));
+                let inner = self.render_inlines_with_delim(&children, lines, ctx, false, Some('+'));
                 buf.extend_from(inner);
                 buf.push_atom("++");
             }
-            InlineKind::Highlight { children } => {
+            InlineNodeKind::Highlight => {
+                let children = inline.children_list();
                 buf.push_atom("==");
-                let inner = self.render_inlines_with_delim(children, lines, ctx, false, Some('='));
+                let inner = self.render_inlines_with_delim(&children, lines, ctx, false, Some('='));
                 buf.extend_from(inner);
                 buf.push_atom("==");
             }
-            InlineKind::Link {
+            InlineNodeKind::Link {
                 kind,
-                label_range,
-                ref_label_range,
                 destination,
                 title,
-                children,
             } => {
+                let children = inline.children_list();
                 let rendered = self.render_link(LinkRenderInput {
-                    full_range: inline.range,
+                    full_range: inline.range(),
                     kind: *kind,
-                    label_range: *label_range,
-                    ref_label_range: *ref_label_range,
+                    label_range: inline.link_label_range(),
+                    ref_label_range: inline.link_ref_label_range(),
                     destination,
                     title: title.as_deref(),
-                    children,
+                    children: &children,
                     lines,
                     ctx,
                     allow_shortcut,
@@ -298,22 +307,20 @@ impl Renderer<'_> {
                 });
                 buf.extend_from(rendered);
             }
-            InlineKind::Image {
+            InlineNodeKind::Image {
                 kind,
-                label_range,
-                ref_label_range,
                 destination,
                 title,
-                children,
             } => {
+                let children = inline.children_list();
                 let rendered = self.render_image(LinkRenderInput {
-                    full_range: inline.range,
+                    full_range: inline.range(),
                     kind: *kind,
-                    label_range: *label_range,
-                    ref_label_range: *ref_label_range,
+                    label_range: inline.link_label_range(),
+                    ref_label_range: inline.link_ref_label_range(),
                     destination,
                     title: title.as_deref(),
-                    children,
+                    children: &children,
                     lines,
                     ctx,
                     allow_shortcut,
@@ -321,18 +328,18 @@ impl Renderer<'_> {
                 });
                 buf.extend_from(rendered);
             }
-            InlineKind::FootnoteReference { label } => {
+            InlineNodeKind::FootnoteReference { label } => {
                 buf.push_atom(&format!("[^{label}]"));
             }
-            InlineKind::InlineHtml => {
-                let raw = slice_in_lines_for_ctx(self.source, lines, inline.range, ctx);
+            InlineNodeKind::InlineHtml => {
+                let raw = slice_in_lines_for_ctx(self.source, lines, inline.range(), ctx);
                 buf.push_verbatim(&normalize_newlines(&raw));
             }
-            InlineKind::InlineMath { latex } => {
+            InlineNodeKind::InlineMath { latex } => {
                 let normalized = normalize_newlines(latex);
                 buf.push_verbatim(&format!("${normalized}$"));
             }
-            InlineKind::DisplayMath { latex } => {
+            InlineNodeKind::DisplayMath { latex } => {
                 let normalized = normalize_newlines(latex);
                 buf.push_verbatim(&format!("$${normalized}$$"));
             }
@@ -452,7 +459,7 @@ impl Renderer<'_> {
 
     fn render_image_alt(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         lines: &[TextLine],
         ctx: InlineContext,
     ) -> InlineBuf {
@@ -461,7 +468,7 @@ impl Renderer<'_> {
 
     fn render_image_alt_with_delim(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         lines: &[TextLine],
         ctx: InlineContext,
         enclosing_ext_delim: Option<char>,
@@ -491,7 +498,7 @@ impl Renderer<'_> {
 
     fn collect_image_alt(
         &self,
-        inlines: &[Inline],
+        inlines: &InlineList,
         lines: &[TextLine],
         ctx: InlineContext,
         prev_ext_delim: &mut Option<char>,
@@ -499,9 +506,9 @@ impl Renderer<'_> {
         out: &mut InlineBuf,
     ) {
         for (idx, inline) in inlines.iter().enumerate() {
-            match &inline.kind {
-                InlineKind::Text => {
-                    let raw = inline.range.slice(self.source);
+            match inline.kind() {
+                InlineNodeKind::Text => {
+                    let raw = inline.range().slice(self.source);
                     let text = if ctx == InlineContext::TableCell {
                         unescape_table_pipes(raw).into_owned()
                     } else {
@@ -512,11 +519,11 @@ impl Renderer<'_> {
                         from_escape: false,
                     });
                 }
-                InlineKind::Escape { ch } => pending.push(TextPiece {
+                InlineNodeKind::Escape { ch } => pending.push(TextPiece {
                     text: ch.to_string(),
                     from_escape: true,
                 }),
-                InlineKind::Entity { .. } => {
+                InlineNodeKind::Entity { .. } => {
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -526,16 +533,16 @@ impl Renderer<'_> {
                         ctx,
                         out,
                     );
-                    let raw = slice_in_lines_for_ctx(self.source, lines, inline.range, ctx);
+                    let raw = slice_in_lines_for_ctx(self.source, lines, inline.range(), ctx);
                     out.push_atom(&raw);
                 }
-                InlineKind::SoftBreak | InlineKind::HardBreak { .. } => {
+                InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => {
                     pending.push(TextPiece {
                         text: " ".to_owned(),
                         from_escape: false,
                     });
                 }
-                InlineKind::CodeSpan { value, .. } => {
+                InlineNodeKind::CodeSpan { value, .. } => {
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -547,13 +554,15 @@ impl Renderer<'_> {
                     );
                     out.push_atom(&render_code_span(value));
                 }
-                InlineKind::Emphasis { children, .. }
-                | InlineKind::Strong { children, .. }
-                | InlineKind::Strikethrough { children, .. }
-                | InlineKind::Image { children, .. } => {
-                    self.collect_image_alt(children, lines, ctx, prev_ext_delim, pending, out);
+                InlineNodeKind::Emphasis { .. }
+                | InlineNodeKind::Strong { .. }
+                | InlineNodeKind::Strikethrough { .. }
+                | InlineNodeKind::Image { .. } => {
+                    let children = inline.children_list();
+                    self.collect_image_alt(&children, lines, ctx, prev_ext_delim, pending, out);
                 }
-                InlineKind::Superscript { children } => {
+                InlineNodeKind::Superscript => {
+                    let children = inline.children_list();
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -564,10 +573,11 @@ impl Renderer<'_> {
                         out,
                     );
                     out.push_atom("^");
-                    out.extend_from(self.render_image_alt_with_delim(children, lines, ctx, None));
+                    out.extend_from(self.render_image_alt_with_delim(&children, lines, ctx, None));
                     out.push_atom("^");
                 }
-                InlineKind::Subscript { children } => {
+                InlineNodeKind::Subscript => {
+                    let children = inline.children_list();
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -578,10 +588,11 @@ impl Renderer<'_> {
                         out,
                     );
                     out.push_atom("~");
-                    out.extend_from(self.render_image_alt_with_delim(children, lines, ctx, None));
+                    out.extend_from(self.render_image_alt_with_delim(&children, lines, ctx, None));
                     out.push_atom("~");
                 }
-                InlineKind::Insert { children } => {
+                InlineNodeKind::Insert => {
+                    let children = inline.children_list();
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -593,7 +604,7 @@ impl Renderer<'_> {
                     );
                     out.push_atom("++");
                     out.extend_from(self.render_image_alt_with_delim(
-                        children,
+                        &children,
                         lines,
                         ctx,
                         Some('+'),
@@ -601,7 +612,8 @@ impl Renderer<'_> {
                     out.push_atom("++");
                     *prev_ext_delim = Some('+');
                 }
-                InlineKind::Highlight { children } => {
+                InlineNodeKind::Highlight => {
+                    let children = inline.children_list();
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -613,7 +625,7 @@ impl Renderer<'_> {
                     );
                     out.push_atom("==");
                     out.extend_from(self.render_image_alt_with_delim(
-                        children,
+                        &children,
                         lines,
                         ctx,
                         Some('='),
@@ -621,13 +633,10 @@ impl Renderer<'_> {
                     out.push_atom("==");
                     *prev_ext_delim = Some('=');
                 }
-                InlineKind::Link {
+                InlineNodeKind::Link {
                     kind,
-                    label_range,
-                    ref_label_range,
                     destination,
                     title,
-                    children,
                 } => {
                     let starts_bracket = matches!(
                         kind,
@@ -647,21 +656,22 @@ impl Renderer<'_> {
                     );
                     let allow_shortcut =
                         !self.next_starts_with_link_tail(inlines, idx + 1, ctx, None);
+                    let children = inline.children_list();
                     out.extend_from(self.render_link(LinkRenderInput {
-                        full_range: inline.range,
+                        full_range: inline.range(),
                         kind: *kind,
-                        label_range: *label_range,
-                        ref_label_range: *ref_label_range,
+                        label_range: inline.link_label_range(),
+                        ref_label_range: inline.link_ref_label_range(),
                         destination,
                         title: title.as_deref(),
-                        children,
+                        children: &children,
                         lines,
                         ctx,
                         allow_shortcut,
                         guard_task_shortcut: false,
                     }));
                 }
-                InlineKind::FootnoteReference { label } => {
+                InlineNodeKind::FootnoteReference { label } => {
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -673,7 +683,7 @@ impl Renderer<'_> {
                     );
                     out.push_atom(&format!("[^{label}]"));
                 }
-                InlineKind::InlineHtml => {
+                InlineNodeKind::InlineHtml => {
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -683,10 +693,10 @@ impl Renderer<'_> {
                         ctx,
                         out,
                     );
-                    let raw = slice_in_lines_for_ctx(self.source, lines, inline.range, ctx);
+                    let raw = slice_in_lines_for_ctx(self.source, lines, inline.range(), ctx);
                     out.push_verbatim(&normalize_newlines(&raw));
                 }
-                InlineKind::InlineMath { latex } => {
+                InlineNodeKind::InlineMath { latex } => {
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -698,7 +708,7 @@ impl Renderer<'_> {
                     );
                     out.push_verbatim(&format!("${}$", normalize_newlines(latex)));
                 }
-                InlineKind::DisplayMath { latex } => {
+                InlineNodeKind::DisplayMath { latex } => {
                     self.flush_image_alt_pieces(
                         pending,
                         false,
@@ -733,7 +743,7 @@ impl Renderer<'_> {
         let escaped = escape_text_run(
             pending,
             self.used_refs,
-            &self.tree.footnote_defs,
+            self.tree.footnote_defs(),
             next_is_link,
             followed_by_bracket,
             prev,
@@ -745,10 +755,10 @@ impl Renderer<'_> {
     }
 }
 
-fn ext_delim_of_inline(inline: &Inline) -> Option<char> {
-    match inline.kind {
-        InlineKind::Insert { .. } => Some('+'),
-        InlineKind::Highlight { .. } => Some('='),
+fn ext_delim_of_inline(inline: &InlineNode) -> Option<char> {
+    match inline.kind() {
+        InlineNodeKind::Insert => Some('+'),
+        InlineNodeKind::Highlight => Some('='),
         _ => None,
     }
 }
@@ -760,15 +770,18 @@ struct LinkRenderInput<'a> {
     ref_label_range: Option<TextRange>,
     destination: &'a str,
     title: Option<&'a str>,
-    children: &'a [Inline],
+    children: &'a InlineList,
     lines: &'a [TextLine],
     ctx: InlineContext,
     allow_shortcut: bool,
     guard_task_shortcut: bool,
 }
 
-fn is_text_run_inline(inline: &Inline) -> bool {
-    matches!(inline.kind, InlineKind::Text | InlineKind::Escape { .. })
+fn is_text_run_inline(inline: &InlineNode) -> bool {
+    matches!(
+        inline.kind(),
+        InlineNodeKind::Text | InlineNodeKind::Escape { .. }
+    )
 }
 
 fn render_code_span(code: &str) -> String {
@@ -840,23 +853,32 @@ fn resolve_ref_key(
 /// references on the very first pass.
 pub(super) fn collect_used_refs(
     source: &str,
-    tree: &SyntaxTree,
+    tree: &DocumentTree,
+    link_defs: &BTreeMap<LabelKey, LinkDef>,
 ) -> BTreeSet<LabelKey> {
     let mut used = BTreeSet::new();
-    walk_blocks(&tree.blocks, |block| match &block.kind {
-        BlockKind::Heading { lines, inlines, .. } | BlockKind::Paragraph { lines, inlines } => {
-            collect_refs_in_inlines(
-                source,
-                lines,
-                inlines,
-                &tree.link_defs,
-                InlineContext::Paragraph,
-                &mut used,
-            );
-        }
-        BlockKind::Table { header, rows, .. } => {
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
+    for block in tree.root().walk() {
+        match block.kind() {
+            SyntaxKind::Heading | SyntaxKind::Paragraph => {
+                if let (Some(lines), Some(inlines)) = (block.text_lines(), block.inlines()) {
+                    collect_refs_in_inlines(
+                        source,
+                        &lines,
+                        &inlines,
+                        link_defs,
+                        InlineContext::Paragraph,
+                        &mut used,
+                    );
+                }
+            }
+            SyntaxKind::TableRow => {
+                let Some(cells) = block.table_cells() else {
+                    continue;
+                };
+                for (col, cell) in cells.iter().enumerate() {
+                    let Some(inlines) = block.table_cell_inlines(col) else {
+                        continue;
+                    };
                     let cell_lines = [TextLine {
                         range: cell.content,
                         synthesized_spaces: 0,
@@ -864,59 +886,41 @@ pub(super) fn collect_used_refs(
                     collect_refs_in_inlines(
                         source,
                         &cell_lines,
-                        &cell.inlines,
-                        &tree.link_defs,
+                        &inlines,
+                        link_defs,
                         InlineContext::TableCell,
                         &mut used,
                     );
                 }
             }
+            _ => {}
         }
-        _ => {}
-    });
+    }
     used
 }
 
 fn collect_refs_in_inlines(
     source: &str,
     lines: &[TextLine],
-    inlines: &[Inline],
+    inlines: &InlineList,
     link_defs: &BTreeMap<LabelKey, LinkDef>,
     ctx: InlineContext,
     used: &mut BTreeSet<LabelKey>,
 ) {
-    for inline in inlines {
-        match &inline.kind {
-            InlineKind::Link {
-                kind,
-                label_range,
-                ref_label_range,
-                children,
-                ..
-            }
-            | InlineKind::Image {
-                kind,
-                label_range,
-                ref_label_range,
-                children,
-                ..
-            } => {
-                if let Some(key) =
-                    resolve_ref_key(source, lines, *kind, *label_range, *ref_label_range, ctx)
-                    && link_defs.contains_key(&key)
+    for inline in inlines.walk() {
+        match inline.kind() {
+            InlineNodeKind::Link { kind, .. } | InlineNodeKind::Image { kind, .. } => {
+                if let Some(key) = resolve_ref_key(
+                    source,
+                    lines,
+                    *kind,
+                    inline.link_label_range(),
+                    inline.link_ref_label_range(),
+                    ctx,
+                ) && link_defs.contains_key(&key)
                 {
                     used.insert(key);
                 }
-                collect_refs_in_inlines(source, lines, children, link_defs, ctx, used);
-            }
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Superscript { children }
-            | InlineKind::Subscript { children }
-            | InlineKind::Insert { children }
-            | InlineKind::Highlight { children } => {
-                collect_refs_in_inlines(source, lines, children, link_defs, ctx, used);
             }
             _ => {}
         }

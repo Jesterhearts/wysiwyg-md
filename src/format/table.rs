@@ -1,5 +1,5 @@
 use md_syntax::Alignment;
-use md_syntax::TableRow;
+use md_syntax::SyntaxNode;
 use md_syntax::TextRange;
 use md_syntax::block::count_table_row_cells;
 use unicode_width::UnicodeWidthStr;
@@ -28,9 +28,9 @@ pub(super) fn render_table(
     renderer: &Renderer<'_>,
     source: &str,
     alignments: &[Alignment],
-    header: &TableRow,
+    header: &SyntaxNode,
     delimiter_range: TextRange,
-    body_rows: &[TableRow],
+    body_rows: &[SyntaxNode],
 ) -> String {
     let col_count = alignments.len();
     if col_count == 0 {
@@ -41,7 +41,7 @@ pub(super) fn render_table(
     let exceeds_cell_budget = total_rows.saturating_mul(col_count) > MAX_FORMATTED_TABLE_CELLS;
     let has_excess_cells = body_rows
         .iter()
-        .any(|row| count_table_row_cells(row.range.slice(source)) > col_count);
+        .any(|row| count_table_row_cells(row.range().slice(source)) > col_count);
     if exceeds_cell_budget || has_excess_cells {
         return preserve_raw_table(source, header, delimiter_range, body_rows);
     }
@@ -84,15 +84,15 @@ pub(super) fn render_table(
 
 fn preserve_raw_table(
     source: &str,
-    header: &TableRow,
+    header: &SyntaxNode,
     delimiter_range: TextRange,
-    body_rows: &[TableRow],
+    body_rows: &[SyntaxNode],
 ) -> String {
     let mut raw_lines = Vec::with_capacity(2 + body_rows.len());
-    raw_lines.push(header.range.slice(source).trim_end_matches(['\r', '\n']));
+    raw_lines.push(header.range().slice(source).trim_end_matches(['\r', '\n']));
     raw_lines.push(delimiter_range.slice(source).trim_end_matches(['\r', '\n']));
     for row in body_rows {
-        raw_lines.push(row.range.slice(source).trim_end_matches(['\r', '\n']));
+        raw_lines.push(row.range().slice(source).trim_end_matches(['\r', '\n']));
     }
     raw_lines.join("\n")
 }
@@ -122,28 +122,28 @@ fn formatted_table_byte_len(
 
 fn raw_table_byte_len(
     source: &str,
-    header: &TableRow,
+    header: &SyntaxNode,
     delimiter_range: TextRange,
-    body_rows: &[TableRow],
+    body_rows: &[SyntaxNode],
 ) -> usize {
-    let mut total = header.range.slice(source).len() + delimiter_range.slice(source).len() + 2;
+    let mut total = header.range().slice(source).len() + delimiter_range.slice(source).len() + 2;
     for row in body_rows {
-        total = total.saturating_add(row.range.slice(source).len() + 1);
+        total = total.saturating_add(row.range().slice(source).len() + 1);
     }
     total
 }
 
 fn render_row_cells(
     renderer: &Renderer<'_>,
-    row: &TableRow,
+    row: &SyntaxNode,
     col_count: usize,
 ) -> Vec<String> {
     let mut cells = Vec::with_capacity(col_count);
     for col in 0..col_count {
         let cell_text = row
-            .cells
-            .get(col)
-            .map(|cell| renderer.render_table_cell(cell))
+            .table_cell(col)
+            .zip(row.table_cell_inlines(col))
+            .map(|(cell, inlines)| renderer.render_table_cell(cell.content, &inlines))
             .unwrap_or_default();
         cells.push(cell_text);
     }

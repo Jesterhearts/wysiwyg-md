@@ -219,7 +219,12 @@ pub(crate) fn apply_edit_arc(
 
     let options = old_tree.options();
     if new_len == 0 {
-        let empty = DocumentTree::from_arc(new_source, options);
+        let empty = DocumentTree::from_arc_inner(
+            new_source,
+            options,
+            old_tree.ctx.extra_link_defs.clone(),
+            old_tree.ctx.extra_footnote_defs.clone(),
+        );
         let def_flags = ContentFlags::LINK_DEF.union(ContentFlags::FOOTNOTE_DEF);
         let defs_changed = old_tree.root.flags.intersects(def_flags);
         return (
@@ -246,6 +251,8 @@ pub(crate) fn apply_edit_arc(
             link_defs: Arc::clone(&old_tree.ctx.link_defs),
             abs_link_defs,
             footnote_defs: Arc::clone(&old_tree.ctx.footnote_defs),
+            extra_link_defs: old_tree.ctx.extra_link_defs.clone(),
+            extra_footnote_defs: old_tree.ctx.extra_footnote_defs.clone(),
             html_doc: OnceLock::new(),
             cross_block_index: OnceLock::new(),
             large_local_html_blocks: Mutex::new(HashMap::new()),
@@ -1709,6 +1716,8 @@ fn build_updated_context(
             link_defs: Arc::clone(&old_tree.ctx.link_defs),
             abs_link_defs,
             footnote_defs: Arc::clone(&old_tree.ctx.footnote_defs),
+            extra_link_defs: old_tree.ctx.extra_link_defs.clone(),
+            extra_footnote_defs: old_tree.ctx.extra_footnote_defs.clone(),
             html_doc: OnceLock::new(),
             cross_block_index: OnceLock::new(),
             large_local_html_blocks: Mutex::new(HashMap::new()),
@@ -1734,6 +1743,8 @@ fn build_updated_context(
         link_defs,
         abs_link_defs,
         footnote_defs: Arc::new(new_footnotes),
+        extra_link_defs: old_tree.ctx.extra_link_defs.clone(),
+        extra_footnote_defs: old_tree.ctx.extra_footnote_defs.clone(),
         html_doc: OnceLock::new(),
         cross_block_index: OnceLock::new(),
         large_local_html_blocks: Mutex::new(HashMap::new()),

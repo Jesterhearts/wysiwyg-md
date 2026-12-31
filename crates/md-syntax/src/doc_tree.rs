@@ -37,6 +37,7 @@ pub use red::ListInfo;
 pub use red::ListItemInfo;
 pub use red::SyntaxKind;
 pub use red::SyntaxNode;
+pub use red::SyntaxWalkIter;
 pub use red::TableCellView;
 pub use red::TableRowInfo;
 
@@ -119,6 +120,37 @@ impl DocumentTree {
         source: Arc<dyn TextSource + Send + Sync>,
         options: Options,
     ) -> Self {
+        Self::from_arc_inner(source, options, None, None)
+    }
+
+    /// Parses an already-shared [`TextSource`] snapshot while also resolving
+    /// reference links and footnote references against fallback
+    /// `extra_link_defs` and `extra_footnote_defs` from an enclosing document
+    /// without cloning either collection.
+    ///
+    /// Definitions parsed directly from `source` take precedence over the
+    /// fallback maps. [`Self::link_defs`] and [`Self::footnote_defs`] return
+    /// only the definitions parsed from `source`.
+    pub fn from_arc_with_defs(
+        source: Arc<dyn TextSource + Send + Sync>,
+        options: Options,
+        extra_link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
+        extra_footnote_defs: Arc<BTreeSet<LabelKey>>,
+    ) -> Self {
+        Self::from_arc_inner(
+            source,
+            options,
+            Some(extra_link_defs),
+            Some(extra_footnote_defs),
+        )
+    }
+
+    pub(crate) fn from_arc_inner(
+        source: Arc<dyn TextSource + Send + Sync>,
+        options: Options,
+        extra_link_defs: Option<Arc<BTreeMap<LabelKey, LinkDef>>>,
+        extra_footnote_defs: Option<Arc<BTreeSet<LabelKey>>>,
+    ) -> Self {
         let doc_len = source.byte_len();
         let (root, unclosed_frontmatter, trailing_clean_root_offset) = if doc_len == 0 {
             let (root, trailing) = build_document_green("", &[], Vec::new(), &[], &[], options, 0);
@@ -149,6 +181,8 @@ impl DocumentTree {
             link_defs,
             abs_link_defs,
             footnote_defs: Arc::new(footnote_defs),
+            extra_link_defs,
+            extra_footnote_defs,
             html_doc: OnceLock::new(),
             cross_block_index: OnceLock::new(),
             large_local_html_blocks: Mutex::new(HashMap::new()),
@@ -168,6 +202,23 @@ impl DocumentTree {
         options: Options,
     ) -> Self {
         Self::new(Arc::<str>::from(source), options)
+    }
+
+    /// Convenience constructor that copies a borrowed `&str` once into an
+    /// `Arc<str>` snapshot and parses it with fallback reference and footnote
+    /// definitions from an enclosing document.
+    pub fn from_str_with_defs(
+        source: &str,
+        options: Options,
+        extra_link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
+        extra_footnote_defs: Arc<BTreeSet<LabelKey>>,
+    ) -> Self {
+        Self::from_arc_with_defs(
+            Arc::new(Arc::<str>::from(source)),
+            options,
+            extra_link_defs,
+            extra_footnote_defs,
+        )
     }
 
     /// Applies `edit` against an owned `new_source`, returning a new
@@ -221,6 +272,8 @@ impl DocumentTree {
             link_defs: Arc::clone(&self.ctx.link_defs),
             abs_link_defs,
             footnote_defs: Arc::clone(&self.ctx.footnote_defs),
+            extra_link_defs: self.ctx.extra_link_defs.clone(),
+            extra_footnote_defs: self.ctx.extra_footnote_defs.clone(),
             html_doc: OnceLock::new(),
             cross_block_index: OnceLock::new(),
             large_local_html_blocks: Mutex::new(HashMap::new()),
@@ -346,6 +399,13 @@ impl DocumentTree {
     #[inline]
     pub fn footnote_defs(&self) -> &BTreeSet<LabelKey> {
         &self.ctx.footnote_defs
+    }
+
+    /// Returns a shared `Arc` handle to the document-wide normalized footnote
+    /// labels in `O(1)`.
+    #[inline]
+    pub fn footnote_defs_arc(&self) -> Arc<BTreeSet<LabelKey>> {
+        Arc::clone(&self.ctx.footnote_defs)
     }
 
     /// Returns true when any block or table row in the document may contain
@@ -1838,5 +1898,62 @@ mod tests {
             .unwrap();
         assert!(!img_inl.has_inline_html());
         assert!(img_inl.has_image_or_math());
+    }
+
+    #[test]
+    fn inline_children_list_and_fallback_defs_survive_empty_edits() {
+        let options = Options::extended();
+
+        // Nested `InlineList` slice views materialize only their own children,
+        // including empty leaf child lists, and support plain_text/walk.
+        let src = "before *text **inner*** after";
+        let tree = DocumentTree::from_str(src, options);
+        let para = tree.root().child(0).unwrap();
+        let inlines = para.inlines().unwrap();
+        let before = inlines.get(0).unwrap();
+        assert!(before.children_list().to_inlines().is_empty());
+
+        let em = inlines.get(1).unwrap();
+        let em_children = em.children_list();
+        assert_eq!(em_children.len(), 2);
+        assert_eq!(em_children.plain_text(src), "text inner");
+        let materialized = em_children.to_inlines();
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(materialized[0].range.slice(src), "text ");
+        assert_eq!(materialized[1].range.slice(src), "**inner**");
+
+        let walked_kinds: Vec<SyntaxKind> = tree.root().walk().map(|n| n.kind()).collect();
+        assert_eq!(
+            walked_kinds,
+            vec![SyntaxKind::Document, SyntaxKind::Paragraph]
+        );
+
+        // Fallback reference and footnote definitions survive clearing a
+        // document to empty and inserting new references.
+        let base_doc = "[ref]: https://example.com\n\n[^fn]: note\n";
+        let base_tree = DocumentTree::from_str(base_doc, options);
+        let snippet = DocumentTree::from_str_with_defs(
+            "[ref] [^fn]",
+            options,
+            base_tree.link_defs(),
+            base_tree.footnote_defs_arc(),
+        );
+        let (cleared, _) = snippet.apply_edit(
+            crate::TextEdit::new(0.."[ref] [^fn]".len(), 0),
+            Arc::<str>::from(""),
+        );
+        let (restored, _) = cleared.apply_edit(
+            crate::TextEdit::new(0..0, "[ref] [^fn]".len()),
+            Arc::<str>::from("[ref] [^fn]"),
+        );
+        let restored_inlines = restored.root().child(0).unwrap().inlines().unwrap();
+        assert!(matches!(
+            restored_inlines.get(0).unwrap().kind(),
+            InlineNodeKind::Link { destination, .. } if destination.as_ref() == "https://example.com"
+        ));
+        assert!(matches!(
+            restored_inlines.get(2).unwrap().kind(),
+            InlineNodeKind::FootnoteReference { label } if label.as_ref() == "fn"
+        ));
     }
 }

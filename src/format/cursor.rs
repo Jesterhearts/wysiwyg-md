@@ -42,17 +42,15 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use md_syntax::Block;
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::CodeLines;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
+use md_syntax::DocumentTree;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
 use md_syntax::LabelKey;
-use md_syntax::SyntaxTree;
-use md_syntax::TableRow;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TextRange;
-use md_syntax::walk_blocks;
 
 use crate::editing::EditDelta;
 use crate::selection::Selection;
@@ -60,10 +58,10 @@ use crate::selection::Selection;
 pub(super) struct MapInput<'a> {
     pub old_src: &'a str,
     pub old_shift: usize,
-    pub old_tree: &'a SyntaxTree,
+    pub old_tree: &'a DocumentTree,
     pub new_src: &'a str,
     pub new_lf: &'a str,
-    pub new_tree: &'a SyntaxTree,
+    pub new_tree: &'a DocumentTree,
     pub has_bom: bool,
     pub newline: &'a str,
 }
@@ -98,11 +96,13 @@ pub(super) fn map_selection_and_deltas(
 
     let new_map = NewOffsetMap::new(input.new_lf, input.has_bom, input.newline);
     let mut pairs = Vec::new();
+    let old_blocks = input.old_tree.root().children();
+    let new_blocks = input.new_tree.root().children();
     collect_block_pairs(
         input,
         &new_map,
-        &input.old_tree.blocks,
-        &input.new_tree.blocks,
+        &old_blocks,
+        &new_blocks,
         input.old_src.len(),
         input.new_src.len(),
         &mut pairs,
@@ -299,18 +299,18 @@ struct LinkDefSpan {
 }
 
 fn collect_link_defs(
-    tree: &SyntaxTree,
+    tree: &DocumentTree,
     map_range: impl Fn(TextRange) -> Range<usize>,
 ) -> Vec<LinkDefSpan> {
     let mut defs = Vec::new();
-    walk_blocks(&tree.blocks, |block| {
-        if let BlockKind::LinkDefinition(def) = &block.kind {
+    for block in tree.root().walk() {
+        if let Some(def) = block.link_def() {
             defs.push(LinkDefSpan {
-                range: map_range(block.range),
-                label: def.normalized_label.clone(),
+                range: map_range(block.range()),
+                label: def.normalized_label,
             });
         }
-    });
+    }
     defs
 }
 
@@ -404,22 +404,22 @@ impl SpanPair {
 fn collect_block_pairs(
     input: &MapInput<'_>,
     new_map: &NewOffsetMap,
-    old_blocks: &[Block],
-    new_blocks: &[Block],
+    old_blocks: &[SyntaxNode],
+    new_blocks: &[SyntaxNode],
     old_limit: usize,
     new_limit: usize,
     out: &mut Vec<SpanPair>,
 ) {
     let old_iter = old_blocks
         .iter()
-        .filter(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)));
+        .filter(|b| b.kind() != SyntaxKind::LinkDefinition);
     let new_iter = new_blocks
         .iter()
-        .filter(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)));
+        .filter(|b| b.kind() != SyntaxKind::LinkDefinition);
 
     for (ob, nb) in old_iter.zip(new_iter) {
-        let old_r = shift_range(ob.range, input.old_shift);
-        let new_r = new_map.range(nb.range);
+        let old_r = shift_range(ob.range(), input.old_shift);
+        let new_r = new_map.range(nb.range());
         let old_end = strip_single_newline_end(input.old_src, old_r.clone());
         let new_end = strip_single_newline_end(input.new_src, new_r.clone());
         let old_content = old_r.start..old_end;
@@ -442,21 +442,19 @@ fn collect_block_pairs(
         let new_line_end = trailing_same_line_ws_end(input.new_src, new_end, new_limit);
         let before_len = out.len();
 
-        match (&ob.kind, &nb.kind) {
-            (
-                BlockKind::BlockQuote { children: oc, .. },
-                BlockKind::BlockQuote { children: nc, .. },
-            )
-            | (
-                BlockKind::FootnoteDefinition { children: oc, .. },
-                BlockKind::FootnoteDefinition { children: nc, .. },
-            ) => {
-                collect_block_pairs(input, new_map, oc, nc, old_line_end, new_line_end, out);
+        match (ob.kind(), nb.kind()) {
+            (SyntaxKind::BlockQuote, SyntaxKind::BlockQuote)
+            | (SyntaxKind::FootnoteDefinition, SyntaxKind::FootnoteDefinition) => {
+                let oc = ob.children();
+                let nc = nb.children();
+                collect_block_pairs(input, new_map, &oc, &nc, old_line_end, new_line_end, out);
             }
-            (BlockKind::List { items: oi, .. }, BlockKind::List { items: ni, .. }) => {
+            (SyntaxKind::List, SyntaxKind::List) => {
+                let oi = ob.children();
+                let ni = nb.children();
                 for (old_item, new_item) in oi.iter().zip(ni.iter()) {
-                    let oir = shift_range(old_item.range, input.old_shift);
-                    let nir = new_map.range(new_item.range);
+                    let oir = shift_range(old_item.range(), input.old_shift);
+                    let nir = new_map.range(new_item.range());
                     let oi_end = strip_single_newline_end(input.old_src, oir.clone());
                     let ni_end = strip_single_newline_end(input.new_src, nir.clone());
                     if let Some(anchor) = unchanged_range_anchor(
@@ -480,11 +478,13 @@ fn collect_block_pairs(
                         let ni_line_end =
                             trailing_same_line_ws_end(input.new_src, ni_end, new_line_end);
                         let item_before = out.len();
+                        let old_children = old_item.children();
+                        let new_children = new_item.children();
                         collect_block_pairs(
                             input,
                             new_map,
-                            &old_item.children,
-                            &new_item.children,
+                            &old_children,
+                            &new_children,
                             oi_line_end,
                             ni_line_end,
                             out,
@@ -503,83 +503,82 @@ fn collect_block_pairs(
                     }
                 }
             }
-            (
-                BlockKind::Paragraph { inlines: oi, .. },
-                BlockKind::Paragraph { inlines: ni, .. },
-            )
-            | (BlockKind::Heading { inlines: oi, .. }, BlockKind::Heading { inlines: ni, .. }) => {
-                push_inline_anchored_pairs(
-                    input,
-                    new_map,
-                    oi,
-                    ni,
-                    old_content.clone(),
-                    new_content.clone(),
-                    Some((old_limit, new_limit)),
-                    out,
-                );
+            (SyntaxKind::Paragraph, SyntaxKind::Paragraph)
+            | (SyntaxKind::Heading, SyntaxKind::Heading) => {
+                if let (Some(oi), Some(ni)) = (ob.inlines(), nb.inlines()) {
+                    push_inline_anchored_pairs(
+                        input,
+                        new_map,
+                        &oi,
+                        &ni,
+                        old_content.clone(),
+                        new_content.clone(),
+                        Some((old_limit, new_limit)),
+                        out,
+                    );
+                }
             }
-            (
-                BlockKind::Table {
-                    header: oh,
-                    delimiter_range: odelim,
-                    rows: orows,
-                    ..
-                },
-                BlockKind::Table {
-                    header: nh,
-                    delimiter_range: ndelim,
-                    rows: nrows,
-                    ..
-                },
-            ) => {
-                collect_table_row_pairs(input, new_map, oh, nh, old_line_end, new_line_end, out);
-                let od_r = shift_range(*odelim, input.old_shift);
-                let nd_r = new_map.range(*ndelim);
-                let od_end = strip_single_newline_end(input.old_src, od_r.clone());
-                let nd_end = strip_single_newline_end(input.new_src, nd_r.clone());
-                out.push(SpanPair::leaf(
-                    input.old_src,
-                    input.new_src,
-                    od_r.start..od_end,
-                    nd_r.start..nd_end,
-                    old_line_end,
-                    new_line_end,
-                    None,
-                ));
-                for (orow, nrow) in orows.iter().zip(nrows.iter()) {
+            (SyntaxKind::Table, SyntaxKind::Table) => {
+                let old_rows = ob.children();
+                let new_rows = nb.children();
+                if let (Some((oh, orows)), Some((nh, nrows)), Some(odelim), Some(ndelim)) = (
+                    old_rows.split_first(),
+                    new_rows.split_first(),
+                    ob.table_delimiter_range(),
+                    nb.table_delimiter_range(),
+                ) {
                     collect_table_row_pairs(
                         input,
                         new_map,
-                        orow,
-                        nrow,
+                        oh,
+                        nh,
+                        old_line_end,
+                        new_line_end,
+                        out,
+                    );
+                    let od_r = shift_range(odelim, input.old_shift);
+                    let nd_r = new_map.range(ndelim);
+                    let od_end = strip_single_newline_end(input.old_src, od_r.clone());
+                    let nd_end = strip_single_newline_end(input.new_src, nd_r.clone());
+                    out.push(SpanPair::leaf(
+                        input.old_src,
+                        input.new_src,
+                        od_r.start..od_end,
+                        nd_r.start..nd_end,
+                        old_line_end,
+                        new_line_end,
+                        None,
+                    ));
+                    for (orow, nrow) in orows.iter().zip(nrows.iter()) {
+                        collect_table_row_pairs(
+                            input,
+                            new_map,
+                            orow,
+                            nrow,
+                            old_line_end,
+                            new_line_end,
+                            out,
+                        );
+                    }
+                }
+            }
+            (SyntaxKind::CodeBlock, SyntaxKind::CodeBlock) => {
+                if let (Some(old_kind), Some(old_lines), Some(new_lines)) =
+                    (ob.code_block_kind(), ob.code_lines(), nb.code_lines())
+                {
+                    collect_code_block_pairs(
+                        input,
+                        new_map,
+                        &old_kind,
+                        &old_lines,
+                        &new_lines,
+                        old_content.clone(),
+                        new_content.clone(),
                         old_line_end,
                         new_line_end,
                         out,
                     );
                 }
-            }
-            (
-                BlockKind::CodeBlock {
-                    kind: old_kind,
-                    lines: old_lines,
-                },
-                BlockKind::CodeBlock {
-                    lines: new_lines, ..
-                },
-            ) => {
-                collect_code_block_pairs(
-                    input,
-                    new_map,
-                    old_kind,
-                    old_lines,
-                    new_lines,
-                    old_content.clone(),
-                    new_content.clone(),
-                    old_line_end,
-                    new_line_end,
-                    out,
-                );
             }
             _ => {}
         }
@@ -601,30 +600,36 @@ fn collect_block_pairs(
 fn collect_table_row_pairs(
     input: &MapInput<'_>,
     new_map: &NewOffsetMap,
-    orow: &TableRow,
-    nrow: &TableRow,
+    orow: &SyntaxNode,
+    nrow: &SyntaxNode,
     old_limit: usize,
     new_limit: usize,
     out: &mut Vec<SpanPair>,
 ) {
-    let orow_r = shift_range(orow.range, input.old_shift);
-    let nrow_r = new_map.range(nrow.range);
+    let orow_r = shift_range(orow.range(), input.old_shift);
+    let nrow_r = new_map.range(nrow.range());
     let orow_end = strip_single_newline_end(input.old_src, orow_r.clone());
     let nrow_end = strip_single_newline_end(input.new_src, nrow_r.clone());
 
+    let old_cells = orow.table_cells().unwrap_or_default();
+    let new_cells = nrow.table_cells().unwrap_or_default();
     let mut last_old = orow_r.start;
     let mut last_new = nrow_r.start;
-    for (oc, nc) in orow.cells.iter().zip(nrow.cells.iter()) {
+    for (col, (oc, nc)) in old_cells.iter().zip(new_cells.iter()).enumerate() {
         let oc_r = shift_range(oc.content, input.old_shift);
         let nc_r = new_map.range(nc.content);
         if oc_r.start < last_old || nc_r.start < last_new {
             continue;
         }
+        let (Some(oi), Some(ni)) = (orow.table_cell_inlines(col), nrow.table_cell_inlines(col))
+        else {
+            continue;
+        };
         push_inline_anchored_pairs(
             input,
             new_map,
-            &oc.inlines,
-            &nc.inlines,
+            &oi,
+            &ni,
             oc_r.clone(),
             nc_r.clone(),
             None,
@@ -749,26 +754,27 @@ struct InlineAnchor {
 /// shortened reference links (such as `[foo][foo]` -> `[foo]`) stay pinned to
 /// their surviving visible label spans.
 fn collect_inline_anchors(
-    inlines: &[Inline],
+    inlines: &InlineList,
     map_range: &impl Fn(TextRange) -> Range<usize>,
     out: &mut Vec<InlineAnchor>,
 ) {
-    for inline in inlines {
-        match &inline.kind {
-            InlineKind::Link { label_range, .. } | InlineKind::Image { label_range, .. } => {
+    for inline in inlines.iter() {
+        match inline.kind() {
+            InlineNodeKind::Link { .. } | InlineNodeKind::Image { .. } => {
                 out.push(InlineAnchor {
-                    range: map_range(inline.range),
-                    label_range: label_range.map(map_range),
+                    range: map_range(inline.range()),
+                    label_range: inline.link_label_range().map(map_range),
                 });
             }
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Superscript { children }
-            | InlineKind::Subscript { children }
-            | InlineKind::Insert { children }
-            | InlineKind::Highlight { children } => {
-                collect_inline_anchors(children, map_range, out);
+            InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Superscript
+            | InlineNodeKind::Subscript
+            | InlineNodeKind::Insert
+            | InlineNodeKind::Highlight => {
+                let children = inline.children_list();
+                collect_inline_anchors(&children, map_range, out);
             }
             _ => {}
         }
@@ -779,8 +785,8 @@ fn collect_inline_anchors(
 fn push_inline_anchored_pairs(
     input: &MapInput<'_>,
     new_map: &NewOffsetMap,
-    old_inlines: &[Inline],
-    new_inlines: &[Inline],
+    old_inlines: &InlineList,
+    new_inlines: &InlineList,
     old_content: Range<usize>,
     new_content: Range<usize>,
     leaf_limits: Option<(usize, usize)>,

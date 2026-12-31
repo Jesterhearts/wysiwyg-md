@@ -10,24 +10,25 @@
 //! inside Markdown paragraphs are not parsed as an HTML5 DOM; those paragraphs
 //! are formatted as normal Markdown prose.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use md_syntax::AlertKind;
-use md_syntax::Block;
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::CodeLines;
+use md_syntax::DocumentTree;
 use md_syntax::HeadingLevel;
 use md_syntax::HtmlBlockKind;
 use md_syntax::HtmlLine;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
 use md_syntax::LabelKey;
+use md_syntax::LinkDef;
 use md_syntax::LinkKind;
-use md_syntax::ListItem;
 use md_syntax::ListKind;
-use md_syntax::SyntaxTree;
-use md_syntax::TableCell;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TaskState;
 use md_syntax::TextLine;
 use md_syntax::TextRange;
@@ -58,7 +59,8 @@ const REF_SORT_NUMERIC_PAD: usize = 999;
 /// Context passed down during AST-to-Markdown rendering.
 pub(super) struct Renderer<'a> {
     pub(super) source: &'a str,
-    pub(super) tree: &'a SyntaxTree,
+    pub(super) tree: &'a DocumentTree,
+    pub(super) link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
     pub(super) wrap_width: usize,
     pub(super) used_refs: &'a BTreeSet<LabelKey>,
     indent_width: usize,
@@ -89,16 +91,18 @@ enum FirstLinePrefix {
     FootnoteHeader(usize),
 }
 
-/// Renders a parsed [`SyntaxTree`] into `mdformat`-compatible Markdown.
+/// Renders a parsed [`DocumentTree`] into `mdformat`-compatible Markdown.
 pub(super) fn render_document(
     source: &str,
-    tree: &SyntaxTree,
+    tree: &DocumentTree,
     options: FormatOptions,
 ) -> String {
-    let used_refs = collect_used_refs(source, tree);
+    let link_defs = tree.link_defs();
+    let used_refs = collect_used_refs(source, tree, &link_defs);
     let mut renderer = Renderer {
         source,
         tree,
+        link_defs,
         wrap_width: usize::from(options.width.get()),
         used_refs: &used_refs,
         indent_width: 0,
@@ -110,34 +114,32 @@ pub(super) fn render_document(
         renderer.render_references()
     };
 
+    let top_blocks = tree.root().children();
+
     // If the final top-level non-link-definition block is an unterminated HTML
     // block (types 1..=5 such as `<pre>`, `<script>`, or `<!--`), appending
     // reference definitions after it would cause the HTML block to swallow
     // them, and trimming trailing newlines would discard whitespace inside the
     // open HTML block. Emit any reference definitions immediately before it
     // and preserve the unterminated block verbatim through EOF.
-    let trailing_unterminated_html = tree
-        .blocks
+    let trailing_unterminated_html = top_blocks
         .iter()
         .rev()
-        .find(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)))
+        .find(|b| b.kind() != SyntaxKind::LinkDefinition)
         .is_some_and(|last| {
-            matches!(
-                &last.kind,
-                BlockKind::HtmlBlock { kind, lines }
-                    if !is_html_block_terminated(*kind, lines, source)
-            )
+            last.html_block_kind()
+                .zip(last.html_lines())
+                .is_some_and(|(kind, lines)| !is_html_block_terminated(kind, &lines, source))
         });
 
     let refs_empty = refs.is_empty();
     let mut out = if trailing_unterminated_html {
-        let last_idx = tree
-            .blocks
+        let last_idx = top_blocks
             .iter()
-            .rposition(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)))
+            .rposition(|b| b.kind() != SyntaxKind::LinkDefinition)
             .expect("unterminated html block exists");
-        let before = renderer.render_blocks(&tree.blocks[..last_idx], "\n\n", false);
-        let trailing = normalize_newlines(&source[tree.blocks[last_idx].range.start()..]);
+        let before = renderer.render_blocks(&top_blocks[..last_idx], "\n\n", false);
+        let trailing = normalize_newlines(&source[top_blocks[last_idx].range().start()..]);
         let mut parts = Vec::with_capacity(3);
         if !before.is_empty() {
             parts.push(before);
@@ -150,7 +152,7 @@ pub(super) fn render_document(
         }
         parts.join("\n\n")
     } else {
-        let mut body = renderer.render_blocks(&tree.blocks, "\n\n", false);
+        let mut body = renderer.render_blocks(&top_blocks, "\n\n", false);
         if !refs.is_empty() {
             if !body.is_empty() {
                 body.push_str("\n\n");
@@ -162,7 +164,7 @@ pub(super) fn render_document(
     let preserve_no_eof_newline = trailing_unterminated_html
         || (refs_empty
             && !source.ends_with(['\n', '\r'])
-            && ends_with_nested_unterminated_html_at_eof(source, &tree.blocks));
+            && ends_with_nested_unterminated_html_at_eof(source, &top_blocks));
     if !out.is_empty() && !preserve_no_eof_newline {
         out.push('\n');
     }
@@ -174,34 +176,41 @@ pub(super) fn render_document(
 /// block is an unterminated HTML block reaching EOF.
 fn ends_with_nested_unterminated_html_at_eof(
     source: &str,
-    blocks: &[Block],
+    blocks: &[SyntaxNode],
 ) -> bool {
     let mut current = blocks
         .iter()
         .rev()
-        .find(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)));
+        .find(|b| b.kind() != SyntaxKind::LinkDefinition)
+        .cloned();
     let mut inside_container = false;
     while let Some(block) = current {
-        match &block.kind {
-            BlockKind::HtmlBlock { kind, lines } if inside_container => {
-                return block.range.end() == source.len()
-                    && !is_html_block_terminated(*kind, lines, source);
+        match block.kind() {
+            SyntaxKind::HtmlBlock if inside_container => {
+                let Some(kind) = block.html_block_kind() else {
+                    return false;
+                };
+                let Some(lines) = block.html_lines() else {
+                    return false;
+                };
+                return block.range().end() == source.len()
+                    && !is_html_block_terminated(kind, &lines, source);
             }
-            BlockKind::BlockQuote { children, .. }
-            | BlockKind::FootnoteDefinition { children, .. } => {
+            SyntaxKind::BlockQuote | SyntaxKind::FootnoteDefinition => {
                 inside_container = true;
-                current = children
-                    .iter()
+                current = block
+                    .children()
+                    .into_iter()
                     .rev()
-                    .find(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)));
+                    .find(|b| b.kind() != SyntaxKind::LinkDefinition);
             }
-            BlockKind::List { items, .. } => {
+            SyntaxKind::List => {
                 inside_container = true;
-                current = items.last().and_then(|item| {
-                    item.children
-                        .iter()
+                current = block.children().into_iter().next_back().and_then(|item| {
+                    item.children()
+                        .into_iter()
                         .rev()
-                        .find(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)))
+                        .find(|b| b.kind() != SyntaxKind::LinkDefinition)
                 });
             }
             _ => return false,
@@ -213,7 +222,7 @@ fn ends_with_nested_unterminated_html_at_eof(
 impl Renderer<'_> {
     fn render_blocks(
         &mut self,
-        blocks: &[Block],
+        blocks: &[SyntaxNode],
         separator: &str,
         in_list_item_first_para_task_escape: bool,
     ) -> String {
@@ -223,7 +232,7 @@ impl Renderer<'_> {
         let mut is_first_emitted_block = true;
 
         for block in blocks {
-            if matches!(block.kind, BlockKind::LinkDefinition(_)) {
+            if block.kind() == SyntaxKind::LinkDefinition {
                 continue;
             }
 
@@ -242,56 +251,82 @@ impl Renderer<'_> {
 
     fn render_block(
         &mut self,
-        block: &Block,
+        block: &SyntaxNode,
         list_parity: usize,
         escape_ext_task_first_line: bool,
     ) -> String {
-        match &block.kind {
-            BlockKind::Frontmatter {
-                open_fence,
-                body,
-                close_fence,
-                ..
-            } => self.render_frontmatter(*open_fence, *body, *close_fence),
-            BlockKind::Heading {
-                level,
-                lines,
-                attributes,
-                inlines,
-                ..
-            } => self.render_heading(*level, lines, attributes.as_ref().map(|a| a.range), inlines),
-            BlockKind::Paragraph { lines, inlines } => self.render_paragraph(
-                lines,
-                inlines,
-                FirstLinePrefix::None,
-                escape_ext_task_first_line,
-            ),
-            BlockKind::BlockQuote {
-                alert, children, ..
-            } => self.render_blockquote(alert.map(|a| a.kind), children),
-            BlockKind::List {
-                kind, tight, items, ..
-            } => self.render_list(*kind, *tight, items, list_parity),
-            BlockKind::CodeBlock { kind, lines } => self.render_code_block(kind, lines),
-            BlockKind::HtmlBlock { kind, lines } => self.render_html_block(*kind, lines),
-            BlockKind::Table {
-                alignments,
-                header,
-                delimiter_range,
-                rows,
-            } => render_table(
-                self,
-                self.source,
-                alignments,
-                header,
-                *delimiter_range,
-                rows,
-            ),
-            BlockKind::FootnoteDefinition {
-                label, children, ..
-            } => self.render_footnote_definition(label, children),
-            BlockKind::LinkDefinition(_) => String::new(),
-            BlockKind::ThematicBreak { .. } => "_".repeat(THEMATIC_BREAK_WIDTH),
+        match block.kind() {
+            SyntaxKind::Frontmatter => {
+                let fm = block.as_frontmatter().expect("frontmatter node");
+                self.render_frontmatter(fm.open_fence, fm.body, fm.close_fence)
+            }
+            SyntaxKind::Heading => {
+                let info = block.heading_info().expect("heading node");
+                let lines = block.text_lines().expect("heading lines");
+                let inlines = block.inlines().expect("heading inlines");
+                self.render_heading(
+                    info.level,
+                    &lines,
+                    info.attributes.as_ref().map(|a| a.range),
+                    &inlines,
+                )
+            }
+            SyntaxKind::Paragraph => {
+                let lines = block.text_lines().expect("paragraph lines");
+                let inlines = block.inlines().expect("paragraph inlines");
+                self.render_paragraph(
+                    &lines,
+                    &inlines,
+                    FirstLinePrefix::None,
+                    escape_ext_task_first_line,
+                )
+            }
+            SyntaxKind::BlockQuote => {
+                let alert = block.blockquote_alert().map(|a| a.kind);
+                let children = block.children();
+                self.render_blockquote(alert, &children)
+            }
+            SyntaxKind::List => {
+                let info = block.list_info().expect("list node");
+                let items = block.children();
+                self.render_list(info.kind, info.tight, &items, list_parity)
+            }
+            SyntaxKind::CodeBlock => {
+                let kind = block.code_block_kind().expect("code block kind");
+                let lines = block.code_lines().expect("code block lines");
+                self.render_code_block(&kind, &lines)
+            }
+            SyntaxKind::HtmlBlock => {
+                let kind = block.html_block_kind().expect("html block kind");
+                let lines = block.html_lines().expect("html block lines");
+                self.render_html_block(kind, &lines)
+            }
+            SyntaxKind::Table => {
+                let alignments = block.table_alignments().expect("table alignments");
+                let delimiter_range = block.table_delimiter_range().expect("table delimiter");
+                let rows = block.children();
+                let Some((header, body_rows)) = rows.split_first() else {
+                    return String::new();
+                };
+                render_table(
+                    self,
+                    self.source,
+                    &alignments,
+                    header,
+                    delimiter_range,
+                    body_rows,
+                )
+            }
+            SyntaxKind::FootnoteDefinition => {
+                let info = block.footnote_def_info().expect("footnote def info");
+                let children = block.children();
+                self.render_footnote_definition(&info.label, &children)
+            }
+            SyntaxKind::LinkDefinition
+            | SyntaxKind::Document
+            | SyntaxKind::ListItem
+            | SyntaxKind::TableRow => String::new(),
+            SyntaxKind::ThematicBreak => "_".repeat(THEMATIC_BREAK_WIDTH),
         }
     }
 
@@ -324,7 +359,7 @@ impl Renderer<'_> {
         level: HeadingLevel,
         lines: &[TextLine],
         attr_range: Option<TextRange>,
-        inlines: &[Inline],
+        inlines: &InlineList,
     ) -> String {
         let mut text = self
             .render_inlines(inlines, lines, InlineContext::Heading, false)
@@ -340,13 +375,15 @@ impl Renderer<'_> {
             return format_setext_heading(level, text, attr);
         }
 
-        let ends_with_extended_autolink = matches!(
-            inlines.last().map(|i| &i.kind),
-            Some(InlineKind::Link {
-                kind: LinkKind::ExtendedAutolink,
-                ..
-            })
-        );
+        let ends_with_extended_autolink = inlines.last().is_some_and(|i| {
+            matches!(
+                i.kind(),
+                InlineNodeKind::Link {
+                    kind: LinkKind::ExtendedAutolink,
+                    ..
+                }
+            )
+        });
         if text.ends_with('#') && !ends_with_extended_autolink {
             text.pop();
             text.push_str("\\#");
@@ -361,7 +398,7 @@ impl Renderer<'_> {
     fn render_paragraph(
         &self,
         lines: &[TextLine],
-        inlines: &[Inline],
+        inlines: &InlineList,
         first_line_prefix: FirstLinePrefix,
         escape_ext_task_first_line: bool,
     ) -> String {
@@ -398,7 +435,7 @@ impl Renderer<'_> {
     fn render_blockquote(
         &mut self,
         alert: Option<AlertKind>,
-        children: &[Block],
+        children: &[SyntaxNode],
     ) -> String {
         let marker = "> ";
         self.indent_width += marker.len();
@@ -437,7 +474,7 @@ impl Renderer<'_> {
         &mut self,
         kind: ListKind,
         tight: bool,
-        items: &[ListItem],
+        items: &[SyntaxNode],
         list_parity: usize,
     ) -> String {
         let block_sep = if tight { "\n" } else { "\n\n" };
@@ -507,12 +544,14 @@ impl Renderer<'_> {
 
     fn render_list_item(
         &mut self,
-        item: &ListItem,
+        item: &SyntaxNode,
         tight: bool,
     ) -> String {
         let block_sep = if tight { "\n" } else { "\n\n" };
-        let Some(task) = item.task else {
-            let text = self.render_blocks(&item.children, block_sep, true);
+        let children = item.children();
+        let info = item.list_item_info().expect("list item info");
+        let Some(task) = info.task else {
+            let text = self.render_blocks(&children, block_sep, true);
             return if is_ascii_blank(&text) {
                 String::new()
             } else {
@@ -521,28 +560,29 @@ impl Renderer<'_> {
         };
 
         let checkbox = task_checkbox_str(self.source, task.state, task.range);
-        let Some(first_idx) = item
-            .children
+        let Some(first_idx) = children
             .iter()
-            .position(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)))
+            .position(|b| b.kind() != SyntaxKind::LinkDefinition)
         else {
             return checkbox.to_owned();
         };
-        let first = &item.children[first_idx];
-        let rest = &item.children[first_idx + 1..];
+        let first = &children[first_idx];
+        let rest = &children[first_idx + 1..];
 
-        if let BlockKind::Paragraph { lines, inlines } = &first.kind {
+        if first.kind() == SyntaxKind::Paragraph {
+            let lines = first.text_lines().expect("paragraph lines");
+            let inlines = first.inlines().expect("paragraph inlines");
             let separated_by_blank_line = !tight
-                && first.range.start() > task.range.end()
-                && self.source[task.range.end()..first.range.start()]
+                && first.range().start() > task.range.end()
+                && self.source[task.range.end()..first.range().start()]
                     .bytes()
                     .filter(|&b| b == b'\n')
                     .count()
                     >= 2;
             let first_text = if separated_by_blank_line {
-                self.render_paragraph(lines, inlines, FirstLinePrefix::None, false)
+                self.render_paragraph(&lines, &inlines, FirstLinePrefix::None, false)
             } else {
-                self.render_paragraph(lines, inlines, FirstLinePrefix::TaskCheckbox(4), false)
+                self.render_paragraph(&lines, &inlines, FirstLinePrefix::TaskCheckbox(4), false)
             };
             let mut out = if separated_by_blank_line {
                 if first_text.is_empty() {
@@ -565,7 +605,7 @@ impl Renderer<'_> {
             }
             out
         } else {
-            let tail = self.render_blocks(&item.children, block_sep, false);
+            let tail = self.render_blocks(&children, block_sep, false);
             if tail.is_empty() {
                 checkbox.to_owned()
             } else {
@@ -607,13 +647,13 @@ impl Renderer<'_> {
     fn render_footnote_definition(
         &mut self,
         label: &str,
-        children: &[Block],
+        children: &[SyntaxNode],
     ) -> String {
         let header = format!("[^{label}]:");
         let indent = "    ";
         let Some(first_idx) = children
             .iter()
-            .position(|b| !matches!(b.kind, BlockKind::LinkDefinition(_)))
+            .position(|b| b.kind() != SyntaxKind::LinkDefinition)
         else {
             return header;
         };
@@ -621,11 +661,13 @@ impl Renderer<'_> {
         let rest = &children[first_idx + 1..];
 
         self.indent_width += indent.len();
-        let out = if let BlockKind::Paragraph { lines, inlines } = &first.kind {
+        let out = if first.kind() == SyntaxKind::Paragraph {
+            let lines = first.text_lines().expect("paragraph lines");
+            let inlines = first.inlines().expect("paragraph inlines");
             let extra_first_line = (header.chars().count() + 1).saturating_sub(indent.len());
             let first_text = self.render_paragraph(
-                lines,
-                inlines,
+                &lines,
+                &inlines,
                 FirstLinePrefix::FootnoteHeader(extra_first_line),
                 false,
             );
@@ -666,14 +708,15 @@ impl Renderer<'_> {
 
     pub(super) fn render_table_cell(
         &self,
-        cell: &TableCell,
+        content: TextRange,
+        inlines: &InlineList,
     ) -> String {
         let cell_lines = [TextLine {
-            range: cell.content,
+            range: content,
             synthesized_spaces: 0,
         }];
         let text = self
-            .render_inlines(&cell.inlines, &cell_lines, InlineContext::TableCell, false)
+            .render_inlines(inlines, &cell_lines, InlineContext::TableCell, false)
             .into_plain_string();
         text.replace('|', "\\|")
     }
@@ -683,7 +726,7 @@ impl Renderer<'_> {
             .used_refs
             .iter()
             .filter_map(|key| {
-                self.tree.link_defs.get(key)?;
+                self.link_defs.get(key)?;
                 let sort_key = reference_sort_key(key.as_str());
                 Some((key, sort_key))
             })
@@ -692,7 +735,7 @@ impl Renderer<'_> {
 
         let mut lines = Vec::with_capacity(entries.len());
         for (key, _) in entries {
-            let def = &self.tree.link_defs[key];
+            let def = &self.link_defs[key];
             let label = key.as_str().to_lowercase();
             let dest = serialize_link_destination(&def.destination);
             let mut line = format!("[{label}]: {dest}");
@@ -708,21 +751,14 @@ impl Renderer<'_> {
 }
 
 fn next_list_parity(
-    block: &Block,
+    block: &SyntaxNode,
     prev_list_kind: &mut Option<ListSiblingKind>,
     consecutive_same_list: &mut usize,
 ) -> usize {
-    let current_list_kind = match &block.kind {
-        BlockKind::List {
-            kind: ListKind::Bullet { .. },
-            ..
-        } => Some(ListSiblingKind::Bullet),
-        BlockKind::List {
-            kind: ListKind::Ordered { .. },
-            ..
-        } => Some(ListSiblingKind::Ordered),
-        _ => None,
-    };
+    let current_list_kind = block.list_info().map(|info| match info.kind {
+        ListKind::Bullet { .. } => ListSiblingKind::Bullet,
+        ListKind::Ordered { .. } => ListSiblingKind::Ordered,
+    });
     let list_parity = match (current_list_kind, *prev_list_kind) {
         (Some(cur), Some(prev)) if cur == prev => {
             *consecutive_same_list += 1;

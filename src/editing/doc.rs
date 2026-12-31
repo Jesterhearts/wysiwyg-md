@@ -4,11 +4,8 @@ use std::ops::ControlFlow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::DocumentTree;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
 use md_syntax::InlineList;
 use md_syntax::InlineNode;
 use md_syntax::InlineNodeKind;
@@ -38,7 +35,7 @@ pub(super) struct BlockSlice<'a> {
     pub(super) span: &'a Range<usize>,
     pub(super) table_cell: Option<TableCellContext>,
     pub(super) inlines: &'a InlineList,
-    pub(super) ref_defs: &'a RefDefsIndex<'a>,
+    pub(super) ref_defs: &'a RefDefsIndex,
 }
 
 impl BlockSlice<'_> {
@@ -187,11 +184,11 @@ pub(super) fn would_create_frontmatter(
 
 pub(super) fn neighbor_style_signature(
     markdown: &str,
-    tree: &md_syntax::SyntaxTree,
+    tree: &DocumentTree,
     excluded: &Range<usize>,
 ) -> String {
-    enum Action<'a> {
-        Enter(&'a Inline),
+    enum Action {
+        Enter(InlineNode),
         Exit(u8),
     }
 
@@ -211,36 +208,33 @@ pub(super) fn neighbor_style_signature(
         sig.push(char::from(b'A' + hi));
     };
 
-    let mut visit = |inlines: &[Inline]| {
-        let mut stack: Vec<Action<'_>> = inlines.iter().rev().map(Action::Enter).collect();
+    let mut visit = |inlines: &InlineList| {
+        let mut stack: Vec<Action> = inlines.iter().rev().map(Action::Enter).collect();
         while let Some(action) = stack.pop() {
             match action {
                 Action::Exit(slot) => {
                     counts[slot as usize] = counts[slot as usize].saturating_sub(1)
                 }
                 Action::Enter(inl) => {
-                    let r = inl.range.start()..inl.range.end();
-                    match &inl.kind {
-                        InlineKind::Emphasis { children, .. } => {
+                    let r = inl.range().start()..inl.range().end();
+                    match inl.kind() {
+                        InlineNodeKind::Emphasis { .. } => {
                             counts[0] += 1;
                             stack.push(Action::Exit(0));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Strong { children, .. } => {
+                        InlineNodeKind::Strong { .. } => {
                             counts[1] += 1;
                             stack.push(Action::Exit(1));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Strikethrough { children, .. } => {
+                        InlineNodeKind::Strikethrough { .. } => {
                             counts[2] += 1;
                             stack.push(Action::Exit(2));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Link {
-                            kind,
-                            destination,
-                            children,
-                            ..
+                        InlineNodeKind::Link {
+                            kind, destination, ..
                         } => {
                             if matches!(
                                 kind,
@@ -256,32 +250,32 @@ pub(super) fn neighbor_style_signature(
                             }
                             counts[3] += 1;
                             stack.push(Action::Exit(3));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Insert { children } => {
+                        InlineNodeKind::Insert => {
                             counts[4] += 1;
                             stack.push(Action::Exit(4));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Highlight { children } => {
+                        InlineNodeKind::Highlight => {
                             counts[5] += 1;
                             stack.push(Action::Exit(5));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Superscript { children } => {
+                        InlineNodeKind::Superscript => {
                             counts[6] += 1;
                             stack.push(Action::Exit(6));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Subscript { children } => {
+                        InlineNodeKind::Subscript => {
                             counts[7] += 1;
                             stack.push(Action::Exit(7));
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Image { children, .. } => {
-                            stack.extend(children.iter().rev().map(Action::Enter));
+                        InlineNodeKind::Image { .. } => {
+                            stack.extend(inl.children().rev().map(Action::Enter));
                         }
-                        InlineKind::Text => {
+                        InlineNodeKind::Text => {
                             let t = &markdown[r.clone()];
                             if r.end <= excluded.start || r.start >= excluded.end {
                                 for ch in t.chars() {
@@ -298,13 +292,13 @@ pub(super) fn neighbor_style_signature(
                                 }
                             }
                         }
-                        InlineKind::Escape { ch }
+                        InlineNodeKind::Escape { ch }
                             if r.end <= excluded.start || r.start >= excluded.end =>
                         {
                             push_tag(&mut sig, &counts);
                             sig.push(*ch);
                         }
-                        InlineKind::Entity { decoded }
+                        InlineNodeKind::Entity { decoded }
                             if r.end <= excluded.start || r.start >= excluded.end =>
                         {
                             for ch in decoded.chars() {
@@ -312,7 +306,7 @@ pub(super) fn neighbor_style_signature(
                                 sig.push(ch);
                             }
                         }
-                        InlineKind::CodeSpan { value, .. }
+                        InlineNodeKind::CodeSpan { value, .. }
                             if r.end <= excluded.start || r.start >= excluded.end =>
                         {
                             for ch in value.chars() {
@@ -320,7 +314,7 @@ pub(super) fn neighbor_style_signature(
                                 sig.push(ch);
                             }
                         }
-                        InlineKind::InlineMath { latex }
+                        InlineNodeKind::InlineMath { latex }
                             if r.end <= excluded.start || r.start >= excluded.end =>
                         {
                             sig.push('\0');
@@ -329,7 +323,7 @@ pub(super) fn neighbor_style_signature(
                             sig.push_str(latex);
                             sig.push('\0');
                         }
-                        InlineKind::DisplayMath { latex }
+                        InlineNodeKind::DisplayMath { latex }
                             if r.end <= excluded.start || r.start >= excluded.end =>
                         {
                             sig.push('\0');
@@ -345,19 +339,24 @@ pub(super) fn neighbor_style_signature(
         }
     };
 
-    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
-        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-            visit(inlines);
-        }
-        BlockKind::Table { header, rows, .. } => {
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
-                    visit(&cell.inlines);
+    for block in tree.root().walk() {
+        match block.kind() {
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if let Some(inlines) = block.inlines() {
+                    visit(&inlines);
                 }
             }
+            SyntaxKind::TableRow => {
+                let cell_count = block.table_row_info().map_or(0, |info| info.cell_count);
+                for col in 0..cell_count {
+                    if let Some(inlines) = block.table_cell_inlines(col) {
+                        visit(&inlines);
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    });
+    }
     sig
 }
 
@@ -545,16 +544,16 @@ pub(super) struct RefLink {
     pub(super) explicit_key: bool,
 }
 
-pub(super) struct RefDefsIndex<'a> {
+pub(super) struct RefDefsIndex {
     link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
-    footnote_defs: &'a BTreeSet<LabelKey>,
+    footnote_defs: Arc<BTreeSet<LabelKey>>,
 }
 
-impl<'a> RefDefsIndex<'a> {
-    pub(super) fn from_tree(tree: &'a DocumentTree) -> Self {
+impl RefDefsIndex {
+    pub(super) fn from_tree(tree: &DocumentTree) -> Self {
         Self {
             link_defs: tree.link_defs(),
-            footnote_defs: tree.footnote_defs(),
+            footnote_defs: tree.footnote_defs_arc(),
         }
     }
 
@@ -567,15 +566,15 @@ impl<'a> RefDefsIndex<'a> {
     pub(super) fn parse(
         &self,
         markdown: &str,
-    ) -> md_syntax::SyntaxTree {
+    ) -> DocumentTree {
         if self.is_empty() {
-            md_syntax::parse(markdown, markdown::md_syntax_options_no_frontmatter())
+            DocumentTree::from_str(markdown, markdown::md_syntax_options_no_frontmatter())
         } else {
-            md_syntax::parse_with_defs(
+            DocumentTree::from_str_with_defs(
                 markdown,
                 markdown::md_syntax_options_no_frontmatter(),
-                &self.link_defs,
-                self.footnote_defs,
+                Arc::clone(&self.link_defs),
+                Arc::clone(&self.footnote_defs),
             )
         }
     }

@@ -1,9 +1,8 @@
-use md_syntax::BlockKind;
 use md_syntax::DocumentTree;
-use md_syntax::InlineKind;
 use md_syntax::InlineList;
 use md_syntax::InlineNodeKind;
 use md_syntax::LinkKind;
+use md_syntax::SyntaxKind;
 
 use super::EditOp;
 use super::doc::BlockSlice;
@@ -226,7 +225,7 @@ fn escape_link_label(
     // spans, images, autolinks, and inline HTML take precedence over or belong
     // inside link labels in CommonMark, so preserve their brackets intact.
     let probe = format!("x{label}");
-    let tree = md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
+    let tree = DocumentTree::from_str(&probe, markdown::md_syntax_options_no_frontmatter());
     let mut protected = vec![false; label.len()];
     let label_span = label_offset..label_offset + label.len();
     for img in overlapping_images(leaf_inlines, &label_span) {
@@ -236,42 +235,47 @@ fn escape_link_label(
             }
         }
     }
-    let mut mark_inlines = |inlines: &[md_syntax::Inline]| {
-        md_syntax::walk_inlines(inlines, |inl| {
+    let mut mark_inlines = |inlines: &InlineList| {
+        for inl in inlines.walk() {
             let is_protected = matches!(
-                &inl.kind,
-                InlineKind::CodeSpan { .. }
-                    | InlineKind::InlineHtml
-                    | InlineKind::InlineMath { .. }
-                    | InlineKind::DisplayMath { .. }
-                    | InlineKind::Image { .. }
-                    | InlineKind::Link {
+                inl.kind(),
+                InlineNodeKind::CodeSpan { .. }
+                    | InlineNodeKind::InlineHtml
+                    | InlineNodeKind::InlineMath { .. }
+                    | InlineNodeKind::DisplayMath { .. }
+                    | InlineNodeKind::Image { .. }
+                    | InlineNodeKind::Link {
                         kind: LinkKind::Autolink | LinkKind::EmailAutolink,
                         ..
                     }
             );
-            if is_protected && inl.range.start() >= 1 {
-                let start = (inl.range.start() - 1).min(label.len());
-                let end = (inl.range.end() - 1).min(label.len());
+            if is_protected && inl.range().start() >= 1 {
+                let start = (inl.range().start() - 1).min(label.len());
+                let end = (inl.range().end() - 1).min(label.len());
                 for flag in &mut protected[start..end] {
                     *flag = true;
                 }
             }
-        });
-    };
-    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
-        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-            mark_inlines(inlines);
         }
-        BlockKind::Table { header, rows, .. } => {
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
-                    mark_inlines(&cell.inlines);
+    };
+    for block in tree.root().walk() {
+        match block.kind() {
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if let Some(inlines) = block.inlines() {
+                    mark_inlines(&inlines);
                 }
             }
+            SyntaxKind::TableRow => {
+                let cell_count = block.table_row_info().map_or(0, |info| info.cell_count);
+                for col in 0..cell_count {
+                    if let Some(inlines) = block.table_cell_inlines(col) {
+                        mark_inlines(&inlines);
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    });
+    }
     let mut out = String::with_capacity(label.len() + 4);
     for (i, ch) in label.char_indices() {
         if matches!(ch, '[' | ']') && !protected[i] && !is_escaped_at(label, i) {
@@ -289,6 +293,9 @@ fn escape_link_label(
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    use md_syntax::InlineNodeKind;
+    use md_syntax::SyntaxKind;
 
     use crate::document::Document;
     use crate::markdown::Target;
@@ -381,23 +388,28 @@ mod tests {
             let mut codes = Vec::new();
             let mut texts = String::new();
             let mut saw_link = false;
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        md_syntax::InlineKind::Link { destination, .. } => {
-                            assert_eq!(destination.as_ref(), "url");
-                            saw_link = true;
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
+            for b in tree.root().walk() {
+                if b.kind() == SyntaxKind::Paragraph
+                    && let Some(inlines) = b.inlines()
+                {
+                    for inl in inlines.walk() {
+                        match inl.kind() {
+                            InlineNodeKind::Link { destination, .. } => {
+                                assert_eq!(destination.as_ref(), "url");
+                                saw_link = true;
+                            }
+                            InlineNodeKind::CodeSpan { value, .. } => {
+                                codes.push(value.to_string());
+                            }
+                            InlineNodeKind::Text => texts.push_str(inl.range().slice(&src)),
+                            InlineNodeKind::Escape { ch } => texts.push(*ch),
+                            _ => {}
                         }
-                        md_syntax::InlineKind::CodeSpan { value, .. } => {
-                            codes.push(value.clone());
-                        }
-                        md_syntax::InlineKind::Text => texts.push_str(inl.range.slice(&src)),
-                        md_syntax::InlineKind::Escape { ch } => texts.push(*ch),
-                        _ => {}
-                    });
+                    }
                 }
-            });
+            }
             assert!(saw_link, "expected parsed link in {src}");
             assert_eq!(codes, expected_code);
             assert_eq!(texts, expected_text);
@@ -498,19 +510,24 @@ mod tests {
             assert_eq!(src, expected_src, "{initial:?}");
             let mut saw_link = false;
             let mut saw_img = false;
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        md_syntax::InlineKind::Link { .. } => saw_link = true,
-                        md_syntax::InlineKind::Image { destination, .. } => {
-                            assert_eq!(destination.as_ref(), "photo.png");
-                            saw_img = true;
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
+            for b in tree.root().walk() {
+                if b.kind() == SyntaxKind::Paragraph
+                    && let Some(inlines) = b.inlines()
+                {
+                    for inl in inlines.walk() {
+                        match inl.kind() {
+                            InlineNodeKind::Link { .. } => saw_link = true,
+                            InlineNodeKind::Image { destination, .. } => {
+                                assert_eq!(destination.as_ref(), "photo.png");
+                                saw_img = true;
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    });
+                    }
                 }
-            });
+            }
             assert!(saw_link && saw_img, "expected linked image in {src:?}");
         }
     }
@@ -581,16 +598,20 @@ mod tests {
         let src = editor.tabs[0].document.source().to_owned();
         let mut saw_link = false;
         let mut saw_img = false;
-        let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
-        md_syntax::walk_blocks(&tree.blocks, |b| {
-            if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
-                md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                    md_syntax::InlineKind::Link { .. } => saw_link = true,
-                    md_syntax::InlineKind::Image { .. } => saw_img = true,
-                    _ => {}
-                });
+        let tree = md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
+        for b in tree.root().walk() {
+            if b.kind() == SyntaxKind::Paragraph
+                && let Some(inlines) = b.inlines()
+            {
+                for inl in inlines.walk() {
+                    match inl.kind() {
+                        InlineNodeKind::Link { .. } => saw_link = true,
+                        InlineNodeKind::Image { .. } => saw_img = true,
+                        _ => {}
+                    }
+                }
             }
-        });
+        }
         assert!(saw_link && !saw_img, "unexpected parse of {src:?}");
 
         let mut editor = crate::editor::Editor::new(
@@ -654,24 +675,29 @@ mod tests {
             assert_eq!(src, expected, "{initial:?}");
             let mut saw_link = false;
             let mut saw_image = false;
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        md_syntax::InlineKind::Link { destination, .. }
-                            if destination.as_ref() == "url" =>
-                        {
-                            saw_link = true;
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
+            for b in tree.root().walk() {
+                if b.kind() == SyntaxKind::Paragraph
+                    && let Some(inlines) = b.inlines()
+                {
+                    for inl in inlines.walk() {
+                        match inl.kind() {
+                            InlineNodeKind::Link { destination, .. }
+                                if destination.as_ref() == "url" =>
+                            {
+                                saw_link = true;
+                            }
+                            InlineNodeKind::Image { destination, .. }
+                                if destination.as_ref() == "photo.png" =>
+                            {
+                                saw_image = true;
+                            }
+                            _ => {}
                         }
-                        md_syntax::InlineKind::Image { destination, .. }
-                            if destination.as_ref() == "photo.png" =>
-                        {
-                            saw_image = true;
-                        }
-                        _ => {}
-                    });
+                    }
                 }
-            });
+            }
             assert!(saw_link && saw_image, "expected linked image in {src:?}");
         }
 
@@ -959,13 +985,17 @@ mod tests {
         let page = crate::layout::test_layout(&after_tbs, 0, 80, 10, false);
         let borders = page.rows[2].glyphs.iter().filter(|g| g.text == "│").count();
         assert_eq!(borders, 1);
-        let tbs_tree = md_syntax::parse(&after_tbs, crate::markdown::md_syntax_options());
+        let tbs_tree =
+            md_syntax::DocumentTree::from_str(&after_tbs, crate::markdown::md_syntax_options());
         let mut tbs_cells = 0usize;
-        md_syntax::walk_blocks(&tbs_tree.blocks, |b| {
-            if let md_syntax::BlockKind::Table { rows, .. } = &b.kind {
-                tbs_cells = rows[0].cells.len();
+        for b in tbs_tree.root().walk() {
+            if b.kind() == SyntaxKind::Table
+                && let Some(row) = b.child(1)
+                && let Some(info) = row.table_row_info()
+            {
+                tbs_cells = info.cell_count;
             }
-        });
+        }
         assert_eq!(tbs_cells, 2);
 
         // 10. Selecting a URL containing a GFM table escaped pipe (`\|`) inside

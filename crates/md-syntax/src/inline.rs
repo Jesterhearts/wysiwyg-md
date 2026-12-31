@@ -55,12 +55,26 @@ pub fn parse_inlines(
     footnote_defs: &BTreeSet<LabelKey>,
     options: Options,
 ) -> Vec<Inline> {
+    parse_inlines_with_extra_defs(source, lines, link_defs, footnote_defs, None, None, options)
+}
+
+/// Parses inline elements for a paragraph or heading with optional fallback
+/// reference and footnote definitions from an enclosing document.
+pub(crate) fn parse_inlines_with_extra_defs(
+    source: &str,
+    lines: &[TextLine],
+    link_defs: &BTreeMap<LabelKey, LinkDef>,
+    footnote_defs: &BTreeSet<LabelKey>,
+    extra_link_defs: Option<&BTreeMap<LabelKey, LinkDef>>,
+    extra_footnote_defs: Option<&BTreeSet<LabelKey>>,
+    options: Options,
+) -> Vec<Inline> {
     let input = SegmentInput::from_lines(source, lines);
     let link_ctx = LinkContext {
         link_defs,
         footnote_defs,
-        extra_link_defs: None,
-        extra_footnote_defs: None,
+        extra_link_defs,
+        extra_footnote_defs,
         options,
     };
     parse_segment(&input, link_ctx)
@@ -76,12 +90,34 @@ pub fn parse_table_cell_inlines(
     footnote_defs: &BTreeSet<LabelKey>,
     options: Options,
 ) -> Vec<Inline> {
+    parse_table_cell_inlines_with_extra_defs(
+        source,
+        content,
+        link_defs,
+        footnote_defs,
+        None,
+        None,
+        options,
+    )
+}
+
+/// Parses inline elements for a single GFM table cell with optional fallback
+/// reference and footnote definitions from an enclosing document.
+pub(crate) fn parse_table_cell_inlines_with_extra_defs(
+    source: &str,
+    content: TextRange,
+    link_defs: &BTreeMap<LabelKey, LinkDef>,
+    footnote_defs: &BTreeSet<LabelKey>,
+    extra_link_defs: Option<&BTreeMap<LabelKey, LinkDef>>,
+    extra_footnote_defs: Option<&BTreeSet<LabelKey>>,
+    options: Options,
+) -> Vec<Inline> {
     let input = SegmentInput::from_table_cell(source, content);
     let link_ctx = LinkContext {
         link_defs,
         footnote_defs,
-        extra_link_defs: None,
-        extra_footnote_defs: None,
+        extra_link_defs,
+        extra_footnote_defs,
         options,
     };
     parse_segment(&input, link_ctx)

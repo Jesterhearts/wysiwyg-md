@@ -6,9 +6,11 @@ use std::path::PathBuf;
 
 pub use backend::SpellChecker;
 pub use backend::SpellConfig;
-use md_syntax::BlockKind;
-use md_syntax::InlineKind;
+use md_syntax::DocumentTree;
+use md_syntax::InlineNodeKind;
 use md_syntax::LinkKind;
+use md_syntax::SyntaxKind;
+use md_syntax::TextRange;
 pub use scan::scan_window;
 
 use crate::editing::EditOp;
@@ -75,51 +77,44 @@ fn enclosing_shortcut_or_collapsed_ref(
     if range.start < body_start || range.end > source.len() {
         return None;
     }
-    let tree = md_syntax::parse(source, markdown::md_syntax_options());
-    let mut best: Option<(Range<usize>, Range<usize>)> = None;
-    let mut visit_inlines = |inlines: &[md_syntax::Inline]| {
-        md_syntax::walk_inlines(inlines, |inl| {
-            let (kind, label_range) = match &inl.kind {
-                InlineKind::Link {
-                    kind, label_range, ..
-                }
-                | InlineKind::Image {
-                    kind, label_range, ..
-                } => (*kind, *label_range),
-                _ => return,
-            };
-            if !matches!(
-                kind,
-                LinkKind::ShortcutReference | LinkKind::CollapsedReference
-            ) {
-                return;
-            }
-            let Some(lr) = label_range else {
-                return;
-            };
-            let full = inl.range.start()..inl.range.end();
-            let label = lr.start()..lr.end();
-            if label.start <= range.start
-                && range.end <= label.end
-                && best.as_ref().is_none_or(|(b, _)| full.len() < b.len())
-            {
-                best = Some((full, label));
-            }
-        });
+    let tree = DocumentTree::from_str(source, markdown::md_syntax_options());
+    let target = TextRange::new(range.start, range.end);
+    let node = tree.covering_node(target);
+    let inlines = match node.kind() {
+        SyntaxKind::Paragraph | SyntaxKind::Heading => node.inlines()?,
+        SyntaxKind::TableRow => {
+            let cells = node.table_cells()?;
+            let cell_idx = cells
+                .iter()
+                .position(|c| c.content.start() <= range.start && range.end <= c.content.end())?;
+            node.table_cell_inlines(cell_idx)?
+        }
+        _ => return None,
     };
-    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
-        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-            visit_inlines(inlines);
+    let mut best: Option<(Range<usize>, Range<usize>)> = None;
+    for inl in inlines.walk() {
+        let kind = match inl.kind() {
+            InlineNodeKind::Link { kind, .. } | InlineNodeKind::Image { kind, .. } => *kind,
+            _ => continue,
+        };
+        if !matches!(
+            kind,
+            LinkKind::ShortcutReference | LinkKind::CollapsedReference
+        ) {
+            continue;
         }
-        BlockKind::Table { header, rows, .. } => {
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
-                    visit_inlines(&cell.inlines);
-                }
-            }
+        let Some(lr) = inl.link_label_range() else {
+            continue;
+        };
+        let full = inl.range().start()..inl.range().end();
+        let label = lr.start()..lr.end();
+        if label.start <= range.start
+            && range.end <= label.end
+            && best.as_ref().is_none_or(|(b, _)| full.len() < b.len())
+        {
+            best = Some((full, label));
         }
-        _ => {}
-    });
+    }
     best
 }
 

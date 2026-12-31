@@ -84,6 +84,7 @@ pub use doc_tree::ListItemInfo;
 pub use doc_tree::NodeId;
 pub use doc_tree::SyntaxKind;
 pub use doc_tree::SyntaxNode;
+pub use doc_tree::SyntaxWalkIter;
 pub use doc_tree::TableCellView;
 pub use doc_tree::TableRowInfo;
 pub use options::Options;

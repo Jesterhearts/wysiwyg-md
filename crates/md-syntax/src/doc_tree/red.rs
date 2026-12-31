@@ -390,6 +390,14 @@ impl SyntaxNode {
         out
     }
 
+    /// Iterates over `self` and all descendant nodes in document pre-order
+    /// without recursion.
+    pub fn walk(&self) -> SyntaxWalkIter {
+        SyntaxWalkIter {
+            stack: vec![self.clone()],
+        }
+    }
+
     /// Returns direct children whose ranges overlap `range` (matching
     /// [`TextRange::overlaps`]) in `O(log N + visible)`.
     pub fn children_overlapping(
@@ -1025,10 +1033,7 @@ impl SyntaxNode {
             self.inner.green.byte_len,
             &self.inner.ctx,
         );
-        Some(InlineList {
-            green,
-            base: self.inner.base,
-        })
+        Some(InlineList::new_root(green, self.inner.base))
     }
 
     /// Resolves (and caches) Phase-2 inlines for one cell of a `TableRow`.
@@ -1058,10 +1063,10 @@ impl SyntaxNode {
             self.inner.green.byte_len,
             &self.inner.ctx,
         );
-        Some(InlineList {
-            green: Arc::clone(&all[cell_index]),
-            base: self.inner.base,
-        })
+        Some(InlineList::new_root(
+            Arc::clone(&all[cell_index]),
+            self.inner.base,
+        ))
     }
 
     /// Materializes this node into a legacy [`Block`] iteratively without
@@ -1567,12 +1572,33 @@ fn materialize_table_row(
     }
 }
 
-/// Zero-clone view over the cached Phase-2 inline tree of a `Paragraph`,
-/// `Heading`, or `TableRow` cell.
+/// Iterative pre-order iterator over a [`SyntaxNode`] and its descendants.
+#[derive(Clone)]
+pub struct SyntaxWalkIter {
+    stack: Vec<SyntaxNode>,
+}
+
+impl Iterator for SyntaxWalkIter {
+    type Item = SyntaxNode;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = self.stack.pop()?;
+        if node.child_count() > 0 {
+            self.stack.extend(node.children().into_iter().rev());
+        }
+        Some(node)
+    }
+}
+
+/// Zero-clone view over a contiguous sibling slice of cached Phase-2 inlines
+/// (either the top-level inlines of a `Paragraph`, `Heading`, or `TableRow`
+/// cell, or the direct children of an [`InlineNode`]).
 #[derive(Clone)]
 pub struct InlineList {
     green: Arc<GreenInlines>,
     base: usize,
+    start: u32,
+    len: u32,
 }
 
 impl fmt::Debug for InlineList {
@@ -1585,19 +1611,33 @@ impl fmt::Debug for InlineList {
 }
 
 impl InlineList {
-    /// Returns the number of top-level inline nodes in `O(1)`.
+    #[inline]
+    fn new_root(
+        green: Arc<GreenInlines>,
+        base: usize,
+    ) -> Self {
+        let len = green.root_count;
+        Self {
+            green,
+            base,
+            start: 0,
+            len,
+        }
+    }
+
+    /// Returns the number of direct inline nodes in this list in `O(1)`.
     #[inline]
     pub fn len(&self) -> usize {
-        self.green.root_count as usize
+        self.len as usize
     }
 
     /// Returns true when there are no inline nodes.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.green.root_count == 0
+        self.len == 0
     }
 
-    /// Returns the `index`-th top-level [`InlineNode`] in `O(1)`.
+    /// Returns the `index`-th direct [`InlineNode`] in `O(1)`.
     #[inline]
     pub fn get(
         &self,
@@ -1607,40 +1647,41 @@ impl InlineList {
             Some(InlineNode {
                 green: Arc::clone(&self.green),
                 base: self.base,
-                index: index as u32,
+                index: self.start + index as u32,
             })
         } else {
             None
         }
     }
 
-    /// Returns the first top-level inline node, if any.
+    /// Returns the first direct inline node, if any.
     #[inline]
     pub fn first(&self) -> Option<InlineNode> {
         self.get(0)
     }
 
-    /// Returns the last top-level inline node, if any.
+    /// Returns the last direct inline node, if any.
     #[inline]
     pub fn last(&self) -> Option<InlineNode> {
         self.len().checked_sub(1).and_then(|i| self.get(i))
     }
 
-    /// Iterates over the top-level inline nodes in source order.
+    /// Iterates over the direct inline nodes in source order.
     #[inline]
     pub fn iter(&self) -> InlineSiblingsIter {
         InlineSiblingsIter {
             green: Arc::clone(&self.green),
             base: self.base,
-            next_idx: 0,
-            end_idx: self.green.root_count,
+            next_idx: self.start,
+            end_idx: self.start + self.len,
         }
     }
 
-    /// Iterates over all inline nodes in document pre-order without recursion.
+    /// Iterates over all inline nodes in this slice and their descendants in
+    /// document pre-order without recursion.
     pub fn walk(&self) -> InlineWalkIter {
         let mut stack = Vec::with_capacity(self.len());
-        for i in (0..self.green.root_count).rev() {
+        for i in (self.start..self.start + self.len).rev() {
             stack.push(i);
         }
         InlineWalkIter {
@@ -1650,11 +1691,48 @@ impl InlineList {
         }
     }
 
-    /// Returns true if any inline in this list is an `Image`, `InlineMath`, or
-    /// `DisplayMath` node in `O(1)`.
+    /// Returns true if any inline in this list (or its descendants) is an
+    /// `Image`, non-empty `InlineMath`, or non-empty `DisplayMath`.
     #[inline]
     pub fn has_image_or_math(&self) -> bool {
-        self.green.has_image_or_math
+        if self.start == 0 && self.len == self.green.root_count {
+            return self.green.has_image_or_math;
+        }
+        let s = self.start as usize;
+        let e = s + self.len as usize;
+        self.green.entries[s..e]
+            .iter()
+            .any(|entry| entry.flags.contains(InlineFlags::HAS_IMAGE_OR_MATH))
+    }
+
+    /// Extracts rendered plain text from all inlines in this list using
+    /// `source`.
+    pub fn plain_text(
+        &self,
+        source: &str,
+    ) -> String {
+        let mut out = String::new();
+        for inl in self.walk() {
+            match inl.kind() {
+                InlineNodeKind::Text => {
+                    let s = inl.range().slice(source);
+                    if s.contains('\0') {
+                        out.push_str(&replace_nul(s));
+                    } else {
+                        out.push_str(s);
+                    }
+                }
+                InlineNodeKind::Escape { ch } => out.push(*ch),
+                InlineNodeKind::Entity { decoded } => out.push_str(decoded),
+                InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => out.push(' '),
+                InlineNodeKind::CodeSpan { value, .. } => out.push_str(value),
+                InlineNodeKind::InlineMath { latex } | InlineNodeKind::DisplayMath { latex } => {
+                    out.push_str(latex);
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Returns the deepest [`InlineNode`] touching `offset` in
@@ -1664,8 +1742,9 @@ impl InlineList {
         offset: usize,
     ) -> Option<InlineNode> {
         let rel = offset.checked_sub(self.base)?;
-        let mut idx =
-            inline_touching_best(&self.green.entries, 0, self.green.root_count as usize, rel)?;
+        let s = self.start as usize;
+        let e = s + self.len as usize;
+        let mut idx = inline_touching_best(&self.green.entries, s, e, rel)?;
         loop {
             let entry = &self.green.entries[idx];
             if entry.children_len == 0 {
@@ -1701,8 +1780,9 @@ impl InlineList {
         let rel_start = range.start().checked_sub(self.base)?;
         let rel_end = range.end().checked_sub(self.base)?;
         let rel = TextRange::new(rel_start, rel_end);
-        let mut idx =
-            inline_enclosing(&self.green.entries, 0, self.green.root_count as usize, rel)?;
+        let s = self.start as usize;
+        let e = s + self.len as usize;
+        let mut idx = inline_enclosing(&self.green.entries, s, e, rel)?;
         loop {
             let entry = &self.green.entries[idx];
             if entry.children_len == 0 {
@@ -1728,7 +1808,8 @@ impl InlineList {
     /// Materializes this inline list into owned legacy [`Inline`] nodes with
     /// absolute byte ranges iteratively without recursion.
     pub fn to_inlines(&self) -> Vec<Inline> {
-        self.green.to_inlines(self.base)
+        self.green
+            .to_inlines_slice(self.base, self.start as usize, self.len as usize)
     }
 }
 
@@ -1887,6 +1968,19 @@ impl InlineNode {
             base: self.base,
             next_idx: entry.children_start,
             end_idx: entry.children_start + entry.children_len,
+        }
+    }
+
+    /// Returns a zero-clone [`InlineList`] view over this node's direct child
+    /// inlines in `O(1)`.
+    #[inline]
+    pub fn children_list(&self) -> InlineList {
+        let entry = self.entry();
+        InlineList {
+            green: Arc::clone(&self.green),
+            base: self.base,
+            start: entry.children_start,
+            len: entry.children_len,
         }
     }
 

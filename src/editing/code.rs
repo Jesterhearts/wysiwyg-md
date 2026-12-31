@@ -1,12 +1,11 @@
 use std::ops::Range;
 
-use md_syntax::Block;
-use md_syntax::BlockKind;
 use md_syntax::DocumentTree;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
 use md_syntax::InlineList;
+use md_syntax::InlineNode;
 use md_syntax::InlineNodeKind;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 
 use super::EditDelta;
 use super::EditOp;
@@ -299,32 +298,34 @@ fn code_wrap_valid_in_context(
     let after_tree = block.ref_defs.parse(&after);
     let mut saw_code = false;
     let mut saw_code_block = false;
-    md_syntax::walk_blocks(&after_tree.blocks, |b| match &b.kind {
-        BlockKind::CodeBlock { .. } => saw_code_block = true,
-        BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-            md_syntax::walk_inlines(inlines, |inl| {
-                if matches!(inl.kind, InlineKind::CodeSpan { .. })
-                    && (inl.range.start()..inl.range.end()) == local_code
-                {
-                    saw_code = true;
-                }
-            });
-        }
-        BlockKind::Table { header, rows, .. } => {
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
-                    md_syntax::walk_inlines(&cell.inlines, |inl| {
-                        if matches!(inl.kind, InlineKind::CodeSpan { .. })
-                            && (inl.range.start()..inl.range.end()) == local_code
-                        {
-                            saw_code = true;
-                        }
-                    });
-                }
+    let mut scan_inlines = |inlines: &InlineList| {
+        for inl in inlines.walk() {
+            if matches!(inl.kind(), InlineNodeKind::CodeSpan { .. })
+                && (inl.range().start()..inl.range().end()) == local_code
+            {
+                saw_code = true;
             }
         }
-        _ => {}
-    });
+    };
+    for b in after_tree.root().walk() {
+        match b.kind() {
+            SyntaxKind::CodeBlock => saw_code_block = true,
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if let Some(inlines) = b.inlines() {
+                    scan_inlines(&inlines);
+                }
+            }
+            SyntaxKind::TableRow => {
+                let cell_count = b.table_row_info().map_or(0, |info| info.cell_count);
+                for col in 0..cell_count {
+                    if let Some(inlines) = b.table_cell_inlines(col) {
+                        scan_inlines(&inlines);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if saw_code_block || !saw_code {
         return false;
     }
@@ -481,117 +482,140 @@ fn escape_markdown_literal(
     out
 }
 
-fn block_skeleton(tree: &md_syntax::SyntaxTree) -> Vec<u8> {
-    enum Step<'a> {
-        Block(&'a Block),
-        Item(&'a md_syntax::ListItem),
-        Inlines(&'a [Inline]),
-        Inline(&'a Inline),
+fn block_skeleton(tree: &DocumentTree) -> Vec<u8> {
+    enum Step {
+        Block(SyntaxNode),
+        Item(SyntaxNode),
+        Inlines(InlineList),
+        Inline(InlineNode),
         Tag(u8),
     }
 
     let mut out = Vec::new();
-    let mut stack: Vec<Step<'_>> = tree.blocks.iter().rev().map(Step::Block).collect();
+    let mut stack: Vec<Step> = tree
+        .root()
+        .children()
+        .into_iter()
+        .rev()
+        .map(Step::Block)
+        .collect();
     while let Some(step) = stack.pop() {
         match step {
             Step::Tag(code) => out.push(code),
             Step::Item(item) => {
                 out.push(28);
                 stack.push(Step::Tag(29));
-                stack.extend(item.children.iter().rev().map(Step::Block));
-                if item.task.is_some() {
+                stack.extend(item.children().into_iter().rev().map(Step::Block));
+                if item
+                    .list_item_info()
+                    .is_some_and(|info| info.task.is_some())
+                {
                     stack.push(Step::Tag(41));
                 }
             }
             Step::Inlines(inlines) => {
                 stack.extend(inlines.iter().rev().map(Step::Inline));
             }
-            Step::Inline(inl) => match &inl.kind {
-                InlineKind::Link {
+            Step::Inline(inl) => match inl.kind() {
+                InlineNodeKind::Link {
                     kind: md_syntax::LinkKind::ExtendedAutolink,
-                    children,
                     ..
                 } => {
-                    stack.extend(children.iter().rev().map(Step::Inline));
+                    stack.extend(inl.children().rev().map(Step::Inline));
                 }
-                InlineKind::Link { children, .. } => {
+                InlineNodeKind::Link { .. } => {
                     out.push(42);
                     stack.push(Step::Tag(43));
-                    stack.extend(children.iter().rev().map(Step::Inline));
+                    stack.extend(inl.children().rev().map(Step::Inline));
                 }
-                InlineKind::Image { children, .. } => {
+                InlineNodeKind::Image { .. } => {
                     out.push(44);
                     stack.push(Step::Tag(45));
-                    stack.extend(children.iter().rev().map(Step::Inline));
+                    stack.extend(inl.children().rev().map(Step::Inline));
                 }
-                InlineKind::Emphasis { children, .. }
-                | InlineKind::Strong { children, .. }
-                | InlineKind::Strikethrough { children, .. }
-                | InlineKind::Insert { children }
-                | InlineKind::Highlight { children }
-                | InlineKind::Superscript { children }
-                | InlineKind::Subscript { children } => {
-                    stack.extend(children.iter().rev().map(Step::Inline));
+                InlineNodeKind::Emphasis { .. }
+                | InlineNodeKind::Strong { .. }
+                | InlineNodeKind::Strikethrough { .. }
+                | InlineNodeKind::Insert
+                | InlineNodeKind::Highlight
+                | InlineNodeKind::Superscript
+                | InlineNodeKind::Subscript => {
+                    stack.extend(inl.children().rev().map(Step::Inline));
                 }
                 _ => {}
             },
-            Step::Block(block) => match &block.kind {
-                BlockKind::Paragraph { inlines, .. } => {
+            Step::Block(block) => match block.kind() {
+                SyntaxKind::Paragraph => {
                     out.push(1);
                     stack.push(Step::Tag(2));
-                    stack.push(Step::Inlines(inlines));
+                    if let Some(inlines) = block.inlines() {
+                        stack.push(Step::Inlines(inlines));
+                    }
                 }
-                BlockKind::Heading { level, inlines, .. } => {
-                    out.push(10 + level.as_u8());
+                SyntaxKind::Heading => {
+                    let level = block.heading_info().map_or(1, |h| h.level.as_u8());
+                    out.push(10 + level);
                     stack.push(Step::Tag(19));
-                    stack.push(Step::Inlines(inlines));
+                    if let Some(inlines) = block.inlines() {
+                        stack.push(Step::Inlines(inlines));
+                    }
                 }
-                BlockKind::BlockQuote { children, .. } => {
+                SyntaxKind::BlockQuote => {
                     out.push(20);
                     stack.push(Step::Tag(21));
-                    stack.extend(children.iter().rev().map(Step::Block));
+                    stack.extend(block.children().into_iter().rev().map(Step::Block));
                 }
-                BlockKind::CodeBlock { .. } => {
+                SyntaxKind::CodeBlock => {
                     out.push(22);
                     out.push(23);
                 }
-                BlockKind::HtmlBlock { .. } => {
+                SyntaxKind::HtmlBlock => {
                     out.push(24);
                     out.push(25);
                 }
-                BlockKind::List { items, .. } => {
+                SyntaxKind::List => {
                     out.push(26);
                     stack.push(Step::Tag(27));
-                    stack.extend(items.iter().rev().map(Step::Item));
+                    stack.extend(block.children().into_iter().rev().map(Step::Item));
                 }
-                BlockKind::FootnoteDefinition { children, .. } => {
+                SyntaxKind::FootnoteDefinition => {
                     out.push(30);
                     stack.push(Step::Tag(31));
-                    stack.extend(children.iter().rev().map(Step::Block));
+                    stack.extend(block.children().into_iter().rev().map(Step::Block));
                 }
-                BlockKind::Table { header, rows, .. } => {
+                SyntaxKind::Table => {
                     out.push(32);
                     stack.push(Step::Tag(33));
-                    for row in rows.iter().rev() {
-                        stack.push(Step::Tag(37));
-                        for cell in row.cells.iter().rev() {
+                    let rows = block.children();
+                    if let Some((header, body_rows)) = rows.split_first() {
+                        for row in body_rows.iter().rev() {
+                            stack.push(Step::Tag(37));
+                            let cell_count = row.table_row_info().map_or(0, |info| info.cell_count);
+                            for col in (0..cell_count).rev() {
+                                stack.push(Step::Tag(39));
+                                if let Some(inlines) = row.table_cell_inlines(col) {
+                                    stack.push(Step::Inlines(inlines));
+                                }
+                                stack.push(Step::Tag(38));
+                            }
+                            stack.push(Step::Tag(36));
+                        }
+                        stack.push(Step::Tag(35));
+                        let cell_count = header.table_row_info().map_or(0, |info| info.cell_count);
+                        for col in (0..cell_count).rev() {
                             stack.push(Step::Tag(39));
-                            stack.push(Step::Inlines(&cell.inlines));
+                            if let Some(inlines) = header.table_cell_inlines(col) {
+                                stack.push(Step::Inlines(inlines));
+                            }
                             stack.push(Step::Tag(38));
                         }
-                        stack.push(Step::Tag(36));
+                        stack.push(Step::Tag(34));
                     }
-                    stack.push(Step::Tag(35));
-                    for cell in header.cells.iter().rev() {
-                        stack.push(Step::Tag(39));
-                        stack.push(Step::Inlines(&cell.inlines));
-                        stack.push(Step::Tag(38));
-                    }
-                    stack.push(Step::Tag(34));
                 }
-                BlockKind::ThematicBreak { .. } => out.push(40),
-                BlockKind::LinkDefinition(_) => out.push(46),
-                BlockKind::Frontmatter { .. } => out.push(47),
+                SyntaxKind::ThematicBreak => out.push(40),
+                SyntaxKind::LinkDefinition => out.push(46),
+                SyntaxKind::Frontmatter => out.push(47),
+                SyntaxKind::Document | SyntaxKind::ListItem | SyntaxKind::TableRow => {}
             },
         }
     }
@@ -668,89 +692,92 @@ fn code_unwrap_valid_in_context(
     let mut rendered = String::with_capacity(expected_literal.len());
     let mut invalid = false;
 
-    let check_inlines = |inlines: &[Inline], invalid: &mut bool, rendered: &mut String| {
-        md_syntax::walk_inlines(inlines, |inl| {
+    let check_inlines = |inlines: &InlineList, invalid: &mut bool, rendered: &mut String| {
+        for inl in inlines.walk() {
             if *invalid {
                 return;
             }
-            let r = inl.range.start()..inl.range.end();
+            let r = inl.range().start()..inl.range().end();
             let overlaps = r.start < local_check.end && r.end > local_check.start;
             if !overlaps {
-                return;
+                continue;
             }
             let strictly_encloses = r.start < local_check.start && r.end > local_check.end;
-            match &inl.kind {
-                InlineKind::Emphasis { .. }
-                | InlineKind::Strong { .. }
-                | InlineKind::Strikethrough { .. }
-                | InlineKind::Insert { .. }
-                | InlineKind::Highlight { .. }
-                | InlineKind::Superscript { .. }
-                | InlineKind::Subscript { .. }
-                | InlineKind::Link { .. }
-                | InlineKind::Image { .. } => {
+            match inl.kind() {
+                InlineNodeKind::Emphasis { .. }
+                | InlineNodeKind::Strong { .. }
+                | InlineNodeKind::Strikethrough { .. }
+                | InlineNodeKind::Insert
+                | InlineNodeKind::Highlight
+                | InlineNodeKind::Superscript
+                | InlineNodeKind::Subscript
+                | InlineNodeKind::Link { .. }
+                | InlineNodeKind::Image { .. } => {
                     if !strictly_encloses {
                         *invalid = true;
                     }
                 }
-                InlineKind::CodeSpan { .. }
-                | InlineKind::InlineHtml
-                | InlineKind::FootnoteReference { .. }
-                | InlineKind::InlineMath { .. }
-                | InlineKind::DisplayMath { .. }
-                | InlineKind::HardBreak { .. } => *invalid = true,
-                InlineKind::Text => {
+                InlineNodeKind::CodeSpan { .. }
+                | InlineNodeKind::InlineHtml
+                | InlineNodeKind::FootnoteReference { .. }
+                | InlineNodeKind::InlineMath { .. }
+                | InlineNodeKind::DisplayMath { .. }
+                | InlineNodeKind::HardBreak { .. } => *invalid = true,
+                InlineNodeKind::Text => {
                     let s = local_check.start.max(r.start);
                     let e = local_check.end.min(r.end);
                     rendered.push_str(&after[s..e]);
                 }
-                InlineKind::Escape { ch } => {
+                InlineNodeKind::Escape { ch } => {
                     if r.start >= local_check.start && r.end <= local_check.end {
                         rendered.push(*ch);
                     } else {
                         *invalid = true;
                     }
                 }
-                InlineKind::Entity { decoded } => {
+                InlineNodeKind::Entity { decoded } => {
                     if r.start >= local_check.start && r.end <= local_check.end {
                         rendered.push_str(decoded);
                     } else {
                         *invalid = true;
                     }
                 }
-                InlineKind::SoftBreak
+                InlineNodeKind::SoftBreak
                     if r.start >= local_check.start && r.end <= local_check.end =>
                 {
                     rendered.push(' ');
                 }
-                InlineKind::SoftBreak => {}
+                InlineNodeKind::SoftBreak => {}
             }
-        });
+        }
     };
 
-    md_syntax::walk_blocks(&after_tree.blocks, |b| {
+    for b in after_tree.root().walk() {
         if invalid {
-            return;
+            break;
         }
-        match &b.kind {
-            BlockKind::HtmlBlock { .. }
-                if b.range.start() < local_check.end && b.range.end() > local_check.start =>
+        match b.kind() {
+            SyntaxKind::HtmlBlock
+                if b.range().start() < local_check.end && b.range().end() > local_check.start =>
             {
                 invalid = true;
             }
-            BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-                check_inlines(inlines, &mut invalid, &mut rendered);
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if let Some(inlines) = b.inlines() {
+                    check_inlines(&inlines, &mut invalid, &mut rendered);
+                }
             }
-            BlockKind::Table { header, rows, .. } => {
-                for row in std::iter::once(header).chain(rows.iter()) {
-                    for cell in &row.cells {
-                        check_inlines(&cell.inlines, &mut invalid, &mut rendered);
+            SyntaxKind::TableRow => {
+                let cell_count = b.table_row_info().map_or(0, |info| info.cell_count);
+                for col in 0..cell_count {
+                    if let Some(inlines) = b.table_cell_inlines(col) {
+                        check_inlines(&inlines, &mut invalid, &mut rendered);
                     }
                 }
             }
             _ => {}
         }
-    });
+    }
 
     if invalid || rendered != expected_literal {
         return false;
@@ -1030,7 +1057,7 @@ fn toggle_code_blocks(
     body_start: usize,
     selection: Selection,
     blocks: &[EditableBlock],
-    ref_defs: &RefDefsIndex<'_>,
+    ref_defs: &RefDefsIndex,
 ) -> EditOp {
     let all_code = blocks.iter().all(|block| {
         let b = &block.target;
@@ -1204,6 +1231,9 @@ fn unwrap_code_span(selected: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    use md_syntax::InlineNodeKind;
+    use md_syntax::SyntaxKind;
 
     use crate::document::Document;
     use crate::markdown::Target;
@@ -1386,22 +1416,27 @@ mod tests {
         press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
         let after_code = editor.tabs[0].document.source().to_owned();
         assert_eq!(after_code, "`a` \\`hi\\` `b`");
-        let tree = md_syntax::parse(&after_code, crate::markdown::md_syntax_options());
+        let tree =
+            md_syntax::DocumentTree::from_str(&after_code, crate::markdown::md_syntax_options());
         let mut visible = String::new();
         let mut codes = Vec::new();
-        md_syntax::walk_blocks(&tree.blocks, |b| {
-            if let md_syntax::BlockKind::Paragraph { inlines, .. } = &b.kind {
-                md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                    md_syntax::InlineKind::CodeSpan { value, .. } => {
-                        visible.push_str(value);
-                        codes.push(value.clone());
+        for b in tree.root().walk() {
+            if b.kind() == SyntaxKind::Paragraph
+                && let Some(inlines) = b.inlines()
+            {
+                for inl in inlines.walk() {
+                    match inl.kind() {
+                        InlineNodeKind::CodeSpan { value, .. } => {
+                            visible.push_str(value);
+                            codes.push(value.to_string());
+                        }
+                        InlineNodeKind::Text => visible.push_str(inl.range().slice(&after_code)),
+                        InlineNodeKind::Escape { ch } => visible.push(*ch),
+                        _ => {}
                     }
-                    md_syntax::InlineKind::Text => visible.push_str(inl.range.slice(&after_code)),
-                    md_syntax::InlineKind::Escape { ch } => visible.push(*ch),
-                    _ => {}
-                });
+                }
             }
-        });
+        }
         assert_eq!(visible, "a `hi` b");
         assert_eq!(codes, vec!["a", "b"]);
     }
@@ -1555,9 +1590,6 @@ mod tests {
 
     #[test]
     fn removing_inline_code_escapes_syntax_triggering_content() {
-        use md_syntax::BlockKind;
-        use md_syntax::InlineKind;
-
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
@@ -1594,19 +1626,29 @@ mod tests {
             press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected_src, "{initial:?}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut rendered = String::new();
             let mut saw_non_para = false;
-            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
-                BlockKind::Paragraph { inlines, .. } => {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        InlineKind::Text => rendered.push_str(inl.range.slice(&src)),
-                        InlineKind::Escape { ch } => rendered.push(*ch),
-                        _ => saw_non_para = true,
-                    });
+            for b in tree.root().walk() {
+                match b.kind() {
+                    SyntaxKind::Document => {}
+                    SyntaxKind::Paragraph => {
+                        if let Some(inlines) = b.inlines() {
+                            for inl in inlines.walk() {
+                                match inl.kind() {
+                                    InlineNodeKind::Text => {
+                                        rendered.push_str(inl.range().slice(&src))
+                                    }
+                                    InlineNodeKind::Escape { ch } => rendered.push(*ch),
+                                    _ => saw_non_para = true,
+                                }
+                            }
+                        }
+                    }
+                    _ => saw_non_para = true,
                 }
-                _ => saw_non_para = true,
-            });
+            }
             assert!(!saw_non_para, "unexpected syntax in {src:?}");
             assert_eq!(rendered, expected_text, "literal mismatch in {src:?}");
         }
@@ -1662,13 +1704,17 @@ mod tests {
             !after_pe.contains('`'),
             "code span did not unwrap: {after_pe:?}"
         );
-        let pe_tree = md_syntax::parse(&after_pe, crate::markdown::md_syntax_options());
+        let pe_tree =
+            md_syntax::DocumentTree::from_str(&after_pe, crate::markdown::md_syntax_options());
         let mut cell_text = None;
-        md_syntax::walk_blocks(&pe_tree.blocks, |b| {
-            if let md_syntax::BlockKind::Table { rows, .. } = &b.kind {
-                cell_text = Some(md_syntax::plain_text(&after_pe, &rows[0].cells[0].inlines));
+        for b in pe_tree.root().walk() {
+            if b.kind() == SyntaxKind::Table
+                && let Some(row) = b.child(1)
+                && let Some(inlines) = row.table_cell_inlines(0)
+            {
+                cell_text = Some(inlines.plain_text(&after_pe));
             }
-        });
+        }
         assert_eq!(cell_text.as_deref(), Some("a|*b*"));
 
         // Splitting an existing code span around an escaped table pipe with
@@ -1715,14 +1761,19 @@ mod tests {
         press(&mut editor, KeyCode::Char('e'), KeyModifiers::CONTROL);
         let after_ptbl = editor.tabs[0].document.source().to_owned();
         assert_eq!(after_ptbl, "x|y\n-|-\n\\- item|ok");
-        let ptbl_tree = md_syntax::parse(&after_ptbl, crate::markdown::md_syntax_options());
-        assert_eq!(ptbl_tree.blocks.len(), 1);
-        match &ptbl_tree.blocks[0].kind {
-            md_syntax::BlockKind::Table { rows, .. } => {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].cells.len(), 2);
-            }
-            other => panic!("expected table to remain intact, got {other:?}"),
-        }
+        let ptbl_tree =
+            md_syntax::DocumentTree::from_str(&after_ptbl, crate::markdown::md_syntax_options());
+        assert_eq!(ptbl_tree.block_count(), 1);
+        let first = ptbl_tree.root().child(0).unwrap();
+        assert_eq!(
+            first.kind(),
+            SyntaxKind::Table,
+            "expected table to remain intact"
+        );
+        assert_eq!(first.child_count(), 2);
+        assert_eq!(
+            first.child(1).unwrap().table_row_info().unwrap().cell_count,
+            2
+        );
     }
 }

@@ -1,10 +1,8 @@
 use std::ops::Range;
 
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
 use md_syntax::DocumentTree;
 use md_syntax::HeadingStyle;
-use md_syntax::InlineKind;
 use md_syntax::InlineList;
 use md_syntax::InlineNodeKind;
 use md_syntax::SyntaxKind;
@@ -385,100 +383,111 @@ struct HeadingRemovalSummary {
 }
 
 fn heading_removal_summary(markdown_src: &str) -> HeadingRemovalSummary {
-    let tree = md_syntax::parse(markdown_src, markdown::md_syntax_options_no_frontmatter());
+    let tree = DocumentTree::from_str(markdown_src, markdown::md_syntax_options_no_frontmatter());
     let mut headings = 0usize;
     let mut non_para_blocks = [0usize; 10];
     let mut visible = String::with_capacity(markdown_src.len());
     let record_inlines = |src: &str,
-                          inlines: &[md_syntax::Inline],
+                          inlines: &InlineList,
                           non_para_blocks: &mut [usize; 10],
                           visible: &mut String| {
-        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-            InlineKind::Link { .. } => non_para_blocks[8] += 1,
-            InlineKind::Image { .. } => non_para_blocks[9] += 1,
-            InlineKind::Text | InlineKind::InlineHtml => {
-                visible.push_str(inl.range.slice(src));
+        for inl in inlines.walk() {
+            match inl.kind() {
+                InlineNodeKind::Link { .. } => non_para_blocks[8] += 1,
+                InlineNodeKind::Image { .. } => non_para_blocks[9] += 1,
+                InlineNodeKind::Text | InlineNodeKind::InlineHtml => {
+                    visible.push_str(inl.range().slice(src));
+                }
+                InlineNodeKind::Escape { ch } => visible.push(*ch),
+                InlineNodeKind::Entity { decoded } => visible.push_str(decoded),
+                InlineNodeKind::CodeSpan { value, .. } => visible.push_str(value),
+                InlineNodeKind::InlineMath { latex } | InlineNodeKind::DisplayMath { latex } => {
+                    visible.push_str(latex);
+                }
+                _ => {}
             }
-            InlineKind::Escape { ch } => visible.push(*ch),
-            InlineKind::Entity { decoded } => visible.push_str(decoded),
-            InlineKind::CodeSpan { value, .. } => visible.push_str(value),
-            InlineKind::InlineMath { latex } | InlineKind::DisplayMath { latex } => {
-                visible.push_str(latex);
-            }
-            _ => {}
-        });
+        }
     };
-    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
-        BlockKind::Heading {
-            content,
-            inlines,
-            attributes,
-            ..
-        } => {
-            headings += 1;
-            record_inlines(markdown_src, inlines, &mut non_para_blocks, &mut visible);
-            if let Some(attrs) = attributes {
-                let closing = block.atx_closing_range();
-                let gap_start = if content.is_empty() {
-                    attrs.range.start()
-                } else {
-                    match closing {
-                        Some(c) if c.end() <= attrs.range.start() => c.end(),
-                        _ => content.end(),
-                    }
-                };
-                if attrs.range.start() >= gap_start {
-                    // Parse attribute text as inline Markdown (prefixed with
-                    // `x` to keep leading spaces and prevent block triggers) so
-                    // entities and inline syntax compare identically with the
-                    // paragraph produced after heading removal.
-                    let probe = format!("x{}", &markdown_src[gap_start..attrs.range.end()]);
-                    let attr_tree =
-                        md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
-                    let before_len = visible.len();
-                    md_syntax::walk_blocks(&attr_tree.blocks, |ab| {
-                        if let BlockKind::Paragraph { inlines: ai, .. } = &ab.kind {
-                            record_inlines(&probe, ai, &mut non_para_blocks, &mut visible);
+    for block in tree.root().walk() {
+        match block.kind() {
+            SyntaxKind::Heading => {
+                headings += 1;
+                if let Some(inlines) = block.inlines() {
+                    record_inlines(markdown_src, &inlines, &mut non_para_blocks, &mut visible);
+                }
+                if let Some(info) = block.heading_info()
+                    && let Some(ref attrs) = info.attributes
+                {
+                    let closing = info.atx_closing_range();
+                    let gap_start = if info.content.is_empty() {
+                        attrs.range.start()
+                    } else {
+                        match closing {
+                            Some(c) if c.end() <= attrs.range.start() => c.end(),
+                            _ => info.content.end(),
                         }
-                    });
-                    if visible.as_bytes().get(before_len) == Some(&b'x') {
-                        visible.remove(before_len);
+                    };
+                    if attrs.range.start() >= gap_start {
+                        // Parse attribute text as inline Markdown (prefixed
+                        // with `x` to keep leading spaces and prevent block
+                        // triggers) so entities and inline syntax compare
+                        // identically with the paragraph produced after heading
+                        // removal.
+                        let probe = format!("x{}", &markdown_src[gap_start..attrs.range.end()]);
+                        let attr_tree = DocumentTree::from_str(
+                            &probe,
+                            markdown::md_syntax_options_no_frontmatter(),
+                        );
+                        let before_len = visible.len();
+                        for ab in attr_tree.root().walk() {
+                            if ab.kind() == SyntaxKind::Paragraph
+                                && let Some(ai) = ab.inlines()
+                            {
+                                record_inlines(&probe, &ai, &mut non_para_blocks, &mut visible);
+                            }
+                        }
+                        if visible.as_bytes().get(before_len) == Some(&b'x') {
+                            visible.remove(before_len);
+                        }
                     }
                 }
             }
-        }
-        BlockKind::Paragraph { inlines, .. } => {
-            record_inlines(markdown_src, inlines, &mut non_para_blocks, &mut visible);
-        }
-        BlockKind::List { items, .. } => {
-            non_para_blocks[0] += 1;
-            non_para_blocks[1] += items.len();
-        }
-        BlockKind::BlockQuote { .. } => non_para_blocks[2] += 1,
-        BlockKind::CodeBlock { lines, .. } => {
-            non_para_blocks[3] += 1;
-            for line in lines {
-                visible.push_str(line.range.slice(markdown_src));
-            }
-        }
-        BlockKind::HtmlBlock { .. } => non_para_blocks[4] += 1,
-        BlockKind::Table { header, rows, .. } => {
-            non_para_blocks[5] += 1;
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
-                    record_inlines(
-                        markdown_src,
-                        &cell.inlines,
-                        &mut non_para_blocks,
-                        &mut visible,
-                    );
+            SyntaxKind::Paragraph => {
+                if let Some(inlines) = block.inlines() {
+                    record_inlines(markdown_src, &inlines, &mut non_para_blocks, &mut visible);
                 }
             }
+            SyntaxKind::List => {
+                non_para_blocks[0] += 1;
+                non_para_blocks[1] += block.child_count();
+            }
+            SyntaxKind::BlockQuote => non_para_blocks[2] += 1,
+            SyntaxKind::CodeBlock => {
+                non_para_blocks[3] += 1;
+                if let Some(lines) = block.code_lines() {
+                    for line in &lines {
+                        visible.push_str(line.range.slice(markdown_src));
+                    }
+                }
+            }
+            SyntaxKind::HtmlBlock => non_para_blocks[4] += 1,
+            SyntaxKind::Table => non_para_blocks[5] += 1,
+            SyntaxKind::TableRow => {
+                let cell_count = block.table_row_info().map_or(0, |info| info.cell_count);
+                for col in 0..cell_count {
+                    if let Some(inlines) = block.table_cell_inlines(col) {
+                        record_inlines(markdown_src, &inlines, &mut non_para_blocks, &mut visible);
+                    }
+                }
+            }
+            SyntaxKind::FootnoteDefinition => non_para_blocks[6] += 1,
+            SyntaxKind::ThematicBreak => non_para_blocks[7] += 1,
+            SyntaxKind::Document
+            | SyntaxKind::Frontmatter
+            | SyntaxKind::LinkDefinition
+            | SyntaxKind::ListItem => {}
         }
-        BlockKind::FootnoteDefinition { .. } => non_para_blocks[6] += 1,
-        BlockKind::ThematicBreak { .. } => non_para_blocks[7] += 1,
-        BlockKind::Frontmatter { .. } | BlockKind::LinkDefinition(_) => {}
-    });
+    }
     HeadingRemovalSummary {
         headings,
         non_para_blocks,
@@ -837,105 +846,118 @@ fn set_setext_heading(
 }
 
 fn setext_inline_signature(markdown_src: &str) -> (usize, [usize; 10], String) {
-    let tree = md_syntax::parse(markdown_src, markdown::md_syntax_options_no_frontmatter());
+    let tree = DocumentTree::from_str(markdown_src, markdown::md_syntax_options_no_frontmatter());
     let mut headings = 0usize;
     let mut blocks = [0usize; 10];
     let mut content = String::with_capacity(markdown_src.len());
     let record_inlines = |src: &str,
-                          inlines: &[md_syntax::Inline],
+                          inlines: &InlineList,
                           blocks: &mut [usize; 10],
                           content: &mut String| {
-        md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-            InlineKind::Link { .. } => blocks[8] += 1,
-            InlineKind::Image { .. } => blocks[9] += 1,
-            InlineKind::Text => content.push_str(inl.range.slice(src)),
-            InlineKind::Escape { ch } => content.push(*ch),
-            InlineKind::Entity { decoded } => content.push_str(decoded),
-            InlineKind::SoftBreak | InlineKind::HardBreak { .. } => content.push(' '),
-            InlineKind::CodeSpan { value, .. } => {
-                content.push('\0');
-                content.push('C');
-                content.push_str(value);
-                content.push('\0');
+        for inl in inlines.walk() {
+            match inl.kind() {
+                InlineNodeKind::Link { .. } => blocks[8] += 1,
+                InlineNodeKind::Image { .. } => blocks[9] += 1,
+                InlineNodeKind::Text => content.push_str(inl.range().slice(src)),
+                InlineNodeKind::Escape { ch } => content.push(*ch),
+                InlineNodeKind::Entity { decoded } => content.push_str(decoded),
+                InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => content.push(' '),
+                InlineNodeKind::CodeSpan { value, .. } => {
+                    content.push('\0');
+                    content.push('C');
+                    content.push_str(value);
+                    content.push('\0');
+                }
+                InlineNodeKind::InlineHtml => {
+                    content.push('\0');
+                    content.push('H');
+                    content.push_str(inl.range().slice(src));
+                    content.push('\0');
+                }
+                InlineNodeKind::InlineMath { latex } => {
+                    content.push('\0');
+                    content.push('M');
+                    content.push_str(latex);
+                    content.push('\0');
+                }
+                InlineNodeKind::DisplayMath { latex } => {
+                    content.push('\0');
+                    content.push('D');
+                    content.push_str(latex);
+                    content.push('\0');
+                }
+                _ => {}
             }
-            InlineKind::InlineHtml => {
-                content.push('\0');
-                content.push('H');
-                content.push_str(inl.range.slice(src));
-                content.push('\0');
-            }
-            InlineKind::InlineMath { latex } => {
-                content.push('\0');
-                content.push('M');
-                content.push_str(latex);
-                content.push('\0');
-            }
-            InlineKind::DisplayMath { latex } => {
-                content.push('\0');
-                content.push('D');
-                content.push_str(latex);
-                content.push('\0');
-            }
-            _ => {}
-        });
+        }
     };
-    md_syntax::walk_blocks(&tree.blocks, |block| match &block.kind {
-        BlockKind::Heading {
-            content: heading_content,
-            inlines,
-            attributes,
-            ..
-        } => {
-            headings += 1;
-            record_inlines(markdown_src, inlines, &mut blocks, &mut content);
-            if let Some(attrs) = attributes {
-                let closing = block.atx_closing_range();
-                let gap_start = if heading_content.is_empty() {
-                    attrs.range.start()
-                } else {
-                    match closing {
-                        Some(c) if c.end() <= attrs.range.start() => c.end(),
-                        _ => heading_content.end(),
-                    }
-                };
-                if attrs.range.start() >= gap_start {
-                    let probe = format!("x{}", &markdown_src[gap_start..attrs.range.end()]);
-                    let attr_tree =
-                        md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
-                    let before_len = content.len();
-                    md_syntax::walk_blocks(&attr_tree.blocks, |ab| {
-                        if let BlockKind::Paragraph { inlines: ai, .. } = &ab.kind {
-                            record_inlines(&probe, ai, &mut blocks, &mut content);
+    for block in tree.root().walk() {
+        match block.kind() {
+            SyntaxKind::Heading => {
+                headings += 1;
+                if let Some(inlines) = block.inlines() {
+                    record_inlines(markdown_src, &inlines, &mut blocks, &mut content);
+                }
+                if let Some(info) = block.heading_info()
+                    && let Some(ref attrs) = info.attributes
+                {
+                    let closing = info.atx_closing_range();
+                    let gap_start = if info.content.is_empty() {
+                        attrs.range.start()
+                    } else {
+                        match closing {
+                            Some(c) if c.end() <= attrs.range.start() => c.end(),
+                            _ => info.content.end(),
                         }
-                    });
-                    if content.as_bytes().get(before_len) == Some(&b'x') {
-                        content.remove(before_len);
+                    };
+                    if attrs.range.start() >= gap_start {
+                        let probe = format!("x{}", &markdown_src[gap_start..attrs.range.end()]);
+                        let attr_tree = DocumentTree::from_str(
+                            &probe,
+                            markdown::md_syntax_options_no_frontmatter(),
+                        );
+                        let before_len = content.len();
+                        for ab in attr_tree.root().walk() {
+                            if ab.kind() == SyntaxKind::Paragraph
+                                && let Some(ai) = ab.inlines()
+                            {
+                                record_inlines(&probe, &ai, &mut blocks, &mut content);
+                            }
+                        }
+                        if content.as_bytes().get(before_len) == Some(&b'x') {
+                            content.remove(before_len);
+                        }
                     }
                 }
             }
-        }
-        BlockKind::Paragraph { inlines, .. } => {
-            record_inlines(markdown_src, inlines, &mut blocks, &mut content);
-        }
-        BlockKind::List { items, .. } => {
-            blocks[0] += 1;
-            blocks[1] += items.len();
-        }
-        BlockKind::BlockQuote { .. } => blocks[2] += 1,
-        BlockKind::CodeBlock { .. } => blocks[3] += 1,
-        BlockKind::HtmlBlock { .. } => blocks[4] += 1,
-        BlockKind::Table { header, rows, .. } => {
-            blocks[5] += 1;
-            for row in std::iter::once(header).chain(rows.iter()) {
-                for cell in &row.cells {
-                    record_inlines(markdown_src, &cell.inlines, &mut blocks, &mut content);
+            SyntaxKind::Paragraph => {
+                if let Some(inlines) = block.inlines() {
+                    record_inlines(markdown_src, &inlines, &mut blocks, &mut content);
                 }
             }
+            SyntaxKind::List => {
+                blocks[0] += 1;
+                blocks[1] += block.child_count();
+            }
+            SyntaxKind::BlockQuote => blocks[2] += 1,
+            SyntaxKind::CodeBlock => blocks[3] += 1,
+            SyntaxKind::HtmlBlock => blocks[4] += 1,
+            SyntaxKind::Table => blocks[5] += 1,
+            SyntaxKind::TableRow => {
+                let cell_count = block.table_row_info().map_or(0, |info| info.cell_count);
+                for col in 0..cell_count {
+                    if let Some(inlines) = block.table_cell_inlines(col) {
+                        record_inlines(markdown_src, &inlines, &mut blocks, &mut content);
+                    }
+                }
+            }
+            SyntaxKind::FootnoteDefinition => blocks[6] += 1,
+            SyntaxKind::ThematicBreak => blocks[7] += 1,
+            SyntaxKind::Document
+            | SyntaxKind::Frontmatter
+            | SyntaxKind::LinkDefinition
+            | SyntaxKind::ListItem => {}
         }
-        BlockKind::FootnoteDefinition { .. } => blocks[6] += 1,
-        BlockKind::ThematicBreak { .. } => blocks[7] += 1,
-        BlockKind::Frontmatter { .. } | BlockKind::LinkDefinition(_) => {}
-    });
+    }
     (headings, blocks, content)
 }
 
@@ -958,15 +980,13 @@ fn atx_closing_hash_offset(
 ) -> Option<usize> {
     let prefix = format!("{} ", "#".repeat(level));
     let probe = format!("{prefix}{body}");
-    let tree = md_syntax::parse(&probe, markdown::md_syntax_options_no_frontmatter());
-    let BlockKind::Heading {
-        style: HeadingStyle::Atx,
-        closing_marker: Some(closing),
-        ..
-    } = &tree.blocks.first()?.kind
-    else {
+    let tree = DocumentTree::from_str(&probe, markdown::md_syntax_options_no_frontmatter());
+    let first = tree.root().child(0)?;
+    let info = first.heading_info()?;
+    if info.style != HeadingStyle::Atx {
         return None;
-    };
+    }
+    let closing = info.closing_marker?;
     closing.start().checked_sub(prefix.len())
 }
 
@@ -1147,6 +1167,9 @@ fn existing_heading_prefix(
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    use md_syntax::InlineNodeKind;
+    use md_syntax::SyntaxKind;
 
     use crate::document::Document;
     use crate::selection::Selection;
@@ -1377,19 +1400,16 @@ mod tests {
         editor.tabs[0].selection = Selection::at(lazy.len());
         press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
         let after_lh = editor.tabs[0].document.source().to_owned();
-        let tree = md_syntax::parse(&after_lh, crate::markdown::md_syntax_options());
+        let tree =
+            md_syntax::DocumentTree::from_str(&after_lh, crate::markdown::md_syntax_options());
         let mut saw_heading = false;
-        md_syntax::walk_blocks(&tree.blocks, |b| {
-            if matches!(
-                b.kind,
-                md_syntax::BlockKind::Heading {
-                    level: md_syntax::HeadingLevel::H1,
-                    ..
-                }
-            ) {
+        for b in tree.root().walk() {
+            if b.heading_info()
+                .is_some_and(|h| h.level == md_syntax::HeadingLevel::H1)
+            {
                 saw_heading = true;
             }
-        });
+        }
         assert!(saw_heading, "expected H1 heading in {after_lh:?}");
     }
 
@@ -1430,7 +1450,6 @@ mod tests {
 
     #[test]
     fn footnote_prefixes_and_continuations_preserved_on_headings() {
-        use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
 
         use crate::terminal::event::Event;
@@ -1476,14 +1495,24 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut saw_fn = false;
             let mut saw_heading = None;
-            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
-                BlockKind::FootnoteDefinition { label, .. } if label == "n" => saw_fn = true,
-                BlockKind::Heading { level, .. } => saw_heading = Some(*level),
-                _ => {}
-            });
+            for b in tree.root().walk() {
+                match b.kind() {
+                    SyntaxKind::FootnoteDefinition
+                        if b.footnote_def_info()
+                            .is_some_and(|f| f.label.as_ref() == "n") =>
+                    {
+                        saw_fn = true;
+                    }
+                    SyntaxKind::Heading => {
+                        saw_heading = b.heading_info().map(|h| h.level);
+                    }
+                    _ => {}
+                }
+            }
             assert!(saw_fn, "footnote definition broke in {src:?}");
             assert_eq!(saw_heading, expect_heading, "heading mismatch in {src:?}");
         }
@@ -1491,9 +1520,7 @@ mod tests {
 
     #[test]
     fn multiline_setext_headings_preserve_full_body_across_changes() {
-        use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
-        use md_syntax::InlineKind;
 
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
@@ -1572,19 +1599,22 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut found_level = None;
             let mut heading_text = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let BlockKind::Heading { level, inlines, .. } = &b.kind {
-                    found_level = Some(*level);
-                    md_syntax::walk_inlines(inlines, |inl| {
-                        if matches!(inl.kind, InlineKind::Text) {
-                            heading_text.push_str(inl.range.slice(&src));
+            for b in tree.root().walk() {
+                if let Some(info) = b.heading_info() {
+                    found_level = Some(info.level);
+                    if let Some(inlines) = b.inlines() {
+                        for inl in inlines.walk() {
+                            if matches!(inl.kind(), InlineNodeKind::Text) {
+                                heading_text.push_str(inl.range().slice(&src));
+                            }
                         }
-                    });
+                    }
                 }
-            });
+            }
             assert_eq!(found_level, expect_level, "level mismatch in {src:?}");
             if expect_level.is_some() {
                 assert_eq!(heading_text, expect_text, "body mismatch in {src:?}");
@@ -1594,9 +1624,7 @@ mod tests {
 
     #[test]
     fn adding_heading_strips_only_parser_confirmed_container_prefixes() {
-        use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
-        use md_syntax::InlineKind;
 
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
@@ -1633,22 +1661,21 @@ mod tests {
             press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut text = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let BlockKind::Heading {
-                    level: HeadingLevel::H1,
-                    inlines,
-                    ..
-                } = &b.kind
+            for b in tree.root().walk() {
+                if b.heading_info()
+                    .is_some_and(|h| h.level == HeadingLevel::H1)
+                    && let Some(inlines) = b.inlines()
                 {
-                    md_syntax::walk_inlines(inlines, |inl| {
-                        if matches!(inl.kind, InlineKind::Text) {
-                            text.push_str(inl.range.slice(&src));
+                    for inl in inlines.walk() {
+                        if matches!(inl.kind(), InlineNodeKind::Text) {
+                            text.push_str(inl.range().slice(&src));
                         }
-                    });
+                    }
                 }
-            });
+            }
             assert_eq!(text, expected_text, "expected H1 in {src:?}");
         }
     }
@@ -1702,9 +1729,7 @@ mod tests {
 
     #[test]
     fn trailing_literal_hashes_escaped_when_adding_headings() {
-        use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
-        use md_syntax::InlineKind;
 
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
@@ -1755,22 +1780,23 @@ mod tests {
                 Selection::at(expected_cursor),
                 "{initial:?} cursor={cursor}"
             );
-            let tree = md_syntax::parse(&after_add, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&after_add, crate::markdown::md_syntax_options());
             let mut text = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let BlockKind::Heading {
-                    level: HeadingLevel::H2,
-                    inlines,
-                    ..
-                } = &b.kind
+            for b in tree.root().walk() {
+                if b.heading_info()
+                    .is_some_and(|h| h.level == HeadingLevel::H2)
+                    && let Some(inlines) = b.inlines()
                 {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        InlineKind::Text => text.push_str(inl.range.slice(&after_add)),
-                        InlineKind::Escape { ch } => text.push(*ch),
-                        _ => {}
-                    });
+                    for inl in inlines.walk() {
+                        match inl.kind() {
+                            InlineNodeKind::Text => text.push_str(inl.range().slice(&after_add)),
+                            InlineNodeKind::Escape { ch } => text.push(*ch),
+                            _ => {}
+                        }
+                    }
                 }
-            });
+            }
             assert_eq!(
                 text, expected_text,
                 "rendered heading text in {after_add:?}"
@@ -1795,9 +1821,6 @@ mod tests {
 
     #[test]
     fn toggling_atx_heading_off_escapes_exposed_block_markers() {
-        use md_syntax::BlockKind;
-        use md_syntax::InlineKind;
-
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
@@ -1834,21 +1857,26 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected_src, "{initial:?} Ctrl-{digit}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let first_is_para = tree
-                .blocks
-                .first()
-                .is_some_and(|b| matches!(b.kind, BlockKind::Paragraph { .. }));
+                .root()
+                .child(0)
+                .is_some_and(|b| b.kind() == SyntaxKind::Paragraph);
             let mut rendered = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| {
-                if let BlockKind::Paragraph { inlines, .. } = &b.kind {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        InlineKind::Text => rendered.push_str(inl.range.slice(&src)),
-                        InlineKind::Escape { ch } => rendered.push(*ch),
-                        _ => {}
-                    });
+            for b in tree.root().walk() {
+                if b.kind() == SyntaxKind::Paragraph
+                    && let Some(inlines) = b.inlines()
+                {
+                    for inl in inlines.walk() {
+                        match inl.kind() {
+                            InlineNodeKind::Text => rendered.push_str(inl.range().slice(&src)),
+                            InlineNodeKind::Escape { ch } => rendered.push(*ch),
+                            _ => {}
+                        }
+                    }
                 }
-            });
+            }
             assert!(first_is_para, "expected paragraph in {src:?}");
             assert_eq!(rendered, expected_text, "text mismatch in {src:?}");
         }
@@ -1856,9 +1884,6 @@ mod tests {
 
     #[test]
     fn toggling_heading_off_validates_against_surrounding_blocks() {
-        use md_syntax::BlockKind;
-        use md_syntax::InlineKind;
-
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
@@ -1917,24 +1942,31 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} Ctrl-{digit}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut headings = 0usize;
             let mut rules = 0usize;
             let mut tables = 0usize;
             let mut text = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
-                BlockKind::Heading { .. } => headings += 1,
-                BlockKind::Table { .. } => tables += 1,
-                BlockKind::ThematicBreak { .. } => rules += 1,
-                BlockKind::Paragraph { inlines, .. } => {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
-                        InlineKind::Escape { ch } => text.push(*ch),
-                        _ => {}
-                    });
+            for b in tree.root().walk() {
+                match b.kind() {
+                    SyntaxKind::Heading => headings += 1,
+                    SyntaxKind::Table => tables += 1,
+                    SyntaxKind::ThematicBreak => rules += 1,
+                    SyntaxKind::Paragraph => {
+                        if let Some(inlines) = b.inlines() {
+                            for inl in inlines.walk() {
+                                match inl.kind() {
+                                    InlineNodeKind::Text => text.push_str(inl.range().slice(&src)),
+                                    InlineNodeKind::Escape { ch } => text.push(*ch),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            });
+            }
             assert_eq!(headings, 0, "heading still present in {src:?}");
             assert_eq!(tables, 0, "unexpected table in {src:?}");
             assert_eq!(rules, expect_rules, "rule count mismatch in {src:?}");
@@ -1944,9 +1976,6 @@ mod tests {
 
     #[test]
     fn heading_removal_inside_loose_lists_and_footnotes_preserves_structure() {
-        use md_syntax::BlockKind;
-        use md_syntax::InlineKind;
-
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
@@ -1991,22 +2020,29 @@ mod tests {
             press(&mut editor, KeyCode::Char(digit), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut headings = 0usize;
             let mut lists = 0usize;
             let mut text = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
-                BlockKind::Heading { .. } => headings += 1,
-                BlockKind::List { .. } => lists += 1,
-                BlockKind::Paragraph { inlines, .. } => {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
-                        InlineKind::Escape { ch } => text.push(*ch),
-                        _ => {}
-                    });
+            for b in tree.root().walk() {
+                match b.kind() {
+                    SyntaxKind::Heading => headings += 1,
+                    SyntaxKind::List => lists += 1,
+                    SyntaxKind::Paragraph => {
+                        if let Some(inlines) = b.inlines() {
+                            for inl in inlines.walk() {
+                                match inl.kind() {
+                                    InlineNodeKind::Text => text.push_str(inl.range().slice(&src)),
+                                    InlineNodeKind::Escape { ch } => text.push(*ch),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            });
+            }
             assert_eq!(headings, 0, "heading remained in {src:?}");
             assert_eq!(lists, expect_lists, "list count mismatch in {src:?}");
             assert_eq!(text, expect_text, "text mismatch in {src:?}");
@@ -2049,9 +2085,7 @@ mod tests {
 
     #[test]
     fn converting_setext_heading_preserves_code_backslash_and_collapses_hard_break() {
-        use md_syntax::BlockKind;
         use md_syntax::HeadingLevel;
-        use md_syntax::InlineKind;
 
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
@@ -2074,24 +2108,23 @@ mod tests {
         press(&mut editor, KeyCode::Char('3'), KeyModifiers::CONTROL);
         let after = editor.tabs[0].document.source().to_owned();
         assert_eq!(after, "### `a\\ b`\n");
-        let tree = md_syntax::parse(&after, crate::markdown::md_syntax_options());
+        let tree = md_syntax::DocumentTree::from_str(&after, crate::markdown::md_syntax_options());
         let mut codes = Vec::new();
         let mut saw_h3 = false;
-        md_syntax::walk_blocks(&tree.blocks, |b| {
-            if let BlockKind::Heading {
-                level: HeadingLevel::H3,
-                inlines,
-                ..
-            } = &b.kind
+        for b in tree.root().walk() {
+            if b.heading_info()
+                .is_some_and(|h| h.level == HeadingLevel::H3)
             {
                 saw_h3 = true;
-                md_syntax::walk_inlines(inlines, |inl| {
-                    if let InlineKind::CodeSpan { value, .. } = &inl.kind {
-                        codes.push(value.clone());
+                if let Some(inlines) = b.inlines() {
+                    for inl in inlines.walk() {
+                        if let InlineNodeKind::CodeSpan { value, .. } = inl.kind() {
+                            codes.push(value.to_string());
+                        }
                     }
-                });
+                }
             }
-        });
+        }
         assert!(saw_h3);
         assert_eq!(codes, vec!["a\\ b"]);
 
@@ -2107,9 +2140,6 @@ mod tests {
 
     #[test]
     fn adding_heading_strips_orphaned_hard_break_backslash() {
-        use md_syntax::BlockKind;
-        use md_syntax::InlineKind;
-
         use crate::terminal::event::Event;
         use crate::terminal::event::KeyEvent;
 
@@ -2152,18 +2182,22 @@ mod tests {
             press(&mut editor, KeyCode::Char('1'), KeyModifiers::CONTROL);
             let src = editor.tabs[0].document.source().to_owned();
             assert_eq!(src, expected, "{initial:?} cursor={cursor}");
-            let tree = md_syntax::parse(&src, crate::markdown::md_syntax_options());
+            let tree =
+                md_syntax::DocumentTree::from_str(&src, crate::markdown::md_syntax_options());
             let mut text = String::new();
-            md_syntax::walk_blocks(&tree.blocks, |b| match &b.kind {
-                BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-                    md_syntax::walk_inlines(inlines, |inl| match &inl.kind {
-                        InlineKind::Text => text.push_str(inl.range.slice(&src)),
-                        InlineKind::Escape { ch } => text.push(*ch),
-                        _ => {}
-                    });
+            for b in tree.root().walk() {
+                if matches!(b.kind(), SyntaxKind::Paragraph | SyntaxKind::Heading)
+                    && let Some(inlines) = b.inlines()
+                {
+                    for inl in inlines.walk() {
+                        match inl.kind() {
+                            InlineNodeKind::Text => text.push_str(inl.range().slice(&src)),
+                            InlineNodeKind::Escape { ch } => text.push(*ch),
+                            _ => {}
+                        }
+                    }
                 }
-                _ => {}
-            });
+            }
             assert_eq!(text, expect_text, "rendered text mismatch in {src:?}");
         }
     }

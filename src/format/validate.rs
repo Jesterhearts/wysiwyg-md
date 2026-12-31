@@ -16,16 +16,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use md_syntax::Block;
-use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::HeadingAttributes;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
-use md_syntax::ListItem;
+use md_syntax::InlineList;
+use md_syntax::InlineNode;
+use md_syntax::InlineNodeKind;
 use md_syntax::ListKind;
-use md_syntax::SyntaxTree;
-use md_syntax::TableRow;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TaskState;
 use md_syntax::TextLine;
 use md_syntax::block::count_table_row_cells;
@@ -41,16 +40,18 @@ use super::text::normalize_newlines;
 /// represent the same Markdown document semantically.
 pub(super) fn semantically_equivalent(
     before_src: &str,
-    before_tree: &SyntaxTree,
+    before_tree: &DocumentTree,
     after_src: &str,
-    after_tree: &SyntaxTree,
+    after_tree: &DocumentTree,
 ) -> bool {
     let mut validator = Validator {
         before_src,
         after_src,
         equal_arcs: HashSet::new(),
     };
-    validator.blocks_eq(&before_tree.blocks, &after_tree.blocks, true)
+    let a = before_tree.root().children();
+    let b = after_tree.root().children();
+    validator.blocks_eq(&a, &b, true)
 }
 
 struct Validator<'a> {
@@ -65,17 +66,17 @@ struct Validator<'a> {
 impl Validator<'_> {
     fn blocks_eq(
         &mut self,
-        a: &[Block],
-        b: &[Block],
+        a: &[SyntaxNode],
+        b: &[SyntaxNode],
         at_top_level: bool,
     ) -> bool {
         let mut ia = a
             .iter()
-            .filter(|blk| !matches!(blk.kind, BlockKind::LinkDefinition(_)))
+            .filter(|blk| blk.kind() != SyntaxKind::LinkDefinition)
             .peekable();
         let mut ib = b
             .iter()
-            .filter(|blk| !matches!(blk.kind, BlockKind::LinkDefinition(_)))
+            .filter(|blk| blk.kind() != SyntaxKind::LinkDefinition)
             .peekable();
         loop {
             match (ia.next(), ib.next()) {
@@ -94,173 +95,143 @@ impl Validator<'_> {
 
     fn block_eq(
         &mut self,
-        a: &Block,
-        b: &Block,
+        a: &SyntaxNode,
+        b: &SyntaxNode,
         is_final_top_level: bool,
     ) -> bool {
-        match (&a.kind, &b.kind) {
-            (
-                BlockKind::Frontmatter {
-                    kind: ka,
-                    open_fence: oa,
-                    body: ba,
-                    close_fence: ca,
-                    ..
-                },
-                BlockKind::Frontmatter {
-                    kind: kb,
-                    open_fence: ob,
-                    body: bb,
-                    close_fence: cb,
-                    ..
-                },
-            ) => {
-                if ka != kb {
+        match (a.kind(), b.kind()) {
+            (SyntaxKind::Frontmatter, SyntaxKind::Frontmatter) => {
+                let Some(fa) = a.as_frontmatter() else {
+                    return false;
+                };
+                let Some(fb) = b.as_frontmatter() else {
+                    return false;
+                };
+                if fa.kind != fb.kind {
                     return false;
                 }
-                if oa
+                if fa
+                    .open_fence
                     .slice(self.before_src)
                     .trim_end_matches([' ', '\t', '\r'])
-                    != ob.slice(self.after_src).trim_end_matches([' ', '\t', '\r'])
+                    != fb
+                        .open_fence
+                        .slice(self.after_src)
+                        .trim_end_matches([' ', '\t', '\r'])
                 {
                     return false;
                 }
-                if ca
+                if fa
+                    .close_fence
                     .slice(self.before_src)
                     .trim_end_matches([' ', '\t', '\r'])
-                    != cb.slice(self.after_src).trim_end_matches([' ', '\t', '\r'])
+                    != fb
+                        .close_fence
+                        .slice(self.after_src)
+                        .trim_end_matches([' ', '\t', '\r'])
                 {
                     return false;
                 }
-                let mut body_a = normalize_newlines(ba.slice(self.before_src));
+                let mut body_a = normalize_newlines(fa.body.slice(self.before_src));
                 if !body_a.is_empty() && !body_a.ends_with('\n') {
                     body_a.push('\n');
                 }
-                let mut body_b = normalize_newlines(bb.slice(self.after_src));
+                let mut body_b = normalize_newlines(fb.body.slice(self.after_src));
                 if !body_b.is_empty() && !body_b.ends_with('\n') {
                     body_b.push('\n');
                 }
                 body_a == body_b
             }
-            (
-                BlockKind::Heading {
-                    level: la,
-                    lines: lines_a,
-                    attributes: attrs_a,
-                    inlines: inlines_a,
-                    ..
-                },
-                BlockKind::Heading {
-                    level: lb,
-                    lines: lines_b,
-                    attributes: attrs_b,
-                    inlines: inlines_b,
-                    ..
-                },
-            ) => {
+            (SyntaxKind::Heading, SyntaxKind::Heading) => {
+                let (Some(ha), Some(hb)) = (a.heading_info(), b.heading_info()) else {
+                    return false;
+                };
+                let (Some(lines_a), Some(lines_b)) = (a.text_lines(), b.text_lines()) else {
+                    return false;
+                };
+                let (Some(inlines_a), Some(inlines_b)) = (a.inlines(), b.inlines()) else {
+                    return false;
+                };
                 // `markdown::anchor` accepts generated slugs even when an
                 // explicit `{#id}` attribute is present, so always validate
                 // that the generated heading slug stays unchanged.
-                let anchor_eq = md_syntax::heading_anchor(self.before_src, inlines_a)
-                    == md_syntax::heading_anchor(self.after_src, inlines_b);
-                la == lb
-                    && heading_attrs_eq(attrs_a.as_ref(), attrs_b.as_ref())
+                let anchor_eq = a.heading_anchor() == b.heading_anchor();
+                ha.level == hb.level
+                    && heading_attrs_eq(ha.attributes.as_ref(), hb.attributes.as_ref())
                     && anchor_eq
-                    && self.inlines_eq(lines_a, inlines_a, lines_b, inlines_b, true, false)
+                    && self.inlines_eq(&lines_a, &inlines_a, &lines_b, &inlines_b, true, false)
             }
-            (
-                BlockKind::Paragraph {
-                    lines: lines_a,
-                    inlines: inlines_a,
-                },
-                BlockKind::Paragraph {
-                    lines: lines_b,
-                    inlines: inlines_b,
-                },
-            ) => self.inlines_eq(lines_a, inlines_a, lines_b, inlines_b, false, false),
-            (
-                BlockKind::BlockQuote {
-                    alert: aa,
-                    children: ca,
-                    ..
-                },
-                BlockKind::BlockQuote {
-                    alert: ab,
-                    children: cb,
-                    ..
-                },
-            ) => aa.map(|x| x.kind) == ab.map(|x| x.kind) && self.blocks_eq(ca, cb, false),
-            (
-                BlockKind::List {
-                    kind: ka,
-                    tight: ta,
-                    items: ia,
-                    ..
-                },
-                BlockKind::List {
-                    kind: kb,
-                    tight: tb,
-                    items: ib,
-                    ..
-                },
-            ) => {
-                let start_a = match ka {
-                    ListKind::Bullet { .. } => None,
-                    ListKind::Ordered { start, .. } => Some(*start),
+            (SyntaxKind::Paragraph, SyntaxKind::Paragraph) => {
+                let (Some(lines_a), Some(lines_b)) = (a.text_lines(), b.text_lines()) else {
+                    return false;
                 };
-                let start_b = match kb {
-                    ListKind::Bullet { .. } => None,
-                    ListKind::Ordered { start, .. } => Some(*start),
+                let (Some(inlines_a), Some(inlines_b)) = (a.inlines(), b.inlines()) else {
+                    return false;
                 };
-                start_a == start_b
-                    && ta == tb
-                    && ia.len() == ib.len()
-                    && ia
-                        .iter()
-                        .zip(ib.iter())
-                        .all(|(xa, xb)| self.list_item_eq(xa, xb))
+                self.inlines_eq(&lines_a, &inlines_a, &lines_b, &inlines_b, false, false)
             }
-            (
-                BlockKind::CodeBlock {
-                    kind: ka,
-                    lines: la,
-                },
-                BlockKind::CodeBlock {
-                    kind: kb,
-                    lines: lb,
-                },
-            ) => {
-                let info_a = match ka {
+            (SyntaxKind::BlockQuote, SyntaxKind::BlockQuote) => {
+                let ca = a.children();
+                let cb = b.children();
+                a.blockquote_alert().map(|x| x.kind) == b.blockquote_alert().map(|x| x.kind)
+                    && self.blocks_eq(&ca, &cb, false)
+            }
+            (SyntaxKind::List, SyntaxKind::List) => {
+                let (Some(la), Some(lb)) = (a.list_info(), b.list_info()) else {
+                    return false;
+                };
+                let start_a = match la.kind {
+                    ListKind::Bullet { .. } => None,
+                    ListKind::Ordered { start, .. } => Some(start),
+                };
+                let start_b = match lb.kind {
+                    ListKind::Bullet { .. } => None,
+                    ListKind::Ordered { start, .. } => Some(start),
+                };
+                if start_a != start_b || la.tight != lb.tight || la.item_count != lb.item_count {
+                    return false;
+                }
+                let ia = a.children();
+                let ib = b.children();
+                ia.iter()
+                    .zip(ib.iter())
+                    .all(|(xa, xb)| self.list_item_eq(xa, xb))
+            }
+            (SyntaxKind::CodeBlock, SyntaxKind::CodeBlock) => {
+                let (Some(ka), Some(kb)) = (a.code_block_kind(), b.code_block_kind()) else {
+                    return false;
+                };
+                let (Some(la), Some(lb)) = (a.code_lines(), b.code_lines()) else {
+                    return false;
+                };
+                let info_a = match &ka {
                     CodeBlockKind::Fenced { info, .. } => info.as_str(),
                     CodeBlockKind::Indented => "",
                 };
-                let info_b = match kb {
+                let info_b = match &kb {
                     CodeBlockKind::Fenced { info, .. } => info.as_str(),
                     CodeBlockKind::Indented => "",
                 };
                 info_a == info_b
-                    && code_block_content(self.before_src, ka, la)
-                        == code_block_content(self.after_src, kb, lb)
+                    && code_block_content(self.before_src, &ka, &la)
+                        == code_block_content(self.after_src, &kb, &lb)
             }
-            (
-                BlockKind::HtmlBlock {
-                    kind: ka,
-                    lines: la,
-                },
-                BlockKind::HtmlBlock {
-                    kind: kb,
-                    lines: lb,
-                },
-            ) => {
-                let term_a = is_html_block_terminated(*ka, la, self.before_src);
-                let term_b = is_html_block_terminated(*kb, lb, self.after_src);
+            (SyntaxKind::HtmlBlock, SyntaxKind::HtmlBlock) => {
+                let (Some(ka), Some(kb)) = (a.html_block_kind(), b.html_block_kind()) else {
+                    return false;
+                };
+                let (Some(la), Some(lb)) = (a.html_lines(), b.html_lines()) else {
+                    return false;
+                };
+                let term_a = is_html_block_terminated(ka, &la, self.before_src);
+                let term_b = is_html_block_terminated(kb, &lb, self.after_src);
                 if !term_a || !term_b {
                     if term_a != term_b {
                         return false;
                     }
                     if is_final_top_level {
-                        let raw_a = normalize_newlines(&self.before_src[a.range.start()..]);
-                        let raw_b = normalize_newlines(&self.after_src[b.range.start()..]);
+                        let raw_a = normalize_newlines(&self.before_src[a.range().start()..]);
+                        let raw_b = normalize_newlines(&self.after_src[b.range().start()..]);
                         return raw_a == raw_b;
                     }
                     let last_a_has_nl = la
@@ -273,60 +244,55 @@ impl Validator<'_> {
                         return false;
                     }
                 }
-                html_block_content(self.before_src, la) == html_block_content(self.after_src, lb)
+                html_block_content(self.before_src, &la) == html_block_content(self.after_src, &lb)
             }
-            (
-                BlockKind::Table {
-                    alignments: aa,
-                    header: ha,
-                    rows: ra,
-                    ..
-                },
-                BlockKind::Table {
-                    alignments: ab,
-                    header: hb,
-                    rows: rb,
-                    ..
-                },
-            ) => {
-                if aa != ab || ra.len() != rb.len() {
+            (SyntaxKind::Table, SyntaxKind::Table) => {
+                let (Some(aa), Some(ab)) = (a.table_alignments(), b.table_alignments()) else {
+                    return false;
+                };
+                let rows_a = a.children();
+                let rows_b = b.children();
+                if aa.as_ref() != ab.as_ref() || rows_a.len() != rows_b.len() {
                     return false;
                 }
+                let (Some((ha, ra)), Some((hb, rb))) = (rows_a.split_first(), rows_b.split_first())
+                else {
+                    return rows_a.is_empty() && rows_b.is_empty();
+                };
                 let cols = aa.len();
                 if !self.table_row_cells_eq(ha, hb, cols) {
                     return false;
                 }
                 ra.iter().zip(rb.iter()).all(|(row_a, row_b)| {
-                    let excess_a = count_table_row_cells(row_a.range.slice(self.before_src))
+                    let excess_a = count_table_row_cells(row_a.range().slice(self.before_src))
                         .saturating_sub(cols);
-                    let excess_b = count_table_row_cells(row_b.range.slice(self.after_src))
+                    let excess_b = count_table_row_cells(row_b.range().slice(self.after_src))
                         .saturating_sub(cols);
                     excess_a == excess_b && self.table_row_cells_eq(row_a, row_b, cols)
                 })
             }
-            (
-                BlockKind::FootnoteDefinition {
-                    label: la,
-                    children: ca,
-                    ..
-                },
-                BlockKind::FootnoteDefinition {
-                    label: lb,
-                    children: cb,
-                    ..
-                },
-            ) => la == lb && self.blocks_eq(ca, cb, false),
-            (BlockKind::ThematicBreak { .. }, BlockKind::ThematicBreak { .. }) => true,
+            (SyntaxKind::FootnoteDefinition, SyntaxKind::FootnoteDefinition) => {
+                let (Some(fa), Some(fb)) = (a.footnote_def_info(), b.footnote_def_info()) else {
+                    return false;
+                };
+                let ca = a.children();
+                let cb = b.children();
+                fa.label == fb.label && self.blocks_eq(&ca, &cb, false)
+            }
+            (SyntaxKind::ThematicBreak, SyntaxKind::ThematicBreak) => true,
             _ => false,
         }
     }
 
     fn list_item_eq(
         &mut self,
-        a: &ListItem,
-        b: &ListItem,
+        a: &SyntaxNode,
+        b: &SyntaxNode,
     ) -> bool {
-        let task_eq = match (a.task, b.task) {
+        let (Some(ia), Some(ib)) = (a.list_item_info(), b.list_item_info()) else {
+            return false;
+        };
+        let task_eq = match (ia.task, ib.task) {
             (None, None) => true,
             (Some(ta), Some(tb)) => match (ta.state, tb.state) {
                 (TaskState::Unchecked, TaskState::Unchecked)
@@ -339,15 +305,17 @@ impl Validator<'_> {
             },
             _ => false,
         };
-        task_eq && self.blocks_eq(&a.children, &b.children, false)
+        let ca = a.children();
+        let cb = b.children();
+        task_eq && self.blocks_eq(&ca, &cb, false)
     }
 
     /// Compares two table rows up to `cols` without allocating missing cells.
     /// Trailing empty cells are treated as equivalent to absent cells.
     fn table_row_cells_eq(
         &mut self,
-        row_a: &TableRow,
-        row_b: &TableRow,
+        row_a: &SyntaxNode,
+        row_b: &SyntaxNode,
         cols: usize,
     ) -> bool {
         let len_a = active_table_cell_len(row_a, cols);
@@ -356,8 +324,14 @@ impl Validator<'_> {
             return false;
         }
         for i in 0..len_a {
-            let cell_a = &row_a.cells[i];
-            let cell_b = &row_b.cells[i];
+            let (Some(cell_a), Some(cell_b)) = (row_a.table_cell(i), row_b.table_cell(i)) else {
+                return false;
+            };
+            let (Some(inlines_a), Some(inlines_b)) =
+                (row_a.table_cell_inlines(i), row_b.table_cell_inlines(i))
+            else {
+                return false;
+            };
             let lines_a = [TextLine {
                 range: cell_a.content,
                 synthesized_spaces: 0,
@@ -366,14 +340,7 @@ impl Validator<'_> {
                 range: cell_b.content,
                 synthesized_spaces: 0,
             }];
-            if !self.inlines_eq(
-                &lines_a,
-                &cell_a.inlines,
-                &lines_b,
-                &cell_b.inlines,
-                false,
-                true,
-            ) {
+            if !self.inlines_eq(&lines_a, &inlines_a, &lines_b, &inlines_b, false, true) {
                 return false;
             }
         }
@@ -383,9 +350,9 @@ impl Validator<'_> {
     fn inlines_eq(
         &mut self,
         lines_a: &[TextLine],
-        inlines_a: &[Inline],
+        inlines_a: &InlineList,
         lines_b: &[TextLine],
-        inlines_b: &[Inline],
+        inlines_b: &InlineList,
         in_heading: bool,
         in_table_cell: bool,
     ) -> bool {
@@ -426,7 +393,7 @@ impl Validator<'_> {
                     }
                 }
                 (Some(InlineToken::Node(na)), Some(InlineToken::Node(nb))) => {
-                    if !self.inline_node_eq(lines_a, na, lines_b, nb, in_heading, in_table_cell) {
+                    if !self.inline_node_eq(lines_a, &na, lines_b, &nb, in_heading, in_table_cell) {
                         return false;
                     }
                 }
@@ -438,80 +405,78 @@ impl Validator<'_> {
     fn inline_node_eq(
         &mut self,
         lines_a: &[TextLine],
-        a: &Inline,
+        a: &InlineNode,
         lines_b: &[TextLine],
-        b: &Inline,
+        b: &InlineNode,
         in_heading: bool,
         in_table_cell: bool,
     ) -> bool {
-        match (&a.kind, &b.kind) {
-            (InlineKind::HardBreak { .. }, InlineKind::HardBreak { .. }) => true,
-            (InlineKind::CodeSpan { value: va, .. }, InlineKind::CodeSpan { value: vb, .. }) => {
-                va == vb
+        match (a.kind(), b.kind()) {
+            (InlineNodeKind::HardBreak { .. }, InlineNodeKind::HardBreak { .. }) => true,
+            (
+                InlineNodeKind::CodeSpan { value: va, .. },
+                InlineNodeKind::CodeSpan { value: vb, .. },
+            ) => va == vb,
+            (InlineNodeKind::Emphasis { .. }, InlineNodeKind::Emphasis { .. })
+            | (InlineNodeKind::Strong { .. }, InlineNodeKind::Strong { .. })
+            | (InlineNodeKind::Strikethrough { .. }, InlineNodeKind::Strikethrough { .. })
+            | (InlineNodeKind::Superscript, InlineNodeKind::Superscript)
+            | (InlineNodeKind::Subscript, InlineNodeKind::Subscript)
+            | (InlineNodeKind::Insert, InlineNodeKind::Insert)
+            | (InlineNodeKind::Highlight, InlineNodeKind::Highlight) => {
+                let ca = a.children_list();
+                let cb = b.children_list();
+                self.inlines_eq(lines_a, &ca, lines_b, &cb, in_heading, in_table_cell)
             }
             (
-                InlineKind::Emphasis { children: ca, .. },
-                InlineKind::Emphasis { children: cb, .. },
-            )
-            | (InlineKind::Strong { children: ca, .. }, InlineKind::Strong { children: cb, .. })
-            | (
-                InlineKind::Strikethrough { children: ca, .. },
-                InlineKind::Strikethrough { children: cb, .. },
-            )
-            | (
-                InlineKind::Superscript { children: ca },
-                InlineKind::Superscript { children: cb },
-            )
-            | (InlineKind::Subscript { children: ca }, InlineKind::Subscript { children: cb })
-            | (InlineKind::Insert { children: ca }, InlineKind::Insert { children: cb })
-            | (InlineKind::Highlight { children: ca }, InlineKind::Highlight { children: cb }) => {
-                self.inlines_eq(lines_a, ca, lines_b, cb, in_heading, in_table_cell)
-            }
-            (
-                InlineKind::Link {
+                InlineNodeKind::Link {
                     destination: da,
                     title: ta,
-                    children: ca,
                     ..
                 },
-                InlineKind::Link {
+                InlineNodeKind::Link {
                     destination: db,
                     title: tb,
-                    children: cb,
                     ..
                 },
             ) => {
+                let ca = a.children_list();
+                let cb = b.children_list();
                 self.arc_str_eq(da, db)
                     && self.opt_title_eq(ta.as_ref(), tb.as_ref())
-                    && self.inlines_eq(lines_a, ca, lines_b, cb, in_heading, in_table_cell)
+                    && self.inlines_eq(lines_a, &ca, lines_b, &cb, in_heading, in_table_cell)
             }
             (
-                InlineKind::Image {
+                InlineNodeKind::Image {
                     destination: da,
                     title: ta,
-                    children: ca,
                     ..
                 },
-                InlineKind::Image {
+                InlineNodeKind::Image {
                     destination: db,
                     title: tb,
-                    children: cb,
                     ..
                 },
             ) => {
+                let ca = a.children_list();
+                let cb = b.children_list();
                 self.arc_str_eq(da, db)
                     && self.opt_title_eq(ta.as_ref(), tb.as_ref())
-                    && collect_image_alt_structure(self.before_src, lines_a, ca, in_table_cell)
-                        == collect_image_alt_structure(self.after_src, lines_b, cb, in_table_cell)
+                    && collect_image_alt_structure(self.before_src, lines_a, &ca, in_table_cell)
+                        == collect_image_alt_structure(self.after_src, lines_b, &cb, in_table_cell)
             }
             (
-                InlineKind::FootnoteReference { label: la },
-                InlineKind::FootnoteReference { label: lb },
+                InlineNodeKind::FootnoteReference { label: la },
+                InlineNodeKind::FootnoteReference { label: lb },
             ) => la == lb,
-            (InlineKind::InlineMath { latex: la }, InlineKind::InlineMath { latex: lb })
-            | (InlineKind::DisplayMath { latex: la }, InlineKind::DisplayMath { latex: lb }) => {
-                normalize_newlines(la) == normalize_newlines(lb)
-            }
+            (
+                InlineNodeKind::InlineMath { latex: la },
+                InlineNodeKind::InlineMath { latex: lb },
+            )
+            | (
+                InlineNodeKind::DisplayMath { latex: la },
+                InlineNodeKind::DisplayMath { latex: lb },
+            ) => normalize_newlines(la) == normalize_newlines(lb),
             _ => false,
         }
     }
@@ -572,21 +537,21 @@ impl Validator<'_> {
     }
 }
 
-enum InlineToken<'a> {
+enum InlineToken {
     Text(String),
     InlineHtml(String),
-    Node(&'a Inline),
+    Node(InlineNode),
 }
 
-fn next_inline_token<'a>(
+fn next_inline_token(
     source: &str,
     lines: &[TextLine],
-    inlines: &'a [Inline],
+    inlines: &InlineList,
     idx: &mut usize,
     pending_space: &mut bool,
     in_heading: bool,
     in_table_cell: bool,
-) -> Option<InlineToken<'a>> {
+) -> Option<InlineToken> {
     let mut text = String::new();
     let mut has_text = false;
 
@@ -596,11 +561,10 @@ fn next_inline_token<'a>(
         has_text = true;
     }
 
-    while *idx < inlines.len() {
-        let inline = &inlines[*idx];
-        match &inline.kind {
-            InlineKind::Text => {
-                let raw = inline.range.slice(source);
+    while let Some(inline) = inlines.get(*idx) {
+        match inline.kind() {
+            InlineNodeKind::Text => {
+                let raw = inline.range().slice(source);
                 if in_table_cell {
                     append_normalized_text(&mut text, &unescape_table_pipes(raw), false);
                 } else {
@@ -609,18 +573,18 @@ fn next_inline_token<'a>(
                 has_text = true;
                 *idx += 1;
             }
-            InlineKind::Escape { ch } => {
+            InlineNodeKind::Escape { ch } => {
                 let mut buf = [0u8; 4];
                 append_normalized_text(&mut text, ch.encode_utf8(&mut buf), false);
                 has_text = true;
                 *idx += 1;
             }
-            InlineKind::Entity { decoded } => {
+            InlineNodeKind::Entity { decoded } => {
                 append_normalized_text(&mut text, decoded, false);
                 has_text = true;
                 *idx += 1;
             }
-            InlineKind::SoftBreak => {
+            InlineNodeKind::SoftBreak => {
                 append_normalized_text(&mut text, " ", false);
                 has_text = true;
                 *idx += 1;
@@ -636,15 +600,15 @@ fn next_inline_token<'a>(
     let inline = inlines.get(*idx)?;
     *idx += 1;
 
-    match &inline.kind {
-        InlineKind::HardBreak { .. } if in_heading => {
+    match inline.kind() {
+        InlineNodeKind::HardBreak { .. } if in_heading => {
             // `mdformat` converts Setext heading hard breaks into `<br /> ` in
             // ATX headings.
             *pending_space = true;
             Some(InlineToken::InlineHtml("<br />".to_owned()))
         }
-        InlineKind::InlineHtml => {
-            let raw = slice_in_lines(source, lines, inline.range);
+        InlineNodeKind::InlineHtml => {
+            let raw = slice_in_lines(source, lines, inline.range());
             let normalized = normalize_newlines(&raw);
             let cleaned = if in_table_cell {
                 unescape_table_pipes(&normalized).into_owned()
@@ -696,11 +660,18 @@ fn heading_attrs_eq(
 }
 
 fn active_table_cell_len(
-    row: &TableRow,
+    row: &SyntaxNode,
     cols: usize,
 ) -> usize {
-    let mut len = row.cells.len().min(cols);
-    while len > 0 && row.cells[len - 1].inlines.is_empty() {
+    let mut len = row
+        .table_row_info()
+        .map_or(0, |info| info.cell_count)
+        .min(cols);
+    while len > 0
+        && row
+            .table_cell_inlines(len - 1)
+            .is_none_or(|inl| inl.is_empty())
+    {
         len -= 1;
     }
     len
@@ -718,7 +689,7 @@ enum ImageAltNode {
 fn collect_image_alt_structure(
     source: &str,
     lines: &[TextLine],
-    inlines: &[Inline],
+    inlines: &InlineList,
     in_table_cell: bool,
 ) -> Vec<ImageAltNode> {
     let mut out = Vec::new();
@@ -745,86 +716,91 @@ fn push_alt_text(
 fn collect_alt_nodes(
     source: &str,
     lines: &[TextLine],
-    inlines: &[Inline],
+    inlines: &InlineList,
     in_table_cell: bool,
     out: &mut Vec<ImageAltNode>,
 ) {
-    for inline in inlines {
-        match &inline.kind {
-            InlineKind::Text => {
-                let raw = inline.range.slice(source);
+    for inline in inlines.iter() {
+        match inline.kind() {
+            InlineNodeKind::Text => {
+                let raw = inline.range().slice(source);
                 if in_table_cell {
                     push_alt_text(out, &unescape_table_pipes(raw), false);
                 } else {
                     push_alt_text(out, raw, false);
                 }
             }
-            InlineKind::Escape { ch } => {
+            InlineNodeKind::Escape { ch } => {
                 let mut buf = [0u8; 4];
                 push_alt_text(out, ch.encode_utf8(&mut buf), false);
             }
-            InlineKind::Entity { decoded } => push_alt_text(out, decoded, false),
-            InlineKind::SoftBreak | InlineKind::HardBreak { .. } => {
+            InlineNodeKind::Entity { decoded } => push_alt_text(out, decoded, false),
+            InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => {
                 push_alt_text(out, " ", false);
             }
-            InlineKind::CodeSpan { value, .. } => {
+            InlineNodeKind::CodeSpan { value, .. } => {
                 // Preserve exact whitespace inside image-alt code spans.
                 push_alt_text(out, value, true);
             }
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Link { children, .. }
-            | InlineKind::Image { children, .. } => {
-                collect_alt_nodes(source, lines, children, in_table_cell, out);
+            InlineNodeKind::Emphasis { .. }
+            | InlineNodeKind::Strong { .. }
+            | InlineNodeKind::Strikethrough { .. }
+            | InlineNodeKind::Link { .. }
+            | InlineNodeKind::Image { .. } => {
+                let children = inline.children_list();
+                collect_alt_nodes(source, lines, &children, in_table_cell, out);
             }
-            InlineKind::Superscript { children } => {
+            InlineNodeKind::Superscript => {
+                let children = inline.children_list();
                 out.push(ImageAltNode::Superscript(collect_image_alt_structure(
                     source,
                     lines,
-                    children,
+                    &children,
                     in_table_cell,
                 )));
             }
-            InlineKind::Subscript { children } => {
+            InlineNodeKind::Subscript => {
+                let children = inline.children_list();
                 out.push(ImageAltNode::Subscript(collect_image_alt_structure(
                     source,
                     lines,
-                    children,
+                    &children,
                     in_table_cell,
                 )));
             }
-            InlineKind::Insert { children } => {
+            InlineNodeKind::Insert => {
+                let children = inline.children_list();
                 out.push(ImageAltNode::Insert(collect_image_alt_structure(
                     source,
                     lines,
-                    children,
+                    &children,
                     in_table_cell,
                 )));
             }
-            InlineKind::Highlight { children } => {
+            InlineNodeKind::Highlight => {
+                let children = inline.children_list();
                 out.push(ImageAltNode::Highlight(collect_image_alt_structure(
                     source,
                     lines,
-                    children,
+                    &children,
                     in_table_cell,
                 )));
             }
-            InlineKind::FootnoteReference { label } => {
+            InlineNodeKind::FootnoteReference { label } => {
                 push_alt_text(out, &format!("[^{label}]"), false);
             }
-            InlineKind::InlineHtml => {
-                let raw = slice_in_lines(source, lines, inline.range);
+            InlineNodeKind::InlineHtml => {
+                let raw = slice_in_lines(source, lines, inline.range());
                 if in_table_cell {
                     push_alt_text(out, &unescape_table_pipes(&raw), false);
                 } else {
                     push_alt_text(out, &raw, false);
                 }
             }
-            InlineKind::InlineMath { latex } => {
+            InlineNodeKind::InlineMath { latex } => {
                 push_alt_text(out, &format!("${latex}$"), false);
             }
-            InlineKind::DisplayMath { latex } => {
+            InlineNodeKind::DisplayMath { latex } => {
                 push_alt_text(out, &format!("$${latex}$$"), false);
             }
         }

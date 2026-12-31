@@ -9,7 +9,7 @@
 //!     `<style>`, `<textarea>`, `<details>`, and HTML comments starting on
 //!     their own lines, as well as trailing newlines in unterminated HTML
 //!     blocks at EOF) are preserved verbatim.
-//!   - Inline HTML character references in prose (`InlineKind::Entity`) are
+//!   - Inline HTML character references in prose (`InlineNodeKind::Entity`) are
 //!     preserved verbatim from source rather than decoded and re-escaped. Link
 //!     destinations, titles, and code-fence info strings normalize from decoded
 //!     AST strings matching `mdformat`, re-encoding ASCII control characters as
@@ -46,12 +46,12 @@ mod wrap;
 use std::fmt;
 use std::num::NonZeroU16;
 
-use md_syntax::Block;
-use md_syntax::BlockKind;
-use md_syntax::Inline;
-use md_syntax::InlineKind;
+use md_syntax::DocumentTree;
+use md_syntax::InlineList;
+use md_syntax::InlineNode;
 use md_syntax::Options;
-use md_syntax::SyntaxTree;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 
 use crate::editing::EditDelta;
 use crate::selection::Selection;
@@ -113,9 +113,9 @@ pub struct FormattedEdit {
 struct FormatOutcome {
     has_bom: bool,
     old_shift: usize,
-    original_tree: SyntaxTree,
+    original_tree: DocumentTree,
     final_lf: String,
-    final_tree: SyntaxTree,
+    final_tree: DocumentTree,
 }
 
 fn format_internal(
@@ -126,7 +126,7 @@ fn format_internal(
         Some(rest) => (true, '\u{FEFF}'.len_utf8(), rest),
         None => (false, 0, source),
     };
-    let original_tree = md_syntax::parse(body, Options::extended());
+    let original_tree = DocumentTree::from_str(body, Options::extended());
     if exceeds_max_depth(&original_tree, MAX_AST_DEPTH) {
         return Err(FormatError::NestingTooDeep);
     }
@@ -143,9 +143,9 @@ fn format_internal(
     // turning `\u{FEFF}Title\n===\n` into `\u{FEFF}# Title\n`, which the editor
     // parses as a paragraph).
     if has_bom {
-        let full_orig_tree = md_syntax::parse(source, Options::extended());
+        let full_orig_tree = DocumentTree::from_str(source, Options::extended());
         let full_final_lf = apply_bom_and_newline(&final_lf, true, "\n");
-        let full_final_tree = md_syntax::parse(&full_final_lf, Options::extended());
+        let full_final_tree = DocumentTree::from_str(&full_final_lf, Options::extended());
         if exceeds_max_depth(&full_orig_tree, MAX_AST_DEPTH)
             || exceeds_max_depth(&full_final_tree, MAX_AST_DEPTH)
         {
@@ -247,12 +247,12 @@ pub fn format_markdown_for_edit(
 
 fn format_whole_document(
     source: &str,
-    original_tree: &SyntaxTree,
+    original_tree: &DocumentTree,
     options: FormatOptions,
-) -> Result<(String, SyntaxTree), FormatError> {
+) -> Result<(String, DocumentTree), FormatError> {
     let first = render::render_document(source, original_tree, options);
 
-    let second_tree = md_syntax::parse(&first, Options::extended());
+    let second_tree = DocumentTree::from_str(&first, Options::extended());
     if exceeds_max_depth(&second_tree, MAX_AST_DEPTH) {
         return Err(FormatError::NestingTooDeep);
     }
@@ -261,7 +261,7 @@ fn format_whole_document(
     let (final_output, final_tree) = if second == first {
         (second, second_tree)
     } else {
-        let third_tree = md_syntax::parse(&second, Options::extended());
+        let third_tree = DocumentTree::from_str(&second, Options::extended());
         if exceeds_max_depth(&third_tree, MAX_AST_DEPTH) {
             return Err(FormatError::NestingTooDeep);
         }
@@ -291,39 +291,44 @@ fn format_whole_document(
 /// than `max_depth` so recursive rendering and validation cannot overflow the
 /// stack.
 fn exceeds_max_depth(
-    tree: &SyntaxTree,
+    tree: &DocumentTree,
     max_depth: usize,
 ) -> bool {
-    let mut block_stack: Vec<(&Block, usize)> = tree.blocks.iter().map(|b| (b, 1)).collect();
-    let mut inline_stack: Vec<(&Inline, usize)> = Vec::new();
+    let mut block_stack: Vec<(SyntaxNode, usize)> =
+        tree.root().children().into_iter().map(|b| (b, 1)).collect();
+    let mut inline_stack: Vec<(InlineNode, usize)> = Vec::new();
 
     while let Some((block, depth)) = block_stack.pop() {
         if depth > max_depth {
             return true;
         }
-        match &block.kind {
-            BlockKind::BlockQuote { children, .. }
-            | BlockKind::FootnoteDefinition { children, .. } => {
-                for child in children {
+        match block.kind() {
+            SyntaxKind::BlockQuote | SyntaxKind::FootnoteDefinition => {
+                for child in block.children() {
                     block_stack.push((child, depth + 1));
                 }
             }
-            BlockKind::List { items, .. } => {
-                for item in items {
-                    for child in &item.children {
+            SyntaxKind::List => {
+                for item in block.children() {
+                    for child in item.children() {
                         block_stack.push((child, depth + 1));
                     }
                 }
             }
-            BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-                if inlines_exceed_max_depth(inlines, max_depth, &mut inline_stack) {
+            SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                if let Some(inlines) = block.inlines()
+                    && inlines_exceed_max_depth(&inlines, max_depth, &mut inline_stack)
+                {
                     return true;
                 }
             }
-            BlockKind::Table { header, rows, .. } => {
-                for row in std::iter::once(header).chain(rows.iter()) {
-                    for cell in &row.cells {
-                        if inlines_exceed_max_depth(&cell.inlines, max_depth, &mut inline_stack) {
+            SyntaxKind::Table => {
+                for row in block.children() {
+                    let cell_count = row.table_row_info().map_or(0, |info| info.cell_count);
+                    for col in 0..cell_count {
+                        if let Some(inlines) = row.table_cell_inlines(col)
+                            && inlines_exceed_max_depth(&inlines, max_depth, &mut inline_stack)
+                        {
                             return true;
                         }
                     }
@@ -335,34 +340,23 @@ fn exceeds_max_depth(
     false
 }
 
-fn inlines_exceed_max_depth<'a>(
-    inlines: &'a [Inline],
+fn inlines_exceed_max_depth(
+    inlines: &InlineList,
     max_depth: usize,
-    stack: &mut Vec<(&'a Inline, usize)>,
+    stack: &mut Vec<(InlineNode, usize)>,
 ) -> bool {
     stack.clear();
-    for inline in inlines {
+    for inline in inlines.iter() {
         stack.push((inline, 1));
     }
     while let Some((inline, depth)) = stack.pop() {
         if depth > max_depth {
             return true;
         }
-        match &inline.kind {
-            InlineKind::Emphasis { children, .. }
-            | InlineKind::Strong { children, .. }
-            | InlineKind::Strikethrough { children, .. }
-            | InlineKind::Superscript { children }
-            | InlineKind::Subscript { children }
-            | InlineKind::Insert { children }
-            | InlineKind::Highlight { children }
-            | InlineKind::Link { children, .. }
-            | InlineKind::Image { children, .. } => {
-                for child in children {
-                    stack.push((child, depth + 1));
-                }
+        if inline.child_count() > 0 {
+            for child in inline.children() {
+                stack.push((child, depth + 1));
             }
-            _ => {}
         }
     }
     false
@@ -388,6 +382,7 @@ pub fn format_markdown_with_newline(
 mod tests {
     use std::num::NonZeroU16;
 
+    use md_syntax::DocumentTree;
     use md_syntax::Options;
 
     use super::FormatOptions;
@@ -1009,8 +1004,8 @@ See footnote[^n1] and ~/path and $HOME and C++.
         // 9. Semantic validator detects real semantic drift.
         let before = "# Title\n\nHello world\n";
         let after = "# Title\n\nHello there\n";
-        let before_tree = md_syntax::parse(before, Options::extended());
-        let after_tree = md_syntax::parse(after, Options::extended());
+        let before_tree = DocumentTree::from_str(before, Options::extended());
+        let after_tree = DocumentTree::from_str(after, Options::extended());
         assert!(!validate::semantically_equivalent(
             before,
             &before_tree,
@@ -1396,8 +1391,8 @@ See footnote[^n1] and ~/path and $HOME and C++.
                 formatted,
                 "fence case must be idempotent: {fence_case:?}"
             );
-            let before_tree = md_syntax::parse(fence_case, super::Options::extended());
-            let after_tree = md_syntax::parse(&formatted, super::Options::extended());
+            let before_tree = DocumentTree::from_str(fence_case, super::Options::extended());
+            let after_tree = DocumentTree::from_str(&formatted, super::Options::extended());
             assert!(
                 super::validate::semantically_equivalent(
                     fence_case,
