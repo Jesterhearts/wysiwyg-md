@@ -13,6 +13,7 @@
 //! `next_sibling()`, `children_overlapping()`, `node_at_offset()`, and
 //! `covering_node()` navigation.
 
+pub(crate) mod edit;
 pub(crate) mod green;
 pub(crate) mod red;
 
@@ -47,17 +48,21 @@ use self::green::fresh_defs_key;
 use crate::ast::FrontmatterSpan;
 use crate::ast::LinkDef;
 use crate::ast::SyntaxTree;
-use crate::block::parse_blocks;
+use crate::block::UnclosedFrontmatter;
+use crate::block::parse_blocks_from_lines_with_status;
 use crate::html::HtmlDetailsBlock;
 use crate::html::HtmlDocument;
 use crate::html::doc_tree::IndexedHtml;
 use crate::html::doc_tree::analyze_tree_html;
 use crate::html::doc_tree::analyze_tree_html_in_range;
 use crate::html::doc_tree::build_cross_block_index;
+use crate::incremental::EditSummary;
 use crate::options::Options;
 use crate::source::TextSource;
+use crate::span::TextEdit;
 use crate::span::TextRange;
 use crate::text::LabelKey;
+use crate::text::split_lines;
 
 /// Persistent, `O(1)`-cloneable Green-Red Markdown syntax tree.
 ///
@@ -66,8 +71,10 @@ use crate::text::LabelKey;
 /// [`SyntaxNode::inlines`] or [`SyntaxNode::table_cell_inlines`] is called.
 #[derive(Clone)]
 pub struct DocumentTree {
-    root: Arc<GreenNode>,
-    ctx: Arc<TreeContext>,
+    pub(crate) root: Arc<GreenNode>,
+    pub(crate) ctx: Arc<TreeContext>,
+    pub(crate) unclosed_frontmatter: Option<UnclosedFrontmatter>,
+    pub(crate) trailing_clean_root_offset: Option<usize>,
 }
 
 impl DocumentTree {
@@ -88,25 +95,45 @@ impl DocumentTree {
         options: Options,
     ) -> Self {
         let doc_len = source.byte_len();
-        let root = if doc_len == 0 {
-            build_document_green("", Vec::new(), 0)
+        let (root, unclosed_frontmatter, trailing_clean_root_offset) = if doc_len == 0 {
+            let (root, trailing) = build_document_green("", &[], Vec::new(), &[], &[], options, 0);
+            (root, None, trailing)
         } else {
             let slice = source.slice_range(TextRange::new(0, doc_len));
-            let blocks = parse_blocks(&slice, options).blocks;
-            build_document_green(&slice, blocks, doc_len)
+            let lines = split_lines(&slice);
+            let output = parse_blocks_from_lines_with_status(&slice, &lines, options, true);
+            let (root, trailing) = build_document_green(
+                &slice,
+                &lines,
+                output.doc.blocks,
+                &output.root_clean_offsets,
+                &output.top_list_item_meta,
+                options,
+                doc_len,
+            );
+            (root, output.unclosed_frontmatter, trailing)
         };
         let (link_defs, footnote_defs) = collect_document_defs(&root);
+        let link_defs = Arc::new(link_defs);
+        let abs_link_defs = OnceLock::new();
+        let _ = abs_link_defs.set(Arc::clone(&link_defs));
         let ctx = Arc::new(TreeContext {
             defs_key: fresh_defs_key(),
             options,
             source,
-            link_defs: Arc::new(link_defs),
+            link_defs,
+            abs_link_defs,
             footnote_defs: Arc::new(footnote_defs),
             html_doc: OnceLock::new(),
             cross_block_index: OnceLock::new(),
             large_local_html_blocks: Mutex::new(HashMap::new()),
         });
-        Self { root, ctx }
+        Self {
+            root,
+            ctx,
+            unclosed_frontmatter,
+            trailing_clean_root_offset,
+        }
     }
 
     /// Convenience constructor that copies a borrowed `&str` once into an
@@ -116,6 +143,31 @@ impl DocumentTree {
         options: Options,
     ) -> Self {
         Self::new(Arc::<str>::from(source), options)
+    }
+
+    /// Applies `edit` against an owned `new_source`, returning a new
+    /// persistent [`DocumentTree`] and [`EditSummary`].
+    ///
+    /// Untouched prefix and suffix subtrees (as well as untouched rows inside
+    /// large tables and untouched items inside large top-level lists) are
+    /// structurally shared with `self`, and `self` remains intact in `O(1)`
+    /// for undo/redo snapshots.
+    pub fn apply_edit<S: TextSource + Send + Sync + 'static>(
+        &self,
+        edit: TextEdit,
+        new_source: S,
+    ) -> (Self, EditSummary) {
+        self.apply_edit_arc(edit, Arc::new(new_source))
+    }
+
+    /// Applies `edit` against an already-shared `new_source` snapshot,
+    /// returning a new persistent [`DocumentTree`] and [`EditSummary`].
+    pub fn apply_edit_arc(
+        &self,
+        edit: TextEdit,
+        new_source: Arc<dyn TextSource + Send + Sync>,
+    ) -> (Self, EditSummary) {
+        edit::apply_edit_arc(self, edit, new_source)
     }
 
     /// Returns the parser options configured at construction.
@@ -213,10 +265,18 @@ impl DocumentTree {
     }
 
     /// Returns the document-wide link reference definitions with exact
-    /// absolute byte ranges in `O(1)`.
+    /// absolute byte ranges.
+    ///
+    /// Cached in `O(1)` when definitions have not shifted; lazily refreshed
+    /// on first call after an offset-only edit so non-definition keystrokes
+    /// stay `O(1)`.
     #[inline]
     pub fn link_defs(&self) -> Arc<BTreeMap<LabelKey, LinkDef>> {
-        Arc::clone(&self.ctx.link_defs)
+        Arc::clone(
+            self.ctx
+                .abs_link_defs
+                .get_or_init(|| Arc::new(collect_document_defs(&self.root).0)),
+        )
     }
 
     /// Returns the document-wide normalized footnote labels in `O(1)`.

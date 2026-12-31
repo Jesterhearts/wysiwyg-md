@@ -39,6 +39,8 @@ use crate::ast::TableRow;
 use crate::ast::TaskMarker;
 use crate::ast::TextLine;
 use crate::ast_ops::shift_link_def;
+use crate::block::TopListItemMeta;
+use crate::block::parse_delimiter_row;
 use crate::html::doc_tree::CrossBlockIndex;
 use crate::html::doc_tree::IndexedHtml;
 use crate::html::is_cross_block_tag_name;
@@ -51,6 +53,8 @@ use crate::sum_tree::Item;
 use crate::sum_tree::SumTree;
 use crate::sum_tree::Summary;
 use crate::text::LabelKey;
+use crate::text::LineSpan;
+use crate::text::advance_columns;
 
 static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DEFS_KEY: AtomicU64 = AtomicU64::new(1);
@@ -165,11 +169,85 @@ pub(crate) struct TreeContext {
     pub(crate) defs_key: u64,
     pub(crate) options: Options,
     pub(crate) source: Arc<dyn TextSource + Send + Sync>,
+    /// Semantic link reference definitions used for Phase-2 inline resolution
+    /// (destinations and titles are always exact; spans may lag on offset-only
+    /// edits so non-def keystrokes stay `O(1)`).
     pub(crate) link_defs: Arc<BTreeMap<LabelKey, LinkDef>>,
+    /// Lazily refreshed exact-absolute-span link reference definitions
+    /// returned by [`crate::doc_tree::DocumentTree::link_defs`].
+    pub(crate) abs_link_defs: OnceLock<Arc<BTreeMap<LabelKey, LinkDef>>>,
     pub(crate) footnote_defs: Arc<BTreeSet<LabelKey>>,
     pub(crate) html_doc: OnceLock<Arc<IndexedHtml>>,
     pub(crate) cross_block_index: OnceLock<Arc<CrossBlockIndex>>,
     pub(crate) large_local_html_blocks: Mutex<HashMap<NodeId, Arc<IndexedHtml>>>,
+}
+
+/// Internal incremental-resync and top-level list-tightness flags aggregated
+/// in [`ChildSummary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotMeta(u8);
+
+impl SlotMeta {
+    pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const HAS_CLEAN_ROOT_START: Self = Self(1 << 0);
+    pub(crate) const IS_TOP_LEVEL_LIST: Self = Self(1 << 5);
+    pub(crate) const LIST_ITEM_INTERNAL_BLANK: Self = Self(1 << 1);
+    pub(crate) const LIST_ITEM_LEAD_GAP_BLANK: Self = Self(1 << 3);
+    pub(crate) const LIST_ITEM_NON_ONE_ORDERED: Self = Self(1 << 4);
+    pub(crate) const LIST_ITEM_TRAILING_BLANK: Self = Self(1 << 2);
+
+    #[inline]
+    pub(crate) const fn union(
+        self,
+        other: Self,
+    ) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn contains(
+        self,
+        other: Self,
+    ) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub(crate) const fn without(
+        self,
+        other: Self,
+    ) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+/// Clean-root boundary metadata stored on top-level `Document` child slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotBoundary {
+    /// Relative byte offset past the previous sibling's end (inside
+    /// `lead_gap`) where a blank line first enters clean root state, or
+    /// `u32::MAX` if no blank line inside `lead_gap` is clean at root.
+    pub(crate) clean_root_gap_offset: u32,
+    /// Bytes from this node's physical line start to `node`'s start when that
+    /// physical line start is a clean root boundary (`stack.len() == 1`), or
+    /// `u16::MAX` when this slot does not start at a clean root boundary.
+    pub(crate) clean_root_indent: u16,
+}
+
+impl Default for SlotBoundary {
+    fn default() -> Self {
+        Self {
+            clean_root_gap_offset: u32::MAX,
+            clean_root_indent: u16::MAX,
+        }
+    }
+}
+
+impl SlotBoundary {
+    #[inline]
+    pub(crate) const fn has_clean_root_start(self) -> bool {
+        self.clean_root_indent != u16::MAX
+    }
 }
 
 /// Summary monoid stored on every node of a `SumTree<ChildSlot>`.
@@ -177,6 +255,7 @@ pub(crate) struct TreeContext {
 pub(crate) struct ChildSummary {
     pub(crate) byte_len: usize,
     pub(crate) flags: ContentFlags,
+    pub(crate) meta: SlotMeta,
 }
 
 impl Summary for ChildSummary {
@@ -188,18 +267,78 @@ impl Summary for ChildSummary {
         Self {
             byte_len: self.byte_len + other.byte_len,
             flags: self.flags.union(other.flags),
+            meta: self.meta.union(other.meta),
         }
     }
 }
 
 /// One child inside any container's `SumTree` (`Document`, `BlockQuote`,
 /// `List`, `ListItem`, `FootnoteDefinition`, or `Table`).
+///
+/// Storing `boundary` fields directly inside `ChildSlot` alongside `meta`
+/// lets the compiler pack `clean_root_gap_offset (4) + clean_root_indent (2) +
+/// meta (1)` into a single 8-byte word (24 bytes total on 64-bit targets).
 #[derive(Clone)]
 pub(crate) struct ChildSlot {
     /// Byte gap from the previous sibling's end (or the parent container's
     /// start for child 0) to `node`'s start.
     pub(crate) lead_gap: usize,
     pub(crate) node: Arc<GreenNode>,
+    pub(crate) clean_root_gap_offset: u32,
+    pub(crate) clean_root_indent: u16,
+    pub(crate) meta: SlotMeta,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ChildSlot>() == 24);
+
+impl ChildSlot {
+    #[inline]
+    pub(crate) fn plain(
+        lead_gap: usize,
+        node: Arc<GreenNode>,
+    ) -> Self {
+        Self {
+            lead_gap,
+            node,
+            clean_root_gap_offset: u32::MAX,
+            clean_root_indent: u16::MAX,
+            meta: SlotMeta::EMPTY,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_meta(
+        lead_gap: usize,
+        node: Arc<GreenNode>,
+        boundary: SlotBoundary,
+        meta: SlotMeta,
+    ) -> Self {
+        Self {
+            lead_gap,
+            node,
+            clean_root_gap_offset: boundary.clean_root_gap_offset,
+            clean_root_indent: boundary.clean_root_indent,
+            meta,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn boundary(&self) -> SlotBoundary {
+        SlotBoundary {
+            clean_root_gap_offset: self.clean_root_gap_offset,
+            clean_root_indent: self.clean_root_indent,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_boundary(
+        &mut self,
+        boundary: SlotBoundary,
+    ) {
+        self.clean_root_gap_offset = boundary.clean_root_gap_offset;
+        self.clean_root_indent = boundary.clean_root_indent;
+    }
 }
 
 impl Item for ChildSlot {
@@ -207,9 +346,15 @@ impl Item for ChildSlot {
 
     #[inline]
     fn summary(&self) -> Self::Summary {
+        let meta = if self.boundary().has_clean_root_start() {
+            self.meta.union(SlotMeta::HAS_CLEAN_ROOT_START)
+        } else {
+            self.meta
+        };
         ChildSummary {
             byte_len: self.lead_gap + self.node.byte_len,
             flags: self.node.flags,
+            meta,
         }
     }
 }
@@ -239,6 +384,22 @@ pub(crate) struct GreenHeading {
     pub(crate) inlines: InlineCache,
 }
 
+/// Incremental resync and tightness metadata stored on top-level `ListItem`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TopLevelListItemMeta {
+    pub(crate) item_kind: ListKind,
+    /// Bytes from this item's physical line start to `item.range.start()`.
+    pub(crate) line_lead_bytes: u16,
+    /// Byte length from `item.range.start()` to the end of its opening line
+    /// (including trailing line ending when present).
+    pub(crate) first_line_len: u32,
+    /// Visual column indentation (`0..=3`) of this item's marker.
+    pub(crate) leading_indent: u8,
+    /// True when this item's opener can interrupt an open paragraph per
+    /// CommonMark 5.2 (excluding GFM table delimiter rows).
+    pub(crate) can_interrupt_paragraph: bool,
+}
+
 pub(crate) struct GreenListItem {
     pub(crate) marker: TextRange,
     pub(crate) content_col: usize,
@@ -247,6 +408,7 @@ pub(crate) struct GreenListItem {
     pub(crate) has_marker_ws: bool,
     pub(crate) has_same_line_container: bool,
     pub(crate) task: Option<TaskMarker>,
+    pub(crate) top_meta: Option<TopLevelListItemMeta>,
     pub(crate) children: SumTree<ChildSlot>,
 }
 
@@ -908,21 +1070,75 @@ pub(crate) fn resolve_table_row_inlines(
 }
 
 /// Builds a uniform `Document` [`GreenNode`] iteratively from Phase-1
-/// [`Block`]s without recursion.
+/// [`Block`]s along with the earliest clean-root offset in the trailing blank
+/// tail (if any).
 pub(crate) fn build_document_green(
     source: &str,
+    lines: &[LineSpan],
     blocks: Vec<Block>,
+    root_clean_offsets: &[usize],
+    top_list_item_meta: &[TopListItemMeta],
+    options: Options,
     doc_len: usize,
-) -> Arc<GreenNode> {
+) -> (Arc<GreenNode>, Option<usize>) {
+    let slots = build_top_level_slots(
+        source,
+        lines,
+        blocks,
+        root_clean_offsets,
+        top_list_item_meta,
+        options,
+    );
+    let last_end = slots.iter().map(|s| s.lead_gap + s.node.byte_len).sum();
+    let trailing_clean = find_clean_root_in_gap(root_clean_offsets, last_end, doc_len);
+    let children = SumTree::from_items(slots);
+    let flags = children.summary().flags;
+    let root = Arc::new(GreenNode {
+        id: NodeId::fresh(),
+        byte_len: doc_len,
+        flags,
+        kind: GreenKind::Document { children },
+    });
+    (root, trailing_clean)
+}
+
+/// Converts top-level Phase-1 `blocks` parsed from `source` (`0..source.len()`)
+/// into `ChildSlot`s carrying exact `SlotBoundary` and top-level `ListItem`
+/// metadata.
+pub(crate) fn build_top_level_slots(
+    source: &str,
+    lines: &[LineSpan],
+    blocks: Vec<Block>,
+    root_clean_offsets: &[usize],
+    top_list_item_meta: &[TopListItemMeta],
+    options: Options,
+) -> Vec<ChildSlot> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
     let mut frames = vec![BuildFrame {
         parent_lead_gap: 0,
+        parent_boundary: SlotBoundary::default(),
+        parent_meta: SlotMeta::EMPTY,
         cursor: 0,
         pending: blocks.into_iter().rev().map(PendingChild::Block).collect(),
         slots: Vec::new(),
-        kind: FrameKind::Document { byte_len: doc_len },
+        kind: FrameKind::RootCollector,
     }];
+    let mut list_meta_cursor = 0usize;
 
     loop {
+        let is_root_frame = matches!(
+            frames.last().expect("frame exists").kind,
+            FrameKind::RootCollector
+        );
+        let is_top_list_frame = matches!(
+            frames.last().expect("frame exists").kind,
+            FrameKind::List {
+                is_top_level: true,
+                ..
+            }
+        );
         let next = frames
             .last_mut()
             .expect("root frame always exists")
@@ -932,13 +1148,19 @@ pub(crate) fn build_document_green(
         match next {
             Some(PendingChild::Block(mut block)) => {
                 let frame = frames.last_mut().expect("frame exists");
+                let prev_end = frame.cursor;
                 let start = block.range.start();
                 let end = block.range.end();
                 let lead_gap = start
-                    .checked_sub(frame.cursor)
+                    .checked_sub(prev_end)
                     .expect("block starts before previous sibling or container start");
                 frame.cursor = end;
                 let byte_len = end - start;
+                let boundary = if is_root_frame {
+                    compute_slot_boundary(lines, root_clean_offsets, prev_end, start)
+                } else {
+                    SlotBoundary::default()
+                };
                 let raw_kind = std::mem::replace(
                     &mut block.kind,
                     BlockKind::ThematicBreak {
@@ -962,6 +1184,8 @@ pub(crate) fn build_document_green(
                         });
                         frames.push(BuildFrame {
                             parent_lead_gap: lead_gap,
+                            parent_boundary: boundary,
+                            parent_meta: SlotMeta::EMPTY,
                             cursor: start,
                             pending: children
                                 .into_iter()
@@ -982,8 +1206,15 @@ pub(crate) fn build_document_green(
                         auto_numbered,
                         items,
                     } => {
+                        let parent_meta = if is_root_frame {
+                            SlotMeta::IS_TOP_LEVEL_LIST
+                        } else {
+                            SlotMeta::EMPTY
+                        };
                         frames.push(BuildFrame {
                             parent_lead_gap: lead_gap,
+                            parent_boundary: boundary,
+                            parent_meta,
                             cursor: start,
                             pending: items
                                 .into_iter()
@@ -996,6 +1227,7 @@ pub(crate) fn build_document_green(
                                 kind,
                                 tight,
                                 auto_numbered,
+                                is_top_level: is_root_frame,
                             },
                         });
                     }
@@ -1007,6 +1239,8 @@ pub(crate) fn build_document_green(
                     } => {
                         frames.push(BuildFrame {
                             parent_lead_gap: lead_gap,
+                            parent_boundary: boundary,
+                            parent_meta: SlotMeta::EMPTY,
                             cursor: start,
                             pending: children
                                 .into_iter()
@@ -1024,19 +1258,56 @@ pub(crate) fn build_document_green(
                     }
                     leaf_kind => {
                         let node = build_leaf_green(source, start, byte_len, leaf_kind);
-                        frame.slots.push(ChildSlot { lead_gap, node });
+                        frame.slots.push(ChildSlot::with_meta(
+                            lead_gap,
+                            node,
+                            boundary,
+                            SlotMeta::EMPTY,
+                        ));
                     }
                 }
             }
             Some(PendingChild::ListItem(mut item)) => {
                 let frame = frames.last_mut().expect("frame exists");
+                let prev_end = frame.cursor;
+                let item_index = frame.slots.len();
                 let start = item.range.start();
                 let end = item.range.end();
                 let lead_gap = start
-                    .checked_sub(frame.cursor)
+                    .checked_sub(prev_end)
                     .expect("list item starts before previous sibling or list start");
                 frame.cursor = end;
                 let byte_len = end - start;
+                let (top_meta, slot_meta) = if is_top_list_frame {
+                    let list_kind = match frame.kind {
+                        FrameKind::List { kind, .. } => kind,
+                        _ => unreachable!(),
+                    };
+                    let next_item_line_start = frame
+                        .pending
+                        .last()
+                        .and_then(|p| match p {
+                            PendingChild::ListItem(next_item) => {
+                                Some(line_start_for_offset(lines, next_item.range.start()))
+                            }
+                            PendingChild::Block(_) => None,
+                        })
+                        .unwrap_or(source.len());
+                    compute_top_list_item_meta(
+                        source,
+                        lines,
+                        &item,
+                        list_kind,
+                        item_index,
+                        prev_end,
+                        next_item_line_start,
+                        top_list_item_meta,
+                        &mut list_meta_cursor,
+                        options,
+                    )
+                } else {
+                    (None, SlotMeta::EMPTY)
+                };
                 let rel_task = item.task.map(|t| TaskMarker {
                     range: rel_range(t.range, start),
                     state: t.state,
@@ -1044,6 +1315,8 @@ pub(crate) fn build_document_green(
                 let children = std::mem::take(&mut item.children);
                 frames.push(BuildFrame {
                     parent_lead_gap: lead_gap,
+                    parent_boundary: SlotBoundary::default(),
+                    parent_meta: slot_meta,
                     cursor: start,
                     pending: children
                         .into_iter()
@@ -1060,21 +1333,263 @@ pub(crate) fn build_document_green(
                         has_marker_ws: item.has_marker_ws,
                         has_same_line_container: item.has_same_line_container,
                         task: rel_task,
+                        top_meta,
                     },
                 });
             }
             None => {
                 let finished = frames.pop().expect("frame exists");
-                let lead_gap = finished.parent_lead_gap;
-                let node = finish_frame(finished);
-                if let Some(parent) = frames.last_mut() {
-                    parent.slots.push(ChildSlot { lead_gap, node });
-                } else {
-                    return node;
+                if matches!(finished.kind, FrameKind::RootCollector) {
+                    return finished.slots;
                 }
+                let lead_gap = finished.parent_lead_gap;
+                let boundary = finished.parent_boundary;
+                let meta = finished.parent_meta;
+                let node = finish_frame(finished);
+                frames
+                    .last_mut()
+                    .expect("non-root frame always has parent")
+                    .slots
+                    .push(ChildSlot::with_meta(lead_gap, node, boundary, meta));
             }
         }
     }
+}
+
+/// Rebuilds a top-level `GreenKind::List` node from a non-empty
+/// `SumTree<ChildSlot>` of top-level `ListItem` slots in `O(log M)`, deriving
+/// `ListKind`, `tight`, `auto_numbered`, `byte_len`, and `flags` from
+/// `SumTree` summaries with a fresh [`NodeId`].
+pub(crate) fn rebuild_top_level_list_green(items: SumTree<ChildSlot>) -> Arc<GreenNode> {
+    assert!(!items.is_empty(), "list must have at least one item");
+    let first = items.get(0).expect("non-empty list");
+    debug_assert_eq!(first.lead_gap, 0, "list item 0 must have zero lead_gap");
+    let kind = match &first.node.kind {
+        GreenKind::ListItem(item) => {
+            item.top_meta
+                .expect("top-level list item has top_meta")
+                .item_kind
+        }
+        _ => unreachable!("List children are always ListItems"),
+    };
+    let summary = items.summary();
+    let has_internal = summary.meta.contains(SlotMeta::LIST_ITEM_INTERNAL_BLANK);
+    let has_non_last_trailing = items.len() > 1
+        && items
+            .summary_of_range(0..items.len() - 1)
+            .meta
+            .contains(SlotMeta::LIST_ITEM_TRAILING_BLANK);
+    let has_inter_item_blank = items.len() > 1
+        && items
+            .summary_of_range(1..items.len())
+            .meta
+            .contains(SlotMeta::LIST_ITEM_LEAD_GAP_BLANK);
+    let tight = !has_internal && !has_non_last_trailing && !has_inter_item_blank;
+    let auto_numbered = matches!(
+        kind,
+        ListKind::Ordered { start, .. }
+            if crate::block::line_chain::ordered_list_uses_auto_number(
+                start,
+                items.len(),
+                || !items
+                    .summary_of_range(1..items.len())
+                    .meta
+                    .contains(SlotMeta::LIST_ITEM_NON_ONE_ORDERED),
+            )
+    );
+
+    Arc::new(GreenNode {
+        id: NodeId::fresh(),
+        byte_len: summary.byte_len,
+        flags: ContentFlags::LIST.union(summary.flags),
+        kind: GreenKind::List {
+            kind,
+            tight,
+            auto_numbered,
+            items,
+        },
+    })
+}
+
+/// Computes `SlotBoundary` for a top-level block starting at `block_start`
+/// after `prev_end`.
+pub(crate) fn compute_slot_boundary(
+    lines: &[LineSpan],
+    root_clean_offsets: &[usize],
+    prev_end: usize,
+    block_start: usize,
+) -> SlotBoundary {
+    let line_start = line_start_for_offset(lines, block_start);
+    let clean_root_indent =
+        if line_start >= prev_end && root_clean_offsets.binary_search(&line_start).is_ok() {
+            u16::try_from(block_start - line_start).unwrap_or(u16::MAX)
+        } else {
+            u16::MAX
+        };
+    let clean_root_gap_offset = find_clean_root_in_gap(root_clean_offsets, prev_end, line_start)
+        .and_then(|off| u32::try_from(off - prev_end).ok())
+        .unwrap_or(u32::MAX);
+    SlotBoundary {
+        clean_root_gap_offset,
+        clean_root_indent,
+    }
+}
+
+/// Finds the earliest offset in `root_clean_offsets` inside `[gap_start,
+/// gap_end)`.
+pub(crate) fn find_clean_root_in_gap(
+    root_clean_offsets: &[usize],
+    gap_start: usize,
+    gap_end: usize,
+) -> Option<usize> {
+    if gap_start >= gap_end {
+        return None;
+    }
+    let idx = root_clean_offsets.partition_point(|&off| off < gap_start);
+    let &off = root_clean_offsets.get(idx)?;
+    (off < gap_end).then_some(off)
+}
+
+/// Returns true when `lines` contains at least one full blank line strictly
+/// between `prev_end` and `cur_line_start`.
+pub(crate) fn gap_has_blank_line(
+    lines: &[LineSpan],
+    prev_end: usize,
+    cur_line_start: usize,
+) -> bool {
+    if prev_end >= cur_line_start {
+        return false;
+    }
+    let mut idx = lines.partition_point(|l| l.full.end() <= prev_end);
+    if let Some(line) = lines.get(idx)
+        && prev_end > line.full.start()
+    {
+        idx += 1;
+    }
+    lines
+        .get(idx)
+        .is_some_and(|l| l.full.start() < cur_line_start)
+}
+
+pub(crate) fn line_start_for_offset(
+    lines: &[LineSpan],
+    offset: usize,
+) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let idx = lines.partition_point(|l| l.full.end() <= offset);
+    lines
+        .get(idx)
+        .or_else(|| lines.last())
+        .map_or(0, |l| l.full.start())
+}
+
+fn line_end_for_offset(
+    lines: &[LineSpan],
+    offset: usize,
+) -> usize {
+    if lines.is_empty() || offset == 0 {
+        return 0;
+    }
+    let idx = lines.partition_point(|l| l.full.end() < offset);
+    lines
+        .get(idx)
+        .or_else(|| lines.last())
+        .map_or(offset, |l| l.full.end())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_top_list_item_meta(
+    source: &str,
+    lines: &[LineSpan],
+    item: &ListItem,
+    fallback_kind: ListKind,
+    item_index: usize,
+    prev_end: usize,
+    next_item_line_start: usize,
+    top_list_item_meta: &[TopListItemMeta],
+    cursor: &mut usize,
+    options: Options,
+) -> (Option<TopLevelListItemMeta>, SlotMeta) {
+    let marker_start = item.marker.start();
+    let meta = match top_list_item_meta
+        .get(*cursor)
+        .filter(|m| m.marker_start == marker_start)
+    {
+        Some(&m) => {
+            *cursor += 1;
+            m
+        }
+        None => top_list_item_meta
+            .binary_search_by_key(&marker_start, |m| m.marker_start)
+            .map(|idx| {
+                *cursor = idx + 1;
+                top_list_item_meta[idx]
+            })
+            .unwrap_or(TopListItemMeta {
+                marker_start,
+                item_kind: fallback_kind,
+                has_internal_blank: false,
+                trailing_blank_start: None,
+            }),
+    };
+
+    let item_start = item.range.start();
+    let line_idx = lines.partition_point(|l| l.full.end() <= item_start);
+    let first_line = lines.get(line_idx).copied().unwrap_or(LineSpan {
+        full: TextRange::new(item_start, item.range.end()),
+        content: TextRange::new(item_start, item.range.end()),
+    });
+    let line_start = first_line.full.start();
+    let line_lead_bytes = u16::try_from(item_start.saturating_sub(line_start)).unwrap_or(u16::MAX);
+    let first_line_len =
+        u32::try_from(first_line.full.end().saturating_sub(item_start)).unwrap_or(u32::MAX);
+
+    let leading_indent = advance_columns(0, &source[line_start..marker_start]).min(3) as u8;
+    let after_marker = item.marker.end();
+    let first_content_end = first_line.content.end().max(after_marker);
+    let line0_after = &source[after_marker..first_content_end];
+    let first_line_non_empty = line0_after.bytes().any(|b| !matches!(b, b' ' | b'\t'));
+    let line0_from_marker = &source[marker_start..first_content_end];
+    let can_be_table_delim = options.tables && parse_delimiter_row(line0_from_marker).is_some();
+    let can_interrupt_paragraph = first_line_non_empty
+        && !can_be_table_delim
+        && matches!(
+            meta.item_kind,
+            ListKind::Bullet { .. } | ListKind::Ordered { start: 1, .. }
+        );
+
+    let item_chunk_end = line_end_for_offset(lines, item.range.end())
+        .max(item.range.end())
+        .min(next_item_line_start);
+    let mut slot_meta = SlotMeta::EMPTY;
+    if meta.has_internal_blank {
+        slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_INTERNAL_BLANK);
+    }
+    if meta
+        .trailing_blank_start
+        .is_some_and(|start| start < item_chunk_end)
+    {
+        slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_TRAILING_BLANK);
+    }
+    if item_index > 0 && gap_has_blank_line(lines, prev_end, line_start) {
+        slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_LEAD_GAP_BLANK);
+    }
+    if matches!(meta.item_kind, ListKind::Ordered { start, .. } if start != 1) {
+        slot_meta = slot_meta.union(SlotMeta::LIST_ITEM_NON_ONE_ORDERED);
+    }
+
+    (
+        Some(TopLevelListItemMeta {
+            item_kind: meta.item_kind,
+            line_lead_bytes,
+            first_line_len,
+            leading_indent,
+            can_interrupt_paragraph,
+        }),
+        slot_meta,
+    )
 }
 
 enum PendingChild {
@@ -1083,9 +1598,7 @@ enum PendingChild {
 }
 
 enum FrameKind {
-    Document {
-        byte_len: usize,
-    },
+    RootCollector,
     BlockQuote {
         byte_len: usize,
         marker_ranges: Arc<[TextRange]>,
@@ -1096,6 +1609,7 @@ enum FrameKind {
         kind: ListKind,
         tight: bool,
         auto_numbered: bool,
+        is_top_level: bool,
     },
     ListItem {
         byte_len: usize,
@@ -1106,6 +1620,7 @@ enum FrameKind {
         has_marker_ws: bool,
         has_same_line_container: bool,
         task: Option<TaskMarker>,
+        top_meta: Option<TopLevelListItemMeta>,
     },
     FootnoteDefinition {
         byte_len: usize,
@@ -1117,6 +1632,8 @@ enum FrameKind {
 
 struct BuildFrame {
     parent_lead_gap: usize,
+    parent_boundary: SlotBoundary,
+    parent_meta: SlotMeta,
     cursor: usize,
     pending: Vec<PendingChild>,
     slots: Vec<ChildSlot>,
@@ -1127,12 +1644,7 @@ fn finish_frame(frame: BuildFrame) -> Arc<GreenNode> {
     let children = SumTree::from_items(frame.slots);
     let child_flags = children.summary().flags;
     match frame.kind {
-        FrameKind::Document { byte_len } => Arc::new(GreenNode {
-            id: NodeId::fresh(),
-            byte_len,
-            flags: child_flags,
-            kind: GreenKind::Document { children },
-        }),
+        FrameKind::RootCollector => unreachable!("RootCollector returns its slots directly"),
         FrameKind::BlockQuote {
             byte_len,
             marker_ranges,
@@ -1158,6 +1670,7 @@ fn finish_frame(frame: BuildFrame) -> Arc<GreenNode> {
             kind,
             tight,
             auto_numbered,
+            ..
         } => Arc::new(GreenNode {
             id: NodeId::fresh(),
             byte_len,
@@ -1178,6 +1691,7 @@ fn finish_frame(frame: BuildFrame) -> Arc<GreenNode> {
             has_marker_ws,
             has_same_line_container,
             task,
+            top_meta,
         } => {
             let mut flags = child_flags;
             if task.is_some() {
@@ -1195,6 +1709,7 @@ fn finish_frame(frame: BuildFrame) -> Arc<GreenNode> {
                     has_marker_ws,
                     has_same_line_container,
                     task,
+                    top_meta,
                     children,
                 })),
             })
@@ -1370,10 +1885,10 @@ fn build_leaf_green(
                 .checked_sub(cursor)
                 .expect("table header starts before table start");
             cursor = h_end;
-            row_slots.push(ChildSlot {
-                lead_gap: h_gap,
-                node: build_table_row_green(source, header, true),
-            });
+            row_slots.push(ChildSlot::plain(
+                h_gap,
+                build_table_row_green(source, header, true),
+            ));
 
             for row in rows {
                 let r_start = row.range.start();
@@ -1382,10 +1897,10 @@ fn build_leaf_green(
                     .checked_sub(cursor)
                     .expect("table row starts before previous row");
                 cursor = r_end;
-                row_slots.push(ChildSlot {
-                    lead_gap: r_gap,
-                    node: build_table_row_green(source, row, false),
-                });
+                row_slots.push(ChildSlot::plain(
+                    r_gap,
+                    build_table_row_green(source, row, false),
+                ));
             }
 
             let rows_tree = SumTree::from_items(row_slots);
@@ -1432,7 +1947,7 @@ fn build_leaf_green(
     }
 }
 
-fn build_table_row_green(
+pub(crate) fn build_table_row_green(
     source: &str,
     row: TableRow,
     is_header: bool,

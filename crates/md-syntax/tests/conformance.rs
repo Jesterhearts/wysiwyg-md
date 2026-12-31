@@ -3,6 +3,7 @@ use md_syntax::Alignment;
 use md_syntax::Block;
 use md_syntax::BlockKind;
 use md_syntax::CodeBlockKind;
+use md_syntax::DocumentTree;
 use md_syntax::FrontmatterKind;
 use md_syntax::HeadingLevel;
 use md_syntax::HeadingStyle;
@@ -68,6 +69,10 @@ block html
 <span>inline tag</span>
 ";
     let tree = parse(src, Options::commonmark());
+    assert_eq!(
+        DocumentTree::from_str(src, Options::commonmark()).to_syntax_tree(),
+        tree
+    );
     assert_eq!(tree.blocks.len(), 15);
 
     match &tree.blocks[0].kind {
