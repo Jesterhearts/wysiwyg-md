@@ -269,9 +269,9 @@ impl Renderer<'_> {
             BlockKind::BlockQuote {
                 alert, children, ..
             } => self.render_blockquote(alert.map(|a| a.kind), children),
-            BlockKind::List { kind, tight, items } => {
-                self.render_list(*kind, *tight, items, list_parity)
-            }
+            BlockKind::List {
+                kind, tight, items, ..
+            } => self.render_list(*kind, *tight, items, list_parity),
             BlockKind::CodeBlock { kind, lines } => self.render_code_block(kind, lines),
             BlockKind::HtmlBlock { kind, lines } => self.render_html_block(*kind, lines),
             BlockKind::Table {

@@ -774,14 +774,26 @@ mod tests {
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "- [x] done\n- [ ] ");
 
-        // Ordered list increments the number automatically.
+        // Single-item ordered list starting with `1.` continues auto-numbering,
+        // while a sequential list (`1.`, `2.`) increments automatically.
         let mut editor = crate::editor::Editor::new(
             vec![Tab::new("num.md".into(), Document::new("1. one".into()))],
             false,
         );
         editor.tabs[0].selection = Selection::at(6);
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(editor.tabs[0].document.source(), "1. one\n2. ");
+        assert_eq!(editor.tabs[0].document.source(), "1. one\n1. ");
+
+        let mut seq_editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                "seq.md".into(),
+                Document::new("1. one\n2. two".into()),
+            )],
+            false,
+        );
+        seq_editor.tabs[0].selection = Selection::at(13);
+        press(&mut seq_editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(seq_editor.tabs[0].document.source(), "1. one\n2. two\n3. ");
 
         // Blockquote continues and exits on empty quote line.
         let mut editor = crate::editor::Editor::new(
@@ -1070,7 +1082,7 @@ mod tests {
         );
         editor.tabs[0].selection = Selection::at(11);
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n2. [ ] ");
+        assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n1. [ ] ");
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. [x] done\n   ");
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
@@ -1212,7 +1224,7 @@ mod tests {
             ("- [~] wip", "- [~] wip\n- [ ] "),
             ("- [/] wip", "- [/] wip\n- [ ] "),
             ("- [-] dropped", "- [-] dropped\n- [ ] "),
-            ("1. [~] step", "1. [~] step\n2. [ ] "),
+            ("1. [~] step", "1. [~] step\n1. [ ] "),
         ] {
             let mut editor = crate::editor::Editor::new(
                 vec![Tab::new("pt.md".into(), Document::new(line.into()))],
@@ -1435,47 +1447,47 @@ mod tests {
             ("- first\n  continued", "- first\n  continued\n- "),
             ("* first\n  continued", "* first\n  continued\n* "),
             ("+ first\n  continued", "+ first\n  continued\n+ "),
-            ("1. first\n   continued", "1. first\n   continued\n2. "),
+            ("1. first\n   continued", "1. first\n   continued\n1. "),
             (
                 "1. first\n   second\n   third",
-                "1. first\n   second\n   third\n2. ",
+                "1. first\n   second\n   third\n1. ",
             ),
             ("10) first\n    continued", "10) first\n    continued\n11) "),
             ("- [x] done\n  details", "- [x] done\n  details\n- [ ] "),
             (
                 "1. [x] done\n   details",
-                "1. [x] done\n   details\n2. [ ] ",
+                "1. [x] done\n   details\n1. [ ] ",
             ),
             // Hard line breaks and multi-paragraph loose list items.
-            ("1. first  \n   continued", "1. first  \n   continued\n2. "),
-            ("1. first\\\n   continued", "1. first\\\n   continued\n2. "),
+            ("1. first  \n   continued", "1. first  \n   continued\n1. "),
+            ("1. first\\\n   continued", "1. first\\\n   continued\n1. "),
             (
                 "1. first paragraph\n\n   second paragraph",
-                "1. first paragraph\n\n   second paragraph\n2. ",
+                "1. first paragraph\n\n   second paragraph\n1. ",
             ),
             // Inline formatting spanning lines, trailing spaces, marker-only
             // first line, tab separator, and literal numbered continuation.
             (
                 "1. **bold first\n   bold second**",
-                "1. **bold first\n   bold second**\n2. ",
+                "1. **bold first\n   bold second**\n1. ",
             ),
-            ("1. first\n   second   ", "1. first\n   second   \n2. "),
-            ("1.\n   indented text", "1.\n   indented text\n2. "),
-            ("1.\tfirst\n\tcontinued", "1.\tfirst\n\tcontinued\n2.\t"),
+            ("1. first\n   second   ", "1. first\n   second   \n1. "),
+            ("1.\n   indented text", "1.\n   indented text\n1. "),
+            ("1.\tfirst\n\tcontinued", "1.\tfirst\n\tcontinued\n1.\t"),
             (
                 "- first\n  2. literal text",
                 "- first\n  2. literal text\n- ",
             ),
             // Lazy continuation line (less indent than content_col).
-            ("1. first\n  continued", "1. first\n  continued\n2. "),
-            ("1. first\ncontinued", "1. first\ncontinued\n2. "),
+            ("1. first\n  continued", "1. first\n  continued\n1. "),
+            ("1. first\ncontinued", "1. first\ncontinued\n1. "),
             // Headings and link definitions inside list items.
-            ("1. first\n   # heading", "1. first\n   # heading\n2. "),
-            ("1. Heading\n   ===", "1. Heading\n   ===\n2. "),
+            ("1. first\n   # heading", "1. first\n   # heading\n1. "),
+            ("1. Heading\n   ===", "1. Heading\n   ===\n1. "),
             // CRLF line endings.
             (
                 "1. first\r\n   continued",
-                "1. first\r\n   continued\r\n2. ",
+                "1. first\r\n   continued\r\n1. ",
             ),
         ] {
             let mut editor = crate::editor::Editor::new(
@@ -1501,7 +1513,7 @@ mod tests {
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             editor.tabs[0].document.source(),
-            "1. first\n   continued\n2. "
+            "1. first\n   continued\n1. "
         );
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
@@ -1520,7 +1532,7 @@ mod tests {
         );
         editor.tabs[0].selection = Selection::at(split_doc.find("ond").unwrap());
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(editor.tabs[0].document.source(), "1. first\n   sec\n2. ond");
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n   sec\n1. ond");
 
         // Shift+Enter bypasses smart continuation on continuation lines.
         let mut editor = crate::editor::Editor::new(
@@ -1547,7 +1559,7 @@ mod tests {
             // sublist.
             (
                 "- outer\n  1. inner\n     inner cont",
-                "- outer\n  1. inner\n     inner cont\n  2. ",
+                "- outer\n  1. inner\n     inner cont\n  1. ",
             ),
             (
                 "- outer\n  1. inner\n\n  outer para 2",
@@ -1569,13 +1581,13 @@ mod tests {
             // Lists inside blockquotes.
             (
                 "> 1. first\n>    continued",
-                "> 1. first\n>    continued\n> 2. ",
+                "> 1. first\n>    continued\n> 1. ",
             ),
             (
                 "> 1. first\n>\n>    second para",
-                "> 1. first\n>\n>    second para\n> 2. ",
+                "> 1. first\n>\n>    second para\n> 1. ",
             ),
-            (">1. first\n>   continued", ">1. first\n>   continued\n>2. "),
+            (">1. first\n>   continued", ">1. first\n>   continued\n>1. "),
             (
                 "10. parent\n    > - item\n    >   continued",
                 "10. parent\n    > - item\n    >   continued\n    > - ",
@@ -1592,19 +1604,19 @@ mod tests {
             // indent regardless of label length).
             (
                 "[^1]:\n    1. first\n       continued",
-                "[^1]:\n    1. first\n       continued\n    2. ",
+                "[^1]:\n    1. first\n       continued\n    1. ",
             ),
             (
                 "[^1]: 1. first\n       continued",
-                "[^1]: 1. first\n       continued\n    2. ",
+                "[^1]: 1. first\n       continued\n    1. ",
             ),
             (
                 "[^note]: 1. first\n       continued",
-                "[^note]: 1. first\n       continued\n    2. ",
+                "[^note]: 1. first\n       continued\n    1. ",
             ),
             (
                 "> [^note]: 1. first\n>        continued",
-                "> [^note]: 1. first\n>        continued\n>     2. ",
+                "> [^note]: 1. first\n>        continued\n>     1. ",
             ),
             (
                 "[^note]: 10. - first\n        continued",
@@ -1658,7 +1670,7 @@ mod tests {
         press(&mut fn_editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             fn_editor.tabs[0].document.source(),
-            "[^note]: 1. first\n       continued\n    2. "
+            "[^note]: 1. first\n       continued\n    1. "
         );
         let parsed = md_syntax::parse(
             fn_editor.tabs[0].document.source(),
@@ -1831,7 +1843,7 @@ mod tests {
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             editor.tabs[0].document.source(),
-            format!("{after_table}\n2. ")
+            format!("{after_table}\n1. ")
         );
     }
 
@@ -1855,8 +1867,8 @@ mod tests {
             ("- first", "- first\n- ", "- first\n  ", "- first\n"),
             ("* first", "* first\n* ", "* first\n  ", "* first\n"),
             ("+ first", "+ first\n+ ", "+ first\n  ", "+ first\n"),
-            ("1. first", "1. first\n2. ", "1. first\n   ", "1. first\n"),
-            ("1) first", "1) first\n2) ", "1) first\n   ", "1) first\n"),
+            ("1. first", "1. first\n1. ", "1. first\n   ", "1. first\n"),
+            ("1) first", "1) first\n1) ", "1) first\n   ", "1) first\n"),
             ("9. nine", "9. nine\n10. ", "9. nine\n   ", "9. nine\n"),
             ("10. ten", "10. ten\n11. ", "10. ten\n    ", "10. ten\n"),
             (
@@ -1885,7 +1897,7 @@ mod tests {
             ),
             (
                 "1.\tfirst",
-                "1.\tfirst\n2.\t",
+                "1.\tfirst\n1.\t",
                 "1.\tfirst\n    ",
                 "1.\tfirst\n",
             ),
@@ -1898,7 +1910,7 @@ mod tests {
             ),
             (
                 "1. outer\n   1. inner",
-                "1. outer\n   1. inner\n   2. ",
+                "1. outer\n   1. inner\n   1. ",
                 "1. outer\n   1. inner\n      ",
                 "1. outer\n   1. inner\n",
             ),
@@ -1922,13 +1934,13 @@ mod tests {
             ),
             (
                 "[^note]: 1. first\n       continued",
-                "[^note]: 1. first\n       continued\n    2. ",
+                "[^note]: 1. first\n       continued\n    1. ",
                 "[^note]: 1. first\n       continued\n       ",
                 "[^note]: 1. first\n       continued\n",
             ),
             (
                 "1. first\r\n   continued",
-                "1. first\r\n   continued\r\n2. ",
+                "1. first\r\n   continued\r\n1. ",
                 "1. first\r\n   continued\r\n   ",
                 "1. first\r\n   continued\r\n",
             ),
@@ -2005,14 +2017,14 @@ mod tests {
             ),
             (
                 "> 1. first",
-                "> 1. first\n> 2. ",
+                "> 1. first\n> 1. ",
                 "> 1. first\n>    ",
                 "> 1. first\n> ",
                 "> 1. first\n",
             ),
             (
                 ">1. first",
-                ">1. first\n>2. ",
+                ">1. first\n>1. ",
                 ">1. first\n>    ",
                 ">1. first\n> ",
                 ">1. first\n",
@@ -2140,7 +2152,7 @@ mod tests {
         );
         editor.tabs[0].selection = Selection::at(8);
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(editor.tabs[0].document.source(), "1. first\n2. \n   second");
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n1. \n   second");
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(editor.tabs[0].document.source(), "1. first\n   \n   second");
         press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
@@ -2305,7 +2317,7 @@ mod tests {
         press(&mut undo, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(undo.tabs[0].document.source(), "1. one\n   ");
         press(&mut undo, KeyCode::Char('z'), KeyModifiers::CONTROL);
-        assert_eq!(undo.tabs[0].document.source(), "1. one\n2. ");
+        assert_eq!(undo.tabs[0].document.source(), "1. one\n1. ");
         press(&mut undo, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(undo.tabs[0].document.source(), "1. one");
 
@@ -3339,5 +3351,123 @@ mod tests {
         noop_ed.send(Event::Paste("- ".into()), 80, 24, now);
         assert_eq!(noop_ed.tabs[0].document.source(), "- ");
         assert!(!noop_ed.tabs[0].document.dirty());
+    }
+
+    #[test]
+    fn ordered_list_enter_continues_auto_number_syntax_when_used() {
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 60, 10, now);
+        };
+
+        for (initial, cursor, expected) in [
+            // Single-item lists starting at 1 assume auto-numbering.
+            ("1. first", None, "1. first\n1. "),
+            ("1) first", None, "1) first\n1) "),
+            ("01. first", None, "01. first\n01. "),
+            // Single-item lists not starting at 1 increment.
+            ("2. second", None, "2. second\n3. "),
+            ("0. zero", None, "0. zero\n1. "),
+            ("10. ten", None, "10. ten\n11. "),
+            // Multi-item auto-numbered lists continue with `1.` / `1)` from any
+            // item.
+            ("1. a\n1. b", None, "1. a\n1. b\n1. "),
+            ("1. a\n1. b", Some(4), "1. a\n1. \n1. b"),
+            ("1. a\n\n1. b", None, "1. a\n\n1. b\n1. "),
+            ("1) a\n1) b", None, "1) a\n1) b\n1) "),
+            ("1) a\n1) b", Some(4), "1) a\n1) \n1) b"),
+            // Custom-start auto-numbered lists (matching mdformat output).
+            ("5. a\n1. b", None, "5. a\n1. b\n1. "),
+            ("5. a\n1. b", Some(4), "5. a\n1. \n1. b"),
+            ("10. a\n01. b", None, "10. a\n01. b\n01. "),
+            ("10. a\n01. b", Some(5), "10. a\n01. \n01. b"),
+            ("0. a\n1. b\n1. c", None, "0. a\n1. b\n1. c\n1. "),
+            ("0. a\n1. b\n1. c", Some(4), "0. a\n1. \n1. b\n1. c"),
+            // Explicit sequential lists increment from any item.
+            ("1. a\n2. b", None, "1. a\n2. b\n3. "),
+            ("1. a\n2. b", Some(4), "1. a\n2. \n2. b"),
+            ("1. a\n\n2. b", None, "1. a\n\n2. b\n3. "),
+            ("1) a\n2) b", None, "1) a\n2) b\n3) "),
+            ("0. a\n1. b", None, "0. a\n1. b\n2. "),
+            ("0. a\n1. b", Some(4), "0. a\n1. \n1. b"),
+            ("2. a\n3. b", None, "2. a\n3. b\n4. "),
+            // Mixed lists do not treat the list as auto-numbered.
+            ("1. a\n1. b\n2. c", None, "1. a\n1. b\n2. c\n3. "),
+            ("1. a\n1. b\n2. c", Some(9), "1. a\n1. b\n2. \n2. c"),
+            ("1. a\n2. b\n1. c", None, "1. a\n2. b\n1. c\n2. "),
+            ("2. a\n2. b", None, "2. a\n2. b\n3. "),
+            // Nested, quoted, and task lists apply auto-numbering per list.
+            (
+                "1. a\n2. b\n   1. sub",
+                None,
+                "1. a\n2. b\n   1. sub\n   1. ",
+            ),
+            (
+                "1. a\n2. b\n   1. sub",
+                Some(9),
+                "1. a\n2. b\n3. \n   1. sub",
+            ),
+            ("> 1. a\n> 1. b", None, "> 1. a\n> 1. b\n> 1. "),
+            ("> 1. a\n> 2. b", None, "> 1. a\n> 2. b\n> 3. "),
+            ("1. [x] a\n1. [ ] b", None, "1. [x] a\n1. [ ] b\n1. [ ] "),
+            ("1. [x] a\n2. [ ] b", None, "1. [x] a\n2. [ ] b\n3. [ ] "),
+        ] {
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("auto.md".into(), Document::new(initial.into()))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor.unwrap_or(initial.len()));
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                expected,
+                "case {initial:?} at {cursor:?}"
+            );
+        }
+
+        // Interactive workflow: typing a `1.` list continues with `1.`, and
+        // changing the second marker to `2.` switches to sequential numbering.
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("flow.md".into(), Document::new("1. first".into()))],
+            false,
+        );
+        editor.tabs[0].selection = Selection::at(8);
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n1. ");
+        for ch in "second".chars() {
+            press(&mut editor, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.tabs[0].document.source(), "1. first\n1. second\n1. ");
+
+        let mut switch_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "switch.md".into(),
+                Document::new("1. first".into()),
+            )],
+            false,
+        );
+        switch_ed.tabs[0].selection = Selection::at(8);
+        press(&mut switch_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(switch_ed.tabs[0].document.source(), "1. first\n1. ");
+        // Replace `1` with `2` on line 2 and type content.
+        switch_ed.tabs[0].selection = Selection {
+            anchor: 9,
+            cursor: 10,
+            drag_reveal: None,
+        };
+        press(&mut switch_ed, KeyCode::Char('2'), KeyModifiers::NONE);
+        switch_ed.tabs[0].selection = Selection::at(12);
+        for ch in "second".chars() {
+            press(&mut switch_ed, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut switch_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            switch_ed.tabs[0].document.source(),
+            "1. first\n2. second\n3. "
+        );
     }
 }

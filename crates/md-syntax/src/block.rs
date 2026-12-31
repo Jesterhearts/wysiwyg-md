@@ -377,6 +377,7 @@ enum OpenBlock {
         last_end: usize,
         kind: ListKind,
         tight: bool,
+        all_after_first_are_one: bool,
         saw_blank_between_items: Option<usize>,
         items: Vec<ListItem>,
     },
@@ -1395,6 +1396,7 @@ impl<'a> BlockParser<'a> {
             last_end: start,
             kind,
             tight: true,
+            all_after_first_are_one: true,
             saw_blank_between_items: None,
             items: Vec::new(),
         });
@@ -1623,6 +1625,7 @@ impl<'a> BlockParser<'a> {
                 if let Some(OpenBlock::List {
                     items,
                     tight,
+                    all_after_first_are_one,
                     saw_blank_between_items,
                     last_end: list_end,
                     ..
@@ -1634,6 +1637,10 @@ impl<'a> BlockParser<'a> {
                     if let Some(blank_start) = saw_blank_line {
                         saw_blank_between_items.get_or_insert(blank_start);
                     }
+                    if !items.is_empty() && !matches!(item_kind, ListKind::Ordered { start: 1, .. })
+                    {
+                        *all_after_first_are_one = false;
+                    }
                     *list_end = (*list_end).max(item.range.end());
                     items.push(item);
                 }
@@ -1643,6 +1650,7 @@ impl<'a> BlockParser<'a> {
                 last_end,
                 kind,
                 tight,
+                all_after_first_are_one,
                 saw_blank_between_items,
                 items,
             } => {
@@ -1651,10 +1659,24 @@ impl<'a> BlockParser<'a> {
                     .map(|i| i.range.end())
                     .unwrap_or(last_end)
                     .max(start);
+                let auto_numbered = matches!(
+                    kind,
+                    ListKind::Ordered { start, .. }
+                        if line_chain::ordered_list_uses_auto_number(
+                            start,
+                            items.len(),
+                            || all_after_first_are_one,
+                        )
+                );
                 self.push_block_to_tip(
                     Block {
                         range: TextRange::new(start, end),
-                        kind: BlockKind::List { kind, tight, items },
+                        kind: BlockKind::List {
+                            kind,
+                            tight,
+                            auto_numbered,
+                            items,
+                        },
                     },
                     saw_blank_between_items,
                 );
@@ -2095,7 +2117,10 @@ mod tests {
         assert_eq!(alert.marker.slice(src), "[!WARNING]");
         assert_eq!(children.len(), 1);
 
-        let BlockKind::List { kind, tight, items } = &doc.blocks[1].kind else {
+        let BlockKind::List {
+            kind, tight, items, ..
+        } = &doc.blocks[1].kind
+        else {
             panic!("expected list");
         };
         assert_eq!(*kind, ListKind::Bullet { marker: b'-' });

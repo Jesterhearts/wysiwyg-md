@@ -195,11 +195,13 @@ impl Validator<'_> {
                     kind: ka,
                     tight: ta,
                     items: ia,
+                    ..
                 },
                 BlockKind::List {
                     kind: kb,
                     tight: tb,
                     items: ib,
+                    ..
                 },
             ) => {
                 let start_a = match ka {

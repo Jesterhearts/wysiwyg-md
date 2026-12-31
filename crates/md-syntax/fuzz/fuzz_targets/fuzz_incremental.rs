@@ -79,7 +79,12 @@ fn expected_windowed_blocks(
             continue;
         }
         match &block.kind {
-            BlockKind::List { kind, tight, items } => {
+            BlockKind::List {
+                kind,
+                tight,
+                auto_numbered,
+                items,
+            } => {
                 let mut visible = Vec::new();
                 let mut first_idx = None;
                 for (idx, item) in items.iter().enumerate() {
@@ -105,6 +110,7 @@ fn expected_windowed_blocks(
                         kind: BlockKind::List {
                             kind: shifted_kind,
                             tight: *tight,
+                            auto_numbered: *auto_numbered,
                             items: visible,
                         },
                     });

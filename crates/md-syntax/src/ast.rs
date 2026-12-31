@@ -666,6 +666,9 @@ pub enum BlockKind {
     List {
         kind: ListKind,
         tight: bool,
+        /// True when an ordered list uses repeated `1.` / `1)` auto-numbering
+        /// (including single-item ordered lists starting at `1`).
+        auto_numbered: bool,
         items: Vec<ListItem>,
     },
     CodeBlock {
@@ -1072,6 +1075,7 @@ mod tests {
                     kind: BlockKind::List {
                         kind: ListKind::Bullet { marker: b'-' },
                         tight: true,
+                        auto_numbered: false,
                         items: vec![ListItem {
                             range: TextRange::new(0, 1),
                             marker: TextRange::new(0, 1),

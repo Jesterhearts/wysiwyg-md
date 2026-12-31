@@ -54,8 +54,12 @@ pub struct LineContainerChain {
     /// `containers`.
     pub list_item_container_prefix: Option<ListContainerPrefix>,
     /// Exact line prefix to start the next sibling of the innermost active list
-    /// item on a new line (for example `"- "`, `"2. "`, `"- [ ] "`, `"> 2. "`),
-    /// present whenever a list item is active in `containers`.
+    /// item on a new line (for example `"- "`, `"1. "`, `"3. "`, `"- [ ] "`,
+    /// `"> 1. "`), present whenever a list item is active in `containers`.
+    ///
+    /// Ordered lists repeat the `1.` / `1)` (or zero-padded `01.`) auto-number
+    /// marker when the list uses auto-numbering (including single-item lists
+    /// starting at `1`), and increment the current item's number otherwise.
     pub next_list_item_prefix: Option<String>,
     /// Preceding or enclosing list items at the same blockquote depth, ordered
     /// from outermost to innermost, for computing list indent/outdent steps.
@@ -225,6 +229,47 @@ pub struct ListIndentGuide {
     pub content_indent_cols: usize,
 }
 
+/// Numbering style for continuing an ordered list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderedAutoNumber {
+    /// Increment the current item's marker number.
+    Increment,
+    /// Repeat the auto-number marker (for example `1.`, `1)`, or `01.`).
+    ///
+    /// When the current item already has number `1`, its own marker is reused.
+    /// Otherwise (on item 0 of a custom-start auto-numbered list such as
+    /// `10. a\n01. b`), `fallback_marker` supplies item 1's marker span.
+    RepeatOne { fallback_marker: Option<TextRange> },
+}
+
+impl OrderedAutoNumber {
+    pub(crate) const fn is_repeat_one(self) -> bool {
+        matches!(self, Self::RepeatOne { .. })
+    }
+}
+
+/// Decides whether an ordered list uses repeated `1.` / `1)` auto-numbering.
+///
+/// Single-item lists starting at `1` assume auto-numbering. Multi-item lists
+/// use auto-numbering when every item after the first has number `1`, except a
+/// two-item list starting at `0` (`0.`, `1.`), which is treated as sequential.
+pub(crate) fn ordered_list_uses_auto_number(
+    start: u64,
+    item_count: usize,
+    all_after_first_are_one: impl FnOnce() -> bool,
+) -> bool {
+    if item_count == 0 {
+        return false;
+    }
+    if item_count == 1 {
+        return start == 1;
+    }
+    if item_count == 2 && start == 0 {
+        return false;
+    }
+    all_after_first_are_one()
+}
+
 /// Zero-copy view over a borrowed block slice or single top-level list item
 /// chunk, with all AST ranges shifted by `base_offset`.
 #[derive(Clone, Copy)]
@@ -238,6 +283,7 @@ pub(crate) enum BlockView<'a> {
         kind: ListKind,
         item: &'a ListItem,
         base_offset: usize,
+        auto_number: OrderedAutoNumber,
     },
 }
 
@@ -339,6 +385,14 @@ pub fn line_container_chain_with_options(
     resolve_line_container_chain(&source, view, line, options, None, || view)
 }
 
+#[derive(Clone, Copy)]
+struct InnermostList {
+    kind: ListKind,
+    head: ListItemHead,
+    ancestor_len: usize,
+    auto_number: OrderedAutoNumber,
+}
+
 struct LineWalkState<'a> {
     containers: Vec<LineContainer>,
     raw_ancestors: Vec<RawAncestor<'a>>,
@@ -346,9 +400,8 @@ struct LineWalkState<'a> {
     indent_guides: Vec<ListIndentGuide>,
     /// `(resolved_item, raw_head, ancestor_prefix_len)` for `previous_sibling`.
     previous_sibling: Option<(LineListItem, ListItemHead, usize)>,
-    /// `(kind, raw_head, ancestor_prefix_len)` for the innermost active list
-    /// item.
-    innermost_list: Option<(ListKind, ListItemHead, usize)>,
+    /// Active innermost list item and its numbering mode.
+    innermost_list: Option<InnermostList>,
     leading_quote_end: usize,
     leading_quote_marker: Option<TextRange>,
     started_list_on_line: bool,
@@ -373,6 +426,7 @@ fn step_into_list_item<'a>(
     base_offset: usize,
     prev_guide_head: Option<ListItemHead>,
     prev_sibling_head: Option<(ListKind, ListItemHead)>,
+    auto_number: OrderedAutoNumber,
 ) -> &'a [Block] {
     let item_head = ListItemHead::from_shifted(item, base_offset);
     let started_here =
@@ -437,7 +491,12 @@ fn step_into_list_item<'a>(
         prefix_end,
         kind: LineContainerKind::ListItem(built),
     });
-    state.innermost_list = Some((kind, item_head, ancestor_len));
+    state.innermost_list = Some(InnermostList {
+        kind,
+        head: item_head,
+        ancestor_len,
+        auto_number,
+    });
     state.innermost_list_owner = true;
     state.ancestor_cols += item_head.indent_cols;
     state.raw_ancestors.push(RawAncestor::ListItem {
@@ -488,6 +547,7 @@ pub(crate) fn resolve_line_container_chain<'a>(
             kind,
             item,
             base_offset,
+            auto_number,
         } => {
             let start = item.range.start() + base_offset;
             let end = item.range.end() + base_offset;
@@ -512,6 +572,7 @@ pub(crate) fn resolve_line_container_chain<'a>(
                     base_offset,
                     prev_guide,
                     prev_sibling,
+                    auto_number,
                 );
                 (children, base_offset)
             } else {
@@ -568,7 +629,12 @@ pub(crate) fn resolve_line_container_chain<'a>(
                 });
                 cur_blocks = children;
             }
-            BlockKind::List { kind, items, .. } => {
+            BlockKind::List {
+                kind,
+                auto_numbered,
+                items,
+                ..
+            } => {
                 let Some(item_idx) = items
                     .partition_point(|it| it.range.start() + base_offset <= line_end)
                     .checked_sub(1)
@@ -631,6 +697,8 @@ pub(crate) fn resolve_line_container_chain<'a>(
                 let prev_guide = prev_item.map(|(_, head, _)| head);
                 let prev_sibling =
                     prev_item.and_then(|(k, head, same_list)| same_list.then_some((k, head)));
+                let auto_number =
+                    resolve_block_list_auto_number(*kind, *auto_numbered, items, base_offset);
                 cur_blocks = step_into_list_item(
                     &mut state,
                     source,
@@ -641,6 +709,7 @@ pub(crate) fn resolve_line_container_chain<'a>(
                     base_offset,
                     prev_guide,
                     prev_sibling,
+                    auto_number,
                 );
             }
             BlockKind::FootnoteDefinition {
@@ -756,15 +825,22 @@ pub(crate) fn resolve_line_container_chain<'a>(
         None => (None, None),
     };
     let (list_item_container_prefix, next_list_item_prefix) = match state.innermost_list {
-        Some((kind, head, ancestor_len)) => {
-            let before_marker =
-                build_item_continuation_prefix(source, &state.raw_ancestors[..ancestor_len], head)
-                    .before_marker;
+        Some(innermost) => {
+            let before_marker = build_item_continuation_prefix(
+                source,
+                &state.raw_ancestors[..innermost.ancestor_len],
+                innermost.head,
+            )
+            .before_marker;
             let container_prefix = build_list_container_prefix(&before_marker);
             let mut next = before_marker;
-            if let Some(next_marker) =
-                next_list_marker(source, head.marker, kind, head.task.is_some())
-            {
+            if let Some(next_marker) = next_list_marker(
+                source,
+                innermost.head.marker,
+                innermost.kind,
+                innermost.head.task.is_some(),
+                innermost.auto_number,
+            ) {
                 next.push_str(&next_marker);
             }
             (Some(container_prefix), Some(next))
@@ -1320,11 +1396,30 @@ fn push_ancestor_continuation_prefix(
     }
 }
 
+fn resolve_block_list_auto_number(
+    kind: ListKind,
+    auto_numbered: bool,
+    items: &[ListItem],
+    base_offset: usize,
+) -> OrderedAutoNumber {
+    let ListKind::Ordered { start, .. } = kind else {
+        return OrderedAutoNumber::Increment;
+    };
+    if !auto_numbered {
+        return OrderedAutoNumber::Increment;
+    }
+    let fallback_marker = (start != 1)
+        .then(|| items.get(1).map(|it| it.marker.offset_by(base_offset)))
+        .flatten();
+    OrderedAutoNumber::RepeatOne { fallback_marker }
+}
+
 fn next_list_marker(
     source: &dyn TextSource,
     marker: TextRange,
     kind: ListKind,
     is_task: bool,
+    auto_number: OrderedAutoNumber,
 ) -> Option<String> {
     if marker.is_empty() || marker.end() > source.byte_len() {
         return None;
@@ -1340,8 +1435,24 @@ fn next_list_marker(
             let marker_text = source.slice_range(marker);
             let digits = marker_text.strip_suffix(delimiter as char)?;
             let num: u64 = digits.parse().ok()?;
-            let next_num = num.saturating_add(1).min(MAX_ORDERED_LIST_NUMBER);
-            format!("{next_num}{}{ws_char}", delimiter as char)
+            match auto_number {
+                OrderedAutoNumber::RepeatOne { fallback_marker } => {
+                    if num == 1 {
+                        format!("{marker_text}{ws_char}")
+                    } else if let Some(fb) = fallback_marker
+                        && !fb.is_empty()
+                        && fb.end() <= source.byte_len()
+                    {
+                        format!("{}{ws_char}", source.slice_range(fb))
+                    } else {
+                        format!("1{}{ws_char}", delimiter as char)
+                    }
+                }
+                OrderedAutoNumber::Increment => {
+                    let next_num = num.saturating_add(1).min(MAX_ORDERED_LIST_NUMBER);
+                    format!("{next_num}{}{ws_char}", delimiter as char)
+                }
+            }
         }
     };
     if is_task {

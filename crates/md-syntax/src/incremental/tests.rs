@@ -3240,7 +3240,9 @@ fn per_item_list_leaves_preserve_locality_caches_windowing_and_tightness() {
     assert_eq!(win_blocks.len(), 1);
     assert!(c_win.sliced() <= 512, "window sliced {}", c_win.sliced());
     match &win_blocks[0].kind {
-        BlockKind::List { kind, tight, items } => {
+        BlockKind::List {
+            kind, tight, items, ..
+        } => {
             assert_eq!(
                 *kind,
                 crate::ast::ListKind::Ordered {
@@ -3515,7 +3517,12 @@ fn blocks_in_range_windowed_interior_and_boundary_list_runs() {
                 continue;
             }
             match &block.kind {
-                BlockKind::List { kind, tight, items } => {
+                BlockKind::List {
+                    kind,
+                    tight,
+                    auto_numbered,
+                    items,
+                } => {
                     let mut vis = Vec::new();
                     let mut first_idx = None;
                     for (idx, item) in items.iter().enumerate() {
@@ -3545,6 +3552,7 @@ fn blocks_in_range_windowed_interior_and_boundary_list_runs() {
                             kind: BlockKind::List {
                                 kind: shifted_kind,
                                 tight: *tight,
+                                auto_numbered: *auto_numbered,
                                 items: vis,
                             },
                         });
@@ -4272,4 +4280,162 @@ fn line_containers_resolves_chains_siblings_continuations_and_indent_guides() {
     assert!(a_parser.populated_caches.lock().unwrap().is_empty());
     assert!(b_parser.populated_caches.lock().unwrap().is_empty());
     assert!(bl_parser.populated_caches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn line_containers_ordered_auto_number_parity_incremental_updates_and_locality() {
+    let options = Options::extended();
+
+    // 1. Incremental and full-document `line_containers` agree on
+    //    `next_list_item_prefix` for every line of single-item, auto-numbered,
+    //    custom-start, sequential, mixed, loose, nested, quoted, and footnoted
+    //    ordered lists.
+    for (doc, expected_prefixes) in [
+        ("1. a", vec![Some("1. ")]),
+        ("1) a", vec![Some("1) ")]),
+        ("01. a", vec![Some("01. ")]),
+        ("2. a", vec![Some("3. ")]),
+        ("0. a", vec![Some("1. ")]),
+        ("1. a\n1. b", vec![Some("1. "), Some("1. ")]),
+        ("1) a\n1) b", vec![Some("1) "), Some("1) ")]),
+        ("1. a\n\n1. b", vec![Some("1. "), None, Some("1. ")]),
+        ("5. a\n1. b", vec![Some("1. "), Some("1. ")]),
+        ("10. a\n01. b", vec![Some("01. "), Some("01. ")]),
+        (
+            "0. a\n1. b\n1. c",
+            vec![Some("1. "), Some("1. "), Some("1. ")],
+        ),
+        ("0. a\n1. b", vec![Some("1. "), Some("2. ")]),
+        ("1. a\n2. b", vec![Some("2. "), Some("3. ")]),
+        (
+            "1. a\n1. b\n2. c",
+            vec![Some("2. "), Some("2. "), Some("3. ")],
+        ),
+        (
+            "1. a\n2. b\n1. c",
+            vec![Some("2. "), Some("3. "), Some("2. ")],
+        ),
+        (
+            "1. a\n2. b\n   1. sub",
+            vec![Some("2. "), Some("3. "), Some("   1. ")],
+        ),
+        ("> 1. a\n> 1. b", vec![Some("> 1. "), Some("> 1. ")]),
+        ("> 1. a\n> 2. b", vec![Some("> 2. "), Some("> 3. ")]),
+        (
+            "[^1]:\n    1. a\n    1. b",
+            vec![None, Some("    1. "), Some("    1. ")],
+        ),
+    ] {
+        let p = IncrementalParser::new(doc, options);
+        let full = crate::parse(doc, options);
+        let mut offset = 0usize;
+        for (line_idx, (raw, expected)) in doc.split('\n').zip(expected_prefixes).enumerate() {
+            let range = TextRange::new(offset, offset + raw.len());
+            let inc = p.line_containers(doc, range);
+            let batch = crate::line_container_chain(doc, &full.blocks, range);
+            assert_eq!(
+                inc, batch,
+                "incremental vs full mismatch on {doc:?} line {line_idx}"
+            );
+            assert_eq!(
+                inc.next_list_item_prefix.as_deref(),
+                expected,
+                "unexpected next_list_item_prefix on {doc:?} line {line_idx}"
+            );
+            offset += raw.len() + 1;
+        }
+    }
+
+    // 2. Incremental edits update the `SumTree` auto-number summary cleanly.
+    let mut text = String::from("1. a\n1. b\n1. c");
+    let mut inc_parser = IncrementalParser::new(&text, options);
+    let check_line0 = |p: &IncrementalParser, src: &str, expected: &str| {
+        let range = TextRange::new(0, 4);
+        let inc = p.line_containers(src, range);
+        let full = crate::parse(src, options);
+        let batch = crate::line_container_chain(src, &full.blocks, range);
+        assert_eq!(inc, batch);
+        assert_eq!(inc.next_list_item_prefix.as_deref(), Some(expected));
+    };
+    check_line0(&inc_parser, &text, "1. ");
+
+    // Change item 2 from `1.` to `2.` -> switches the list to incrementing.
+    text.replace_range(5..6, "2");
+    inc_parser.apply_edit(TextEdit::new(5..6, 1), &text);
+    check_line0(&inc_parser, &text, "2. ");
+
+    // Change item 2 back from `2.` to `1.` -> switches back to auto-numbering.
+    text.replace_range(5..6, "1");
+    inc_parser.apply_edit(TextEdit::new(5..6, 1), &text);
+    check_line0(&inc_parser, &text, "1. ");
+
+    // 3. Querying a large 200-item `1.` auto-numbered list (and custom-start
+    //    `10. ... / 01. ...` list) stays O(log N) without scanning sibling
+    //    items.
+    let mut auto_big = String::new();
+    for i in 1..=200 {
+        auto_big.push_str(&format!("1. item {i}\n"));
+    }
+    let ab_parser = IncrementalParser::new(&auto_big, options);
+    let last_start = auto_big.rfind("1. item 200").unwrap();
+    let last_end = auto_big.len() - 1;
+    let ab_counter = CountingSource::new(&auto_big);
+    let ab_chain = ab_parser.line_containers(&ab_counter, TextRange::new(last_start, last_end));
+    assert_eq!(ab_chain.next_list_item_prefix.as_deref(), Some("1. "));
+    assert!(
+        ab_counter.sliced() < 64,
+        "200-item `1.` list query should stay local, read {} bytes",
+        ab_counter.sliced()
+    );
+
+    let mut custom_big = String::from("10. item 1\n");
+    for i in 2..=200 {
+        custom_big.push_str(&format!("01. item {i}\n"));
+    }
+    let cb_parser = IncrementalParser::new(&custom_big, options);
+    let cb_counter = CountingSource::new(&custom_big);
+    let cb_chain = cb_parser.line_containers(&cb_counter, TextRange::new(0, 10));
+    assert_eq!(cb_chain.next_list_item_prefix.as_deref(), Some("01. "));
+    assert!(
+        cb_counter.sliced() < 64,
+        "200-item custom-start auto-number query should stay local, read {} bytes",
+        cb_counter.sliced()
+    );
+
+    // 4. Nested and blockquoted 200-item `1.` auto-numbered lists also stay
+    //    O(1) in source reads per queried line without rescanning sibling
+    //    markers.
+    let mut quoted_big = String::new();
+    for i in 1..=200 {
+        quoted_big.push_str(&format!("> 1. item {i}\n"));
+    }
+    let qb_parser = IncrementalParser::new(&quoted_big, options);
+    let qb_last_start = quoted_big.rfind("> 1. item 200").unwrap();
+    let qb_last_end = quoted_big.len() - 1;
+    let qb_counter = CountingSource::new(&quoted_big);
+    let qb_chain =
+        qb_parser.line_containers(&qb_counter, TextRange::new(qb_last_start, qb_last_end));
+    assert_eq!(qb_chain.next_list_item_prefix.as_deref(), Some("> 1. "));
+    assert!(
+        qb_counter.sliced() < 64,
+        "200-item blockquoted `1.` list query should not rescan siblings, read {} bytes",
+        qb_counter.sliced()
+    );
+
+    let mut nested_big = String::from("- root\n");
+    for i in 1..=200 {
+        nested_big.push_str(&format!("  1. item {i}\n"));
+    }
+    let nb_parser = IncrementalParser::new(&nested_big, options);
+    let nb_last_start = nested_big.rfind("  1. item 200").unwrap();
+    let nb_last_end = nested_big.len() - 1;
+    let nb_counter = CountingSource::new(&nested_big);
+    let nb_chain =
+        nb_parser.line_containers(&nb_counter, TextRange::new(nb_last_start, nb_last_end));
+    assert_eq!(nb_chain.next_list_item_prefix.as_deref(), Some("  1. "));
+    assert!(
+        nb_counter.sliced() < 64,
+        "200-item nested `1.` list query should not rescan siblings, read {} bytes",
+        nb_counter.sliced()
+    );
 }

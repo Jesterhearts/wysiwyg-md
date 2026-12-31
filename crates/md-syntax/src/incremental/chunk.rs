@@ -897,6 +897,9 @@ pub(super) struct ChunkSummary {
     /// True iff any `Chunk::ListItem` in this subtree has
     /// `ended_with_internal_trailing_blank`.
     pub(super) any_item_ended_with_blank: bool,
+    /// True iff any `Chunk::ListItem` in this subtree is not an ordered list
+    /// item with marker number `1`.
+    pub(super) any_item_not_numbered_one: bool,
     pub(super) has_link_defs: bool,
     pub(super) has_footnote_defs: bool,
     /// True iff any `Chunk::Blank` in this subtree ends with a line ending.
@@ -963,6 +966,7 @@ impl Default for ChunkSummary {
             list_family_mask: 0,
             any_item_internal_blank: false,
             any_item_ended_with_blank: false,
+            any_item_not_numbered_one: false,
             has_link_defs: false,
             has_footnote_defs: false,
             has_line_end_blank: false,
@@ -1027,6 +1031,8 @@ impl Summary for ChunkSummary {
             any_item_internal_blank: self.any_item_internal_blank || other.any_item_internal_blank,
             any_item_ended_with_blank: self.any_item_ended_with_blank
                 || other.any_item_ended_with_blank,
+            any_item_not_numbered_one: self.any_item_not_numbered_one
+                || other.any_item_not_numbered_one,
             has_link_defs: self.has_link_defs || other.has_link_defs,
             has_footnote_defs: self.has_footnote_defs || other.has_footnote_defs,
             has_line_end_blank: self.has_line_end_blank || other.has_line_end_blank,
@@ -1052,6 +1058,7 @@ impl Item for Chunk {
                 list_family_mask: 0,
                 any_item_internal_blank: false,
                 any_item_ended_with_blank: false,
+                any_item_not_numbered_one: false,
                 has_link_defs: !b.green.link_defs.is_empty(),
                 has_footnote_defs: !b.green.footnote_defs.is_empty(),
                 has_line_end_blank: false,
@@ -1077,6 +1084,10 @@ impl Item for Chunk {
                     list_family_mask: family.bit(),
                     any_item_internal_blank: it.has_internal_blank,
                     any_item_ended_with_blank: it.ended_with_internal_trailing_blank,
+                    any_item_not_numbered_one: !matches!(
+                        it.list_kind,
+                        ListKind::Ordered { start: 1, .. }
+                    ),
                     has_link_defs: !it.green.link_defs.is_empty(),
                     has_footnote_defs: !it.green.footnote_defs.is_empty(),
                     has_line_end_blank: false,
@@ -1097,6 +1108,7 @@ impl Item for Chunk {
                     list_family_mask: 0,
                     any_item_internal_blank: false,
                     any_item_ended_with_blank: false,
+                    any_item_not_numbered_one: false,
                     has_link_defs: false,
                     has_footnote_defs: false,
                     has_line_end_blank: line_end,

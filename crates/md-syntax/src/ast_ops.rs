@@ -683,15 +683,17 @@ fn block_kind_eq_step<'a>(
             BlockKind::List {
                 kind: k1,
                 tight: t1,
+                auto_numbered: a1,
                 items: i1,
             },
             BlockKind::List {
                 kind: k2,
                 tight: t2,
+                auto_numbered: a2,
                 items: i2,
             },
         ) => {
-            if k1 != k2 || t1 != t2 || i1.len() != i2.len() {
+            if k1 != k2 || t1 != t2 || a1 != a2 || i1.len() != i2.len() {
                 return false;
             }
             for (x, y) in i1.iter().zip(i2.iter()) {
@@ -1087,6 +1089,7 @@ enum BlockCloneFrame<'a> {
         range: TextRange,
         kind: ListKind,
         tight: bool,
+        auto_numbered: bool,
         remaining_items: slice::Iter<'a, ListItem>,
         built_items: Vec<ListItem>,
         active_item: Option<ListItemCloneState<'a>>,
@@ -1319,7 +1322,12 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
                 })
             }
         }
-        BlockKind::List { kind, tight, items } => {
+        BlockKind::List {
+            kind,
+            tight,
+            auto_numbered,
+            items,
+        } => {
             let mut remaining_items = items.iter();
             let mut built_items = Vec::with_capacity(items.len());
             let mut active_item = None;
@@ -1331,6 +1339,7 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
                         range,
                         kind: *kind,
                         tight: *tight,
+                        auto_numbered: *auto_numbered,
                         remaining_items,
                         built_items,
                         active_item,
@@ -1343,6 +1352,7 @@ fn clone_block_leaf_or_frame(block: &Block) -> CloneStep<Block, (BlockCloneFrame
                     kind: BlockKind::List {
                         kind: *kind,
                         tight: *tight,
+                        auto_numbered: *auto_numbered,
                         items: built_items,
                     },
                 })
@@ -1424,6 +1434,7 @@ fn finish_block_clone_frame(frame: BlockCloneFrame<'_>) -> Block {
             range,
             kind,
             tight,
+            auto_numbered,
             built_items,
             ..
         } => Block {
@@ -1431,6 +1442,7 @@ fn finish_block_clone_frame(frame: BlockCloneFrame<'_>) -> Block {
             kind: BlockKind::List {
                 kind,
                 tight,
+                auto_numbered,
                 items: built_items,
             },
         },
@@ -1790,8 +1802,17 @@ fn fmt_block_steps(
                         first: true,
                     });
                 }
-                BlockKind::List { kind, tight, items } => {
-                    write!(f, "List {{ kind: {kind:?}, tight: {tight:?}, items: [")?;
+                BlockKind::List {
+                    kind,
+                    tight,
+                    auto_numbered,
+                    items,
+                } => {
+                    write!(
+                        f,
+                        "List {{ kind: {kind:?}, tight: {tight:?}, auto_numbered: \
+                         {auto_numbered:?}, items: ["
+                    )?;
                     stack.push(BlockDebugStep::Text(" }"));
                     stack.push(BlockDebugStep::Items {
                         iter: items.iter(),

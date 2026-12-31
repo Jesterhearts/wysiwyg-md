@@ -187,6 +187,7 @@ struct ListRunInfo {
     tight: bool,
     item_index: usize,
     list_range: TextRange,
+    auto_number: crate::block::line_chain::OrderedAutoNumber,
 }
 
 /// Stateful incremental Markdown parser backed by a B-tree of immutable green
@@ -714,17 +715,28 @@ impl IncrementalParser {
             start: usize,
             end: usize,
             tight: bool,
+            all_after_first_are_one: bool,
             prev_ended_with_blank: bool,
             saw_blank_since_prev: bool,
             items: Vec<ListItem>,
         }
         let flush_list = |open: &mut Option<FullListBuilder>, out: &mut Vec<Block>| {
             if let Some(list) = open.take() {
+                let auto_numbered = matches!(
+                    list.kind,
+                    ListKind::Ordered { start, .. }
+                        if crate::block::line_chain::ordered_list_uses_auto_number(
+                            start,
+                            list.items.len(),
+                            || list.all_after_first_are_one,
+                        )
+                );
                 out.push(Block {
                     range: TextRange::new(list.start, list.end.max(list.start)),
                     kind: BlockKind::List {
                         kind: list.kind,
                         tight: list.tight,
+                        auto_numbered,
                         items: list.items,
                     },
                 });
@@ -758,6 +770,9 @@ impl IncrementalParser {
                         {
                             open.tight = false;
                         }
+                        if !matches!(item_chunk.list_kind, ListKind::Ordered { start: 1, .. }) {
+                            open.all_after_first_are_one = false;
+                        }
                         open.prev_ended_with_blank = item_chunk.ended_with_internal_trailing_blank;
                         open.saw_blank_since_prev = false;
                         open.end = item.range.end();
@@ -772,6 +787,7 @@ impl IncrementalParser {
                             start,
                             end,
                             tight: !item_chunk.has_internal_blank,
+                            all_after_first_are_one: true,
                             prev_ended_with_blank: item_chunk.ended_with_internal_trailing_blank,
                             saw_blank_since_prev: false,
                             items: vec![item],
@@ -972,6 +988,7 @@ impl IncrementalParser {
                     kind: BlockKind::List {
                         kind: info.list_kind,
                         tight: info.tight,
+                        auto_numbered: info.auto_number.is_repeat_one(),
                         items: Vec::new(),
                     },
                 });
@@ -1043,13 +1060,24 @@ impl IncrementalParser {
                 base_offset,
             },
             Chunk::ListItem(item_chunk) => {
-                let kind = self
-                    .list_run_info(idx)
-                    .map_or(item_chunk.list_kind, |info| info.list_kind);
+                let (kind, auto_number) = match self.list_run_info(idx) {
+                    Some(info) => (info.list_kind, info.auto_number),
+                    None => (
+                        item_chunk.list_kind,
+                        if matches!(item_chunk.list_kind, ListKind::Ordered { start: 1, .. }) {
+                            crate::block::line_chain::OrderedAutoNumber::RepeatOne {
+                                fallback_marker: None,
+                            }
+                        } else {
+                            crate::block::line_chain::OrderedAutoNumber::Increment
+                        },
+                    ),
+                };
                 crate::block::line_chain::BlockView::SingleListItem {
                     kind,
                     item: &item_chunk.green.item,
                     base_offset,
+                    auto_number,
                 }
             }
             Chunk::Blank(_) => crate::block::line_chain::BlockView::Empty,
@@ -1146,6 +1174,7 @@ impl IncrementalParser {
             first_item_kind: ListKind,
             may_extend_left: bool,
             loose_in_window: bool,
+            all_after_first_are_one: bool,
             last_item_ended_with_blank: bool,
             saw_line_end_blank_since_last_item: bool,
             start: usize,
@@ -1156,8 +1185,18 @@ impl IncrementalParser {
                           terminated_in_window: bool,
                           out: &mut Vec<Block>| {
             if let Some(list) = open.take() {
-                let (kind, tight) = if !list.may_extend_left && terminated_in_window {
-                    (list.first_item_kind, !list.loose_in_window)
+                let (kind, tight, auto_numbered) = if !list.may_extend_left && terminated_in_window
+                {
+                    let auto_numbered = matches!(
+                        list.first_item_kind,
+                        ListKind::Ordered { start, .. }
+                            if crate::block::line_chain::ordered_list_uses_auto_number(
+                                start,
+                                list.items.len(),
+                                || list.all_after_first_are_one,
+                            )
+                    );
+                    (list.first_item_kind, !list.loose_in_window, auto_numbered)
                 } else {
                     let info = self
                         .list_run_info(list.first_vis_idx)
@@ -1169,13 +1208,14 @@ impl IncrementalParser {
                             delimiter,
                         },
                     };
-                    (windowed_kind, info.tight)
+                    (windowed_kind, info.tight, info.auto_number.is_repeat_one())
                 };
                 out.push(Block {
                     range: TextRange::new(list.start, list.end.max(list.start)),
                     kind: BlockKind::List {
                         kind,
                         tight,
+                        auto_numbered,
                         items: list.items,
                     },
                 });
@@ -1228,6 +1268,9 @@ impl IncrementalParser {
                         {
                             open.loose_in_window = true;
                         }
+                        if !matches!(item_chunk.list_kind, ListKind::Ordered { start: 1, .. }) {
+                            open.all_after_first_are_one = false;
+                        }
                         open.last_item_ended_with_blank =
                             item_chunk.ended_with_internal_trailing_blank;
                         open.saw_line_end_blank_since_last_item = false;
@@ -1247,6 +1290,7 @@ impl IncrementalParser {
                             first_item_kind: item_chunk.list_kind,
                             may_extend_left,
                             loose_in_window: item_chunk.has_internal_blank,
+                            all_after_first_are_one: true,
                             last_item_ended_with_blank: item_chunk
                                 .ended_with_internal_trailing_blank,
                             saw_line_end_blank_since_last_item: false,
@@ -1318,12 +1362,48 @@ impl IncrementalParser {
         let item_index = self.chunks.summary_of_range(run_start..idx).list_item_count;
         let start = first_prefix.byte_len + first_item.green.item.range.start();
         let end = last_prefix.byte_len + last_item.green.item.range.end();
+        let auto_number = match first_item.list_kind {
+            ListKind::Bullet { .. } => crate::block::line_chain::OrderedAutoNumber::Increment,
+            ListKind::Ordered { start, .. } => {
+                let uses_auto_number = crate::block::line_chain::ordered_list_uses_auto_number(
+                    start,
+                    full_run.list_item_count,
+                    || {
+                        !self
+                            .chunks
+                            .summary_of_range(run_start + 1..last_item_idx + 1)
+                            .any_item_not_numbered_one
+                    },
+                );
+                if !uses_auto_number {
+                    crate::block::line_chain::OrderedAutoNumber::Increment
+                } else {
+                    let fallback_marker = if item_index == 0 && start != 1 {
+                        self.chunks
+                            .find_first_from(
+                                run_start + 1,
+                                |s| s.list_item_count > 0,
+                                Chunk::is_list_item,
+                            )
+                            .and_then(|(_, second_prefix, second_chunk)| {
+                                second_chunk.as_list_item().map(|second| {
+                                    second.green.item.marker.offset_by(second_prefix.byte_len)
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    crate::block::line_chain::OrderedAutoNumber::RepeatOne { fallback_marker }
+                }
+            }
+        };
 
         Some(ListRunInfo {
             list_kind: first_item.list_kind,
             tight: !loose,
             item_index,
             list_range: TextRange::new(start, end.max(start)),
+            auto_number,
         })
     }
 
@@ -2823,6 +2903,7 @@ fn take_blocks_before_resync(
             if let BlockKind::List {
                 kind,
                 tight,
+                auto_numbered,
                 ref mut items,
             } = block.kind
             {
@@ -2838,6 +2919,7 @@ fn take_blocks_before_resync(
                         kind: BlockKind::List {
                             kind,
                             tight,
+                            auto_numbered,
                             items: kept,
                         },
                     });

@@ -255,7 +255,9 @@ lazy continuation
     assert_eq!(tree.blocks.len(), 5);
 
     match &tree.blocks[0].kind {
-        BlockKind::List { kind, tight, items } => {
+        BlockKind::List {
+            kind, tight, items, ..
+        } => {
             assert_eq!(*kind, ListKind::Bullet { marker: b'-' });
             assert!(*tight);
             assert_eq!(items.len(), 2);
@@ -264,7 +266,9 @@ lazy continuation
     }
 
     match &tree.blocks[1].kind {
-        BlockKind::List { kind, tight, items } => {
+        BlockKind::List {
+            kind, tight, items, ..
+        } => {
             assert_eq!(*kind, ListKind::Bullet { marker: b'*' });
             assert!(*tight);
             assert_eq!(items.len(), 1);
@@ -273,7 +277,9 @@ lazy continuation
     }
 
     match &tree.blocks[2].kind {
-        BlockKind::List { kind, tight, items } => {
+        BlockKind::List {
+            kind, tight, items, ..
+        } => {
             assert_eq!(
                 *kind,
                 ListKind::Ordered {
