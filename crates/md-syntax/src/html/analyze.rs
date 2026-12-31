@@ -253,21 +253,6 @@ pub struct HtmlDocument {
     /// Sorted, non-overlapping source intervals wrapped by an enclosing
     /// `<a href="...">` tag, sharing the anchor's `Arc<str>` URL target.
     pub link_wraps: Vec<(TextRange, Arc<str>)>,
-    /// True when HTML state (`<!--`, CDATA, raw-text elements, `<code>`,
-    /// `<kbd>`, `<pre>`, `<a href=...>`, `<details>`, or `<summary>`) stays
-    /// open across any top-level block boundary (including top-level list item
-    /// boundaries) or remains open at the end of the analyzed blocks.
-    pub has_cross_block_html: bool,
-    /// True when a matched HTML block container (`<p>`, `<div>`, `<center>`,
-    /// etc.) spans multiple top-level blocks. Kept separate from
-    /// [`Self::has_cross_block_html`] so callers that do not render containers
-    /// do not fall back to full-document mode on cross-block containers.
-    pub has_cross_block_container: bool,
-    /// True when any container tag (`<p>`, `<div>`, `<center>`, etc.) remained
-    /// unclosed at the end of the analyzed blocks or had an unmatched closing
-    /// tag, allowing incremental callers to detect newly paired cross-block
-    /// containers without forcing full-document mode on unmatched tags.
-    pub has_unmatched_container_tag: bool,
 }
 
 impl HtmlDocument {
@@ -371,7 +356,6 @@ pub(super) fn visit_inline_html_region(
         }
     }
     scanner.clear_local_elements();
-    scanner.break_delimiter_run();
 }
 
 fn contains_offset(

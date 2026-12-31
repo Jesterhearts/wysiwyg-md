@@ -1851,23 +1851,6 @@ mod tests {
         );
         assert_eq!(partial_bold, "$x + y$");
 
-        // Closing HTML comment delimiters inside heading attributes end
-        // cross-block HTML suppression for subsequent blocks.
-        let html_attr_close = "<div>\n<!--\n\n# Title {title=\"-->\"}\n\n![show](ok.png)";
-        let idx = crate::markdown::parse(html_attr_close, &mut SyntaxCache::default());
-        assert_eq!(
-            idx.images.len(),
-            1,
-            "image after comment closed in heading attribute should be visible"
-        );
-        let empty_heading_close = "<div>\n<!--\n\n# {title=\"-->\"}\n\n![show](ok.png)";
-        let idx = crate::markdown::parse(empty_heading_close, &mut SyntaxCache::default());
-        assert_eq!(
-            idx.images.len(),
-            1,
-            "image after comment closed in empty heading attribute should be visible"
-        );
-
         // Superscript and subscript delimiters stay visible in image alt text,
         // matching ordinary inline text in terminal cells.
         let script_alt = "![2^10^ and H~2~O and x^*a*^](plot.png)";

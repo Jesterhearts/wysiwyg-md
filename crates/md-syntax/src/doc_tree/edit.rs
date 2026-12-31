@@ -20,9 +20,7 @@
 //! slots in `O(log R + dirty_rows)`.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use super::ContentFlags;
@@ -250,8 +248,6 @@ pub(crate) fn apply_edit_arc(
             extra_link_defs: old_tree.ctx.extra_link_defs.clone(),
             extra_footnote_defs: old_tree.ctx.extra_footnote_defs.clone(),
             html_doc: OnceLock::new(),
-            cross_block_index: OnceLock::new(),
-            large_local_html_blocks: Mutex::new(HashMap::new()),
         });
         let block_count = old_tree.block_count();
         return (
@@ -1726,8 +1722,6 @@ fn build_updated_context(
             extra_link_defs: old_tree.ctx.extra_link_defs.clone(),
             extra_footnote_defs: old_tree.ctx.extra_footnote_defs.clone(),
             html_doc: OnceLock::new(),
-            cross_block_index: OnceLock::new(),
-            large_local_html_blocks: Mutex::new(HashMap::new()),
         });
         return (ctx, false);
     }
@@ -1753,8 +1747,6 @@ fn build_updated_context(
         extra_link_defs: old_tree.ctx.extra_link_defs.clone(),
         extra_footnote_defs: old_tree.ctx.extra_footnote_defs.clone(),
         html_doc: OnceLock::new(),
-        cross_block_index: OnceLock::new(),
-        large_local_html_blocks: Mutex::new(HashMap::new()),
     });
     (ctx, !semantic_same)
 }

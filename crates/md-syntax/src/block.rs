@@ -96,7 +96,6 @@ use crate::doc_tree::green::has_bare_cr_in_bytes;
 use crate::doc_tree::green::line_start_for_offset;
 use crate::doc_tree::green::rel_range;
 use crate::doc_tree::green::scan_html_flags;
-use crate::doc_tree::green::scan_suppression_close_flags;
 use crate::doc_tree::green::table_row_bare_cr_meta;
 use crate::options::Options;
 use crate::span::TextRange;
@@ -1483,7 +1482,6 @@ impl<'a> BlockParser<'a> {
         let start = def.range.start();
         let end = def.range.end();
         let byte_len = end - start;
-        let raw_bytes = &self.source.as_bytes()[start..end];
         if start != 0 {
             let delta = isize::try_from(start)
                 .expect("link def start fits in isize")
@@ -1496,7 +1494,7 @@ impl<'a> BlockParser<'a> {
             node: Arc::new(GreenNode {
                 id: NodeId::fresh(),
                 byte_len,
-                flags: ContentFlags::LINK_DEF.union(scan_suppression_close_flags(raw_bytes)),
+                flags: ContentFlags::LINK_DEF,
                 kind: GreenKind::LinkDefinition(Box::new(def)),
             }),
         };
@@ -1873,15 +1871,13 @@ impl<'a> BlockParser<'a> {
                         .expect("negated block start fits in isize");
                     code_lines.shift(delta);
                 }
-                let raw_bytes = &self.source.as_bytes()[start..end];
                 self.push_slot_to_tip(
                     ParsedSlot {
                         start,
                         node: Arc::new(GreenNode {
                             id: NodeId::fresh(),
                             byte_len: end - start,
-                            flags: ContentFlags::CODE_BLOCK
-                                .union(scan_suppression_close_flags(raw_bytes)),
+                            flags: ContentFlags::CODE_BLOCK,
                             kind: GreenKind::CodeBlock(Box::new(GreenCodeBlock {
                                 kind: CodeBlockKind::Fenced {
                                     fence_char,
@@ -1914,15 +1910,13 @@ impl<'a> BlockParser<'a> {
                         .expect("negated block start fits in isize");
                     code_lines.shift(delta);
                 }
-                let raw_bytes = &self.source.as_bytes()[start..end];
                 self.push_slot_to_tip(
                     ParsedSlot {
                         start,
                         node: Arc::new(GreenNode {
                             id: NodeId::fresh(),
                             byte_len: end - start,
-                            flags: ContentFlags::CODE_BLOCK
-                                .union(scan_suppression_close_flags(raw_bytes)),
+                            flags: ContentFlags::CODE_BLOCK,
                             kind: GreenKind::CodeBlock(Box::new(GreenCodeBlock {
                                 kind: CodeBlockKind::Indented,
                                 lines: code_lines,

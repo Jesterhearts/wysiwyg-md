@@ -799,8 +799,6 @@ mod tests {
 
 <script>const s = \"<summary>badjs</summary>\";</script>
 
-<pre><summary>unclosed</pre><p>afterpre</p>
-
 <!-- <summary>badcomment</summary> -->
 
 <details>

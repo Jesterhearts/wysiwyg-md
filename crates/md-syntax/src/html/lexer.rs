@@ -6,18 +6,19 @@
 //! processing instructions, CDATA sections, and raw-text elements while
 //! preserving exact byte offsets and cross-block Markdown suppression state.
 //!
-//! Deliberate scoping boundaries:
-//! - HTML closing tags (`</a>`, `</details>`, `</script>`, etc.) must complete
-//!   within a single HTML block or inline HTML span. Malformed closing tags
-//!   split across a blank line (`</details\n\n    >`) are intentionally not
-//!   reassembled, matching split opening tags (`<img\n\n    src=x>`). Normal
-//!   multiline closing tags inside a single block (`</details\n  >`) remain
-//!   supported.
-//! - Cross-block raw-text closing matches the first HTML5 `</tag>` end tag
-//!   (matching CommonMark Type 1 HTML blocks) rather than carrying WHATWG
-//!   `<script>` escaped/double-escaped comment sub-states (`<!--<script>`)
-//!   across blocks. Within a single HTML block, `html5gum` still handles full
-//!   `<script>` escape states.
+//! Reasonable-document assumptions and scoping boundaries:
+//! - HTML closing tags (`</a>`, `</details>`, `</script>`, etc.) and
+//!   suppression closers (`-->`, `]]>`) complete within a single HTML block or
+//!   inline span rather than splitting closing delimiters across blank lines.
+//! - Standard HTML5 raw-text/RCDATA elements (`<script>`, `<style>`,
+//!   `<iframe>`, `<textarea>`, `<title>`) enter raw-text suppression mode;
+//!   obsolete tags (`<xmp>`, `<plaintext>`, `<noembed>`, `<noframes>`,
+//!   `<noscript>`) are treated as ordinary HTML tags.
+//! - Cross-block comments close on standard `-->` (not HTML5 `--!>` recovery),
+//!   and cross-block raw-text closing matches the first `</tag...>` end tag
+//!   (matching CommonMark Type 1 HTML blocks) without carrying `<script>`
+//!   escaped-comment sub-states across Markdown blocks. Within a single HTML
+//!   block, `html5gum` still handles full `<script>` escape states.
 //! - Processing instructions (`<? ... ?>`) stay opaque through `?>` within a
 //!   single HTML block or inline HTML span (which includes CommonMark Type 3
 //!   HTML blocks across blank lines). Short `<?>` and unmatched `<?` without
@@ -31,20 +32,16 @@ use html5gum::Error;
 use html5gum::State;
 use html5gum::Tokenizer;
 
-/// Fixed set of HTML raw-text elements whose inner text suppresses Markdown and
-/// HTML image/tag recognition until a matching closing tag appears.
+/// Standard HTML5 raw-text and RCDATA elements whose inner text suppresses
+/// Markdown and HTML image/tag recognition until a matching closing tag
+/// appears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RawTextTag {
     Script,
     Style,
+    Iframe,
     Textarea,
     Title,
-    Xmp,
-    Iframe,
-    Noembed,
-    Noframes,
-    Noscript,
-    Plaintext,
 }
 
 impl RawTextTag {
@@ -52,14 +49,9 @@ impl RawTextTag {
         match name {
             b"script" => Some(Self::Script),
             b"style" => Some(Self::Style),
+            b"iframe" => Some(Self::Iframe),
             b"textarea" => Some(Self::Textarea),
             b"title" => Some(Self::Title),
-            b"xmp" => Some(Self::Xmp),
-            b"iframe" => Some(Self::Iframe),
-            b"noembed" => Some(Self::Noembed),
-            b"noframes" => Some(Self::Noframes),
-            b"noscript" => Some(Self::Noscript),
-            b"plaintext" => Some(Self::Plaintext),
             _ => None,
         }
     }
@@ -68,40 +60,19 @@ impl RawTextTag {
         match self {
             Self::Script => b"script",
             Self::Style => b"style",
+            Self::Iframe => b"iframe",
             Self::Textarea => b"textarea",
             Self::Title => b"title",
-            Self::Xmp => b"xmp",
-            Self::Iframe => b"iframe",
-            Self::Noembed => b"noembed",
-            Self::Noframes => b"noframes",
-            Self::Noscript => b"noscript",
-            Self::Plaintext => b"plaintext",
         }
     }
 
     fn html5_state(self) -> State {
         match self {
-            Self::Textarea | Self::Title => State::RcData,
             Self::Script => State::ScriptData,
-            Self::Plaintext => State::PlainText,
-            Self::Style
-            | Self::Iframe
-            | Self::Xmp
-            | Self::Noembed
-            | Self::Noframes
-            | Self::Noscript => State::RawText,
+            Self::Style | Self::Iframe => State::RawText,
+            Self::Textarea | Self::Title => State::RcData,
         }
     }
-}
-
-/// Trailing closing-delimiter progress inside an active HTML comment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CommentCloseState {
-    #[default]
-    Normal,
-    Dash1,
-    Dash2,
-    Dash2Bang,
 }
 
 /// Kind of HTML construct suppressing Markdown/HTML parsing.
@@ -116,15 +87,9 @@ pub(super) enum SuppressKind {
 pub(super) enum LexMode {
     #[default]
     Normal,
-    Comment {
-        state: CommentCloseState,
-    },
-    Cdata {
-        brackets: u8,
-    },
-    RawText {
-        tag: RawTextTag,
-    },
+    Comment,
+    Cdata,
+    RawText(RawTextTag),
 }
 
 impl LexMode {
@@ -134,18 +99,8 @@ impl LexMode {
 
     pub(super) fn suppress_kind(self) -> SuppressKind {
         match self {
-            Self::Comment { .. } => SuppressKind::Comment,
-            Self::Normal | Self::Cdata { .. } | Self::RawText { .. } => SuppressKind::Other,
-        }
-    }
-
-    /// Resets partial `--`, `--!`, or `]]` closing delimiter runs when moving
-    /// across non-contiguous source slices.
-    pub(super) fn break_delimiter_run(&mut self) {
-        match self {
-            Self::Comment { state } => *state = CommentCloseState::Normal,
-            Self::Cdata { brackets } => *brackets = 0,
-            Self::Normal | Self::RawText { .. } => {}
+            Self::Comment => SuppressKind::Comment,
+            Self::Normal | Self::Cdata | Self::RawText(_) => SuppressKind::Other,
         }
     }
 
@@ -157,20 +112,20 @@ impl LexMode {
         &mut self,
         bytes: &[u8],
     ) -> Option<usize> {
-        match self {
+        match *self {
             Self::Normal => Some(0),
-            Self::Comment { state } => {
-                let consumed = advance_comment_close(bytes, state)?;
+            Self::Comment => {
+                let consumed = find_bytes(bytes, b"-->").map(|idx| idx + 3)?;
                 *self = Self::Normal;
                 Some(consumed)
             }
-            Self::Cdata { brackets } => {
-                let consumed = advance_cdata_close(bytes, brackets)?;
+            Self::Cdata => {
+                let consumed = find_bytes(bytes, b"]]>").map(|idx| idx + 3)?;
                 *self = Self::Normal;
                 Some(consumed)
             }
-            Self::RawText { tag } => {
-                let end = find_raw_text_close(bytes, *tag)?;
+            Self::RawText(tag) => {
+                let end = find_raw_text_close(bytes, tag)?;
                 *self = Self::Normal;
                 Some(end)
             }
@@ -406,12 +361,9 @@ where
             return;
         }
         if let Some(tag) = self.active_raw {
-            *self.mode = LexMode::RawText { tag };
+            *self.mode = LexMode::RawText(tag);
         } else if self.cdata_unclosed {
-            let tail = self.bytes.get(self.tag_start + 9..).unwrap_or(&[]);
-            *self.mode = LexMode::Cdata {
-                brackets: trailing_byte_run(tail, b']'),
-            };
+            *self.mode = LexMode::Cdata;
         }
     }
 
@@ -550,10 +502,7 @@ where
             return;
         }
         if self.eof_in_comment {
-            let tail = self.bytes.get(self.tag_start + 4..).unwrap_or(&[]);
-            *self.mode = LexMode::Comment {
-                state: trailing_comment_state(tail),
-            };
+            *self.mode = LexMode::Comment;
         } else if !(self.emit)(HtmlToken::SuppressEnd {
             pos: self.base + self.position,
             kind: SuppressKind::Comment,
@@ -755,77 +704,6 @@ fn attr_bit(name: &[u8]) -> u16 {
     }
 }
 
-fn advance_comment_close(
-    bytes: &[u8],
-    state: &mut CommentCloseState,
-) -> Option<usize> {
-    for (idx, &b) in bytes.iter().enumerate() {
-        match (*state, b) {
-            (CommentCloseState::Normal, b'-') => *state = CommentCloseState::Dash1,
-            (CommentCloseState::Dash1, b'-') => *state = CommentCloseState::Dash2,
-            (CommentCloseState::Dash1, _) => *state = CommentCloseState::Normal,
-            (CommentCloseState::Dash2, b'>') | (CommentCloseState::Dash2Bang, b'>') => {
-                *state = CommentCloseState::Normal;
-                return Some(idx + 1);
-            }
-            (CommentCloseState::Dash2, b'-') => {}
-            (CommentCloseState::Dash2, b'!') => *state = CommentCloseState::Dash2Bang,
-            (CommentCloseState::Dash2, _) => *state = CommentCloseState::Normal,
-            (CommentCloseState::Dash2Bang, b'-') => *state = CommentCloseState::Dash1,
-            (CommentCloseState::Dash2Bang, _) => *state = CommentCloseState::Normal,
-            (CommentCloseState::Normal, _) => {}
-        }
-    }
-    None
-}
-
-fn trailing_comment_state(tail: &[u8]) -> CommentCloseState {
-    if tail.ends_with(b"--!") {
-        CommentCloseState::Dash2Bang
-    } else if tail.ends_with(b"--") {
-        CommentCloseState::Dash2
-    } else if tail.ends_with(b"-") {
-        CommentCloseState::Dash1
-    } else {
-        CommentCloseState::Normal
-    }
-}
-
-fn advance_cdata_close(
-    bytes: &[u8],
-    brackets: &mut u8,
-) -> Option<usize> {
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b']' {
-            *brackets = (*brackets).saturating_add(1).min(2);
-        } else if b == b'>' && *brackets >= 2 {
-            *brackets = 0;
-            return Some(idx + 1);
-        } else {
-            *brackets = 0;
-        }
-    }
-    None
-}
-
-fn trailing_byte_run(
-    bytes: &[u8],
-    needle: u8,
-) -> u8 {
-    let mut count = 0u8;
-    for &b in bytes.iter().rev() {
-        if b == needle {
-            count = count.saturating_add(1).min(2);
-            if count == 2 {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    count
-}
-
 fn find_bytes(
     haystack: &[u8],
     needle: &[u8],
@@ -833,16 +711,12 @@ fn find_bytes(
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Locates the exclusive end offset of the first HTML5 closing tag for `tag`
-/// (`</tag>` or `</tag ...>`) in `bytes`, without cross-block `<script>`
-/// escape sub-states.
+/// Locates the exclusive end offset of the first closing tag for `tag`
+/// (`</tag>` or `</tag ...>`) in `bytes`.
 fn find_raw_text_close(
     bytes: &[u8],
     tag: RawTextTag,
 ) -> Option<usize> {
-    if tag == RawTextTag::Plaintext {
-        return None;
-    }
     let target = tag.as_bytes();
     let mut i = 0;
     while i + 2 + target.len() < bytes.len() {
@@ -856,78 +730,15 @@ fn find_raw_text_close(
             match bytes[name_end] {
                 b'>' => return Some(name_end + 1),
                 b'\t' | b'\n' | b'\r' | b'\x0C' | b' ' | b'/' => {
-                    return skip_end_tag_tail(bytes, name_end);
+                    return bytes[name_end..]
+                        .iter()
+                        .position(|&b| b == b'>')
+                        .map(|tail| name_end + tail + 1);
                 }
                 _ => {}
             }
         }
         i = name_start;
-    }
-    None
-}
-
-fn skip_end_tag_tail(
-    bytes: &[u8],
-    start: usize,
-) -> Option<usize> {
-    enum TailState {
-        BeforeName,
-        Name,
-        AfterName,
-        BeforeValue,
-        UnquotedValue,
-        DoubleQuoted,
-        SingleQuoted,
-    }
-
-    let mut state = TailState::BeforeName;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match state {
-            TailState::BeforeName => match b {
-                b'>' => return Some(i + 1),
-                b'\t' | b'\n' | b'\r' | b'\x0C' | b' ' | b'/' => {}
-                _ => state = TailState::Name,
-            },
-            TailState::Name => match b {
-                b'>' => return Some(i + 1),
-                b'\t' | b'\n' | b'\r' | b'\x0C' | b' ' => state = TailState::AfterName,
-                b'/' => state = TailState::BeforeName,
-                b'=' => state = TailState::BeforeValue,
-                _ => {}
-            },
-            TailState::AfterName => match b {
-                b'>' => return Some(i + 1),
-                b'\t' | b'\n' | b'\r' | b'\x0C' | b' ' => {}
-                b'/' => state = TailState::BeforeName,
-                b'=' => state = TailState::BeforeValue,
-                _ => state = TailState::Name,
-            },
-            TailState::BeforeValue => match b {
-                b'>' => return Some(i + 1),
-                b'\t' | b'\n' | b'\r' | b'\x0C' | b' ' => {}
-                b'"' => state = TailState::DoubleQuoted,
-                b'\'' => state = TailState::SingleQuoted,
-                _ => state = TailState::UnquotedValue,
-            },
-            TailState::UnquotedValue => match b {
-                b'>' => return Some(i + 1),
-                b'\t' | b'\n' | b'\r' | b'\x0C' | b' ' => state = TailState::BeforeName,
-                _ => {}
-            },
-            TailState::DoubleQuoted => {
-                if b == b'"' {
-                    state = TailState::BeforeName;
-                }
-            }
-            TailState::SingleQuoted => {
-                if b == b'\'' {
-                    state = TailState::BeforeName;
-                }
-            }
-        }
-        i += 1;
     }
     None
 }

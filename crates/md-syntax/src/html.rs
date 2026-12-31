@@ -23,45 +23,40 @@
 //!   `<code>`, `<pre>`, `<a href="...">`, block containers, and `<details>` /
 //!   `<summary>`).
 //!
-//! Deliberate scoping boundaries:
-//! 1. Closing HTML tags (`</a>`, `</details>`, `</script>`, etc.) must complete
-//!    within a single HTML block or inline HTML span. Malformed closing tags
-//!    split across a blank line (`</details\n\n    >`) are not reassembled,
-//!    matching split opening tags (`<img\n\n    src=x>`). Normal multiline
-//!    closing tags inside one block (`</details\n  >`) remain supported.
-//! 2. Only AST blocks (`HtmlBlock`, `Paragraph`, `Heading`, `Table`,
-//!    `CodeBlock`, `LinkDefinition`) are inspected, not inter-block markers
-//!    such as footnote definition labels (`[^label]:`).
-//! 3. Strict CommonMark wrapper boundaries: active comments, CDATA sections,
-//!    and raw-text elements can close inside fenced/indented code blocks and
-//!    link definitions, but once suppression ends, code blocks (including
-//!    4-space indented `    </a>` / `    </details>` after a blank line) and
-//!    link definitions are never treated as live closing tags for outer HTML
-//!    wrappers.
-//! 4. When suppression ends inside a paragraph or heading, normal scanning
-//!    resumes on `InlineHtml` nodes only; closing tags inside non-HTML Markdown
-//!    syntax (such as link destinations or code spans) right after suppression
-//!    ends do not close outer wrappers.
-//! 5. Table-cell HTML attributes do not unescape GFM `\|` (images in tables are
-//!    already excluded), and `LinkDefinition` suppression closing scans the raw
-//!    definition range without stripping blockquote `>` prefixes.
-//! 6. `<summary>` and HTML heading text extraction relies on normal HTML lexing
-//!    for declarations inside HTML blocks; when HTML suppression ends mid-way
-//!    inside a Markdown code or math span, the unsuppressed inner tail is
-//!    sliced directly from the container-stripped source (without GFM table
-//!    `\|` unescaping).
-//! 7. Cross-block raw-text closing matches the first HTML5 `</tag>` end tag
-//!    (matching CommonMark HTML Block Type 1) rather than preserving WHATWG
-//!    `<script>` escaped/double-escaped comment sub-states (`<!--<script>`)
-//!    across Markdown blocks. Within a single HTML block, `html5gum` still
-//!    handles full `<script>` escape states.
-//! 8. Processing instructions (`<? ... ?>`) stay opaque through `?>` within a
+//! Reasonable-document assumptions and scoping boundaries:
+//! 1. Reasonable documents contain normal Markdown with modest embedded HTML
+//!    (not adversarial inputs such as 200k nested `<div>`s or unclosed comments
+//!    spanning thousands of paragraphs). HTML analysis is computed lazily once
+//!    per [`crate::DocumentTree`] snapshot (skipping non-HTML subtrees via
+//!    `SumTree` capability flags) and sliced in memory for viewport queries.
+//! 2. Closing HTML tags (`</a>`, `</details>`, `</script>`, etc.) and
+//!    suppression closers (`-->`, `]]>`) complete within a single HTML block or
+//!    inline HTML span rather than splitting across blank lines. Normal
+//!    multiline tags inside one block (`</details\n  >`) remain supported.
+//! 3. Only HTML-capable AST blocks (`HtmlBlock`, `Paragraph`, `Heading`, and
+//!    `TableRow`) are scanned. Code blocks, link definitions, heading attribute
+//!    blocks (`{#id}`), and inter-block markers never close HTML suppression or
+//!    outer HTML wrappers.
+//! 4. Standard HTML5 raw-text/RCDATA tags (`<script>`, `<style>`, `<iframe>`,
+//!    `<textarea>`, `<title>`) suppress content until their closing tag;
+//!    obsolete tags (`<xmp>`, `<noembed>`, `<noframes>`, `<noscript>`,
+//!    `<plaintext>`) are treated as ordinary tags. Cross-block comments close
+//!    on `-->` (not `--!>`), and cross-block raw-text closing matches the first
+//!    `</tag...>` end tag (within a single HTML block, `html5gum` still handles
+//!    full `<script>` escape states).
+//! 5. `<summary>` and HTML heading plain-text extraction covers prose, HTML
+//!    blocks, and inline Markdown (excluding Markdown code blocks and tables
+//!    inside `<summary>`, and treating Markdown code/math spans as atomic
+//!    rather than slicing mid-span suppression tails). Multi-block `<summary>`
+//!    labels separate adjacent blocks with a single space (words are assumed
+//!    not to be split across a blank line by an HTML comment), and `<summary>`
+//!    tags inside `<code>`, `<kbd>`, or `<pre>` are assumed to be balanced or
+//!    entity-escaped rather than unwound when a code wrapper closes.
+//! 6. Processing instructions (`<? ... ?>`) stay opaque through `?>` within a
 //!    single HTML block or inline HTML span (which includes CommonMark Type 3
 //!    `<? ... ?>` HTML blocks across blank lines). Short `<?>` and unmatched
-//!    `<?` without `?>` in the same block (such as `<pre>List<?> names;</pre>`
-//!    or `<?` inside a blank-line-terminated Type 6 HTML block) fall back to
-//!    HTML5 bogus-comment termination at `>` so generic syntax does not
-//!    suppress the rest of the document.
+//!    `<?` without `?>` in the same block (such as `<pre>List<?> names;</pre>`)
+//!    fall back to HTML5 bogus-comment termination at `>`.
 
 mod analyze;
 mod attrs;
@@ -206,7 +201,6 @@ struct OpenContainer {
     kind: HtmlContainerKind,
     open_tag: TextRange,
     open_standalone_line: Option<TextRange>,
-    open_epoch: usize,
     style: HtmlStyleAttrs,
 }
 
@@ -244,35 +238,26 @@ impl ScanScope {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct OpenSummaryFrame {
-    details: usize,
-    code: usize,
-    kbd: usize,
-    pre: usize,
-}
-
 /// Active HTML wrapper depths tracked by [`HtmlScanner`].
+///
+/// Under the reasonable-document assumptions documented at the module level,
+/// only `</details>` unwinds an unclosed `<summary>` opened inside it; raw
+/// `<summary>` tags inside `<code>`, `<kbd>`, or `<pre>` are assumed balanced
+/// (or entity-escaped as `&lt;summary&gt;`).
 #[derive(Clone, Debug, Default)]
 struct WrapperDepths {
     code: usize,
     kbd: usize,
     pre: usize,
     details: usize,
-    /// Enclosing `(details, code, kbd, pre)` depths for each open `<summary>`
-    /// element so closing `</details>`, `</code>`, `</kbd>`, or `</pre>`
-    /// unwinds any unclosed `<summary>` opened inside it.
-    summary_depths: Vec<OpenSummaryFrame>,
+    /// Enclosing `details` depth for each open `<summary>` element so closing
+    /// `</details>` unwinds any unclosed `<summary>` opened inside it.
+    summary_depths: Vec<usize>,
 }
 
 impl WrapperDepths {
     fn open_summary(&mut self) {
-        self.summary_depths.push(OpenSummaryFrame {
-            details: self.details,
-            code: self.code,
-            kbd: self.kbd,
-            pre: self.pre,
-        });
+        self.summary_depths.push(self.details);
     }
 
     fn close_summary(&mut self) -> bool {
@@ -285,7 +270,7 @@ impl WrapperDepths {
         while self
             .summary_depths
             .last()
-            .is_some_and(|frame| frame.details > self.details)
+            .is_some_and(|&depth| depth > self.details)
         {
             self.summary_depths.pop();
         }
@@ -294,74 +279,15 @@ impl WrapperDepths {
 
     fn close_code(&mut self) {
         self.code = self.code.saturating_sub(1);
-        while self
-            .summary_depths
-            .last()
-            .is_some_and(|frame| frame.code > self.code)
-        {
-            self.summary_depths.pop();
-        }
     }
 
     fn close_kbd(&mut self) {
         self.kbd = self.kbd.saturating_sub(1);
-        while self
-            .summary_depths
-            .last()
-            .is_some_and(|frame| frame.kbd > self.kbd)
-        {
-            self.summary_depths.pop();
-        }
     }
 
     fn close_pre(&mut self) {
         self.pre = self.pre.saturating_sub(1);
-        while self
-            .summary_depths
-            .last()
-            .is_some_and(|frame| frame.pre > self.pre)
-        {
-            self.summary_depths.pop();
-        }
     }
-
-    fn has_open(&self) -> bool {
-        self.code > 0
-            || self.kbd > 0
-            || self.pre > 0
-            || self.details > 0
-            || !self.summary_depths.is_empty()
-    }
-}
-
-/// Returns true when `raw_name` (case-insensitive ASCII tag name) can open or
-/// close cross-block HTML state (raw-text elements, block containers, `<a>`,
-/// `<code>`, `<kbd>`, `<pre>`, `<details>`, or `<summary>`).
-///
-/// Single source of truth shared between `html/` and `doc_tree/green.rs`.
-pub(crate) fn is_cross_block_tag_name(raw_name: &[u8]) -> bool {
-    if raw_name.is_empty() || raw_name.len() > 10 {
-        return false;
-    }
-    let mut lower = [0u8; 10];
-    for (dst, &src) in lower.iter_mut().zip(raw_name.iter()) {
-        *dst = src.to_ascii_lowercase();
-    }
-    let name = &lower[..raw_name.len()];
-    matches!(
-        name,
-        b"a" | b"code" | b"kbd" | b"pre" | b"details" | b"summary"
-    ) || HtmlContainerKind::from_lowercase_name(name).is_some()
-        || lexer::RawTextTag::from_lowercase_name(name).is_some()
-}
-
-/// Compact cross-block state needed when scanning a purely local (Set B) HTML
-/// leaf that contains no cross-block openers, closers, or suppression tokens.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct LocalEntryState {
-    suppressed: bool,
-    emit_summary_text: bool,
-    active_link: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -389,20 +315,11 @@ struct HtmlScanner {
     inline_counts: [usize; InlineTagName::COUNT],
     container_stack: Vec<OpenContainer>,
     container_counts: [usize; HtmlContainerKind::COUNT],
-    top_block_epoch: usize,
-    matched_cross_block_container: bool,
-    saw_unmatched_container: bool,
     open_link: Option<(TextRange, Arc<str>, HtmlStyleAttrs)>,
     open_heading: Option<OpenHeading>,
     doc: HtmlDocument,
     details_tags: Vec<HtmlDetailsTag>,
     comment_ranges: Vec<TextRange>,
-    /// External summary-text flag seeded when scanning a Set B leaf in
-    /// isolation.
-    external_summary_open: bool,
-    /// External enclosing `<a href>` URL seeded when scanning a Set B leaf in
-    /// isolation.
-    external_link: Option<Arc<str>>,
 }
 
 impl HtmlScanner {
@@ -418,10 +335,6 @@ impl HtmlScanner {
         depth: usize,
     ) {
         self.quote_depth = depth;
-    }
-
-    fn advance_top_block(&mut self) {
-        self.top_block_epoch = self.top_block_epoch.saturating_add(1);
     }
 
     fn suppresses_images(&self) -> bool {
@@ -448,38 +361,8 @@ impl HtmlScanner {
             || self.wrappers.pre > 0
     }
 
-    fn has_open_state(&self) -> bool {
-        self.mode.is_suppressed() || self.active_link.is_some() || self.wrappers.has_open()
-    }
-
     fn lex_mode(&self) -> LexMode {
         self.mode
-    }
-
-    fn local_entry_state(&self) -> LocalEntryState {
-        if self.mode.is_suppressed() {
-            return LocalEntryState {
-                suppressed: true,
-                emit_summary_text: false,
-                active_link: None,
-            };
-        }
-        LocalEntryState {
-            suppressed: false,
-            emit_summary_text: !self.wrappers.summary_depths.is_empty()
-                && self.wrappers.code == 0
-                && self.wrappers.kbd == 0
-                && self.wrappers.pre == 0,
-            active_link: self.active_link.as_ref().map(|(_, href)| Arc::clone(href)),
-        }
-    }
-
-    fn set_local_entry_state(
-        &mut self,
-        state: &LocalEntryState,
-    ) {
-        self.external_summary_open = state.emit_summary_text;
-        self.external_link = state.active_link.as_ref().map(Arc::clone);
     }
 
     fn clear_local_elements(&mut self) {
@@ -487,10 +370,6 @@ impl HtmlScanner {
         self.inline_counts = [0; InlineTagName::COUNT];
         self.open_link = None;
         self.open_heading = None;
-    }
-
-    fn break_delimiter_run(&mut self) {
-        self.mode.break_delimiter_run();
     }
 
     fn on_suppress_start(
@@ -586,24 +465,6 @@ impl HtmlScanner {
         }
     }
 
-    fn advance_suppression_raw(
-        &mut self,
-        text: &str,
-        base: usize,
-    ) -> Option<usize> {
-        let consumed = self.advance_suppression_slice(text, SourceMap::Direct(base))?;
-        Some(base + consumed)
-    }
-
-    fn advance_suppression_normalized(
-        &mut self,
-        norm: &NormalizedHtml<'_>,
-    ) -> Option<usize> {
-        let map = norm.source_map();
-        let consumed = self.advance_suppression_slice(norm.as_str(), map)?;
-        map.map_byte_end(consumed)
-    }
-
     /// Advances active suppression across `text` and returns the number of
     /// normalized bytes consumed when suppression ends.
     fn advance_suppression_slice(
@@ -665,11 +526,10 @@ impl HtmlScanner {
                         );
                     }
                     if collect_content
-                        && (self.external_summary_open
-                            || (!self.wrappers.summary_depths.is_empty()
-                                && self.wrappers.code == 0
-                                && self.wrappers.kbd == 0
-                                && self.wrappers.pre == 0))
+                        && !self.wrappers.summary_depths.is_empty()
+                        && self.wrappers.code == 0
+                        && self.wrappers.kbd == 0
+                        && self.wrappers.pre == 0
                     {
                         map.push_ranges(range, &mut self.doc.summary_text);
                     }
@@ -714,10 +574,7 @@ impl HtmlScanner {
                             && let Some(image) = build_image(
                                 attrs,
                                 mapped,
-                                self.active_link
-                                    .as_ref()
-                                    .map(|(_, href)| Arc::clone(href))
-                                    .or_else(|| self.external_link.as_ref().map(Arc::clone)),
+                                self.active_link.as_ref().map(|(_, href)| Arc::clone(href)),
                             )
                         {
                             self.doc.images.push(image);
@@ -761,7 +618,6 @@ impl HtmlScanner {
                                 kind: container_kind,
                                 open_tag: mapped,
                                 open_standalone_line,
-                                open_epoch: self.top_block_epoch,
                                 style,
                             });
                         }
@@ -835,47 +691,38 @@ impl HtmlScanner {
                     } else if let Some(container_kind) =
                         HtmlContainerKind::from_lowercase_name(name)
                     {
-                        if collect_content {
-                            if self.container_counts[container_kind.index()] > 0 {
-                                while let Some(open) = self.container_stack.pop() {
-                                    self.container_counts[open.kind.index()] -= 1;
-                                    if open.kind == container_kind {
-                                        if let Some(close_tag) = map.map_range(range)
-                                            && open.open_tag.end() <= close_tag.start()
-                                        {
-                                            if open.open_epoch != self.top_block_epoch {
-                                                self.matched_cross_block_container = true;
-                                            }
-                                            let close_standalone_line =
-                                                html_lines.and_then(|(src, lines)| {
-                                                    standalone_container_line(
-                                                        src,
-                                                        lines,
-                                                        close_tag,
-                                                        self.quote_depth,
-                                                        self.bounds,
-                                                    )
-                                                });
-                                            self.doc.containers.push(HtmlContainer {
-                                                kind: open.kind,
-                                                range: TextRange::new(
-                                                    open.open_tag.start(),
-                                                    close_tag.end(),
-                                                ),
-                                                open_tag: open.open_tag,
-                                                close_tag,
-                                                open_standalone_line: open.open_standalone_line,
-                                                close_standalone_line,
-                                                style: open.style,
+                        if collect_content && self.container_counts[container_kind.index()] > 0 {
+                            while let Some(open) = self.container_stack.pop() {
+                                self.container_counts[open.kind.index()] -= 1;
+                                if open.kind == container_kind {
+                                    if let Some(close_tag) = map.map_range(range)
+                                        && open.open_tag.end() <= close_tag.start()
+                                    {
+                                        let close_standalone_line =
+                                            html_lines.and_then(|(src, lines)| {
+                                                standalone_container_line(
+                                                    src,
+                                                    lines,
+                                                    close_tag,
+                                                    self.quote_depth,
+                                                    self.bounds,
+                                                )
                                             });
-                                        }
-                                        break;
-                                    } else {
-                                        self.saw_unmatched_container = true;
+                                        self.doc.containers.push(HtmlContainer {
+                                            kind: open.kind,
+                                            range: TextRange::new(
+                                                open.open_tag.start(),
+                                                close_tag.end(),
+                                            ),
+                                            open_tag: open.open_tag,
+                                            close_tag,
+                                            open_standalone_line: open.open_standalone_line,
+                                            close_standalone_line,
+                                            style: open.style,
+                                        });
                                     }
+                                    break;
                                 }
-                            } else {
-                                self.saw_unmatched_container = true;
                             }
                         }
                     } else if let Some(inline_tag) = InlineTagName::from_lowercase_name(name) {
@@ -952,7 +799,6 @@ impl HtmlScanner {
     fn finish(
         mut self,
         bounds_end: usize,
-        has_cross_block_html: bool,
     ) -> (HtmlDocument, Vec<HtmlDetailsTag>, Vec<TextRange>) {
         if let Some(start) = self.sup_start.take()
             && start < bounds_end
@@ -983,10 +829,6 @@ impl HtmlScanner {
         self.doc
             .headings
             .sort_by_key(|h| (h.range.start(), Reverse(h.range.end())));
-        self.doc.has_cross_block_html = has_cross_block_html;
-        self.doc.has_cross_block_container = self.matched_cross_block_container;
-        self.doc.has_unmatched_container_tag =
-            !self.container_stack.is_empty() || self.saw_unmatched_container;
         (self.doc, self.details_tags, self.comment_ranges)
     }
 }
@@ -1144,7 +986,6 @@ mod tests {
             "</div>"
         );
         let doc = analyze(src);
-        assert!(!doc.has_cross_block_html);
 
         let srcs: Vec<&str> = doc.images.iter().map(|img| img.src.as_str()).collect();
         assert_eq!(
@@ -1195,7 +1036,8 @@ mod tests {
         }
 
         // Multiline inline HTML inside a blockquote with raw-text close +
-        // trailing `<img>` maps exact source range.
+        // trailing `<img>` maps exact source range, and `<textarea>` isolates
+        // literal `<!--` from later blocks.
         let quoted_inline = "> text <textarea><!--</textarea>\n> <img src=\"b.png\"> -->";
         let doc = analyze(quoted_inline);
         assert_eq!(doc.images.len(), 1);
@@ -1292,7 +1134,6 @@ mod tests {
         // re-enables both afterward.
         let doc_src = "<div>\n<!--\n\n![hidden](a.png)\n\nfoo --> bar ![ok](b.png)";
         let doc = analyze(doc_src);
-        assert!(doc.has_cross_block_html);
         assert!(doc.is_image_suppressed(doc_src.find("![hidden]").unwrap()));
         assert!(doc.is_spell_suppressed(doc_src.find("foo").unwrap()));
         assert!(!doc.is_spell_suppressed(doc_src.find("bar").unwrap()));
@@ -1300,12 +1141,10 @@ mod tests {
 
         // Strict CommonMark wrapper boundaries: cross-block `<a href="...">`
         // and `<pre>` close on live HTML closing tags, while indented code
-        // blocks and link definitions never act as closing HTML wrappers (even
-        // though active suppression can still close inside them).
+        // blocks and link definitions never act as closing HTML wrappers.
         let strict_indent = "<a href=\"outer.md\"><pre>\n\n    </a></pre>\n\n![keep](a.png) \
                              text\n\n</pre></a>\n\n![after](b.png) plain";
         let doc = analyze(strict_indent);
-        assert!(doc.has_cross_block_html);
         assert_eq!(
             doc.link_href_at(strict_indent.find("![keep]").unwrap())
                 .map(Arc::as_ref),
@@ -1330,19 +1169,6 @@ mod tests {
             doc.link_href_at(strict_link_def.find("![after]").unwrap())
                 .is_none()
         );
-
-        // Active suppression still closes inside indented code blocks and link
-        // definitions without treating subsequent code as live closing HTML.
-        for src in [
-            "<div>\n<!--\n\n    -->\n\n![ok](a.png)",
-            "<div>\n<!--\n\n[def]: /u \"-->\"\n\n![ok](a.png)",
-        ] {
-            let doc = analyze(src);
-            assert!(
-                !doc.is_image_suppressed(src.find("![ok]").unwrap()),
-                "src: {src:?}"
-            );
-        }
 
         // `</code>` does not close `<pre>`.
         let code_vs_pre = "<div>\n<pre>\n\n</code>\n\nstill\n\n</pre>\n\nafter";
@@ -1371,7 +1197,7 @@ mod tests {
         // Visible text after closing suppression inside image alt or table cell
         // is not spell-suppressed.
         for src in [
-            "before <textarea>![</textarea> visible](pic)",
+            "before <style>![</style> visible](pic)",
             "<div>\n<!--\n\n![[x](-->) visible](a)",
             "<div>\n<!--\n\n| a\\|b --> visible |\n| --- |",
         ] {
@@ -1384,9 +1210,8 @@ mod tests {
 
         // HTML inside Markdown image alt text cannot open wrappers or suppress
         // later images.
-        let isolated = "# ![<title> card](logo.png)\n\n![ok](real.png)";
+        let isolated = "# ![<script> card](logo.png)\n\n![ok](real.png)";
         let doc = analyze(isolated);
-        assert!(!doc.has_cross_block_html);
         assert!(!doc.is_image_suppressed(isolated.find("![ok]").unwrap()));
 
         // Parser-confirmed HTML declarations (`<!FOO <script>`) stay opaque
@@ -1398,7 +1223,6 @@ mod tests {
             "<div>\n<!NOTE <script>\n</div>\n\n<img src=\"ok.png\">",
         ] {
             let doc = analyze(decl);
-            assert!(!doc.has_cross_block_html, "decl: {decl:?}");
             if let Some(pos) = decl.find("![ok]") {
                 assert!(!doc.is_image_suppressed(pos), "decl: {decl:?}");
             } else {
@@ -1409,7 +1233,6 @@ mod tests {
 
         let short_pi = "<pre>List<?> names;</pre>\n\nplain text";
         let doc = analyze(short_pi);
-        assert!(!doc.has_cross_block_html);
         assert!(!doc.is_spell_suppressed(short_pi.find("plain").unwrap()));
 
         // Multiple short `<?>` sequences in one block terminate immediately at
@@ -1445,16 +1268,13 @@ mod tests {
         }
 
         // Unterminated `</details` at EOF does not close `<details>`, and
-        // self-contained blockquoted wrappers do not set
-        // `has_cross_block_html`.
+        // blockquoted wrappers wrap their inner images.
         let unterm = "<details>\n</details";
         let doc = analyze(unterm);
         assert!(doc.details.is_empty());
-        assert!(doc.has_cross_block_html);
 
         let self_contained = "> <a href='x'>\n>\n> ![yes](yes)\n>\n> </a>";
         let doc = analyze(self_contained);
-        assert!(!doc.has_cross_block_html);
         assert_eq!(
             doc.link_href_at(self_contained.find("![yes]").unwrap())
                 .map(Arc::as_ref),
@@ -1463,37 +1283,17 @@ mod tests {
     }
 
     #[test]
-    fn handles_heading_attrs_summary_consistency_and_c1_entities() {
-        // Heading attributes close active suppression without acting as live
-        // HTML tags.
-        let heading_attr = "<div>\n<!--\n\n# Heading {title=\"-->\"}\n\n![visible](x)";
-        let doc = analyze(heading_attr);
-        assert!(!doc.is_image_suppressed(heading_attr.find("![visible]").unwrap()));
-
-        let attr_only = "<div>\n<!--\n\n# {title=\"-->\"}\n\n![visible](x)";
-        let doc = analyze(attr_only);
-        assert!(!doc.is_image_suppressed(attr_only.find("![visible]").unwrap()));
-
+    fn handles_summary_consistency_and_c1_entities() {
         // Indented `</summary>` / `</details>` after a blank line is a
-        // CommonMark indented code block, not a closing HTML tag, while live
-        // closing tags after an indented code block still close the details
-        // region and include the indented code line inside `<summary>`.
+        // CommonMark indented code block, not a closing HTML tag.
         let indented_only = "<details>\n<summary>Label\n\n    </summary>\n    Body\n    </details>";
         let doc = analyze(indented_only);
         assert!(doc.details.is_empty());
 
-        let indented_code_in_summary =
-            "<details>\n<summary>Label\n\n    code\n\n</summary>\nBody\n</details>";
-        let doc = analyze(indented_code_in_summary);
-        assert_eq!(doc.details.len(), 1);
-        assert_eq!(doc.details[0].summary, "Label code");
-
         // Summary labels reuse document suppression intervals: comments closed
-        // inside link destinations expose trailing text, entities never join
-        // non-contiguous delimiter fragments, line breaks around comments
-        // preserve word boundaries while mid-word comments (including across a
-        // blank line) do not add spaces, and HTML inside image descriptions
-        // stays isolated.
+        // inside link destinations expose trailing text, line breaks around
+        // comments preserve word boundaries while inline mid-word comments do
+        // not add spaces, and HTML inside image descriptions stays isolated.
         for (src, expected) in [
             (
                 "<details>\n<summary>Label <!--\n\n[foo](-->) visible\n\n</summary>\n</details>",
@@ -1513,15 +1313,11 @@ mod tests {
                 "Alpha",
             ),
             (
-                "<details>\n<summary>Al<!--\n\n-->pha</summary>\n</details>",
-                "Alpha",
-            ),
-            (
                 "<details>\n<summary>Alpha\n\n<!-- note -->Beta</summary>\n</details>",
                 "Alpha Beta",
             ),
             (
-                "<details>\n<summary>\n\n![<title> card](logo.png) \
+                "<details>\n<summary>\n\n![<script> card](logo.png) \
                  visible\n\n</summary>\n</details>",
                 "card visible",
             ),
@@ -1547,7 +1343,6 @@ mod tests {
         let doc = analyze(pi_with_script);
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "ok");
-        assert!(!doc.has_cross_block_html);
 
         let block_pi = "<div>\n<?php if ($x > 0) echo \"<img src=x>\"; ?>\n<img src=y>";
         let doc = analyze(block_pi);
@@ -1578,25 +1373,6 @@ mod tests {
         let doc = analyze(self_closing_code);
         assert!(doc.summary_text.is_empty());
         assert!(doc.is_spell_suppressed(self_closing_code.find("hello").unwrap()));
-
-        // Closing `</pre>` or `</code>` unwinds any unclosed `<summary>` opened
-        // inside it so subsequent non-summary HTML does not leak into
-        // `summary_text`.
-        let unclosed_summary_in_pre = "<pre><summary>unclosed</pre><p>afterpre</p>\n\n<details>\\
-                                       n<summary>keep</summary>\nbody\n</details>";
-        let doc = analyze(unclosed_summary_in_pre);
-        let summary_slices: Vec<&str> = doc
-            .summary_text
-            .iter()
-            .map(|r| r.slice(unclosed_summary_in_pre))
-            .collect();
-        assert_eq!(summary_slices, vec!["keep"]);
-
-        // Multiline raw-text closers spanning a fenced code opener and first
-        // body line close active suppression cleanly.
-        let fence_split = "pre <script>\n\n~~~ </script\n>\n~~~\n\n![ok](ok.png)";
-        let doc = analyze(fence_split);
-        assert!(!doc.is_image_suppressed(fence_split.find("![ok]").unwrap()));
 
         // A new non-self-closing `<a>` without `href` ends any previous open
         // anchor, mixed-case `Px` dimensions parse cleanly, and footnote
@@ -1630,33 +1406,17 @@ mod tests {
         // rows close cleanly without leaking suppression.
         let quoted_raw = "> x <script>y</script>\n> x <script>y</script>\n\n![ok](a.png)";
         let doc = analyze(quoted_raw);
-        assert!(!doc.has_cross_block_html);
         assert!(!doc.is_image_suppressed(quoted_raw.find("![ok]").unwrap()));
 
         let table_raw = "| <script>y</script> <script>z</script> |\n| --- |\n\n![ok](a.png)";
         let doc = analyze_with_options(table_raw, Options::gfm());
-        assert!(!doc.has_cross_block_html);
         assert!(!doc.is_image_suppressed(table_raw.find("![ok]").unwrap()));
     }
 
     #[test]
-    fn html5_comment_bang_script_escape_dup_attrs_and_header_comments() {
-        // Comment recovery closer `--!>` closes active comments across blocks,
-        // while `--!->` stays inside the comment until `--!-->`.
-        let bang_close = "<div>\n<!--x\n\ny--!> visible <img src=x>";
-        let doc = analyze(bang_close);
-        assert_eq!(doc.images.len(), 1);
-        assert_eq!(doc.images[0].src, "x");
-        assert!(!doc.is_image_suppressed(bang_close.find("visible").unwrap()));
-
-        let bang_dash = "<div>\n<!--x\n\ny--!-> <img src=hidden> --!--> <img src=shown>";
-        let doc = analyze(bang_dash);
-        assert_eq!(doc.images.len(), 1);
-        assert_eq!(doc.images[0].src, "shown");
-
+    fn html5_script_escape_dup_attrs_and_header_comments() {
         // Single-block `<script>` escape states still work via `html5gum`,
-        // while cross-block `<script>` closes on the first `</script>` per
-        // scoping boundary 7.
+        // while cross-block `<script>` closes on the first `</script>`.
         let single_block_script =
             "<div>\n<script><!--<script>\n</script> <img src=hidden>\n</script>\n<img src=shown>";
         let doc = analyze(single_block_script);
@@ -1755,20 +1515,20 @@ mod tests {
         }
 
         // Adjacent comments and raw-text elements before `<summary>` are not
-        // merged into a single comment range, while adjacent real comments and
-        // `--!>` comments are accepted.
-        let comment_plus_textarea = concat!(
+        // merged into a single comment range, while adjacent real comments are
+        // accepted.
+        let comment_plus_style = concat!(
             "<details>\n",
-            "<!--note--><textarea>important</textarea>\n",
+            "<!--note--><style>important</style>\n",
             "<summary>Late</summary>\n",
             "body\n",
             "</details>"
         );
-        let doc = analyze(comment_plus_textarea);
+        let doc = analyze(comment_plus_style);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Details");
 
-        let two_comments = "<details>\n<!--a--><!--b--!>\n<summary>Ok</summary>\n</details>";
+        let two_comments = "<details>\n<!--a--><!--b-->\n<summary>Ok</summary>\n</details>";
         let doc = analyze(two_comments);
         assert_eq!(doc.details.len(), 1);
         assert_eq!(doc.details[0].summary, "Ok");
@@ -1812,7 +1572,6 @@ mod tests {
             "<b>unclosed"
         );
         let doc = analyze(src);
-        assert!(!doc.has_cross_block_html);
 
         // Headings: h1 with id and quoted h2 (excluding heading inside `# ...`
         // and inside comments).
@@ -1890,11 +1649,10 @@ mod tests {
         assert!(doc.is_spell_suppressed(src.find("Ctrl").unwrap()));
         assert!(!doc.is_spell_suppressed(src.find("Inline").unwrap()));
 
-        // Cross-block unclosed `<kbd>` suppresses spellcheck across blocks and
-        // sets `has_cross_block_html`, while `</code>` does not close `<kbd>`.
+        // Cross-block unclosed `<kbd>` suppresses spellcheck across blocks,
+        // while `</code>` does not close `<kbd>`.
         let cross_kbd = "<kbd>start\n\n</code>\n\nstill\n\n</kbd>\n\nafter";
         let kdoc = analyze(cross_kbd);
-        assert!(kdoc.has_cross_block_html);
         assert!(kdoc.is_spell_suppressed(cross_kbd.find("still").unwrap()));
         assert!(!kdoc.is_spell_suppressed(cross_kbd.find("after").unwrap()));
 
@@ -2067,34 +1825,6 @@ mod tests {
         let hr_doc = analyze(&many_hr);
         assert_eq!(hr_doc.rules.len(), 4_000);
         assert!(hr_doc.rules.iter().all(|r| r.standalone_line.is_none()));
-
-        // Suppression ending mid-way inside Markdown code and math spans
-        // preserves visible tails (and strips blockquote prefixes) without
-        // leaking closing delimiters.
-        let mid_code = "prefix <h1>a<script>hidden `</script>shown` tail</h1>\n\nprefix \
-                        <h1>a<script>hidden `</script>` tail</h1>\n\nprefix <h1>x<script>hidden ` \
-                        </script>tail `suffix</h1>\n\nprefix <h1>x<script>hidden ` </script> \
-                        `suffix</h1>\n\nprefix <h1>a<script>hidden $</script>x+1$ \
-                        tail</h1>\n\nprefix <h1>a<script>hidden $$</script>y+2$$ tail</h1>\n\n> \
-                        prefix <h1>a<script>hidden `\n> line1</script>\n> shown` \
-                        tail</h1>\n\n<details><summary>\n\na<script>hidden `</script>shown` \
-                        tail</summary>\n\nbody\n</details>\n";
-        let mc_doc = analyze(mid_code);
-        let mc_texts: Vec<&str> = mc_doc.headings.iter().map(|h| h.text.as_str()).collect();
-        assert_eq!(
-            mc_texts,
-            vec![
-                "ashown tail",
-                "a tail",
-                "xtailsuffix",
-                "xsuffix",
-                "ax+1 tail",
-                "ay+2 tail",
-                "a shown tail",
-            ]
-        );
-        assert_eq!(mc_doc.details.len(), 1);
-        assert_eq!(mc_doc.details[0].summary, "ashown tail");
     }
 
     #[test]
@@ -2155,8 +1885,6 @@ mod tests {
             "<!-- <br> <div align=\"center\">ignored</div> -->\n",
         );
         let doc = analyze(src);
-        assert!(!doc.has_cross_block_html);
-        assert!(doc.has_cross_block_container);
 
         assert_eq!(doc.containers.len(), 4);
         assert_eq!(doc.containers[0].kind, HtmlContainerKind::Paragraph);
@@ -2241,26 +1969,5 @@ mod tests {
         let udoc = analyze(&unmatched);
         assert_eq!(udoc.containers.len(), 1);
         assert_eq!(udoc.containers[0].kind, HtmlContainerKind::Div);
-
-        // Unmatched container tags do not set `has_cross_block_html` or
-        // `has_cross_block_container` on their own, while still flagging
-        // `has_unmatched_container_tag` for local incremental edits.
-        let unclosed_p = "<p>\n\nParagraph 1\n\nParagraph 2\n";
-        let up_doc = analyze(unclosed_p);
-        assert!(!up_doc.has_cross_block_html);
-        assert!(!up_doc.has_cross_block_container);
-        assert!(up_doc.has_unmatched_container_tag);
-
-        let stray_close = "Paragraph\n\n</div>\n";
-        let sc_doc = analyze(stray_close);
-        assert!(!sc_doc.has_cross_block_html);
-        assert!(!sc_doc.has_cross_block_container);
-        assert!(sc_doc.has_unmatched_container_tag);
-
-        let mismatched = "<div><section>text</div>\n";
-        let mm_doc = analyze(mismatched);
-        assert_eq!(mm_doc.containers.len(), 1);
-        assert!(!mm_doc.has_cross_block_container);
-        assert!(mm_doc.has_unmatched_container_tag);
     }
 }

@@ -1,6 +1,5 @@
 use super::doc_tree::extract_summary_label_node;
 use super::doc_tree::leaf_line_content_start_on_line_node;
-use super::text::is_offset_suppressed;
 use crate::doc_tree::SyntaxNode;
 use crate::source::TextSource;
 use crate::span::TextRange;
@@ -415,26 +414,4 @@ fn is_ws_or_html_comments(
         }
     }
     true
-}
-
-/// Returns true when the entire intervening boundary between `prev_end` and
-/// `next_start` is covered by one suppressed HTML interval (for example a
-/// comment spanning a blank line mid-word), so no synthetic space should be
-/// inserted between the two blocks or cells.
-pub(super) fn is_separator_suppressed(
-    suppressed: &[TextRange],
-    prev_end: Option<usize>,
-    next_start: usize,
-) -> bool {
-    let Some(prev) = prev_end else {
-        return false;
-    };
-    if prev < next_start {
-        let idx = suppressed.partition_point(|r| r.end() <= prev);
-        suppressed
-            .get(idx)
-            .is_some_and(|r| r.start() <= prev && r.end() >= next_start)
-    } else {
-        is_offset_suppressed(suppressed, next_start)
-    }
 }

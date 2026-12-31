@@ -65,14 +65,6 @@ pub(super) fn is_offset_suppressed(
     suppressed.get(idx).is_some_and(|r| r.start() <= offset)
 }
 
-fn overlaps_any(
-    suppressed: &[TextRange],
-    range: TextRange,
-) -> bool {
-    let idx = suppressed.partition_point(|r| r.end() <= range.start());
-    suppressed.get(idx).is_some_and(|r| r.start() < range.end())
-}
-
 /// Appends plain text decoded from raw HTML (`<br>` becomes a space; other
 /// tags, comments, and raw-text elements are omitted).
 pub(super) fn append_html_plain_text(
@@ -271,28 +263,14 @@ fn append_inline_leaf_text<'a>(
             });
         }
         InlineNodeKind::CodeSpan { value, .. } => {
-            append_suppressed_raw_inline(
-                source,
-                block_lines,
-                inl,
-                value,
-                suppressed,
-                overlap,
-                cached_norm,
-                joined,
-            );
+            if !is_offset_suppressed(suppressed, overlap.start()) {
+                joined.push_str(&crate::text::replace_nul(value));
+            }
         }
         InlineNodeKind::InlineMath { latex } | InlineNodeKind::DisplayMath { latex } => {
-            append_suppressed_raw_inline(
-                source,
-                block_lines,
-                inl,
-                latex,
-                suppressed,
-                overlap,
-                cached_norm,
-                joined,
-            );
+            if !is_offset_suppressed(suppressed, overlap.start()) {
+                joined.push_str(&crate::text::replace_nul(latex));
+            }
         }
         InlineNodeKind::Text => {
             for_each_unsuppressed_subrange(overlap, suppressed, |sub| {
@@ -325,97 +303,4 @@ fn append_inline_leaf_text<'a>(
         | InlineNodeKind::Link { .. }
         | InlineNodeKind::Image { .. } => {}
     }
-}
-
-/// Appends a code or math inline span, preserving its visible unsuppressed
-/// inner content when HTML suppression ends mid-span.
-#[allow(clippy::too_many_arguments)]
-fn append_suppressed_raw_inline<'a>(
-    source: &'a dyn TextSource,
-    block_lines: &[TextLine],
-    inl: &InlineNode,
-    decoded_value: &str,
-    suppressed: &[TextRange],
-    overlap: TextRange,
-    cached_norm: &mut Option<NormalizedHtml<'a>>,
-    joined: &mut String,
-) {
-    if !overlaps_any(suppressed, overlap) {
-        joined.push_str(&crate::text::replace_nul(decoded_value));
-        return;
-    }
-    let Some(mut content) = inl.content_range() else {
-        return;
-    };
-    if matches!(inl.kind(), InlineNodeKind::CodeSpan { .. }) {
-        content =
-            code_span_trimmed_content(source, block_lines, content, decoded_value, cached_norm);
-    }
-    let clipped = TextRange::new(
-        content.start().max(overlap.start()),
-        content.end().min(overlap.end()),
-    );
-    if clipped.is_empty() {
-        return;
-    }
-    for_each_unsuppressed_subrange(clipped, suppressed, |sub| {
-        if block_lines.is_empty() {
-            joined.push_str(&crate::text::replace_nul(&source.slice_range(sub)));
-        } else {
-            let norm = cached_norm.get_or_insert_with(|| normalize_text_lines(source, block_lines));
-            let range = norm
-                .source_map()
-                .src_to_norm_range(sub, norm.as_str().len());
-            joined.push_str(&crate::text::replace_nul(&norm.as_str()[range]));
-        }
-    });
-}
-
-/// Applies CommonMark 6.1 symmetric single-space/line-ending stripping to a
-/// code span's inner range so mid-span suppression tails never retain padding
-/// spaces that Markdown would remove.
-fn code_span_trimmed_content<'a>(
-    source: &'a dyn TextSource,
-    block_lines: &[TextLine],
-    content: TextRange,
-    decoded_value: &str,
-    cached_norm: &mut Option<NormalizedHtml<'a>>,
-) -> TextRange {
-    if content.len() < 2 || !decoded_value.bytes().any(|b| b != b' ') {
-        return content;
-    }
-    if block_lines.is_empty() {
-        let lead = match source.byte_at(content.start()) {
-            Some(b'\r') if source.byte_at(content.start() + 1) == Some(b'\n') => 2,
-            Some(b' ' | b'\n' | b'\r') => 1,
-            _ => 0,
-        };
-        let trail = match source.byte_at(content.end() - 1) {
-            Some(b'\n')
-                if content.len() >= 2 && source.byte_at(content.end() - 2) == Some(b'\r') =>
-            {
-                2
-            }
-            Some(b' ' | b'\n' | b'\r') => 1,
-            _ => 0,
-        };
-        if lead > 0 && trail > 0 && content.start() + lead <= content.end() - trail {
-            return TextRange::new(content.start() + lead, content.end() - trail);
-        }
-        return content;
-    }
-    let norm = cached_norm.get_or_insert_with(|| normalize_text_lines(source, block_lines));
-    let full = norm.as_str();
-    let map = norm.source_map();
-    let r = map.src_to_norm_range(content, full.len());
-    let bytes = &full.as_bytes()[r.clone()];
-    if bytes.len() >= 2
-        && matches!(bytes.first(), Some(b' ' | b'\n'))
-        && matches!(bytes.last(), Some(b' ' | b'\n'))
-    {
-        return map
-            .map_range(r.start + 1..r.end - 1)
-            .unwrap_or(TextRange::new(content.end(), content.end()));
-    }
-    content
 }

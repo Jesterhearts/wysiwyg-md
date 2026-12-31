@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -32,9 +31,7 @@ use crate::ast::ListKind;
 use crate::ast::TaskMarker;
 use crate::ast::TextLine;
 use crate::block::parse_delimiter_row;
-use crate::html::doc_tree::CrossBlockIndex;
-use crate::html::doc_tree::IndexedHtml;
-use crate::html::is_cross_block_tag_name;
+use crate::html::doc_tree::CachedHtml;
 use crate::inline::parse_inlines_with_extra_defs;
 use crate::inline::parse_table_cell_inlines_with_extra_defs;
 use crate::options::Options;
@@ -83,31 +80,13 @@ impl ContentFlags {
     pub const EMPTY: Self = Self(0);
     pub const FOOTNOTE_DEF: Self = Self(1 << 12);
     pub const FRONTMATTER: Self = Self(1 << 0);
-    /// Subtree contains a leaf with `]]>` capable of closing an active
-    /// cross-block CDATA section.
-    pub const HAS_CDATA_CLOSE: Self = Self(1 << 17);
-    /// Subtree contains a leaf with `-->` or `--!>` capable of closing an
-    /// active cross-block HTML comment.
-    pub const HAS_COMMENT_CLOSE: Self = Self(1 << 16);
-    /// Subtree contains a purely local HTML leaf (`MAY_HAVE_HTML` without
-    /// `MAY_HAVE_CROSS_BLOCK_HTML`), allowing viewport queries backed by a
-    /// cross-block index to skip pure Set A subtrees in `O(1)`.
-    pub const HAS_LOCAL_ONLY_HTML: Self = Self(1 << 19);
-    /// Subtree contains a leaf with `</` capable of closing an active
-    /// cross-block raw-text element.
-    pub const HAS_RAW_TAG_CLOSE: Self = Self(1 << 18);
     pub const HEADING: Self = Self(1 << 1);
     pub const HTML_BLOCK: Self = Self(1 << 9);
     pub const LINK_DEF: Self = Self(1 << 10);
     pub const LIST: Self = Self(1 << 5);
     /// Subtree contains an `HtmlBlock`, `Paragraph`, `Heading`, or `TableRow`
-    /// with a cross-block HTML opener/closer (`<!--`, `<![`, `<?`, raw-text
-    /// tags, `<code>`/`<kbd>`/`<pre>`, `<a>`, `<details>`/`<summary>`, or
-    /// block container tags).
-    pub const MAY_HAVE_CROSS_BLOCK_HTML: Self = Self(1 << 14);
-    /// Subtree contains an `HtmlBlock`, `Paragraph`, `Heading`, or `TableRow`
     /// with a `<details` or `</details` tag candidate.
-    pub const MAY_HAVE_DETAILS: Self = Self(1 << 15);
+    pub const MAY_HAVE_DETAILS: Self = Self(1 << 14);
     /// Subtree contains an `HtmlBlock` or a `Paragraph`/`Heading`/`TableRow`
     /// containing `<`.
     pub const MAY_HAVE_HTML: Self = Self(1 << 13);
@@ -170,9 +149,7 @@ pub(crate) struct TreeContext {
     pub(crate) footnote_defs: Arc<BTreeSet<LabelKey>>,
     pub(crate) extra_link_defs: Option<Arc<BTreeMap<LabelKey, LinkDef>>>,
     pub(crate) extra_footnote_defs: Option<Arc<BTreeSet<LabelKey>>>,
-    pub(crate) html_doc: OnceLock<Arc<IndexedHtml>>,
-    pub(crate) cross_block_index: OnceLock<Arc<CrossBlockIndex>>,
-    pub(crate) large_local_html_blocks: Mutex<HashMap<NodeId, Arc<IndexedHtml>>>,
+    pub(crate) html_doc: OnceLock<Arc<CachedHtml>>,
 }
 
 /// Internal incremental-resync and top-level list-tightness flags aggregated
@@ -1207,9 +1184,8 @@ pub(crate) fn table_row_bare_cr_meta(
     meta
 }
 
-/// Scans `bytes` in a single linear pass for lexical HTML capability flags,
-/// delegating cross-block tag classification to
-/// [`crate::html::is_cross_block_tag_name`].
+/// Scans `bytes` in a single linear pass for lexical HTML capability flags
+/// (`MAY_HAVE_HTML` and `MAY_HAVE_DETAILS`).
 pub(crate) fn scan_html_flags(
     bytes: &[u8],
     is_html_block: bool,
@@ -1219,93 +1195,20 @@ pub(crate) fn scan_html_flags(
     } else {
         ContentFlags::EMPTY
     };
-    let len = bytes.len();
     let mut i = 0;
-    while i < len {
-        match bytes[i] {
-            b'<' => {
-                flags = flags.union(ContentFlags::MAY_HAVE_HTML);
-                let rest = &bytes[i + 1..];
-                if rest.starts_with(b"!--") || rest.starts_with(b"![") || rest.starts_with(b"?") {
-                    flags = flags.union(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML);
-                } else {
-                    let is_close = rest.first() == Some(&b'/');
-                    if is_close {
-                        flags = flags.union(ContentFlags::HAS_RAW_TAG_CLOSE);
-                    }
-                    let name_bytes = if is_close { &rest[1..] } else { rest };
-                    let name_len = name_bytes
-                        .iter()
-                        .take_while(|b| b.is_ascii_alphabetic())
-                        .count();
-                    if name_len > 0 {
-                        let boundary = name_bytes
-                            .get(name_len)
-                            .is_none_or(|&b| is_html_tag_name_boundary(b));
-                        if boundary {
-                            let tag = &name_bytes[..name_len];
-                            if is_cross_block_tag_name(tag) {
-                                flags = flags.union(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML);
-                                if tag.eq_ignore_ascii_case(b"details") {
-                                    flags = flags.union(ContentFlags::MAY_HAVE_DETAILS);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            b'-' if i + 2 < len && bytes[i + 1] == b'-' => {
-                if bytes[i + 2] == b'>'
-                    || (i + 3 < len && bytes[i + 2] == b'!' && bytes[i + 3] == b'>')
-                {
-                    flags = flags.union(ContentFlags::HAS_COMMENT_CLOSE);
-                }
-            }
-            b']' if i + 2 < len && bytes[i + 1] == b']' && bytes[i + 2] == b'>' => {
-                flags = flags.union(ContentFlags::HAS_CDATA_CLOSE);
-            }
-            _ => {}
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        i += rel + 1;
+        flags = flags.union(ContentFlags::MAY_HAVE_HTML);
+        let rest = &bytes[i..];
+        let name_bytes = rest.strip_prefix(b"/").unwrap_or(rest);
+        if name_bytes.len() >= 7
+            && name_bytes[..7].eq_ignore_ascii_case(b"details")
+            && name_bytes
+                .get(7)
+                .is_none_or(|&b| is_html_tag_name_boundary(b))
+        {
+            return flags.union(ContentFlags::MAY_HAVE_DETAILS);
         }
-        i += 1;
-    }
-    if flags.contains(ContentFlags::MAY_HAVE_HTML)
-        && !flags.contains(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML)
-    {
-        flags = flags.union(ContentFlags::HAS_LOCAL_ONLY_HTML);
-    }
-    flags
-}
-
-/// Scans `bytes` of a `CodeBlock` or `LinkDefinition` for closing delimiters
-/// that can end an already-open cross-block HTML comment, CDATA section, or
-/// raw-text element.
-pub(crate) fn scan_suppression_close_flags(bytes: &[u8]) -> ContentFlags {
-    let mut flags = ContentFlags::EMPTY;
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        match bytes[i] {
-            b'<' if i + 1 < len && bytes[i + 1] == b'/' => {
-                flags = flags.union(ContentFlags::HAS_RAW_TAG_CLOSE);
-            }
-            b'-' if i + 2 < len && bytes[i + 1] == b'-' => {
-                if bytes[i + 2] == b'>'
-                    || (i + 3 < len && bytes[i + 2] == b'!' && bytes[i + 3] == b'>')
-                {
-                    flags = flags.union(ContentFlags::HAS_COMMENT_CLOSE);
-                }
-            }
-            b']' if i + 2 < len && bytes[i + 1] == b']' && bytes[i + 2] == b'>' => {
-                flags = flags.union(ContentFlags::HAS_CDATA_CLOSE);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if flags.contains(ContentFlags::MAY_HAVE_HTML)
-        && !flags.contains(ContentFlags::MAY_HAVE_CROSS_BLOCK_HTML)
-    {
-        flags = flags.union(ContentFlags::HAS_LOCAL_ONLY_HTML);
     }
     flags
 }

@@ -41,7 +41,7 @@ Responsibilities:
   `SumTree`s (at the document root and inside nested containers such as `BlockQuote`, `List`,
   `ListItem`, `FootnoteDefinition`, and `Table`).
 - Applying edits persistently (`DocumentTree::apply_edit`) with structural sharing of untouched
-  subtrees, lazy Phase-2 inline resolution cached on immutable green nodes, and partitioned
+  subtrees, lazy Phase-2 inline resolution cached on immutable green nodes, and lazily cached
   `SumTree`-guided HTML analysis (`html_document`, `details_blocks`, `html_in_range`).
 - Providing zero-clone Red-Node views (`SyntaxNode`, `InlineList`, `InlineNode`) with `parent()`,
   `siblings()`, `node_at_offset()`, `covering_node()`, `containers_overlapping()`, and syntax-level
@@ -81,6 +81,13 @@ Key invariants:
 - **Exact source spans:** `md-syntax` stores relative offsets in persistent `SumTree`s and computes
   exact absolute byte ranges on demand so `md-edit` can map between raw text, rendered views, cursor
   positions, and edits without custom re-parsing or manual offset shifting.
+- **Reasonable-document HTML assumptions:** `md-syntax` targets normal Markdown documents with
+  modest embedded HTML rather than adversarial HTML inputs (such as 200k nested `<div>`s or bizarre
+  HTML/Markdown intermixing). HTML analysis is computed lazily once per `DocumentTree` snapshot
+  (skipping non-HTML subtrees via `SumTree` flags) and sliced in memory for viewport queries; active
+  HTML suppression does not close inside Markdown code blocks, link definitions, or heading
+  attribute blocks, and only standard HTML5 raw-text/RCDATA tags (`<script>`, `<style>`, `<iframe>`,
+  `<textarea>`, `<title>`) suppress content until their closing tag.
 
 ## Placing New Code
 

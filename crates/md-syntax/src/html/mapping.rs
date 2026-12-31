@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::ast::CodeLines;
 use crate::ast::HtmlLine;
 use crate::ast::TextLine;
 use crate::source::TextSource;
@@ -191,68 +190,6 @@ pub(super) fn normalize_text_lines<'a>(
         lines.len(),
         true,
     )
-}
-
-/// Builds normalized text and exact source segments from [`CodeLines`] (whose
-/// ranges already include trailing line endings when present).
-pub(super) fn normalize_code_lines<'a>(
-    source: &'a dyn TextSource,
-    lines: &CodeLines,
-) -> NormalizedHtml<'a> {
-    normalize_lines(
-        source,
-        lines.iter().map(|l| (l.range, l.synthesized_spaces)),
-        lines.len(),
-        false,
-    )
-}
-
-/// Builds one normalized buffer spanning a fenced code block's opening fence,
-/// container-stripped body lines, and optional closing fence so multiline
-/// raw-text closing tags (such as `~~~ </script\n>`) remain intact across the
-/// fence opener boundary.
-pub(super) fn normalize_fenced_code_block<'a>(
-    source: &'a dyn TextSource,
-    open_fence: TextRange,
-    lines: &CodeLines,
-    close_fence: Option<TextRange>,
-) -> NormalizedHtml<'a> {
-    let max_end = close_fence
-        .map(|c| c.end())
-        .or_else(|| lines.last().map(|l| l.range.end()))
-        .unwrap_or(open_fence.end());
-
-    let mut normalized = String::new();
-    let mut segments = Vec::with_capacity(lines.len() + 3);
-
-    push_segment(source, open_fence, &mut normalized, &mut segments);
-    if !lines.is_empty() || close_fence.is_some() {
-        let after = line_full_end_after(source, open_fence.end(), max_end);
-        if after > open_fence.end() {
-            let norm_start = normalized.len();
-            normalized.push('\n');
-            segments.push(MappedSegment {
-                norm_start,
-                norm_len: 1,
-                src: TextRange::new(open_fence.end(), after),
-            });
-        } else {
-            normalized.push('\n');
-        }
-    }
-    for line in lines {
-        for _ in 0..line.synthesized_spaces {
-            normalized.push(' ');
-        }
-        push_segment(source, line.range, &mut normalized, &mut segments);
-    }
-    if let Some(close) = close_fence {
-        push_segment(source, close, &mut normalized, &mut segments);
-    }
-    NormalizedHtml::Segmented {
-        text: normalized,
-        segments,
-    }
 }
 
 fn push_segment(
