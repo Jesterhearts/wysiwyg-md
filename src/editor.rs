@@ -42,6 +42,7 @@ use crate::terminal::TerminalTheme;
 use crate::terminal::event::Event;
 use crate::terminal::mark_title_modified;
 use crate::terminal::poll_next_event_from;
+use crate::terminal::sync_mouse_motion;
 use crate::terminal::sync_window_title;
 use crate::terminal::terminal_geometry;
 use crate::terminal::window_pixels;
@@ -238,6 +239,16 @@ impl Editor {
             || self.context_menu.is_open()
             || self.find.is_open()
             || self.save_as.is_open()
+    }
+
+    pub(crate) fn visible_context_menu(
+        &self,
+        screen_width: u16,
+        screen_height: u16,
+    ) -> Option<context_menu::ContextMenuView> {
+        (!self.help.is_open() && !self.palette.is_open())
+            .then(|| self.context_menu.view(screen_width, screen_height))
+            .flatten()
     }
 
     pub(crate) fn config_snapshot(&self) -> palette::ConfigSnapshot {
@@ -1362,10 +1373,12 @@ where
     draw_fn(editor, &page, top, current_size.width, height, &bar)?;
     let defer_images = editor.is_dragging();
     let drag_scroll_at = editor.drag_scroll_deadline();
+    let hover_menu = editor.visible_context_menu(current_size.width, current_size.height);
     match poll_next_event_from(
         &mut editor.images,
         defer_images,
         drag_scroll_at,
+        hover_menu.as_ref(),
         source,
         &mut now_fn,
     )? {
@@ -1427,6 +1440,7 @@ pub fn edit(
     );
     let mut screen = render::Screen::new(0, 0);
     let mut last_title = None;
+    let mut mouse_motion = false;
     loop {
         if editor.kitty_graphics {
             capture.mark_kitty_graphics();
@@ -1447,7 +1461,8 @@ pub fn edit(
                 let clear_kitty_graphics = std::mem::take(&mut editor.pending_kitty_cleanup);
                 let curly_underlines = editor.curly_underlines;
                 let footer_rows = editor.footer_height(draw_size.height, bar.height());
-                let context_menu = editor.context_menu.view(draw_size.width, draw_size.height);
+                let context_menu = editor.visible_context_menu(draw_size.width, draw_size.height);
+                sync_mouse_motion(&mut io::stdout(), &mut mouse_motion, context_menu.is_some())?;
                 let palette_view = editor.palette.view(draw_size.width, draw_size.height);
                 let color_theme = &editor.color_theme;
                 let draw_options = render::DrawOptions {

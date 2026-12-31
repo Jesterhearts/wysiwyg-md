@@ -910,4 +910,32 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn decodes_sgr_mouse_motion_and_right_drag() {
+        let events = drain(b"\x1b[<35;10;5M\x1b[<39;10;5M\x1b[<34;8;4M");
+        assert_eq!(
+            events,
+            vec![
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 9,
+                    row: 4,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 9,
+                    row: 4,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Right),
+                    column: 7,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            ]
+        );
+    }
 }

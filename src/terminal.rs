@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::context_menu::ContextMenuView;
 use crate::editor::is_selection_event;
 use crate::images;
 
@@ -51,7 +52,12 @@ const END_SYNC_UPDATE: &str = "\x1b[?2026l";
 const PUSH_KITTY_KEYBOARD: &str = "\x1b[>1u";
 const POP_KITTY_KEYBOARD: &str = "\x1b[<u";
 const ENABLE_SGR_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-const DISABLE_SGR_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const DISABLE_SGR_MOUSE: &str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+const ENABLE_MOUSE_MOTION: &str = "\x1b[?1003h";
+// Disabling 1003 resets mouse tracking on terminals that store 1000/1002/1003
+// as mutually exclusive modes, so re-enable button-event SGR tracking right
+// after turning off any-event motion tracking.
+const DISABLE_MOUSE_MOTION: &str = "\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const ENABLE_BRACKETED_PASTE: &str = "\x1b[?2004h";
 const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
 const ENABLE_IN_BAND_RESIZE: &str = "\x1b[?2048h";
@@ -157,6 +163,35 @@ pub fn sync_window_title(
 ) -> io::Result<bool> {
     sync_window_title_with(last_title, filename, |title| {
         write!(out, "\x1b]0;{title}\x07")?;
+        out.flush()
+    })
+}
+
+pub(crate) fn sync_mouse_motion_with(
+    active: &mut bool,
+    enabled: bool,
+    emit: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<bool> {
+    if *active == enabled {
+        return Ok(false);
+    }
+    let seq = if enabled {
+        ENABLE_MOUSE_MOTION
+    } else {
+        DISABLE_MOUSE_MOTION
+    };
+    emit(seq)?;
+    *active = enabled;
+    Ok(true)
+}
+
+pub fn sync_mouse_motion(
+    out: &mut impl Write,
+    active: &mut bool,
+    enabled: bool,
+) -> io::Result<bool> {
+    sync_mouse_motion_with(active, enabled, |seq| {
+        out.write_all(seq.as_bytes())?;
         out.flush()
     })
 }
@@ -371,9 +406,29 @@ where
     R: FnMut() -> io::Result<Event>,
 {
     let mut source = FnEventSource { poll_fn, read_fn };
-    match poll_next_event_from(images, defer_images, None, &mut source, Instant::now)? {
+    match poll_next_event_from(images, defer_images, None, None, &mut source, Instant::now)? {
         LoopEvent::Input(event) => Ok(Some(event)),
         LoopEvent::ImageUpdate | LoopEvent::DragScrollTick => Ok(None),
+    }
+}
+
+fn should_dispatch_mouse(
+    m: event::MouseEvent,
+    hover_menu: Option<&ContextMenuView>,
+) -> bool {
+    if is_selection_event(m.kind) {
+        return true;
+    }
+    match m.kind {
+        MouseEventKind::ScrollUp
+        | MouseEventKind::ScrollDown
+        | MouseEventKind::Down(MouseButton::Right)
+        | MouseEventKind::Down(MouseButton::Back)
+        | MouseEventKind::Down(MouseButton::Forward) => true,
+        MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Right) => {
+            hover_menu.is_some_and(|menu| menu.hover_target(m.column, m.row).is_some())
+        }
+        _ => false,
     }
 }
 
@@ -381,6 +436,7 @@ pub fn poll_next_event_from<S, N>(
     images: &mut images::ImageStore,
     defer_images: bool,
     drag_scroll_at: Option<Instant>,
+    hover_menu: Option<&ContextMenuView>,
     source: &mut S,
     mut now_fn: N,
 ) -> io::Result<LoopEvent>
@@ -435,19 +491,7 @@ where
             {
                 continue;
             }
-            Event::Mouse(m)
-                if !is_selection_event(m.kind)
-                    && !matches!(
-                        m.kind,
-                        MouseEventKind::ScrollUp
-                            | MouseEventKind::ScrollDown
-                            | MouseEventKind::Down(MouseButton::Right)
-                            | MouseEventKind::Down(MouseButton::Back)
-                            | MouseEventKind::Down(MouseButton::Forward)
-                    ) =>
-            {
-                continue;
-            }
+            Event::Mouse(m) if !should_dispatch_mouse(m, hover_menu) => continue,
             input => return Ok(LoopEvent::Input(input)),
         }
     }
@@ -462,12 +506,16 @@ mod tests {
     use super::CLEAR_TITLE;
     use super::DISABLE_BRACKETED_PASTE;
     use super::DISABLE_IN_BAND_RESIZE;
+    use super::DISABLE_MOUSE_MOTION;
     use super::DISABLE_SGR_MOUSE;
     use super::DISABLE_SHIFT_CLICK;
     use super::ENABLE_BRACKETED_PASTE;
     use super::ENABLE_IN_BAND_RESIZE;
+    use super::ENABLE_MOUSE_MOTION;
     use super::ENABLE_SGR_MOUSE;
     use super::ENABLE_SHIFT_CLICK;
+    use super::FnEventSource;
+    use super::LoopEvent;
     use super::POP_KITTY_KEYBOARD;
     use super::POP_TITLE;
     use super::PUSH_KITTY_KEYBOARD;
@@ -480,12 +528,16 @@ mod tests {
     use super::event::MouseEvent;
     use super::event::MouseEventKind;
     use super::format_window_title;
+    use super::poll_next_event_from;
     use super::poll_next_input_or_image;
+    use super::sync_mouse_motion;
+    use super::sync_mouse_motion_with;
     use super::sync_window_title;
     use super::sync_window_title_with;
     use super::write_enter_sequences;
     use super::write_restore_sequences;
     use super::write_restore_title_sequences;
+    use crate::context_menu::ContextMenu;
     use crate::images::ImageStore;
 
     #[test]
@@ -521,7 +573,35 @@ mod tests {
         assert!(disabled.contains(DISABLE_IN_BAND_RESIZE));
         assert!(disabled.contains(DISABLE_SHIFT_CLICK));
         assert!(disabled.contains(DISABLE_SGR_MOUSE));
+        assert!(disabled.contains("\x1b[?1003l"));
         assert!(disabled.contains(DISABLE_BRACKETED_PASTE));
+    }
+
+    #[test]
+    fn sync_mouse_motion_toggles_only_on_change_and_preserves_state_on_error() {
+        let mut active = false;
+        let mut out = Vec::new();
+
+        assert!(!sync_mouse_motion(&mut out, &mut active, false).unwrap());
+        assert!(out.is_empty());
+
+        assert!(sync_mouse_motion(&mut out, &mut active, true).unwrap());
+        assert!(active);
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), ENABLE_MOUSE_MOTION);
+
+        out.clear();
+        assert!(!sync_mouse_motion(&mut out, &mut active, true).unwrap());
+        assert!(out.is_empty());
+
+        let err = sync_mouse_motion_with(&mut active, false, |_| {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        });
+        assert!(err.is_err());
+        assert!(active);
+
+        assert!(sync_mouse_motion(&mut out, &mut active, false).unwrap());
+        assert!(!active);
+        assert_eq!(String::from_utf8(out).unwrap(), DISABLE_MOUSE_MOTION);
     }
 
     #[test]
@@ -664,5 +744,80 @@ mod tests {
                     .unwrap();
             assert_eq!(received, Some(click));
         }
+    }
+
+    #[test]
+    fn poll_next_event_from_filters_mouse_motion_against_hover_menu() {
+        use std::collections::VecDeque;
+
+        let mut store = ImageStore::default();
+        let mut menu = ContextMenu::default();
+        // Rows: 0=Paste(selected), 1=Save, 2=Separator, 3=Undo(disabled),
+        // 4=Redo(enabled).
+        menu.open_general(false, true, (4, 2));
+        let view = menu.view(80, 24).unwrap();
+        let ev = |kind: MouseEventKind, column: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        let target_move = ev(MouseEventKind::Moved, view.rect.x + 2, view.rect.y + 1 + 1);
+        let mut queue = VecDeque::from([
+            ev(
+                MouseEventKind::Moved,
+                view.rect.x + view.rect.width + 1,
+                view.rect.y,
+            ),
+            ev(MouseEventKind::Moved, view.rect.x + 2, view.rect.y + 1),
+            ev(MouseEventKind::Moved, view.rect.x + 2, view.rect.y + 1 + 2),
+            ev(MouseEventKind::Moved, view.rect.x + 2, view.rect.y + 1 + 3),
+            target_move.clone(),
+        ]);
+        let mut source = FnEventSource {
+            poll_fn: |_| Ok(true),
+            read_fn: || Ok(queue.pop_front().expect("queued event")),
+        };
+        let received = poll_next_event_from(
+            &mut store,
+            false,
+            None,
+            Some(&view),
+            &mut source,
+            Instant::now,
+        )
+        .unwrap();
+        assert!(matches!(received, LoopEvent::Input(e) if e == target_move));
+        assert!(queue.is_empty());
+
+        // Without an open hover menu, both Moved and Right-Drag are skipped.
+        let click = ev(MouseEventKind::Down(MouseButton::Right), 4, 2);
+        let mut closed_queue = VecDeque::from([
+            ev(MouseEventKind::Moved, view.rect.x + 2, view.rect.y + 1 + 1),
+            ev(
+                MouseEventKind::Drag(MouseButton::Right),
+                view.rect.x + 2,
+                view.rect.y + 1 + 4,
+            ),
+            click.clone(),
+        ]);
+        let mut closed_source = FnEventSource {
+            poll_fn: |_| Ok(true),
+            read_fn: || Ok(closed_queue.pop_front().expect("queued event")),
+        };
+        let received = poll_next_event_from(
+            &mut store,
+            false,
+            None,
+            None,
+            &mut closed_source,
+            Instant::now,
+        )
+        .unwrap();
+        assert!(matches!(received, LoopEvent::Input(e) if e == click));
+        assert!(closed_queue.is_empty());
     }
 }

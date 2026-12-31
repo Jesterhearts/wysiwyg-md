@@ -137,6 +137,17 @@ impl ContextMenuView {
             .filter(|r| r.is_selectable())
             .map(|_| index)
     }
+
+    /// Returns the selectable row index at `(column, row)` if hovering it
+    /// would change the currently highlighted row.
+    pub fn hover_target(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<usize> {
+        self.item_at(column, row)
+            .filter(|&index| index != self.selected_row)
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +482,28 @@ impl ContextMenu {
             }
             _ => ContextMenuKey::Handled(ContextMenuAction::Stay),
         }
+    }
+
+    /// Moves the highlight to `row_index` (from [`ContextMenuView::item_at`])
+    /// if the menu is open and that row is selectable. Returns `true` when the
+    /// selected row changed.
+    pub fn select_row(
+        &mut self,
+        row_index: usize,
+    ) -> bool {
+        let Some(menu) = self.open.as_mut() else {
+            return false;
+        };
+        if !menu
+            .rows
+            .get(row_index)
+            .is_some_and(ContextMenuRow::is_selectable)
+            || menu.selected_row == row_index
+        {
+            return false;
+        }
+        menu.selected_row = row_index;
+        true
     }
 
     /// Executes the item at `row_index` (from [`ContextMenuView::item_at`]) and
@@ -1279,5 +1312,209 @@ mod tests {
         ed.send(Event::Paste("Hello".into()), 80, 24, now);
         assert!(!ed.context_menu.is_open());
         assert_eq!(ed.tabs[0].document.source(), "Say Hello world");
+    }
+
+    #[test]
+    fn select_row_and_hover_target_respect_enabled_items() {
+        let mut menu = ContextMenu::default();
+        assert!(!menu.select_row(0));
+
+        // General menu rows: 0=Paste, 1=Save, 2=Separator, 3=Undo(disabled),
+        // 4=Redo(enabled).
+        menu.open_general(false, true, (4, 2));
+        let view = menu.view(80, 24).unwrap();
+        assert_eq!(view.selected_row, 0);
+
+        // Already-selected row, separator, disabled row, border, and outside
+        // return None from hover_target.
+        assert_eq!(view.hover_target(view.rect.x + 2, view.rect.y + 1), None);
+        assert_eq!(
+            view.hover_target(view.rect.x + 2, view.rect.y + 1 + 2),
+            None
+        );
+        assert_eq!(
+            view.hover_target(view.rect.x + 2, view.rect.y + 1 + 3),
+            None
+        );
+        assert_eq!(view.hover_target(view.rect.x, view.rect.y + 1 + 1), None);
+        assert_eq!(
+            view.hover_target(view.rect.x + view.rect.width, view.rect.y + 1 + 1),
+            None
+        );
+
+        // Different enabled rows return their indices.
+        assert_eq!(
+            view.hover_target(view.rect.x + 2, view.rect.y + 1 + 1),
+            Some(1)
+        );
+        assert_eq!(
+            view.hover_target(view.rect.x + 2, view.rect.y + 1 + 4),
+            Some(4)
+        );
+
+        assert!(!menu.select_row(0));
+        assert!(!menu.select_row(2));
+        assert!(!menu.select_row(3));
+        assert!(!menu.select_row(99));
+        assert!(menu.select_row(4));
+        assert!(!menu.select_row(4));
+        assert_eq!(menu.view(80, 24).unwrap().selected_row, 4);
+    }
+
+    #[test]
+    fn mouse_movement_updates_context_menu_highlight_and_cooperates_with_keyboard() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::time::Instant;
+
+        use crate::document::Document;
+        use crate::editor::Editor;
+        use crate::selection::Selection;
+        use crate::tabs::Tab;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let now = Instant::now();
+        let mouse = |kind: MouseEventKind, column: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        let mut ed = Editor::new(
+            vec![Tab::new(
+                "note.md".into(),
+                Document::new("hello world".into()),
+            )],
+            false,
+        );
+        ed.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 5,
+            drag_reveal: None,
+        };
+        ed.scrolled = true;
+        ed.follow = false;
+
+        // Open selection menu via right-click (0=Copy, 1=Cut, 2=Paste,
+        // 3=Separator, 4=Bold, 5=Italic, ...).
+        ed.send(
+            mouse(MouseEventKind::Down(MouseButton::Right), 1, 0),
+            80,
+            24,
+            now,
+        );
+        assert!(ed.context_menu.is_selection_menu());
+        let view = ed.context_menu.view(80, 24).unwrap();
+        assert_eq!(view.selected_row, 0);
+
+        // Moving onto Italic (row 5) highlights row 5 without disturbing
+        // scroll.
+        ed.send(
+            mouse(MouseEventKind::Moved, view.rect.x + 2, view.rect.y + 1 + 5),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(ed.context_menu.view(80, 24).unwrap().selected_row, 5);
+        assert!(ed.scrolled);
+        assert!(!ed.follow);
+
+        // Moving over the separator (row 3), the border, or outside keeps row
+        // 5.
+        for (x, y) in [
+            (view.rect.x + 2, view.rect.y + 1 + 3),
+            (view.rect.x, view.rect.y + 1 + 1),
+            (view.rect.x + view.rect.width + 5, view.rect.y + 1),
+        ] {
+            ed.send(mouse(MouseEventKind::Moved, x, y), 80, 24, now);
+            assert_eq!(ed.context_menu.view(80, 24).unwrap().selected_row, 5);
+        }
+
+        // Right-dragging onto Bold (row 4) also moves the highlight.
+        ed.send(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Right),
+                view.rect.x + 2,
+                view.rect.y + 1 + 4,
+            ),
+            80,
+            24,
+            now,
+        );
+        assert_eq!(ed.context_menu.view(80, 24).unwrap().selected_row, 4);
+
+        // Pressing Down continues from the mouse-hovered row (4 -> 5) and Enter
+        // activates Italic.
+        ed.send(Event::Key(key(KeyCode::Down)), 80, 24, now);
+        assert_eq!(ed.context_menu.view(80, 24).unwrap().selected_row, 5);
+        ed.send(Event::Key(key(KeyCode::Enter)), 80, 24, now);
+        assert!(!ed.context_menu.is_open());
+        assert_eq!(ed.tabs[0].document.source(), "*hello* world");
+
+        // Moving the mouse when no menu is open leaves messages, scroll, and
+        // absorb_left_release intact.
+        ed.message = " Saved".into();
+        ed.scrolled = true;
+        ed.follow = false;
+        ed.absorb_left_release = true;
+        ed.send(mouse(MouseEventKind::Moved, 10, 5), 80, 24, now);
+        assert_eq!(ed.message, " Saved");
+        assert!(ed.scrolled);
+        assert!(!ed.follow);
+        assert!(ed.absorb_left_release);
+
+        // End-to-end through `step_editor`: no-op moves (outside, same row,
+        // separator at row 3 in the selection menu) are skipped before the
+        // first move that changes selection.
+        ed.absorb_left_release = false;
+        ed.send(
+            mouse(MouseEventKind::Down(MouseButton::Right), 1, 0),
+            80,
+            24,
+            now,
+        );
+        assert!(ed.context_menu.is_selection_menu());
+        let step_view = ed.context_menu.view(80, 24).unwrap();
+        assert_eq!(step_view.selected_row, 0);
+        let events = RefCell::new(VecDeque::from([
+            mouse(
+                MouseEventKind::Moved,
+                step_view.rect.x + step_view.rect.width + 2,
+                step_view.rect.y,
+            ),
+            mouse(
+                MouseEventKind::Moved,
+                step_view.rect.x + 2,
+                step_view.rect.y + 1,
+            ),
+            mouse(
+                MouseEventKind::Moved,
+                step_view.rect.x + 2,
+                step_view.rect.y + 1 + 3,
+            ),
+            mouse(
+                MouseEventKind::Moved,
+                step_view.rect.x + 2,
+                step_view.rect.y + 1 + 1,
+            ),
+        ]));
+        let quit = crate::editor::step_editor(
+            &mut ed,
+            crate::style::Size::new(80, 24),
+            |_ed, _page, _top, _w, _h, _bar| Ok(()),
+            |_timeout| Ok(!events.borrow().is_empty()),
+            || Ok(events.borrow_mut().pop_front().expect("queued event")),
+            || now,
+        )
+        .unwrap();
+        assert!(!quit);
+        assert!(events.borrow().is_empty());
+        assert_eq!(ed.context_menu.view(80, 24).unwrap().selected_row, 1);
     }
 }

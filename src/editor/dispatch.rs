@@ -202,6 +202,11 @@ impl Editor {
         let height = view.height;
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
+        if (!self.context_menu.is_open() || self.help.is_open() || self.palette.is_open())
+            && matches!(input, Event::Mouse(m) if m.kind == MouseEventKind::Moved)
+        {
+            return false;
+        }
         if !self.help.is_open()
             && !self.palette.is_open()
             && !self.context_menu.is_open()
@@ -848,6 +853,10 @@ impl Editor {
     ) -> bool {
         if !self.context_menu.fits(ctx.view.width, ctx.screen_height) {
             self.context_menu.close();
+            if matches!(input, Event::Mouse(m) if m.kind == MouseEventKind::Moved) {
+                self.restore_scroll(ctx.was_scrolled);
+                return true;
+            }
             return false;
         }
         match input {
@@ -879,7 +888,17 @@ impl Editor {
                     self.apply_context_menu_action(action, ctx.was_scrolled);
                     true
                 }
-                MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
+                MouseEventKind::Moved
+                | MouseEventKind::Drag(MouseButton::Left | MouseButton::Right) => {
+                    if let Some(view) = self.context_menu.view(ctx.view.width, ctx.screen_height)
+                        && let Some(row_index) = view.item_at(m.column, m.row)
+                    {
+                        self.context_menu.select_row(row_index);
+                    }
+                    self.restore_scroll(ctx.was_scrolled);
+                    true
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
                     self.restore_scroll(ctx.was_scrolled);
                     true
                 }
