@@ -347,14 +347,6 @@ impl Preview {
         count_visible_underlines(&underlines, &clamped, &self.html.details, open)
     }
 
-    pub fn list_item_selection_bounds_at(
-        &self,
-        offset: usize,
-    ) -> Option<Range<usize>> {
-        let source = RopeSource(&self.rope);
-        super::list_selection::list_item_selection_bounds_at(&source, &self.parser, offset)
-    }
-
     /// Resolves the double-click word range at `offset` on lines containing
     /// decoded HTML entities or backslash escapes (`clich&eacute;`,
     /// `isn&apos;t`, `isn\'t`, `a &mdash; b`, `a\*b`).

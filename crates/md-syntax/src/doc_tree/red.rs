@@ -44,6 +44,8 @@ use crate::ast::TextLine;
 use crate::ast_ops::shift_link_def;
 use crate::span::TextRange;
 use crate::sum_tree::SumTree;
+use crate::text::replace_nul;
+use crate::tree::heading_anchor_from_text;
 
 /// Kind tag for a block or container [`SyntaxNode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -647,6 +649,70 @@ impl SyntaxNode {
         };
         let base = self.inner.base;
         Some(marker_ranges.iter().map(|r| r.offset_by(base)).collect())
+    }
+
+    /// Returns the absolute `>` marker ranges overlapping `range` (matching
+    /// [`TextRange::overlaps`]) in `O(log L + K)` for a `BlockQuote`.
+    pub fn blockquote_marker_ranges_in_range(
+        &self,
+        range: TextRange,
+    ) -> Option<Vec<TextRange>> {
+        let GreenKind::BlockQuote { marker_ranges, .. } = &self.inner.green.kind else {
+            return None;
+        };
+        if range.is_empty() || marker_ranges.is_empty() {
+            return Some(Vec::new());
+        }
+        let base = self.inner.base;
+        let lo = marker_ranges.partition_point(|m| m.end() + base <= range.start());
+        let hi = marker_ranges.partition_point(|m| m.start() + base < range.end());
+        let out = marker_ranges[lo..hi.max(lo)]
+            .iter()
+            .filter_map(|m| {
+                let abs = m.offset_by(base);
+                abs.overlaps(range).then_some(abs)
+            })
+            .collect();
+        Some(out)
+    }
+
+    /// Extracts rendered plain text from the cached inlines of a `Paragraph`
+    /// or `Heading`, matching [`crate::plain_text`] without requiring a flat
+    /// full-document `&str`.
+    pub fn plain_text(&self) -> Option<String> {
+        let inlines = self.inlines()?;
+        let source = self.inner.ctx.source.as_ref();
+        let mut out = String::new();
+        for inl in inlines.walk() {
+            match inl.kind() {
+                InlineNodeKind::Text => {
+                    let s = source.slice_range(inl.range());
+                    if s.contains('\0') {
+                        out.push_str(&replace_nul(&s));
+                    } else {
+                        out.push_str(&s);
+                    }
+                }
+                InlineNodeKind::Escape { ch } => out.push(*ch),
+                InlineNodeKind::Entity { decoded } => out.push_str(decoded),
+                InlineNodeKind::SoftBreak | InlineNodeKind::HardBreak { .. } => out.push(' '),
+                InlineNodeKind::CodeSpan { value, .. } => out.push_str(value),
+                InlineNodeKind::InlineMath { latex } | InlineNodeKind::DisplayMath { latex } => {
+                    out.push_str(latex);
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Computes a GitHub-style heading anchor slug for a `Heading` node,
+    /// matching [`crate::heading_anchor`] without requiring a flat `&str`.
+    pub fn heading_anchor(&self) -> Option<String> {
+        if self.kind() != SyntaxKind::Heading {
+            return None;
+        }
+        self.plain_text().map(|t| heading_anchor_from_text(&t))
     }
 
     /// Returns the GitHub alert header with an absolute marker span for a

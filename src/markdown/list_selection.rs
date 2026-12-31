@@ -1,16 +1,15 @@
 use std::ops::Range;
 
-use md_syntax::Block;
-use md_syntax::BlockKind;
-use md_syntax::IncrementalParser;
-use md_syntax::ListItem;
+use md_syntax::DocumentTree;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 use md_syntax::TextRange;
 use md_syntax::TextSource;
 
-enum ListTarget<'a> {
+enum ListTarget {
     None,
     ListSeparatorLine,
-    Item(&'a ListItem),
+    Item(SyntaxNode),
 }
 
 /// Returns byte bounds for triple-clicking at `offset` when `offset` lies on a
@@ -22,11 +21,11 @@ enum ListTarget<'a> {
 /// blank-line-separated sibling blocks are excluded. Returns `None` outside
 /// lists or on blank lines so the caller falls back to normal paragraph
 /// selection.
-pub(super) fn list_item_selection_bounds_at(
-    source: &dyn TextSource,
-    parser: &IncrementalParser,
+pub fn list_item_selection_bounds_at(
+    tree: &DocumentTree,
     offset: usize,
 ) -> Option<Range<usize>> {
+    let source = tree.source().as_ref();
     let len = source.byte_len();
     if len == 0 || offset > len {
         return None;
@@ -42,43 +41,41 @@ pub(super) fn list_item_selection_bounds_at(
     let last_non_ws_end = line_start + trimmed_end_rel;
     let probe = offset.clamp(first_non_ws, last_non_ws_end);
 
-    let blocks = parser.block_structure_at(probe);
-    match find_list_target(source, &blocks, probe, line_end) {
+    match find_list_target(&tree.root(), source, probe, line_end, len) {
         ListTarget::None => None,
         ListTarget::ListSeparatorLine => Some(line_start..line_end),
         ListTarget::Item(item) => Some(select_within_list_item(
-            source, item, probe, line_start, line_end,
+            source, &item, probe, line_start, line_end, len,
         )),
     }
 }
 
-fn find_list_target<'a>(
+fn find_list_target(
+    root: &SyntaxNode,
     source: &dyn TextSource,
-    mut blocks: &'a [Block],
     probe: usize,
     line_end: usize,
-) -> ListTarget<'a> {
-    let mut innermost: Option<&'a ListItem> = None;
+    doc_len: usize,
+) -> ListTarget {
+    let mut innermost: Option<SyntaxNode> = None;
     let mut in_list = false;
     let mut cur_probe = probe;
+    let mut cur = root.clone();
 
-    while let Some(block) = find_matching_by_range(blocks, |b| b.range, source, cur_probe, line_end)
-    {
-        match &block.kind {
-            BlockKind::List { items, .. } => {
+    while let Some(block) = find_matching_child(&cur, source, cur_probe, line_end, doc_len) {
+        match block.kind() {
+            SyntaxKind::List => {
                 in_list = true;
-                let Some(item) =
-                    find_matching_by_range(items, |it| it.range, source, cur_probe, line_end)
+                let Some(item) = find_matching_child(&block, source, cur_probe, line_end, doc_len)
                 else {
                     break;
                 };
-                innermost = Some(item);
-                blocks = &item.children;
+                innermost = Some(item.clone());
+                cur = item;
             }
-            BlockKind::BlockQuote { children, .. }
-            | BlockKind::FootnoteDefinition { children, .. } => {
-                cur_probe = cur_probe.max(block.range.start());
-                blocks = children;
+            SyntaxKind::BlockQuote | SyntaxKind::FootnoteDefinition => {
+                cur_probe = cur_probe.max(block.range().start());
+                cur = block;
             }
             _ => break,
         }
@@ -95,19 +92,21 @@ fn find_list_target<'a>(
 
 fn select_within_list_item(
     source: &dyn TextSource,
-    item: &ListItem,
+    item: &SyntaxNode,
     probe: usize,
     line_start: usize,
     line_end: usize,
+    doc_len: usize,
 ) -> Range<usize> {
-    let (marker_line_start, marker_line_end) = line_bounds_at(source, item.marker.start());
-    let item_start = if is_quote_or_ws_prefix(source, marker_line_start, item.marker.start()) {
+    let info = item.list_item_info().expect("ListItem node");
+    let (marker_line_start, marker_line_end) = line_bounds_at(source, info.marker.start());
+    let item_start = if is_quote_or_ws_prefix(source, marker_line_start, info.marker.start()) {
         marker_line_start
     } else {
-        item.marker.start()
+        info.marker.start()
     };
     let on_marker_line = line_start == marker_line_start && probe >= item_start;
-    let marker_only_first_line = first_line_has_only_marker(source, item, marker_line_end);
+    let marker_only_first_line = first_line_has_only_marker(source, info, marker_line_end);
 
     let Some(leaf) = find_leaf_in_item(
         source,
@@ -117,6 +116,7 @@ fn select_within_list_item(
         on_marker_line,
         marker_only_first_line,
         marker_line_end,
+        doc_len,
     ) else {
         return if on_marker_line {
             item_start..marker_line_end
@@ -125,12 +125,14 @@ fn select_within_list_item(
         };
     };
 
-    let leaf_cr = content_range(source, leaf.range);
+    let leaf_range = leaf.range();
+    let leaf_cr = content_range(source, leaf_range);
     let leaf_line_start = line_bounds_at(source, leaf_cr.start()).0;
     let absorbs_marker = leaf_cr.start() <= marker_line_end
         || (marker_only_first_line
-            && item.children.first().is_some_and(|first| {
-                first.range.start() <= leaf.range.start() && leaf.range.end() <= first.range.end()
+            && item.child(0).is_some_and(|first| {
+                let fr = first.range();
+                fr.start() <= leaf_range.start() && leaf_range.end() <= fr.end()
             })
             && leaf_line_start == next_line_start_after(source, marker_line_end));
 
@@ -143,32 +145,35 @@ fn select_within_list_item(
     start..end.max(start)
 }
 
-fn find_leaf_in_item<'a>(
+#[allow(clippy::too_many_arguments)]
+fn find_leaf_in_item(
     source: &dyn TextSource,
-    item: &'a ListItem,
+    item: &SyntaxNode,
     probe: usize,
     line_end: usize,
     on_marker_line: bool,
     marker_only_first_line: bool,
     marker_line_end: usize,
-) -> Option<&'a Block> {
-    let mut blocks = item.children.as_slice();
+    doc_len: usize,
+) -> Option<SyntaxNode> {
+    let mut cur = item.clone();
     let mut cur_probe = probe;
     let mut cur_line_end = line_end;
     let mut at_item_root = true;
 
     loop {
-        let matched = find_matching_by_range(blocks, |b| b.range, source, cur_probe, cur_line_end)
-            .or_else(|| {
+        let matched =
+            find_matching_child(&cur, source, cur_probe, cur_line_end, doc_len).or_else(|| {
                 if !at_item_root || !on_marker_line {
                     return None;
                 }
-                let first = blocks.first()?;
-                if first.range.start() <= marker_line_end && cur_probe <= first.range.start() {
+                let first = cur.child(0)?;
+                let fr = first.range();
+                if fr.start() <= marker_line_end && cur_probe <= fr.start() {
                     return Some(first);
                 }
                 if marker_only_first_line
-                    && line_bounds_at(source, first.range.start()).0
+                    && line_bounds_at(source, fr.start()).0
                         == next_line_start_after(source, marker_line_end)
                 {
                     return Some(first);
@@ -178,56 +183,60 @@ fn find_leaf_in_item<'a>(
         at_item_root = false;
 
         let block = matched?;
-        match &block.kind {
-            BlockKind::List { .. } => return None,
-            BlockKind::BlockQuote { children, .. } => {
-                if cur_probe < block.range.start() {
-                    cur_probe = block.range.start();
+        match block.kind() {
+            SyntaxKind::List => return None,
+            SyntaxKind::BlockQuote => {
+                if cur_probe < block.range().start() {
+                    cur_probe = block.range().start();
                     cur_line_end = line_bounds_at(source, cur_probe).1;
                 }
-                blocks = children;
+                cur = block;
             }
-            BlockKind::FootnoteDefinition {
-                marker_range,
-                children,
-                ..
-            } => {
-                if cur_probe < block.range.start() {
-                    cur_probe = block.range.start();
+            SyntaxKind::FootnoteDefinition => {
+                if cur_probe < block.range().start() {
+                    cur_probe = block.range().start();
                     cur_line_end = line_bounds_at(source, cur_probe).1;
                 }
-                if cur_probe <= marker_range.end()
-                    && let Some(first) = children.first()
-                    && first.range.start() <= cur_line_end
+                if let Some(info) = block.footnote_def_info()
+                    && cur_probe <= info.marker_range.end()
+                    && let Some(first) = block.child(0)
+                    && first.range().start() <= cur_line_end
                 {
-                    cur_probe = first.range.start();
+                    cur_probe = first.range().start();
                 }
-                blocks = children;
+                cur = block;
             }
             _ => return Some(block),
         }
     }
 }
 
-fn find_matching_by_range<'a, T>(
-    items: &'a [T],
-    range_of: impl Fn(&T) -> TextRange,
+fn find_matching_child(
+    parent: &SyntaxNode,
     source: &dyn TextSource,
     probe: usize,
     line_end: usize,
-) -> Option<&'a T> {
+    doc_len: usize,
+) -> Option<SyntaxNode> {
+    let q_start = probe.saturating_sub(1);
+    let q_end = line_end.saturating_add(1).min(doc_len);
+    let candidates = if q_start < q_end {
+        parent.children_overlapping(TextRange::new(q_start, q_end))
+    } else {
+        parent.children_touching(probe)
+    };
     let mut end_boundary_match = None;
-    for item in items {
-        let cr = content_range(source, range_of(item));
+    for child in candidates {
+        let cr = content_range(source, child.range());
         if !range_matches_probe(source, cr, probe, line_end) {
             continue;
         }
         // Prefer an entry starting at or strictly containing `probe` over an
         // earlier sibling whose exclusive end coincides with `probe`.
         if cr.start() == probe || probe < cr.end() {
-            return Some(item);
+            return Some(child);
         }
-        end_boundary_match.get_or_insert(item);
+        end_boundary_match.get_or_insert(child);
     }
     end_boundary_match
 }
@@ -247,13 +256,13 @@ fn content_range(
 
 fn first_line_has_only_marker(
     source: &dyn TextSource,
-    item: &ListItem,
+    info: md_syntax::ListItemInfo,
     marker_line_end: usize,
 ) -> bool {
-    let after_marker = item
+    let after_marker = info
         .task
         .filter(|task| task.range.end() <= marker_line_end)
-        .map_or(item.marker.end(), |task| task.range.end());
+        .map_or(info.marker.end(), |task| task.range.end());
     let rest = source.slice_range(TextRange::new(
         after_marker.min(marker_line_end),
         marker_line_end,
@@ -318,18 +327,14 @@ fn next_line_start_after(
 
 #[cfg(test)]
 mod tests {
-    use crate::markdown::Preview;
-    use crate::markdown::SyntaxCache;
+    use md_syntax::DocumentTree;
 
     fn bounds_slice(
         text: &str,
         offset: usize,
     ) -> Option<&str> {
-        let mut cache = SyntaxCache::default();
-        let preview = Preview::new(text, &mut cache);
-        preview
-            .list_item_selection_bounds_at(offset)
-            .map(|r| &text[r])
+        let tree = DocumentTree::from_str(text, crate::markdown::md_syntax_options());
+        super::list_item_selection_bounds_at(&tree, offset).map(|r| &text[r])
     }
 
     #[test]

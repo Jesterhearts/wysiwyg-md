@@ -1492,9 +1492,9 @@ mod tests {
         assert_eq!(md.images[2].file_src(), "pic.png");
         assert_eq!(md.images[2].file_alt(), "alt img");
 
-        assert_eq!(anchor(doc, "formula-x2"), Some(0));
-
         let tree = md_syntax::DocumentTree::from_str(doc, crate::markdown::md_syntax_options());
+        assert_eq!(anchor(&tree, "formula-x2"), Some(0));
+
         let inside_display = doc.find("\\sum").unwrap();
         assert_eq!(
             crate::editing::block_context_at(&tree, inside_display),

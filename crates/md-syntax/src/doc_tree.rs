@@ -1512,5 +1512,33 @@ mod tests {
             nested_src.total_bytes_read(),
             nested_src.byte_at_count()
         );
+
+        // `blockquote_marker_ranges_in_range`, `plain_text`, and
+        // `heading_anchor` match the legacy full-parse helpers.
+        let bq_doc = "> # Hello **World** &amp; `code`\n> line 2\n> line 3\n";
+        let bq_tree = DocumentTree::from_str(bq_doc, options);
+        let bq_full = crate::parse(bq_doc, options);
+        let bq_node = bq_tree.root().child(0).unwrap();
+        let line2_start = bq_doc.find("> line 2").unwrap();
+        let markers = bq_node
+            .blockquote_marker_ranges_in_range(TextRange::new(line2_start, bq_doc.len()))
+            .unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].start(), line2_start);
+        let h_node = bq_node.child(0).unwrap();
+        let crate::BlockKind::BlockQuote { children, .. } = &bq_full.blocks[0].kind else {
+            unreachable!()
+        };
+        let crate::BlockKind::Heading { inlines, .. } = &children[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            h_node.plain_text().as_deref(),
+            Some(crate::plain_text(bq_doc, inlines).as_str())
+        );
+        assert_eq!(
+            h_node.heading_anchor().as_deref(),
+            Some(crate::heading_anchor(bq_doc, inlines).as_str())
+        );
     }
 }

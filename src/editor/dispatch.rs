@@ -1417,10 +1417,10 @@ impl Editor {
                     .then_some(page.start..page.start + page.source.len());
                 let triple_click_bounds =
                     self.clicks.triple_click_offset(m, now).and_then(|offset| {
-                        self.tabs[active]
-                            .document
-                            .preview(&mut self.syntax)
-                            .list_item_selection_bounds_at(offset)
+                        crate::markdown::list_item_selection_bounds_at(
+                            self.tabs[active].document.tree(),
+                            offset,
+                        )
                     });
                 let hit_end = body_row
                     .and_then(|row| page.hit_end(m.column, row, top, height))

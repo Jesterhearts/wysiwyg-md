@@ -234,7 +234,7 @@ impl Tab {
         fragment: Option<&str>,
     ) -> io::Result<()> {
         if let Some(fragment) = fragment {
-            let offset = markdown::anchor(self.document.source(), fragment)
+            let offset = markdown::anchor(self.document.tree(), fragment)
                 .ok_or_else(|| io::Error::other(format!("Heading not found: #{fragment}")))?;
             self.jump(offset);
         }
@@ -279,7 +279,7 @@ pub fn follow(
 ) -> io::Result<()> {
     let current = &mut tabs[*active];
     let Target::Url(url) = target else {
-        let offset = markdown::footnote(current.document.source(), &target)
+        let offset = markdown::footnote(current.document.tree(), &target)
             .ok_or_else(|| io::Error::other("No matching footnote"))?;
         current.jump(offset);
         return Ok(());

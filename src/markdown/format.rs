@@ -2664,9 +2664,11 @@ mod tests {
         let row1: String = bpage.rows[1].glyphs.iter().map(|g| g.text).collect();
         assert_eq!(row1, "Sub Title");
         assert!(bpage.rows[2].glyphs.iter().all(|g| g.text == "\u{2500}"));
-        assert_eq!(crate::markdown::anchor(block_doc, "intro"), Some(0));
+        let block_tree =
+            md_syntax::DocumentTree::from_str(block_doc, crate::markdown::md_syntax_options());
+        assert_eq!(crate::markdown::anchor(&block_tree, "intro"), Some(0));
         assert_eq!(
-            crate::markdown::anchor(block_doc, "sub-title"),
+            crate::markdown::anchor(&block_tree, "sub-title"),
             Some(block_doc.find("<h2>").unwrap())
         );
 
@@ -2734,21 +2736,23 @@ mod tests {
         let anchor_doc = "<h1>1. Overview</h1>\n<h2><i>Hello</i> &amp; World</h2>\n<h3>  Spaced  \
                           </h3>\n\n> <h2>First\n> Second</h2>\n\n# Custom\n<h2 \
                           id=\"custom\">Later ID</h2>\n";
-        assert_eq!(crate::markdown::anchor(anchor_doc, "1-overview"), Some(0));
+        let anchor_tree =
+            md_syntax::DocumentTree::from_str(anchor_doc, crate::markdown::md_syntax_options());
+        assert_eq!(crate::markdown::anchor(&anchor_tree, "1-overview"), Some(0));
         assert_eq!(
-            crate::markdown::anchor(anchor_doc, "hello--world"),
+            crate::markdown::anchor(&anchor_tree, "hello--world"),
             Some(anchor_doc.find("<h2>").unwrap())
         );
         assert_eq!(
-            crate::markdown::anchor(anchor_doc, "spaced"),
+            crate::markdown::anchor(&anchor_tree, "spaced"),
             Some(anchor_doc.find("<h3>").unwrap())
         );
         assert_eq!(
-            crate::markdown::anchor(anchor_doc, "first-second"),
+            crate::markdown::anchor(&anchor_tree, "first-second"),
             Some(anchor_doc.find("<h2>First").unwrap())
         );
         assert_eq!(
-            crate::markdown::anchor(anchor_doc, "custom"),
+            crate::markdown::anchor(&anchor_tree, "custom"),
             Some(anchor_doc.find("<h2 id=\"custom\">").unwrap())
         );
 
@@ -2924,15 +2928,17 @@ mod tests {
         assert_eq!(he_page.rows[0].heading, Some(2));
         assert_eq!(he_row1, "_config_");
         assert_eq!(he_row2, "<p>Caf\u{00E9} \u{2014} open</p>");
+        let html_ent_tree =
+            md_syntax::DocumentTree::from_str(html_ent_doc, crate::markdown::md_syntax_options());
         assert_eq!(
-            crate::markdown::anchor(html_ent_doc, "research--development"),
+            crate::markdown::anchor(&html_ent_tree, "research--development"),
             Some(0)
         );
         assert_eq!(
-            crate::markdown::anchor(html_ent_doc, "_config_"),
+            crate::markdown::anchor(&html_ent_tree, "_config_"),
             Some(html_ent_doc.find("<h2>_config_</h2>").unwrap())
         );
-        assert_eq!(crate::markdown::anchor(html_ent_doc, "config"), None);
+        assert_eq!(crate::markdown::anchor(&html_ent_tree, "config"), None);
 
         // Editing inside `&amp;` in an HTML heading reveals both the entity and
         // the heading tags.

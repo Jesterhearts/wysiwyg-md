@@ -2,8 +2,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use md_syntax::AlertKind;
-use md_syntax::BlockKind;
-use md_syntax::InlineKind;
+use md_syntax::ContentFlags;
+use md_syntax::DocumentTree;
+use md_syntax::InlineList;
+use md_syntax::InlineNodeKind;
+use md_syntax::SyntaxKind;
+use md_syntax::SyntaxNode;
 
 use crate::style::Effects;
 use crate::theme::SemanticColors;
@@ -29,6 +33,7 @@ pub use details::is_details_open;
 pub(crate) use index::frontmatter_end;
 #[cfg(test)]
 pub use index::parse;
+pub use list_selection::list_item_selection_bounds_at;
 pub use md_syntax::TaskState;
 pub use preview::Preview;
 pub use syntax::SyntaxCache;
@@ -193,97 +198,140 @@ pub enum Target {
 }
 
 pub fn footnote(
-    text: &str,
+    tree: &DocumentTree,
     target: &Target,
 ) -> Option<usize> {
-    let tree = md_syntax::parse(text, md_syntax_options());
-    let mut found = None;
     match target {
         Target::Definition(wanted) => {
+            if !tree
+                .root()
+                .content_flags()
+                .contains(ContentFlags::FOOTNOTE_DEF)
+            {
+                return None;
+            }
             let wanted_lower = wanted.to_lowercase();
-            md_syntax::walk_blocks(&tree.blocks, |block| {
-                if found.is_none()
-                    && let BlockKind::FootnoteDefinition { label, .. } = &block.kind
-                    && label.to_lowercase() == wanted_lower
+            let mut stack = vec![tree.root()];
+            while let Some(node) = stack.pop() {
+                if node.kind() == SyntaxKind::FootnoteDefinition
+                    && let Some(info) = node.footnote_def_info()
+                    && info.label.to_lowercase() == wanted_lower
                 {
-                    found = Some(block.range.start());
+                    return Some(node.range().start());
                 }
-            });
+                if !node.content_flags().contains(ContentFlags::FOOTNOTE_DEF) {
+                    continue;
+                }
+                for child in node.children().into_iter().rev() {
+                    if child.content_flags().contains(ContentFlags::FOOTNOTE_DEF) {
+                        stack.push(child);
+                    }
+                }
+            }
+            None
         }
         Target::Reference(wanted) => {
             let wanted_lower = wanted.to_lowercase();
-            let visit = |inlines: &[md_syntax::Inline], found: &mut Option<usize>| {
-                md_syntax::walk_inlines(inlines, |inl| {
-                    if found.is_none()
-                        && let InlineKind::FootnoteReference { label } = &inl.kind
+            let find_in_inlines = |inlines: &InlineList| -> Option<usize> {
+                for inl in inlines.walk() {
+                    if let InlineNodeKind::FootnoteReference { label } = inl.kind()
                         && label.to_lowercase() == wanted_lower
                     {
-                        *found = Some(inl.range.start());
+                        return Some(inl.range().start());
                     }
-                });
-            };
-            md_syntax::walk_blocks(&tree.blocks, |block| {
-                if found.is_some() {
-                    return;
                 }
-                match &block.kind {
-                    BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
-                        visit(inlines, &mut found);
+                None
+            };
+            let mut stack: Vec<SyntaxNode> = vec![tree.root()];
+            while let Some(node) = stack.pop() {
+                match node.kind() {
+                    SyntaxKind::Paragraph | SyntaxKind::Heading => {
+                        if let Some(inlines) = node.inlines()
+                            && let Some(pos) = find_in_inlines(&inlines)
+                        {
+                            return Some(pos);
+                        }
                     }
-                    BlockKind::Table { header, rows, .. } => {
-                        for row in std::iter::once(header).chain(rows.iter()) {
-                            for cell in &row.cells {
-                                visit(&cell.inlines, &mut found);
+                    SyntaxKind::TableRow => {
+                        if let Some(info) = node.table_row_info() {
+                            for cell_idx in 0..info.cell_count {
+                                if let Some(inlines) = node.table_cell_inlines(cell_idx)
+                                    && let Some(pos) = find_in_inlines(&inlines)
+                                {
+                                    return Some(pos);
+                                }
                             }
                         }
                     }
-                    _ => {}
+                    SyntaxKind::Document
+                    | SyntaxKind::BlockQuote
+                    | SyntaxKind::List
+                    | SyntaxKind::ListItem
+                    | SyntaxKind::FootnoteDefinition
+                    | SyntaxKind::Table => {
+                        for child in node.children().into_iter().rev() {
+                            stack.push(child);
+                        }
+                    }
+                    SyntaxKind::Frontmatter
+                    | SyntaxKind::CodeBlock
+                    | SyntaxKind::HtmlBlock
+                    | SyntaxKind::LinkDefinition
+                    | SyntaxKind::ThematicBreak => {}
                 }
-            });
+            }
+            None
         }
-        Target::Url(_) => {}
+        Target::Url(_) => None,
     }
-    found
 }
 
 pub fn anchor(
-    text: &str,
+    tree: &DocumentTree,
     fragment: &str,
 ) -> Option<usize> {
     if fragment.is_empty() {
         return Some(0);
     }
-    let tree = md_syntax::parse(text, md_syntax_options());
     let fragment_lower = fragment.to_lowercase();
     let mut exact_id = None;
     let mut ci_id = None;
     let mut slug_match = None;
-    md_syntax::walk_blocks(&tree.blocks, |block| {
-        if let BlockKind::Heading {
-            attributes,
-            inlines,
-            ..
-        } = &block.kind
-        {
-            if let Some(id) = attributes.as_ref().and_then(|a| a.id.as_deref()) {
-                if exact_id.is_none() && id == fragment {
-                    exact_id = Some(block.range.start());
-                } else if ci_id.is_none() && id.to_lowercase() == fragment_lower {
-                    ci_id = Some(block.range.start());
+
+    if tree.root().content_flags().contains(ContentFlags::HEADING) {
+        let mut stack: Vec<SyntaxNode> = vec![tree.root()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == SyntaxKind::Heading
+                && let Some(info) = node.heading_info()
+            {
+                let pos = node.range().start();
+                if let Some(id) = info.attributes.as_ref().and_then(|a| a.id.as_deref()) {
+                    if exact_id.is_none() && id == fragment {
+                        exact_id = Some(pos);
+                    } else if ci_id.is_none() && id.to_lowercase() == fragment_lower {
+                        ci_id = Some(pos);
+                    }
                 }
-            }
-            if slug_match.is_none() {
-                let slug = md_syntax::heading_anchor(text, inlines);
-                if slug == fragment_lower
-                    || md_syntax::plain_text(text, inlines).to_lowercase() == fragment_lower
+                if slug_match.is_none()
+                    && let Some(plain) = node.plain_text()
                 {
-                    slug_match = Some(block.range.start());
+                    let slug = md_syntax::heading_anchor_from_text(&plain);
+                    if slug == fragment_lower || plain.to_lowercase() == fragment_lower {
+                        slug_match = Some(pos);
+                    }
+                }
+                continue;
+            }
+            for child in node.children().into_iter().rev() {
+                if child.content_flags().contains(ContentFlags::HEADING) {
+                    stack.push(child);
                 }
             }
         }
-    });
-    if text.contains('<') {
-        let html_doc = md_syntax::html::analyze_html(&text, &tree.blocks);
+    }
+
+    if tree.has_html_syntax() {
+        let html_doc = tree.html_document();
         for heading in &html_doc.headings {
             let pos = heading.range.start();
             if let Some(id) = heading.id.as_deref() {
