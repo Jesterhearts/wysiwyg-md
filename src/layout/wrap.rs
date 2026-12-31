@@ -1,7 +1,5 @@
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use super::BreakHighlight;
 use super::ColumnLayout;
 use super::DetailsContext;
@@ -14,17 +12,19 @@ use super::Page;
 use super::ProseMode;
 use super::Row;
 use super::View;
+use super::blocks::InlineItem;
+use super::blocks::LayoutBlock;
+use super::blocks::LineTokenizer;
+use super::blocks::SourceLine;
+use super::blocks::TableReflowInput;
+use super::blocks::WideBlockKind;
+use super::blocks::partition_blocks;
 use super::details::plan_details;
-use super::has_match;
-use super::image::build_inline_item;
 use super::image::plan_images;
-use super::is_breakable_whitespace;
-use super::printable;
 use super::row_scale;
 use super::table;
-use super::width::measure_glyph;
 use crate::find::Highlights;
-use crate::markdown::FormatText;
+use crate::markdown::Formats;
 use crate::markdown::Index;
 use crate::markdown::Preview;
 use crate::markdown::Visibility;
@@ -77,19 +77,6 @@ enum WrapBreak {
 struct HiddenCaret {
     index: usize,
     closing: bool,
-}
-
-fn break_kind(
-    raw: &str,
-    symbol: &str,
-) -> BreakKind {
-    if raw == " " {
-        BreakKind::Space
-    } else if raw == "\t" || (symbol == raw && is_breakable_whitespace(raw)) {
-        BreakKind::Whitespace
-    } else {
-        BreakKind::None
-    }
 }
 
 fn break_highlight_for(
@@ -505,24 +492,6 @@ impl<'a> LineWrapper<'a> {
     }
 }
 
-fn range_index(
-    ranges: &[Range<usize>],
-    offset: usize,
-) -> Option<usize> {
-    let idx = ranges.partition_point(|r| r.end < offset);
-    ranges
-        .get(idx)
-        .filter(|r| r.start <= offset && offset <= r.end)
-        .map(|_| idx)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WideSourceBlock {
-    CodeBlock(usize),
-    DisplayMath(usize),
-    FallbackTable,
-}
-
 fn shift_rows(
     rows: &mut [Row<'_>],
     range: Range<usize>,
@@ -548,179 +517,417 @@ fn wide_block_shift(
     cols.wide_block_x(max_width)
 }
 
-struct LinePlacement {
+/// Shared read-only inputs for Stage 2 per-block layout functions.
+struct LayoutContext<'a> {
+    formats: &'a Formats,
     cols: ColumnLayout,
     full_view: View,
     prose_view: View,
-    current_wide: Option<WideSourceBlock>,
-    active_wide: Option<(WideSourceBlock, usize)>,
-    fallback_table: Option<Range<usize>>,
-    line_first_row: usize,
+    window_end: usize,
+    cursor: usize,
+    selected: Range<usize>,
+    window_matches: &'a [Range<usize>],
+    misspellings: &'a [Range<usize>],
+    follow_active: Option<&'a Range<usize>>,
+    drag_reveal_active: bool,
+    preview: Option<&'a Preview>,
 }
 
-impl LinePlacement {
-    fn new(
-        cols: ColumnLayout,
-        view: View,
-        code_blocks: &[Range<usize>],
-        plain_display_math: &[Range<usize>],
-        start_offset: usize,
-    ) -> Self {
-        let full_view = View {
-            prose: ProseMode::FullWidth,
-            ..view
-        };
-        let prose_view = View {
-            width: cols.prose_view_width,
-            prose: ProseMode::FullWidth,
-            ..view
-        };
-        let current_wide = range_index(code_blocks, start_offset)
-            .map(WideSourceBlock::CodeBlock)
-            .or_else(|| {
-                range_index(plain_display_math, start_offset).map(WideSourceBlock::DisplayMath)
+/// Mutable output accumulated across Stage 2 block layout functions.
+struct LayoutOutput<'a> {
+    rows: Vec<Row<'a>>,
+    groups: Vec<(usize, usize)>,
+    caret: (usize, u16),
+    active_match_rows: Option<(usize, usize)>,
+    active_preview_rows: Option<(usize, usize)>,
+    wrapper: LineWrapper<'a>,
+}
+
+fn finish_block_tail<'a>(
+    mut row: Row<'a>,
+    range_end: usize,
+    newline: Option<Range<usize>>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    if let Some(nl) = newline {
+        if ctx.selected.contains(&nl.start) {
+            row.break_highlight = Some((row.end_x(), BreakHighlight::Selected));
+        }
+        row.end = nl.start;
+        out.rows.push(row);
+        out.groups.push((nl.end, out.rows.len()));
+    } else {
+        row.end = range_end;
+        out.rows.push(row);
+        if range_end < ctx.window_end {
+            out.groups.push((range_end, out.rows.len()));
+        }
+    }
+}
+
+fn layout_details_preview<'a>(
+    mut row: Row<'a>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    row.shift_x(ctx.cols.prose_margin);
+    out.rows.push(row);
+}
+
+fn layout_details<'a>(
+    range: Range<usize>,
+    mut row: Row<'a>,
+    newline: Option<Range<usize>>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    row.shift_x(ctx.cols.prose_margin);
+    if (range.start..=range.end).contains(&ctx.cursor) {
+        out.caret = (out.rows.len(), ctx.cols.prose_margin);
+    }
+    if overlaps_active(ctx.follow_active, range.start, range.end) {
+        record_active_row(&mut out.active_match_rows, out.rows.len());
+    }
+    finish_block_tail(row, range.end, newline, ctx, out);
+}
+
+fn layout_hidden_line<'a>(
+    range: Range<usize>,
+    ends_with_newline: bool,
+    at_eof: bool,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    if ends_with_newline {
+        if range.start <= ctx.cursor && ctx.cursor < range.end {
+            out.caret = out.rows.last().map_or((0, ctx.cols.prose_margin), |r| {
+                (out.rows.len() - 1, r.end_x())
             });
-        Self {
-            cols,
-            full_view,
-            prose_view,
-            current_wide,
-            active_wide: current_wide.map(|block| (block, 0)),
-            fallback_table: None,
-            line_first_row: 0,
         }
-    }
-
-    fn line_view(&self) -> View {
-        if self.current_wide.is_some() {
-            self.full_view
-        } else {
-            self.prose_view
+        if let Some(last_group) = out.groups.last_mut() {
+            *last_group = (range.end, out.rows.len());
         }
+        return;
     }
-
-    fn line_limit(&self) -> u16 {
-        if self.current_wide.is_some() {
-            self.cols.full_limit
-        } else {
-            self.cols.prose_limit
-        }
-    }
-
-    fn finish_prose_line(
-        &self,
-        rows: &mut [Row<'_>],
-        caret: &mut (usize, u16),
-    ) {
-        if self.current_wide.is_none() {
-            let end_row = rows.len();
-            shift_rows(
-                rows,
-                self.line_first_row..end_row,
-                self.cols.prose_margin,
-                caret,
+    if at_eof {
+        if out.rows.is_empty() {
+            let mut row = Row::new(
+                ctx.formats[range.start].heading,
+                ctx.prose_view.kitty,
+                ctx.prose_view.width,
+                ctx.prose_view.height,
             );
-        }
-    }
-
-    fn flush_wide_block(
-        &mut self,
-        code_blocks: &[Range<usize>],
-        preview: Option<&Preview>,
-        rows: &mut [Row<'_>],
-        caret: &mut (usize, u16),
-    ) {
-        let Some((block, start_row)) = self.active_wide.take() else {
-            return;
-        };
-        let range = start_row..rows.len();
-        if range.is_empty() || !self.cols.centered {
-            return;
-        }
-        let window_max = rows[range.clone()]
-            .iter()
-            .map(|r| r.width)
-            .max()
-            .unwrap_or(0);
-        let block_width = match block {
-            WideSourceBlock::CodeBlock(cb_idx) => {
-                // Bounded scan up to MAX_CACHED_WINDOW_CODE_BYTES with early
-                // exit at full_limit (no cache). Code blocks above that byte
-                // limit return full_limit so they render at full terminal width
-                // (column 0), keeping edits O(viewport) and preventing
-                // horizontal shifts on scroll.
-                let full_max =
-                    code_blocks
-                        .get(cb_idx)
-                        .zip(preview)
-                        .map_or(0, |(cb_range, prev)| {
-                            prev.code_block_width(
-                                cb_range.clone(),
-                                self.full_view.explicit_width,
-                                self.cols.full_limit,
-                            )
-                        });
-                full_max.max(window_max).min(self.cols.full_limit)
+            row.end = range.end;
+            row.shift_x(ctx.cols.prose_margin);
+            if (range.start..=range.end).contains(&ctx.cursor) {
+                out.caret = (0, ctx.cols.prose_margin);
             }
-            WideSourceBlock::DisplayMath(_) | WideSourceBlock::FallbackTable => {
-                window_max.min(self.cols.full_limit)
-            }
-        };
-        let dx = self.cols.wide_block_x(block_width);
-        shift_rows(rows, range, dx, caret);
-    }
-
-    fn enter_fallback_table(
-        &mut self,
-        range: Range<usize>,
-        code_blocks: &[Range<usize>],
-        preview: Option<&Preview>,
-        rows: &mut [Row<'_>],
-        caret: &mut (usize, u16),
-    ) {
-        self.flush_wide_block(code_blocks, preview, rows, caret);
-        self.fallback_table = Some(range);
-        self.current_wide = Some(WideSourceBlock::FallbackTable);
-        self.active_wide = Some((WideSourceBlock::FallbackTable, rows.len()));
-        self.line_first_row = rows.len();
-    }
-
-    fn begin_line(
-        &mut self,
-        code_blocks: &[Range<usize>],
-        plain_display_math: &[Range<usize>],
-        preview: Option<&Preview>,
-        offset: usize,
-        rows: &mut [Row<'_>],
-        caret: &mut (usize, u16),
-    ) {
-        let in_fallback_table = self
-            .fallback_table
-            .as_ref()
-            .is_some_and(|r| r.start <= offset && offset <= r.end);
-        if !in_fallback_table {
-            self.fallback_table = None;
-        }
-        let next_wide = if in_fallback_table {
-            Some(WideSourceBlock::FallbackTable)
+            out.rows.push(row);
         } else {
-            range_index(code_blocks, offset)
-                .map(WideSourceBlock::CodeBlock)
-                .or_else(|| {
-                    range_index(plain_display_math, offset).map(WideSourceBlock::DisplayMath)
-                })
-        };
-        if self.active_wide.map(|(block, _)| block) != next_wide {
-            self.flush_wide_block(code_blocks, preview, rows, caret);
+            if (range.start..=range.end).contains(&ctx.cursor) {
+                let last = out.rows.len() - 1;
+                out.caret = (last, out.rows[last].end_x());
+            }
+            if out.groups.len() > 1 {
+                out.groups.pop();
+            }
         }
-        self.current_wide = next_wide;
-        if let Some(block) = self.current_wide
-            && self.active_wide.is_none()
-        {
-            self.active_wide = Some((block, rows.len()));
-        }
-        self.line_first_row = rows.len();
+    } else if range.start <= ctx.cursor && ctx.cursor < range.end {
+        out.caret = out.rows.last().map_or((0, ctx.cols.prose_margin), |r| {
+            (out.rows.len() - 1, r.end_x())
+        });
     }
+}
+
+fn layout_reflowed_table<'a>(
+    range_end: usize,
+    mut table: table::Table<'a>,
+    newline: Option<Range<usize>>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    let dx = wide_block_shift(&table.rows, ctx.cols);
+    for row in &mut table.rows {
+        row.shift_x(dx);
+    }
+    if let Some((line_idx, x)) = table.caret {
+        out.caret = (out.rows.len() + line_idx, x.saturating_add(dx));
+    }
+    if ctx.follow_active.is_some()
+        && let Some((first_row, last_row)) = table.active_rows
+    {
+        record_active_row(&mut out.active_match_rows, out.rows.len() + first_row);
+        record_active_row(&mut out.active_match_rows, out.rows.len() + last_row);
+    }
+    let Some(tail) = table.rows.pop() else {
+        return;
+    };
+    out.rows.extend(table.rows);
+    finish_block_tail(tail, range_end, newline, ctx, out);
+}
+
+fn layout_collapsed_block_image<'a>(
+    line_range: Range<usize>,
+    mut rows: Vec<Row<'a>>,
+    newline: Option<Range<usize>>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    let dx = wide_block_shift(&rows, ctx.cols);
+    for row in &mut rows {
+        row.shift_x(dx);
+    }
+    if (line_range.start..=line_range.end).contains(&ctx.cursor) {
+        out.caret = (out.rows.len(), dx);
+    }
+    if overlaps_active(ctx.follow_active, line_range.start, line_range.end) {
+        record_active_row(&mut out.active_match_rows, out.rows.len());
+        record_active_row(&mut out.active_match_rows, out.rows.len() + rows.len() - 1);
+    }
+    let Some(tail) = rows.pop() else {
+        return;
+    };
+    out.rows.extend(rows);
+    finish_block_tail(tail, line_range.end, newline, ctx, out);
+}
+
+fn layout_revealed_block_image<'a>(
+    line_range: Range<usize>,
+    lines: Vec<SourceLine<'a>>,
+    mut preview_rows: Vec<Row<'a>>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    let first_row = out.rows.len();
+    let count = lines.len();
+    for (idx, line) in lines.into_iter().enumerate() {
+        let is_last = idx + 1 == count;
+        let line_first = out.rows.len();
+        let newline = line.newline.clone();
+        let line_end = line.content.end;
+        layout_source_line(line, ctx.prose_view, ctx.cols.prose_limit, ctx, out);
+        let end_row = out.rows.len();
+        shift_rows(
+            &mut out.rows,
+            line_first..end_row,
+            ctx.cols.prose_margin,
+            &mut out.caret,
+        );
+        if is_last {
+            let dx = wide_block_shift(&preview_rows, ctx.cols);
+            for row in &mut preview_rows {
+                row.shift_x(dx);
+            }
+            out.rows.append(&mut preview_rows);
+            if !ctx.drag_reveal_active && (line_range.start..=line_range.end).contains(&ctx.cursor)
+            {
+                out.active_preview_rows = Some((first_row, out.rows.len() - 1));
+            }
+        }
+        if let Some(nl) = newline {
+            out.groups.push((nl.end, out.rows.len()));
+        } else if line_end < ctx.window_end {
+            out.groups.push((line_end, out.rows.len()));
+        }
+    }
+}
+
+fn layout_wide_block<'a>(
+    kind: WideBlockKind,
+    lines: Vec<SourceLine<'a>>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    let first_row = out.rows.len();
+    for line in lines {
+        let line_end = line.content.end;
+        let newline = line.newline.clone();
+        layout_source_line(line, ctx.full_view, ctx.cols.full_limit, ctx, out);
+        if let Some(nl) = newline {
+            out.groups.push((nl.end, out.rows.len()));
+        } else if line_end < ctx.window_end {
+            out.groups.push((line_end, out.rows.len()));
+        }
+    }
+    let range = first_row..out.rows.len();
+    if range.is_empty() || !ctx.cols.centered {
+        return;
+    }
+    let window_max = out.rows[range.clone()]
+        .iter()
+        .map(|r| r.width)
+        .max()
+        .unwrap_or(0);
+    let block_width = match kind {
+        WideBlockKind::CodeBlock {
+            range: cb_range, ..
+        } => {
+            // Bounded scan up to MAX_CACHED_WINDOW_CODE_BYTES with early exit
+            // at full_limit (no cache). Code blocks above that byte limit
+            // return full_limit so they render at full terminal width (column
+            // 0), keeping edits O(viewport) and preventing horizontal shifts
+            // on scroll.
+            let full_max = ctx.preview.map_or(0, |prev| {
+                prev.code_block_width(cb_range, ctx.full_view.explicit_width, ctx.cols.full_limit)
+            });
+            full_max.max(window_max).min(ctx.cols.full_limit)
+        }
+        WideBlockKind::DisplayMath { .. } | WideBlockKind::FallbackTable => {
+            window_max.min(ctx.cols.full_limit)
+        }
+    };
+    let dx = ctx.cols.wide_block_x(block_width);
+    shift_rows(&mut out.rows, range, dx, &mut out.caret);
+}
+
+fn layout_prose_line<'a>(
+    line: SourceLine<'a>,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    let first_row = out.rows.len();
+    let line_end = line.content.end;
+    let newline = line.newline.clone();
+    layout_source_line(line, ctx.prose_view, ctx.cols.prose_limit, ctx, out);
+    let end_row = out.rows.len();
+    shift_rows(
+        &mut out.rows,
+        first_row..end_row,
+        ctx.cols.prose_margin,
+        &mut out.caret,
+    );
+    if let Some(nl) = newline {
+        out.groups.push((nl.end, out.rows.len()));
+    } else if line_end < ctx.window_end {
+        out.groups.push((line_end, out.rows.len()));
+    }
+}
+
+fn layout_source_line<'a>(
+    line: SourceLine<'a>,
+    line_view: View,
+    line_limit: u16,
+    ctx: &LayoutContext<'_>,
+    out: &mut LayoutOutput<'a>,
+) {
+    let line_start = line.content.start;
+    let line_end = line.content.end;
+    let newline = line.newline.clone();
+    out.wrapper
+        .reset(ctx.formats[line_start].heading, line_view);
+    let scale = out.wrapper.scale;
+    let mut hard_break_matched = false;
+
+    for item in LineTokenizer::new(
+        line,
+        ctx.formats,
+        ctx.cursor,
+        &ctx.selected,
+        ctx.window_matches,
+        ctx.misspellings,
+        line_limit,
+        scale,
+        line_view.explicit_width,
+    ) {
+        match item {
+            InlineItem::Hidden {
+                offset,
+                end_offset,
+                visibility,
+                is_caret,
+                hard_break_matched: matched,
+            } => {
+                if matched {
+                    hard_break_matched = true;
+                }
+                out.wrapper
+                    .push_hidden(offset, end_offset, visibility, is_caret);
+            }
+            InlineItem::Rule {
+                offset,
+                end_offset,
+                format,
+                is_caret,
+                selected,
+                matched,
+            } => {
+                let cells = out.wrapper.scale;
+                let count = (line_limit.saturating_sub(out.wrapper.used) / cells).max(1);
+                for position in 0..count {
+                    out.wrapper.push_glyph(
+                        LineGlyph {
+                            glyph: Glyph {
+                                text: GlyphText::Borrowed("\u{2500}"),
+                                x: 0,
+                                width: cells,
+                                explicit_width: None,
+                                offset,
+                                source_end: end_offset,
+                                modifiers: format.modifiers,
+                                script: None,
+                                foreground: format.foreground,
+                                background: format.background,
+                                underline_color: format.underline_color,
+                                selected,
+                                matched,
+                                misspelled: false,
+                            },
+                            end_offset,
+                            cells,
+                            is_caret: is_caret && position == 0,
+                            is_replacement: true,
+                            break_kind: BreakKind::None,
+                            inline_image: None,
+                        },
+                        line_view,
+                        line_limit,
+                        &mut out.rows,
+                        &mut out.caret,
+                        ctx.follow_active,
+                        &mut out.active_match_rows,
+                    );
+                }
+            }
+            InlineItem::Glyph(glyph) => {
+                out.wrapper.push_glyph(
+                    glyph,
+                    line_view,
+                    line_limit,
+                    &mut out.rows,
+                    &mut out.caret,
+                    ctx.follow_active,
+                    &mut out.active_match_rows,
+                );
+            }
+        }
+    }
+
+    let mut row = out.wrapper.finish(
+        line_view,
+        out.rows.len(),
+        &mut out.caret,
+        ctx.follow_active,
+        &mut out.active_match_rows,
+    );
+    if let Some(nl) = newline {
+        if ctx.selected.contains(&nl.start) {
+            row.break_highlight = Some((row.width, BreakHighlight::Selected));
+        } else if hard_break_matched && row.break_highlight.is_none() {
+            row.break_highlight = Some((row.width, BreakHighlight::Matched));
+        }
+    } else if hard_break_matched && row.break_highlight.is_none() {
+        row.break_highlight = Some((row.width, BreakHighlight::Matched));
+    }
+    if ctx.cursor == line_end
+        && row.table_end_x.is_none()
+        && row.block_image.is_none()
+        && row.details_row.is_none()
+    {
+        out.caret = (out.rows.len(), row.width);
+    }
+    row.end = line_end;
+    out.rows.push(row);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,23 +1017,33 @@ pub(super) fn rows<'a>(
         images,
         math_ink,
     );
-    let plain_display_math = planned.plain_display_math;
-    let mut placement =
-        LinePlacement::new(cols, view, &code_blocks, &plain_display_math, window.start);
     let image_hits = planned.hits;
     let decode_keys = planned.decode_keys;
     let active_preview_key = planned.active_preview_key;
     let active_block_preview = planned.active_block_preview;
-    let mut details_spans = planned_details.spans.into_iter().peekable();
-    let mut hidden_lines = markdown.hidden_lines.into_iter().peekable();
-    let mut block_images = planned.blocks.into_iter().peekable();
-    let mut inline_images = planned.inlines.into_iter().peekable();
-    let mut tables = markdown.tables.into_iter().peekable();
-    let mut rows = Vec::new();
-    let mut groups = vec![(window.start, 0)];
-    let mut caret = (0, 0);
-    let mut active_match_rows = None;
-    let mut active_preview_rows = None;
+
+    let table_input = TableReflowInput {
+        formats: &formats,
+        selection,
+        window_matches,
+        misspellings: &misspellings,
+        active_match: highlights.active,
+        full_limit: cols.full_limit,
+        explicit_width: view.explicit_width,
+    };
+    let blocks = partition_blocks(
+        text,
+        window.clone(),
+        markdown.tables,
+        &code_blocks,
+        &planned.plain_display_math,
+        markdown.hidden_lines,
+        planned_details.spans,
+        planned.blocks,
+        planned.inlines,
+        &table_input,
+    );
+
     // During a mouse drag, highlights.active is only retained to keep
     // Markdown delimiters stationary and must not pull the viewport back to
     // the previous match.
@@ -835,471 +1052,73 @@ pub(super) fn rows<'a>(
         .is_none()
         .then_some(highlights.active)
         .flatten();
-    let mut line = LineWrapper::new(formats[window.start].heading, placement.line_view());
-    let mut block_tail: Option<Row<'a>> = None;
-    let mut pending_preview: Option<(Range<usize>, usize, Vec<Row<'a>>)> = None;
-    let mut skipped_trailing_line = false;
-    let mut hard_break_matched = false;
-    let mut input = text
-        .grapheme_indices(true)
-        .map(|(i, s)| (window.start + i, s))
-        .peekable();
-    while let Some((i, raw)) = input.next() {
-        while hidden_lines.next_if(|r| r.start < i).is_some() {}
-        while details_spans.next_if(|span| span.range.start < i).is_some() {}
-        while let Some(mut span) =
-            details_spans.next_if(|span| span.preview_only && span.range.start == i)
-        {
-            placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-            span.row.shift_x(cols.prose_margin);
-            rows.push(span.row);
-            placement.line_first_row = rows.len();
-        }
-        if let Some(mut span) =
-            details_spans.next_if(|span| !span.preview_only && span.range.start == i)
-        {
-            placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-            span.row.shift_x(cols.prose_margin);
-            if (span.range.start..=span.range.end).contains(&cursor) {
-                caret = (rows.len(), cols.prose_margin);
+    let ctx = LayoutContext {
+        formats: &formats,
+        cols,
+        full_view,
+        prose_view,
+        window_end: window.end,
+        cursor,
+        selected,
+        window_matches,
+        misspellings: &misspellings,
+        follow_active,
+        drag_reveal_active: selection.drag_reveal.is_some(),
+        preview,
+    };
+    let mut out = LayoutOutput {
+        rows: Vec::new(),
+        groups: vec![(window.start, 0)],
+        caret: (0, 0),
+        active_match_rows: None,
+        active_preview_rows: None,
+        wrapper: LineWrapper::new(None, prose_view),
+    };
+
+    for block in blocks {
+        match block {
+            LayoutBlock::DetailsPreview { row } => layout_details_preview(row, &ctx, &mut out),
+            LayoutBlock::Details {
+                range,
+                row,
+                newline,
+            } => layout_details(range, row, newline, &ctx, &mut out),
+            LayoutBlock::HiddenLine {
+                range,
+                ends_with_newline,
+                at_eof,
+            } => layout_hidden_line(range, ends_with_newline, at_eof, &ctx, &mut out),
+            LayoutBlock::ReflowedTable {
+                range_end,
+                table,
+                newline,
+            } => {
+                layout_reflowed_table(range_end, table, newline, &ctx, &mut out);
             }
-            if overlaps_active(follow_active, span.range.start, span.range.end) {
-                record_active_row(&mut active_match_rows, rows.len());
+            LayoutBlock::CollapsedBlockImage {
+                line_range,
+                rows,
+                newline,
+            } => layout_collapsed_block_image(line_range, rows, newline, &ctx, &mut out),
+            LayoutBlock::RevealedBlockImage {
+                line_range,
+                lines,
+                preview_rows,
+            } => layout_revealed_block_image(line_range, lines, preview_rows, &ctx, &mut out),
+            LayoutBlock::WideBlock { kind, lines } => {
+                layout_wide_block(kind, lines, &ctx, &mut out);
             }
-            block_tail = Some(span.row);
-            while input
-                .next_if(|(offset, _)| *offset < span.range.end)
-                .is_some()
-            {}
-            continue;
-        }
-        if let Some(hidden) = hidden_lines.next_if(|r| r.start == i) {
-            if hidden.start <= cursor && cursor < hidden.end {
-                caret = rows
-                    .last()
-                    .map_or((0, cols.prose_margin), |r| (rows.len() - 1, r.end_x()));
-            }
-            let mut last_seg = raw;
-            while let Some((_, seg)) = input.next_if(|(offset, _)| *offset < hidden.end) {
-                last_seg = seg;
-            }
-            if last_seg.ends_with('\n') {
-                if let Some(last_group) = groups.last_mut() {
-                    *last_group = (hidden.end, rows.len());
-                }
-                placement.begin_line(
-                    &code_blocks,
-                    &plain_display_math,
-                    preview,
-                    hidden.end,
-                    &mut rows,
-                    &mut caret,
-                );
-                line.reset(formats[hidden.end].heading, placement.line_view());
-            } else if input.peek().is_none() {
-                skipped_trailing_line = true;
-            }
-            continue;
-        }
-        while tables.next_if(|range| range.start < i).is_some() {}
-        if let Some(range) = tables.next_if(|range| range.start == i) {
-            if let Some(mut table) = table::reflow(
-                &text[range.start - window.start..range.end - window.start],
-                range.start,
-                &formats,
-                selection,
-                window_matches,
-                &misspellings,
-                highlights.active,
-                cols.full_limit,
-                view.explicit_width,
-            ) {
-                placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-                let dx = wide_block_shift(&table.rows, cols);
-                for row in &mut table.rows {
-                    row.shift_x(dx);
-                }
-                if let Some((line_idx, x)) = table.caret {
-                    caret = (rows.len() + line_idx, x.saturating_add(dx));
-                }
-                if follow_active.is_some()
-                    && let Some((first_row, last_row)) = table.active_rows
-                {
-                    record_active_row(&mut active_match_rows, rows.len() + first_row);
-                    record_active_row(&mut active_match_rows, rows.len() + last_row);
-                }
-                // The regular newline or EOF path finishes the last row.
-                block_tail = table.rows.pop();
-                rows.extend(table.rows);
-                while input.next_if(|(offset, _)| *offset < range.end).is_some() {}
-                continue;
-            }
-            // Keep fallback table source at full terminal width instead of
-            // wrapping it into the narrower prose column.
-            placement.enter_fallback_table(range, &code_blocks, preview, &mut rows, &mut caret);
-            line.reset(formats[i].heading, placement.line_view());
-        }
-        while block_images.next_if(|b| b.line_range.start < i).is_some() {}
-        if let Some(mut block) = block_images.next_if(|b| b.line_range.start == i) {
-            if block.revealed {
-                if !block.rows.is_empty() {
-                    pending_preview = Some((block.line_range, rows.len(), block.rows));
-                }
-            } else if !block.rows.is_empty() {
-                placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-                let dx = wide_block_shift(&block.rows, cols);
-                for row in &mut block.rows {
-                    row.shift_x(dx);
-                }
-                if (block.line_range.start..=block.line_range.end).contains(&cursor) {
-                    caret = (rows.len(), dx);
-                }
-                if overlaps_active(follow_active, block.line_range.start, block.line_range.end) {
-                    record_active_row(&mut active_match_rows, rows.len());
-                    record_active_row(&mut active_match_rows, rows.len() + block.rows.len() - 1);
-                }
-                // The regular newline or EOF path finishes the last row.
-                block_tail = block.rows.pop();
-                rows.extend(block.rows);
-                while input
-                    .next_if(|(offset, _)| *offset < block.line_range.end)
-                    .is_some()
-                {}
-                continue;
-            }
-        }
-        let line_view = placement.line_view();
-        let line_limit = placement.line_limit();
-        while inline_images.next_if(|img| img.range.start < i).is_some() {}
-        if let Some(inline) = inline_images.next_if(|img| img.range.start == i) {
-            // Keep end_offset on the full consumed grapheme boundary so
-            // trailing combining marks are never split by wraps or End/Home.
-            let mut consumed_end = i + raw.len();
-            while let Some((offset, seg)) = input.next_if(|(offset, _)| *offset < inline.range.end)
-            {
-                consumed_end = offset + seg.len();
-            }
-            let item = build_inline_item(&inline, consumed_end, cursor, line_limit);
-            line.push_glyph(
-                item,
-                line_view,
-                line_limit,
-                &mut rows,
-                &mut caret,
-                follow_active,
-                &mut active_match_rows,
-            );
-            continue;
-        }
-        let format = formats[i];
-        if raw.ends_with('\n') {
-            if let Some(mut row) = block_tail.take() {
-                if selected.contains(&i) {
-                    row.break_highlight = Some((row.end_x(), BreakHighlight::Selected));
-                } else if hard_break_matched && row.break_highlight.is_none() {
-                    row.break_highlight = Some((row.end_x(), BreakHighlight::Matched));
-                }
-                hard_break_matched = false;
-                row.end = i;
-                rows.push(row);
-            } else {
-                let mut row = line.finish(
-                    line_view,
-                    rows.len(),
-                    &mut caret,
-                    follow_active,
-                    &mut active_match_rows,
-                );
-                if selected.contains(&i) {
-                    row.break_highlight = Some((row.width, BreakHighlight::Selected));
-                } else if hard_break_matched && row.break_highlight.is_none() {
-                    row.break_highlight = Some((row.width, BreakHighlight::Matched));
-                }
-                hard_break_matched = false;
-                if cursor == i
-                    && row.table_end_x.is_none()
-                    && row.block_image.is_none()
-                    && row.details_row.is_none()
-                {
-                    caret = (rows.len(), row.width);
-                }
-                row.end = i;
-                rows.push(row);
-                placement.finish_prose_line(&mut rows, &mut caret);
-            }
-            if pending_preview
-                .as_ref()
-                .is_some_and(|(range, _, _)| range.end == i)
-                && let Some((range, first_row, mut preview_rows)) = pending_preview.take()
-            {
-                let dx = wide_block_shift(&preview_rows, cols);
-                for row in &mut preview_rows {
-                    row.shift_x(dx);
-                }
-                rows.extend(preview_rows);
-                if selection.drag_reveal.is_none() && (range.start..=range.end).contains(&cursor) {
-                    active_preview_rows = Some((first_row, rows.len() - 1));
-                }
-            }
-            let next_start = i + raw.len();
-            groups.push((next_start, rows.len()));
-            placement.begin_line(
-                &code_blocks,
-                &plain_display_math,
-                preview,
-                next_start,
-                &mut rows,
-                &mut caret,
-            );
-            line.reset(formats[next_start].heading, placement.line_view());
-            continue;
-        }
-        let end_offset = i + raw.len();
-        if format.is_hidden() {
-            if format.visibility == Visibility::HiddenHardBreak
-                && has_match(window_matches, i..end_offset)
-            {
-                hard_break_matched = true;
-            }
-            line.push_hidden(i, end_offset, format.visibility, cursor == i);
-            continue;
-        }
-        match format.text {
-            FormatText::Rule => {
-                let cells = line.scale;
-                let count = (line_limit.saturating_sub(line.used) / cells).max(1);
-                let matched = has_match(window_matches, i..end_offset);
-                for position in 0..count {
-                    line.push_glyph(
-                        LineGlyph {
-                            glyph: Glyph {
-                                text: GlyphText::Borrowed("\u{2500}"),
-                                x: 0,
-                                width: cells,
-                                explicit_width: None,
-                                offset: i,
-                                source_end: end_offset,
-                                modifiers: format.modifiers,
-                                script: None,
-                                foreground: format.foreground,
-                                background: format.background,
-                                underline_color: format.underline_color,
-                                selected: selected.contains(&i),
-                                matched,
-                                misspelled: false,
-                            },
-                            end_offset,
-                            cells,
-                            is_caret: cursor == i && position == 0,
-                            is_replacement: true,
-                            break_kind: BreakKind::None,
-                            inline_image: None,
-                        },
-                        line_view,
-                        line_limit,
-                        &mut rows,
-                        &mut caret,
-                        follow_active,
-                        &mut active_match_rows,
-                    );
-                }
-                continue;
-            }
-            FormatText::ListNumber(n) => {
-                let number = n.to_string();
-                let matched = has_match(window_matches, i..end_offset);
-                // Each generated digit wraps like ordinary text but hits the
-                // same source marker.
-                for (position, b) in number.bytes().enumerate() {
-                    let digit = (b - b'0') as usize;
-                    let mut text = GlyphText::Borrowed(&"0123456789"[digit..=digit]);
-                    let mut cells = line.scale;
-                    if cells > line_limit {
-                        text = GlyphText::Borrowed("?");
-                        cells = line.scale;
-                    }
-                    line.push_glyph(
-                        LineGlyph {
-                            glyph: Glyph {
-                                text,
-                                x: 0,
-                                width: cells,
-                                explicit_width: None,
-                                offset: i,
-                                source_end: end_offset,
-                                modifiers: format.modifiers,
-                                script: None,
-                                foreground: format.foreground,
-                                background: format.background,
-                                underline_color: format.underline_color,
-                                selected: selected.contains(&i),
-                                matched,
-                                misspelled: false,
-                            },
-                            end_offset,
-                            cells,
-                            is_caret: cursor == i && position == 0,
-                            is_replacement: true,
-                            break_kind: BreakKind::None,
-                            inline_image: None,
-                        },
-                        line_view,
-                        line_limit,
-                        &mut rows,
-                        &mut caret,
-                        follow_active,
-                        &mut active_match_rows,
-                    );
-                }
-                continue;
-            }
-            _ => {}
-        }
-        let (glyph_offset, glyph_text, consumed_end, match_range, is_source_text) =
-            match format.text {
-                FormatText::Source => (
-                    i,
-                    GlyphText::Borrowed(printable(raw)),
-                    end_offset,
-                    i..end_offset,
-                    true,
-                ),
-                FormatText::Escaped { prefix_len } => {
-                    let escape_start = i.saturating_sub(usize::from(prefix_len));
-                    (
-                        escape_start,
-                        GlyphText::Borrowed(printable(raw)),
-                        end_offset,
-                        escape_start..end_offset,
-                        true,
-                    )
-                }
-                FormatText::Static(s) => (
-                    i,
-                    GlyphText::Borrowed(printable(s)),
-                    end_offset,
-                    i..end_offset,
-                    false,
-                ),
-                FormatText::Entity(entity) => {
-                    let entity_end = i + usize::from(entity.source_len);
-                    let mut consumed = end_offset;
-                    while let Some((off, seg)) = input.next_if(|(offset, _)| *offset < entity_end) {
-                        consumed = off + seg.len();
-                    }
-                    (
-                        i,
-                        GlyphText::Inline(entity.text),
-                        consumed,
-                        i..consumed,
-                        true,
-                    )
-                }
-                FormatText::Rule | FormatText::ListNumber(_) => unreachable!(),
-            };
-        let mut text = glyph_text;
-        let measured = measure_glyph(text.as_str(), view.explicit_width);
-        let mut explicit_width = measured.explicit_width;
-        let mut cells = u16::from(measured.base_width) * line.scale;
-        if cells > line_limit {
-            text = GlyphText::Borrowed("?");
-            explicit_width = None;
-            cells = line.scale;
-        }
-        let break_kind = if is_source_text {
-            let source_raw = if matches!(format.text, FormatText::Entity(_)) {
-                text.as_str()
-            } else {
-                raw
-            };
-            break_kind(source_raw, text.as_str())
-        } else {
-            BreakKind::None
-        };
-        line.push_glyph(
-            LineGlyph {
-                glyph: Glyph {
-                    text,
-                    x: 0,
-                    width: cells,
-                    explicit_width,
-                    offset: glyph_offset,
-                    source_end: consumed_end,
-                    modifiers: format.modifiers,
-                    script: is_source_text.then_some(format.script).flatten(),
-                    foreground: format.foreground,
-                    background: format.background,
-                    underline_color: format.underline_color,
-                    selected: selected.start < consumed_end && glyph_offset < selected.end,
-                    matched: has_match(window_matches, match_range),
-                    misspelled: is_source_text
-                        && has_match(&misspellings, glyph_offset..consumed_end),
-                },
-                end_offset: consumed_end,
-                cells,
-                is_caret: cursor == glyph_offset,
-                is_replacement: matches!(format.text, FormatText::Static(_)),
-                break_kind,
-                inline_image: None,
-            },
-            line_view,
-            line_limit,
-            &mut rows,
-            &mut caret,
-            follow_active,
-            &mut active_match_rows,
-        );
-    }
-    if skipped_trailing_line && !rows.is_empty() {
-        placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-        if cursor == window.end {
-            let last = rows.len() - 1;
-            caret = (last, rows[last].end_x());
-        }
-        if groups.len() > 1 {
-            groups.pop();
-        }
-    } else if let Some(mut row) = block_tail.take() {
-        row.end = window.end;
-        rows.push(row);
-        placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-    } else {
-        let mut row = line.finish(
-            placement.line_view(),
-            rows.len(),
-            &mut caret,
-            follow_active,
-            &mut active_match_rows,
-        );
-        if cursor == window.end
-            && row.table_end_x.is_none()
-            && row.block_image.is_none()
-            && row.details_row.is_none()
-        {
-            caret = (rows.len(), row.width);
-        }
-        row.end = window.end;
-        rows.push(row);
-        placement.finish_prose_line(&mut rows, &mut caret);
-        placement.flush_wide_block(&code_blocks, preview, &mut rows, &mut caret);
-    }
-    if let Some((range, first_row, mut preview_rows)) = pending_preview.take() {
-        let dx = wide_block_shift(&preview_rows, cols);
-        for row in &mut preview_rows {
-            row.shift_x(dx);
-        }
-        rows.extend(preview_rows);
-        if selection.drag_reveal.is_none() && (range.start..=range.end).contains(&cursor) {
-            active_preview_rows = Some((first_row, rows.len() - 1));
+            LayoutBlock::ProseLine(line) => layout_prose_line(line, &ctx, &mut out),
         }
     }
+
     Page {
         source: text,
         start: window.start,
-        rows,
-        caret,
-        active_match_rows,
-        active_preview_rows,
+        rows: out.rows,
+        caret: out.caret,
+        active_match_rows: out.active_match_rows,
+        active_preview_rows: out.active_preview_rows,
         revealed_details_headers,
         links,
         tasks,
@@ -1307,7 +1126,7 @@ pub(super) fn rows<'a>(
         decode_keys,
         active_preview_key,
         cols,
-        groups,
+        groups: out.groups,
         contains_cursor: (window.start..=window.end).contains(&cursor),
         active_block_preview,
         misspellings,

@@ -21,6 +21,7 @@ use crate::theme::DEFAULT_THEME;
 use crate::theme::Theme;
 use crate::theme::ThemeColor;
 
+mod blocks;
 mod details;
 mod image;
 mod page;
