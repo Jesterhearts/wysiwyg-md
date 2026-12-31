@@ -89,6 +89,8 @@ use types::MAX_FAILED_ENTRIES;
 use types::MAX_HEADER_ENTRIES;
 use types::MathDecodeSource;
 pub use types::OpenTarget;
+pub use types::PlacementMode;
+pub use types::PlacementSizing;
 pub(crate) use types::PlannedDisplay;
 pub use types::ReadyImage;
 pub use types::ResolvedSource;

@@ -40,6 +40,7 @@ use crate::terminal::TerminalCapabilities;
 use crate::terminal::TerminalInput;
 use crate::terminal::TerminalTheme;
 use crate::terminal::event::Event;
+use crate::terminal::event::WindowPixels;
 use crate::terminal::mark_title_modified;
 use crate::terminal::poll_next_event_from;
 use crate::terminal::sync_mouse_motion;
@@ -94,6 +95,7 @@ pub struct Editor {
     pub images: images::ImageStore,
     pub clipboard: clipboard::Clipboard,
     pub cell: images::CellSize,
+    pub placement_sizing: images::PlacementSizing,
     pub kitty: bool,
     pub explicit_width: bool,
     pub kitty_graphics: bool,
@@ -219,6 +221,7 @@ impl Editor {
             #[cfg(not(test))]
             clipboard: clipboard::Clipboard::system(),
             cell: images::CellSize::default(),
+            placement_sizing: images::PlacementSizing::FitCells,
             kitty: caps.sizing,
             explicit_width: caps.explicit_width,
             kitty_graphics: caps.graphics,
@@ -230,6 +233,32 @@ impl Editor {
             color_theme,
             prose,
             format,
+        }
+    }
+
+    pub(crate) fn apply_window_pixels(
+        &mut self,
+        pixels: Option<WindowPixels>,
+    ) {
+        match pixels {
+            Some(ws) => {
+                let (cell, sizing) = images::CellSize::measure_window_pixels(ws);
+                self.cell = cell;
+                self.placement_sizing = sizing;
+            }
+            None => {
+                // Keep the last cell estimate for layout stability, but fall
+                // back to cell-fitted placements because the terminal's actual
+                // cell pitch may have changed without a pixel report.
+                self.placement_sizing = images::PlacementSizing::FitCells;
+            }
+        }
+    }
+
+    pub(crate) fn placement_mode(&self) -> images::PlacementMode {
+        match self.placement_sizing {
+            images::PlacementSizing::PixelExact => images::PlacementMode::PixelExact(self.cell),
+            images::PlacementSizing::FitCells => images::PlacementMode::FitCells,
         }
     }
 
@@ -1396,10 +1425,9 @@ where
             {
                 // Update cell pixel metrics when pixel geometry is reported,
                 // falling back to platform pixel lookup if a mode 2048 report
-                // omitted pixel dimensions.
-                if let Some(ws) = pixels.or_else(window_pixels) {
-                    editor.cell = images::CellSize::from_window_pixels(ws);
-                }
+                // omitted pixel dimensions, and to FitCells if neither source
+                // provides current pixel geometry.
+                editor.apply_window_pixels(pixels.or_else(window_pixels));
                 if width > 0 && height > 0 {
                     *size = Size::new(width, height);
                 }
@@ -1434,10 +1462,7 @@ pub fn edit(
         format,
         color_theme,
     );
-    editor.cell = initial_pixels.map_or_else(
-        images::CellSize::default,
-        images::CellSize::from_window_pixels,
-    );
+    editor.apply_window_pixels(initial_pixels);
     let mut screen = render::Screen::new(0, 0);
     let mut last_title = None;
     let mut mouse_motion = false;
@@ -1469,6 +1494,7 @@ pub fn edit(
                     kitty_graphics,
                     clear_kitty_graphics,
                     curly_underlines,
+                    placement_mode: editor.placement_mode(),
                     context_menu: context_menu.as_ref(),
                     palette: palette_view.as_ref(),
                     theme: color_theme,
@@ -2670,5 +2696,106 @@ mod tests {
         let status = multi.status();
         assert!(status.contains("[1/2] ^PgDn Next ^PgUp Prev ^W Close | "));
         assert!(!status.contains("^N Next"));
+    }
+
+    #[test]
+    fn resize_pixel_metrics_toggle_between_pixel_exact_and_fit_cells() {
+        use std::collections::VecDeque;
+
+        use crate::style::Size;
+        use crate::terminal::FnEventSource;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::WindowPixels;
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new("note.md".into(), Document::new("hello".into()))],
+            true,
+        );
+        assert_eq!(
+            editor.placement_mode(),
+            crate::images::PlacementMode::FitCells
+        );
+
+        let mut size = Size::new(80, 24);
+        let mut events = VecDeque::from([
+            Event::Resize {
+                width: 100,
+                height: 30,
+                pixels: Some(WindowPixels {
+                    cols: 100,
+                    rows: 30,
+                    pixel_width: 1200,
+                    pixel_height: 720,
+                }),
+            },
+            Event::Resize {
+                width: 100,
+                height: 30,
+                pixels: Some(WindowPixels {
+                    cols: 100,
+                    rows: 30,
+                    pixel_width: 100,
+                    pixel_height: 720,
+                }),
+            },
+        ]);
+        let mut source = FnEventSource {
+            poll_fn: |_| Ok(true),
+            read_fn: || Ok(events.pop_front().expect("queued resize")),
+        };
+
+        super::step_editor_with_source(
+            &mut editor,
+            &mut size,
+            |_, _, _, _, _, _| Ok(()),
+            &mut source,
+            Instant::now,
+        )
+        .unwrap();
+        assert_eq!(
+            editor.placement_mode(),
+            crate::images::PlacementMode::PixelExact(crate::images::CellSize {
+                width: 12,
+                height: 24,
+            })
+        );
+
+        // Missing pixel metrics after a valid measurement keep the last cell
+        // dimensions but reset placement sizing to FitCells so images cannot
+        // overflow if the terminal's font size changed.
+        editor.apply_window_pixels(None);
+        assert_eq!(
+            editor.cell,
+            crate::images::CellSize {
+                width: 12,
+                height: 24,
+            }
+        );
+        assert_eq!(
+            editor.placement_mode(),
+            crate::images::PlacementMode::FitCells
+        );
+
+        // Clamped pixel dimensions also fall back to FitCells so placements
+        // stay bounded to the terminal grid.
+        super::step_editor_with_source(
+            &mut editor,
+            &mut size,
+            |_, _, _, _, _, _| Ok(()),
+            &mut source,
+            Instant::now,
+        )
+        .unwrap();
+        assert_eq!(
+            editor.cell,
+            crate::images::CellSize {
+                width: 4,
+                height: 24,
+            }
+        );
+        assert_eq!(
+            editor.placement_mode(),
+            crate::images::PlacementMode::FitCells
+        );
     }
 }

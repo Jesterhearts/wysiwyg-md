@@ -4,6 +4,7 @@ use std::io::Write;
 use crate::context_menu::ContextMenuView;
 use crate::help::HelpView;
 use crate::images::ImageStore;
+use crate::images::PlacementMode;
 use crate::images::write_delete_all;
 use crate::images::write_delete_placements;
 use crate::images::write_free_image;
@@ -62,6 +63,7 @@ pub struct DrawOptions<'a> {
     pub kitty_graphics: bool,
     pub clear_kitty_graphics: bool,
     pub curly_underlines: bool,
+    pub placement_mode: PlacementMode,
     pub context_menu: Option<&'a ContextMenuView>,
     pub palette: Option<&'a PaletteView>,
     pub theme: &'a Theme,
@@ -73,6 +75,7 @@ impl Default for DrawOptions<'_> {
             kitty_graphics: false,
             clear_kitty_graphics: false,
             curly_underlines: false,
+            placement_mode: PlacementMode::FitCells,
             context_menu: None,
             palette: None,
             theme: &DEFAULT_THEME,
@@ -281,8 +284,14 @@ pub(crate) fn draw_frame_with_options(
     if options.kitty_graphics
         && let Some(store) = images
     {
-        let placements =
-            collect_kitty_placements_excluding(page, top, height, bar.height(), excluded);
+        let placements = collect_kitty_placements_excluding(
+            page,
+            top,
+            height,
+            bar.height(),
+            excluded,
+            options.placement_mode,
+        );
         emit_kitty_placements(out, &placements, store)?;
     }
     let bottom = size.height.checked_sub(1);

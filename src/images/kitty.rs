@@ -4,6 +4,7 @@ use std::io::Write;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+use super::PlacementSizing;
 use crate::terminal::write_move_to;
 
 const KITTY_CHUNK_BYTES: usize = 4096;
@@ -20,6 +21,7 @@ pub struct KittyPlacement {
     pub cols: u16,
     pub rows: u16,
     pub z: i32,
+    pub sizing: PlacementSizing,
 }
 
 pub fn write_delete_placements(out: &mut impl Write) -> io::Result<()> {
@@ -73,37 +75,28 @@ pub fn write_place_image(
     placement: KittyPlacement,
 ) -> io::Result<()> {
     write_move_to(out, placement.screen_x, placement.screen_y)?;
-    if placement.z != 0 {
-        write!(
-            out,
-            "\x1b_Ga=p,i={},p={},x=0,y={},w={},h={},c={},r={},z={},C=1,q=2\x1b\\",
-            placement.image_id,
-            placement.placement_id,
-            placement.src_y,
-            placement.src_w,
-            placement.src_h,
-            placement.cols,
-            placement.rows,
-            placement.z,
-        )
-    } else {
-        write!(
-            out,
-            "\x1b_Ga=p,i={},p={},x=0,y={},w={},h={},c={},r={},C=1,q=2\x1b\\",
-            placement.image_id,
-            placement.placement_id,
-            placement.src_y,
-            placement.src_w,
-            placement.src_h,
-            placement.cols,
-            placement.rows,
-        )
+    write!(
+        out,
+        "\x1b_Ga=p,i={},p={},x=0,y={},w={},h={}",
+        placement.image_id,
+        placement.placement_id,
+        placement.src_y,
+        placement.src_w,
+        placement.src_h,
+    )?;
+    if placement.sizing == PlacementSizing::FitCells {
+        write!(out, ",c={},r={}", placement.cols, placement.rows)?;
     }
+    if placement.z != 0 {
+        write!(out, ",z={}", placement.z)?;
+    }
+    out.write_all(b",C=1,q=2\x1b\\")
 }
 
 #[cfg(test)]
 mod tests {
     use super::KittyPlacement;
+    use super::PlacementSizing;
     use super::write_place_image;
     use super::write_transmit_rgba;
 
@@ -131,6 +124,7 @@ mod tests {
                 cols: 10,
                 rows: 3,
                 z: 0,
+                sizing: PlacementSizing::FitCells,
             },
         )
         .unwrap();
@@ -153,12 +147,57 @@ mod tests {
                 cols: 4,
                 rows: 1,
                 z: -1,
+                sizing: PlacementSizing::FitCells,
             },
         )
         .unwrap();
         let behind_text = String::from_utf8(behind).unwrap();
         assert!(
             behind_text.ends_with("\x1b_Ga=p,i=7,p=3,x=0,y=0,w=40,h=20,c=4,r=1,z=-1,C=1,q=2\x1b\\")
+        );
+
+        let mut exact = Vec::new();
+        write_place_image(
+            &mut exact,
+            KittyPlacement {
+                image_id: 7,
+                placement_id: 4,
+                screen_x: 4,
+                screen_y: 3,
+                src_y: 40,
+                src_w: 100,
+                src_h: 60,
+                cols: 10,
+                rows: 3,
+                z: 0,
+                sizing: PlacementSizing::PixelExact,
+            },
+        )
+        .unwrap();
+        let exact_text = String::from_utf8(exact).unwrap();
+        assert!(exact_text.ends_with("\x1b_Ga=p,i=7,p=4,x=0,y=40,w=100,h=60,C=1,q=2\x1b\\"));
+
+        let mut exact_behind = Vec::new();
+        write_place_image(
+            &mut exact_behind,
+            KittyPlacement {
+                image_id: 7,
+                placement_id: 5,
+                screen_x: 2,
+                screen_y: 1,
+                src_y: 0,
+                src_w: 40,
+                src_h: 20,
+                cols: 4,
+                rows: 1,
+                z: -1,
+                sizing: PlacementSizing::PixelExact,
+            },
+        )
+        .unwrap();
+        let exact_behind_text = String::from_utf8(exact_behind).unwrap();
+        assert!(
+            exact_behind_text.ends_with("\x1b_Ga=p,i=7,p=5,x=0,y=0,w=40,h=20,z=-1,C=1,q=2\x1b\\")
         );
     }
 }

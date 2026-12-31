@@ -75,13 +75,14 @@ pub(super) fn decode_canvas(key: &DecodeKey) -> Result<Vec<u8>, DecodeError> {
         let has_alpha = rgba.pixels().any(|p| p.0[3] < 255);
         if has_alpha {
             // Filter in premultiplied alpha so transparent pixels do not bleed
-            // dark fringes into adjacent opaque edges.
+            // dark fringes into adjacent opaque edges. Use Lanczos3 so
+            // downscaled UI screenshots and diagrams stay crisp.
             premultiply_rgba(&mut rgba);
-            let mut out = image::imageops::resize(&rgba, unrot_w, unrot_h, FilterType::Triangle);
+            let mut out = image::imageops::resize(&rgba, unrot_w, unrot_h, FilterType::Lanczos3);
             unpremultiply_rgba(&mut out);
             out
         } else {
-            image::imageops::resize(&rgba, unrot_w, unrot_h, FilterType::Triangle)
+            image::imageops::resize(&rgba, unrot_w, unrot_h, FilterType::Lanczos3)
         }
     };
     // Apply the exact orientation decision computed during header probing so
@@ -564,5 +565,51 @@ mod tests {
         fs::rename(&replacement, &path).unwrap();
         let err = decode_canvas(&key).unwrap_err();
         assert!(matches!(err, super::DecodeError::Changed));
+    }
+
+    #[test]
+    fn downscale_preserves_sharper_edge_contrast_than_bilinear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stripes.png");
+        // Alternating 2px vertical white/black stripes simulate crisp 1-2px UI
+        // strokes under moderate downscaling (80px -> 61px).
+        let mut src = image::RgbaImage::new(80, 20);
+        for y in 0..20 {
+            for x in 0..80 {
+                let v = if (x / 2) % 2 == 0 { 255 } else { 0 };
+                src.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+            }
+        }
+        src.save(&path).unwrap();
+
+        let key = file_decode_key(
+            file_stamp(&path).unwrap(),
+            SupportedFormat::Png,
+            Orientation::NoTransforms,
+            61,
+            20,
+            61,
+            20,
+            false,
+        );
+        let decoded = decode_canvas(&key).unwrap();
+        let bilinear =
+            image::imageops::resize(&src, 61, 20, image::imageops::FilterType::Triangle).into_raw();
+
+        let row_contrast = |buf: &[u8]| -> u32 {
+            let mut sum = 0u32;
+            for x in 0..60 {
+                let a = i32::from(buf[x * 4]);
+                let b = i32::from(buf[(x + 1) * 4]);
+                sum += a.abs_diff(b);
+            }
+            sum
+        };
+        assert!(
+            row_contrast(&decoded) > row_contrast(&bilinear),
+            "expected sharper downscale contrast than bilinear: {} vs {}",
+            row_contrast(&decoded),
+            row_contrast(&bilinear)
+        );
     }
 }

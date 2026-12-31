@@ -7,6 +7,7 @@ use super::screen::reset_style;
 use super::screen::write_style_transition;
 use crate::images::ImageStore;
 use crate::images::KittyPlacement;
+use crate::images::PlacementMode;
 use crate::images::write_place_image;
 use crate::images::write_transmit_rgba;
 use crate::layout::BlockImageRow;
@@ -41,7 +42,7 @@ pub(crate) fn collect_kitty_placements(
     height: u16,
     y_offset: u16,
 ) -> Vec<KittyPlacement> {
-    collect_kitty_placements_excluding(page, top, height, y_offset, None)
+    collect_kitty_placements_excluding(page, top, height, y_offset, None, PlacementMode::FitCells)
 }
 
 pub(crate) fn collect_kitty_placements_excluding(
@@ -50,6 +51,7 @@ pub(crate) fn collect_kitty_placements_excluding(
     height: u16,
     y_offset: u16,
     excluded: Option<Rect>,
+    placement_mode: PlacementMode,
 ) -> Vec<KittyPlacement> {
     struct ActiveRun {
         instance: usize,
@@ -80,17 +82,19 @@ pub(crate) fn collect_kitty_placements_excluding(
         let src_end = (run.px_h * u32::from(run.last_slice + 1)) / total;
         let src_h = src_end.saturating_sub(src_y).max(1);
         let rows = run.last_slice - run.first_slice + 1;
+        let src_w = run.px_w.max(1);
         placements.push(KittyPlacement {
             image_id: run.image_id,
             placement_id: *next_pid,
             screen_x: run.screen_x,
             screen_y: run.first_screen_y,
             src_y,
-            src_w: run.px_w.max(1),
+            src_w,
             src_h,
             cols: run.cols,
             rows,
             z: 0,
+            sizing: placement_mode.sizing_for(src_w, src_h, run.cols, rows),
         });
         *next_pid = next_pid.saturating_add(1);
     };
@@ -140,14 +144,16 @@ pub(crate) fn collect_kitty_placements_excluding(
         flush(&mut active, &mut placements, &mut next_pid);
         for inline in &row.inline_images {
             if let Some((image_id, px_w, px_h)) = inline.ready {
+                let src_w = px_w.max(1);
+                let src_h = px_h.max(1);
                 placements.push(KittyPlacement {
                     image_id,
                     placement_id: next_pid,
                     screen_x: inline.x,
                     screen_y,
                     src_y: 0,
-                    src_w: px_w.max(1),
-                    src_h: px_h.max(1),
+                    src_w,
+                    src_h,
                     cols: inline.cols,
                     rows: 1,
                     // Render behind text glyphs when highlighted so selection
@@ -157,6 +163,7 @@ pub(crate) fn collect_kitty_placements_excluding(
                     } else {
                         0
                     },
+                    sizing: placement_mode.sizing_for(src_w, src_h, inline.cols, 1),
                 });
                 next_pid = next_pid.saturating_add(1);
             }
@@ -1555,5 +1562,144 @@ mod tests {
             let plain_wire = String::from_utf8(plain_buf).unwrap();
             assert!(!plain_wire.contains("n=1:d=2"));
         }
+    }
+
+    #[test]
+    fn pixel_exact_mode_omits_cell_scaling_except_when_narrowed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_png(&dir.path().join("demo.png"), 818, 461, [40, 80, 120, 255]);
+        write_test_png(&dir.path().join("badge.png"), 120, 20, [200, 100, 50, 255]);
+        let cell = crate::images::CellSize {
+            width: 10,
+            height: 20,
+        };
+        let mode = crate::images::PlacementMode::PixelExact(cell);
+
+        // Full and partially scrolled block image omits `c=` and `r=`.
+        let block_text = "![Demo](demo.png)\nend";
+        let mut store = crate::images::ImageStore::synchronous();
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let mut ctx = crate::layout::ImageContext {
+            store: &mut store,
+            base_dir: Some(dir.path()),
+            cell,
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
+        };
+        let page = crate::layout::layout_with_images(
+            block_text,
+            Selection::at(block_text.len()),
+            Default::default(),
+            100,
+            40,
+            true,
+            &mut cache,
+            Some(&mut ctx),
+        );
+
+        let full = super::collect_kitty_placements_excluding(&page, 0, 30, 0, None, mode);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].sizing, crate::images::PlacementSizing::PixelExact);
+
+        let mut full_wire = Vec::new();
+        let mut screen = crate::render::Screen::new(0, 0);
+        crate::render::draw_frame_with_options(
+            &mut screen,
+            &mut full_wire,
+            crate::style::Size::new(100, 32),
+            &page,
+            0,
+            30,
+            crate::render::Footer::Status(""),
+            &crate::render::TabBar::default(),
+            crate::render::DrawOptions {
+                kitty_graphics: true,
+                placement_mode: mode,
+                ..crate::render::DrawOptions::default()
+            },
+            Some(&mut store),
+        )
+        .unwrap();
+        let full_wire = String::from_utf8(full_wire).unwrap();
+        assert!(full_wire.contains("a=p,i=1,p=1,x=0,y=0,w=820,h=480,C=1,q=2\x1b\\"));
+        assert!(!full_wire.contains(",c="));
+        assert!(!full_wire.contains(",r="));
+
+        let clipped = super::collect_kitty_placements_excluding(&page, 3, 10, 1, None, mode);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].src_y, 60);
+        assert_eq!(clipped[0].src_h, 200);
+        assert_eq!(
+            clipped[0].sizing,
+            crate::images::PlacementSizing::PixelExact
+        );
+
+        // Estimated cell dimensions (`FitCells`) keep explicit `c=`/`r=` on the
+        // wire.
+        let mut fit_wire = Vec::new();
+        crate::render::draw_frame_with_options(
+            &mut screen,
+            &mut fit_wire,
+            crate::style::Size::new(100, 32),
+            &page,
+            0,
+            30,
+            crate::render::Footer::Status(""),
+            &crate::render::TabBar::default(),
+            crate::render::DrawOptions {
+                kitty_graphics: true,
+                placement_mode: crate::images::PlacementMode::FitCells,
+                ..crate::render::DrawOptions::default()
+            },
+            Some(&mut store),
+        )
+        .unwrap();
+        let fit_wire = String::from_utf8(fit_wire).unwrap();
+        assert!(fit_wire.contains("a=p,i=1,p=1,x=0,y=0,w=820,h=480,c=82,r=24,C=1,q=2\x1b\\"));
+
+        // Inline image renders 1:1 when it fits the measured cell box, and
+        // falls back to FitCells if the source pixels exceed the reserved box.
+        let inline_text = "A ![badge](badge.png) B";
+        let mut inline_store = crate::images::ImageStore::synchronous();
+        let mut inline_ctx = crate::layout::ImageContext {
+            store: &mut inline_store,
+            base_dir: Some(dir.path()),
+            cell,
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: true,
+            theme: crate::terminal::TerminalTheme::Dark,
+        };
+        let inline_page = crate::layout::layout_with_images(
+            inline_text,
+            Selection::at(inline_text.len()),
+            Default::default(),
+            40,
+            10,
+            true,
+            &mut cache,
+            Some(&mut inline_ctx),
+        );
+        let inline_exact =
+            super::collect_kitty_placements_excluding(&inline_page, 0, 10, 0, None, mode);
+        assert_eq!(inline_exact.len(), 1);
+        assert_eq!(
+            inline_exact[0].sizing,
+            crate::images::PlacementSizing::PixelExact
+        );
+
+        let smaller_mode = crate::images::PlacementMode::PixelExact(crate::images::CellSize {
+            width: 8,
+            height: 20,
+        });
+        let inline_narrowed =
+            super::collect_kitty_placements_excluding(&inline_page, 0, 10, 0, None, smaller_mode);
+        assert_eq!(inline_narrowed.len(), 1);
+        assert_eq!(
+            inline_narrowed[0].sizing,
+            crate::images::PlacementSizing::FitCells
+        );
     }
 }
