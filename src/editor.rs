@@ -285,7 +285,7 @@ impl Editor {
         screen_width: u16,
         screen_height: u16,
     ) -> Option<context_menu::ContextMenuView> {
-        (!self.help.is_open() && self.merge.is_none() && !self.palette.is_open())
+        (!self.help.is_open() && !self.palette.is_open())
             .then(|| self.context_menu.view(screen_width, screen_height))
             .flatten()
     }
@@ -783,6 +783,12 @@ impl Editor {
                 self.undo_or_redo(History::Redo);
                 self.snap_to_cursor();
             }
+            context_menu::ContextMenuCommand::MergeHunk { hunk_index, choice } => {
+                if let Some(merge) = &mut self.merge {
+                    merge.apply_hunk_choice(hunk_index, choice);
+                }
+                self.restore_scroll(was_scrolled);
+            }
         }
     }
 
@@ -1098,16 +1104,31 @@ impl Editor {
     pub(crate) fn apply_merge_action(
         &mut self,
         action: merge::MergeAction,
+        width: u16,
+        screen_height: u16,
         was_scrolled: bool,
     ) {
         match action {
             merge::MergeAction::Stay => {}
+            merge::MergeAction::OpenHunkMenu {
+                hunk_index,
+                current,
+                anchor,
+            } => {
+                self.context_menu
+                    .open_merge_hunk(hunk_index, current, anchor);
+                if !self.context_menu.fits(width, screen_height) {
+                    self.context_menu.close();
+                }
+            }
             merge::MergeAction::Cancel => {
+                self.context_menu.close();
                 self.merge = None;
                 self.restore_scroll(was_scrolled);
                 self.set_message(" Merge cancelled");
             }
             merge::MergeAction::ApplyToBuffer { text } => {
+                self.context_menu.close();
                 let Some((merge_tab_id, merge_path, reviewed_disk)) =
                     self.merge.as_ref().map(|m| {
                         (
@@ -1157,6 +1178,7 @@ impl Editor {
                 path,
                 confirmed_disk,
             } => {
+                self.context_menu.close();
                 let Some(merge_tab_id) = self.merge.as_ref().map(merge::MergeEditor::tab_id) else {
                     return;
                 };
@@ -2072,6 +2094,7 @@ pub fn edit(
                         &mut screen,
                         draw_size,
                         &merge_view,
+                        context_menu.as_ref(),
                         kitty_graphics,
                         clear_kitty_graphics,
                         kitty_graphics.then_some(&mut editor.images),
@@ -4177,5 +4200,134 @@ mod tests {
         assert_eq!(editor2.tabs[0].document.source(), "disk v1\n");
         assert!(editor2.tabs[0].document.dirty());
         assert!(editor2.status().contains("unsaved"));
+    }
+
+    #[test]
+    fn merge_mouse_selects_side_and_right_click_menu_picks_both_orders() {
+        use super::Editor;
+        use crate::merge::LayoutMode;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mouse-merge.md");
+        std::fs::write(&path, "a\nbase1\nb\nbase2\nc\n").unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(
+                path.clone(),
+                Document::new("a\nbuf1\nb\nbuf2\nc\n".into()),
+            )],
+            false,
+        );
+        std::fs::write(&path, "a\ndisk1\nb\ndisk2\nc\n").unwrap();
+
+        let t0 = Instant::now();
+        editor.open_diff_against_disk();
+        let (divider_x, hunk0_y, hunk1_y) = {
+            let merge = editor.merge.as_mut().unwrap();
+            let view = merge.view(100, 24);
+            let LayoutMode::SideBySide { divider_x, .. } = view.layout.mode else {
+                panic!("expected side-by-side");
+            };
+            let hdr = view.layout.header_rows(24);
+            let scroll = view.scroll;
+            (
+                divider_x,
+                hdr + (view.layout.hunk_first_row[0] + 1 - scroll) as u16,
+                hdr + (view.layout.hunk_first_row[1] + 1 - scroll) as u16,
+            )
+        };
+
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        // Left-click Buffer side of hunk 0 to select Buffer.
+        editor.send(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, hunk0_y),
+            100,
+            24,
+            t0,
+        );
+
+        // Right-click hunk 1 to open the 4-option context menu.
+        editor.send(
+            mouse(
+                MouseEventKind::Down(MouseButton::Right),
+                divider_x + 5,
+                hunk1_y,
+            ),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.context_menu.is_merge_hunk_menu());
+        let menu_view = editor.visible_context_menu(100, 24).expect("visible menu");
+        assert_eq!(menu_view.rows.len(), 4);
+
+        // Hover over row 3 ("Both (Disk First)") and left-click it.
+        let target_col = menu_view.rect.x + 2;
+        let target_row = menu_view.rect.y + 1 + 3;
+        editor.send(
+            mouse(MouseEventKind::Moved, target_col, target_row),
+            100,
+            24,
+            t0,
+        );
+        assert_eq!(
+            editor.visible_context_menu(100, 24).unwrap().selected_row,
+            3
+        );
+        editor.send(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                target_col,
+                target_row,
+            ),
+            100,
+            24,
+            t0,
+        );
+        assert!(!editor.context_menu.is_open());
+
+        // Right-click hunk 0 and press Esc: closes only the menu, keeps merge
+        // open.
+        editor.send(
+            mouse(MouseEventKind::Down(MouseButton::Right), 5, hunk0_y),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.context_menu.is_merge_hunk_menu());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(!editor.context_menu.is_open());
+        assert!(editor.merge.is_some());
+
+        // Apply & Save writes Buffer for hunk 0 and Both (Disk First) for hunk
+        // 1.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        let expected = "a\nbuf1\nb\ndisk2\nbuf2\nc\n";
+        assert_eq!(editor.tabs[0].document.source(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     }
 }

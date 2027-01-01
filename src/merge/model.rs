@@ -175,7 +175,6 @@ impl MergeModel {
         self.decisions.iter().filter(|d| !d.is_decided()).count()
     }
 
-    #[cfg(test)]
     pub fn decision(
         &self,
         hunk_index: usize,

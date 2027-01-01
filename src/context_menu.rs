@@ -12,6 +12,8 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::merge::HunkChoice;
+use crate::merge::HunkDecision;
 use crate::terminal::event::KeyCode;
 use crate::terminal::event::KeyEvent;
 use crate::terminal::event::KeyModifiers;
@@ -47,6 +49,10 @@ pub enum ContextMenuCommand {
     Save,
     Undo,
     Redo,
+    MergeHunk {
+        hunk_index: usize,
+        choice: HunkChoice,
+    },
 }
 
 /// Visual row inside a floating right-click context menu.
@@ -156,6 +162,7 @@ enum MenuKind {
     Spell,
     Selection,
     General,
+    MergeHunk,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +221,13 @@ impl ContextMenu {
         self.open
             .as_ref()
             .is_some_and(|m| m.kind == MenuKind::General)
+    }
+
+    #[cfg(test)]
+    pub fn is_merge_hunk_menu(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|m| m.kind == MenuKind::MergeHunk)
     }
 
     pub fn close(&mut self) {
@@ -355,6 +369,52 @@ impl ContextMenu {
         );
     }
 
+    pub fn open_merge_hunk(
+        &mut self,
+        hunk_index: usize,
+        current: HunkDecision,
+        anchor: (u16, u16),
+    ) {
+        let items = [
+            (HunkChoice::Buffer, "Buffer", "1"),
+            (HunkChoice::Disk, "Disk", "2"),
+            (HunkChoice::BothBufferFirst, "Both (Buffer First)", "3"),
+            (HunkChoice::BothDiskFirst, "Both (Disk First)", "4"),
+        ];
+        let active_choice = current.choice();
+        let rows: Vec<ContextMenuRow> = items
+            .into_iter()
+            .map(|(choice, title, shortcut)| {
+                let label = match active_choice {
+                    Some(selected) if selected == choice => format!("* {title}"),
+                    Some(_) => format!("  {title}"),
+                    None => title.to_owned(),
+                };
+                ContextMenuRow::Item {
+                    command: ContextMenuCommand::MergeHunk { hunk_index, choice },
+                    label,
+                    shortcut,
+                    enabled: true,
+                }
+            })
+            .collect();
+        let selected_row = active_choice
+            .map(|choice| match choice {
+                HunkChoice::Buffer => 0,
+                HunkChoice::Disk => 1,
+                HunkChoice::BothBufferFirst => 2,
+                HunkChoice::BothDiskFirst => 3,
+            })
+            .unwrap_or(0);
+        self.open = Some(OpenMenu {
+            #[cfg(test)]
+            kind: MenuKind::MergeHunk,
+            anchor,
+            rows,
+            selected_row,
+        });
+    }
+
     fn open_rows(
         &mut self,
         #[cfg(test)] kind: MenuKind,
@@ -428,6 +488,30 @@ impl ContextMenu {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if !ctrl
+            && !alt
+            && let Some(choice) = match key.code {
+                KeyCode::Char('1') => Some(HunkChoice::Buffer),
+                KeyCode::Char('2') => Some(HunkChoice::Disk),
+                KeyCode::Char('3') => Some(HunkChoice::BothBufferFirst),
+                KeyCode::Char('4') => Some(HunkChoice::BothDiskFirst),
+                _ => None,
+            }
+            && let Some(menu) = self.open.as_ref()
+            && let Some(index) = menu.rows.iter().position(|row| {
+                matches!(
+                    row,
+                    ContextMenuRow::Item {
+                        command: ContextMenuCommand::MergeHunk { choice: c, .. },
+                        enabled: true,
+                        ..
+                    } if *c == choice
+                )
+            })
+        {
+            let action = self.activate_row(index);
+            return ContextMenuKey::Handled(action);
+        }
         if let Some(target) = shortcut_command(key) {
             let Some(menu) = self.open.as_ref() else {
                 return ContextMenuKey::PassThrough;
@@ -1613,5 +1697,38 @@ mod tests {
         assert!(!quit);
         assert!(events.borrow().is_empty());
         assert_eq!(ed.context_menu.view(80, 24).unwrap().selected_row, 1);
+    }
+
+    #[test]
+    fn merge_hunk_menu_marks_active_choice_and_runs_digit_shortcuts() {
+        use crate::merge::HunkChoice;
+        use crate::merge::HunkDecision;
+
+        let mut menu = ContextMenu::default();
+        menu.open_merge_hunk(2, HunkDecision::Decided(HunkChoice::Disk), (10, 5));
+        assert!(menu.is_merge_hunk_menu());
+        let view = menu.view(80, 24).expect("fits");
+        assert_eq!(view.rows.len(), 4);
+        assert_eq!(view.selected_row, 1);
+        assert!(matches!(
+            &view.rows[1],
+            super::ContextMenuRow::Item { label, .. } if label == "* Disk"
+        ));
+        assert!(matches!(
+            &view.rows[2],
+            super::ContextMenuRow::Item { label, .. } if label == "  Both (Buffer First)"
+        ));
+
+        // Pressing `3` activates Both (Buffer First) for hunk 2 and closes
+        // menu.
+        let outcome = menu.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(
+            outcome,
+            ContextMenuKey::Handled(ContextMenuAction::Run(ContextMenuCommand::MergeHunk {
+                hunk_index: 2,
+                choice: HunkChoice::BothBufferFirst,
+            }))
+        );
+        assert!(!menu.is_open());
     }
 }

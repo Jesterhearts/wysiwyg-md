@@ -141,11 +141,11 @@ fn draw_footer(
         draw_reversed_bar(screen, y, width, notice, None, false, theme);
         return;
     }
-    let hints = if width >= 104 {
-        " Tab/n Next  1 Buffer  2 Disk  3/4 Both  [/] Fold  f Toggle  A Apply  Ctrl-S Save  Esc \
+    let hints = if width >= 96 {
+        " Tab/n Next  1-4/Click Choose  Right-Click Menu  [/]/f Fold  A Apply  Ctrl-S Save  Esc \
          Cancel"
-    } else if width >= 64 {
-        " Tab Next  1-4 Choose  [/]/f Fold  A Apply  Ctrl-S Save  Esc Cancel"
+    } else if width >= 74 {
+        " Tab Next  1-4/Click Choose  [/]/f Fold  A Apply  Ctrl-S Save  Esc Cancel"
     } else {
         " 1-4 Choose  Ctrl-S Save  Esc Cancel"
     };

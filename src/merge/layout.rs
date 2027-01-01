@@ -95,6 +95,18 @@ pub enum RowKind {
     },
 }
 
+/// Screen hit-test target inside the Stage 1 diff body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    /// Inside one side of a diff hunk (left = Buffer, right = Disk in
+    /// side-by-side mode; `-` = Buffer, `+` = Disk in unified mode).
+    HunkSide { hunk_index: usize, side: DiffSide },
+    /// On a hunk header bar or the center divider between hunk sides.
+    HunkHeader { hunk_index: usize },
+    /// On a collapsible unchanged section bar.
+    FoldBar { fold_id: usize },
+}
+
 /// Complete Stage 1 visual row layout for a fixed terminal width.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffLayout {
@@ -191,6 +203,64 @@ impl DiffLayout {
         }
         let lead = if body <= 2 { 0 } else { 2 };
         row.saturating_sub(lead).min(max_scroll)
+    }
+
+    /// Maps terminal coordinates `(column, row)` within the Stage 1 viewport
+    /// (scrolled by `scroll` rows) to a clickable diff target, if any.
+    pub fn hit_test(
+        &self,
+        column: u16,
+        row: u16,
+        scroll: usize,
+        screen_height: u16,
+    ) -> Option<HitTarget> {
+        let header_rows = self.header_rows(screen_height);
+        let body_height = self.body_height(screen_height);
+        if row < header_rows || row >= header_rows.saturating_add(body_height) {
+            return None;
+        }
+        let row_index = scroll.saturating_add(usize::from(row - header_rows));
+        match self.rows.get(row_index)? {
+            RowKind::HunkHeader { hunk_index, .. } => Some(HitTarget::HunkHeader {
+                hunk_index: *hunk_index,
+            }),
+            RowKind::FoldBar { fold_id, .. } => Some(HitTarget::FoldBar { fold_id: *fold_id }),
+            RowKind::SideBySide {
+                hunk_index: Some(hunk_index),
+                ..
+            } => {
+                let LayoutMode::SideBySide { divider_x, .. } = self.mode else {
+                    return None;
+                };
+                if column < divider_x {
+                    Some(HitTarget::HunkSide {
+                        hunk_index: *hunk_index,
+                        side: DiffSide::Buffer,
+                    })
+                } else if column > divider_x {
+                    Some(HitTarget::HunkSide {
+                        hunk_index: *hunk_index,
+                        side: DiffSide::Disk,
+                    })
+                } else {
+                    Some(HitTarget::HunkHeader {
+                        hunk_index: *hunk_index,
+                    })
+                }
+            }
+            RowKind::Unified {
+                hunk_index: Some(hunk_index),
+                side: Some(side),
+                ..
+            } => Some(HitTarget::HunkSide {
+                hunk_index: *hunk_index,
+                side: *side,
+            }),
+            RowKind::SideBySide {
+                hunk_index: None, ..
+            }
+            | RowKind::Unified { .. } => None,
+        }
     }
 }
 
@@ -718,6 +788,80 @@ mod tests {
                 crate::merge::model::CellSpan::changed("new"),
                 crate::merge::model::CellSpan::text(" word"),
             ]
+        );
+    }
+
+    #[test]
+    fn hit_test_resolves_hunk_sides_divider_headers_folds_and_unified_rows() {
+        use super::HitTarget;
+        use crate::merge::model::DiffSide;
+
+        let mut buf = String::new();
+        for i in 1..=12 {
+            buf.push_str(&format!("ctx {i}\n"));
+        }
+        buf.push_str("buffer line\n");
+        let disk = buf.replace("buffer line\n", "disk line\n");
+        let model = MergeModel::new(Rope::from(buf.as_str()), Rope::from(disk.as_str()), None);
+
+        // Side-by-side mode (width 100, height 24 -> 2 header rows).
+        let wide = build_layout(&model, 100);
+        let LayoutMode::SideBySide { divider_x, .. } = wide.mode else {
+            panic!("expected side-by-side");
+        };
+        let header_rows = wide.header_rows(24);
+        assert_eq!(wide.hit_test(5, 0, 0, 24), None);
+        assert_eq!(wide.hit_test(5, 23, 0, 24), None);
+
+        let fold_screen_y = header_rows + wide.fold_row[0] as u16;
+        assert_eq!(
+            wide.hit_test(10, fold_screen_y, 0, 24),
+            Some(HitTarget::FoldBar { fold_id: 0 })
+        );
+
+        let hunk_header_y = header_rows + wide.hunk_first_row[0] as u16;
+        assert_eq!(
+            wide.hit_test(10, hunk_header_y, 0, 24),
+            Some(HitTarget::HunkHeader { hunk_index: 0 })
+        );
+
+        let hunk_line_y = hunk_header_y + 1;
+        assert_eq!(
+            wide.hit_test(divider_x - 1, hunk_line_y, 0, 24),
+            Some(HitTarget::HunkSide {
+                hunk_index: 0,
+                side: DiffSide::Buffer,
+            })
+        );
+        assert_eq!(
+            wide.hit_test(divider_x, hunk_line_y, 0, 24),
+            Some(HitTarget::HunkHeader { hunk_index: 0 })
+        );
+        assert_eq!(
+            wide.hit_test(divider_x + 1, hunk_line_y, 0, 24),
+            Some(HitTarget::HunkSide {
+                hunk_index: 0,
+                side: DiffSide::Disk,
+            })
+        );
+
+        // Unified mode (width 60 -> 1 header row): Buffer row then Disk row.
+        let narrow = build_layout(&model, 60);
+        let narrow_hdr = narrow.header_rows(24);
+        let narrow_hunk = narrow.hunk_first_row[0];
+        assert_eq!(
+            narrow.hit_test(5, narrow_hdr + narrow_hunk as u16 + 1, 0, 24),
+            Some(HitTarget::HunkSide {
+                hunk_index: 0,
+                side: DiffSide::Buffer,
+            })
+        );
+        assert_eq!(
+            narrow.hit_test(5, narrow_hdr + narrow_hunk as u16 + 2, 0, 24),
+            Some(HitTarget::HunkSide {
+                hunk_index: 0,
+                side: DiffSide::Disk,
+            })
         );
     }
 }

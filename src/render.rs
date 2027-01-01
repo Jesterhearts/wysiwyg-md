@@ -137,6 +137,7 @@ pub fn draw_merge_diff(
     screen: &mut Screen,
     size: Size,
     view: &MergeView<'_>,
+    context_menu: Option<&ContextMenuView>,
     kitty_graphics: bool,
     clear_kitty_graphics: bool,
     images: Option<&mut ImageStore>,
@@ -148,6 +149,7 @@ pub fn draw_merge_diff(
             out,
             size,
             view,
+            context_menu,
             kitty_graphics,
             clear_kitty_graphics,
             images,
@@ -218,6 +220,7 @@ pub(crate) fn draw_merge_diff_frame(
     out: &mut impl Write,
     size: Size,
     view: &MergeView<'_>,
+    context_menu: Option<&ContextMenuView>,
     kitty_graphics: bool,
     clear_kitty_graphics: bool,
     images: Option<&mut ImageStore>,
@@ -233,6 +236,9 @@ pub(crate) fn draw_merge_diff_frame(
     )?;
     screen.resize_and_clear_with_style(size.width, size.height, theme.base_style());
     merge::draw_merge_pane(screen, view, theme);
+    if let Some(menu) = context_menu {
+        context_menu::draw_context_menu(screen, menu, theme);
+    }
     flush_screen(screen, out)?;
     out.flush()
 }

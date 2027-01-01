@@ -10,11 +10,15 @@ use crate::tabs::TabId;
 use crate::terminal::event::KeyCode;
 use crate::terminal::event::KeyEvent;
 use crate::terminal::event::KeyModifiers;
+use crate::terminal::event::MouseButton;
+use crate::terminal::event::MouseEvent;
+use crate::terminal::event::MouseEventKind;
 
 pub mod layout;
 pub mod model;
 
 pub use layout::DiffLayout;
+pub use layout::HitTarget;
 pub use layout::LayoutMode;
 pub use layout::LineTone;
 pub use layout::PaneCell;
@@ -25,11 +29,19 @@ pub use model::HunkChoice;
 pub use model::HunkDecision;
 pub use model::MergeModel;
 
-/// Result returned by [`MergeEditor::handle_key`].
+const SCROLL_WHEEL_LINES: i32 = 3;
+
+/// Result returned by [`MergeEditor::handle_key`] and
+/// [`MergeEditor::handle_mouse`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeAction {
     Stay,
     Cancel,
+    OpenHunkMenu {
+        hunk_index: usize,
+        current: HunkDecision,
+        anchor: (u16, u16),
+    },
     ApplyToBuffer {
         text: String,
     },
@@ -147,14 +159,11 @@ impl MergeEditor {
         &self.cached_layout.as_ref().expect("layout populated").2
     }
 
-    /// Produces a renderable view for the current terminal `(width, height)`,
-    /// scrolling the first active hunk into view on initial display and
-    /// clamping scroll to valid bounds.
-    pub fn view(
+    fn sync_viewport(
         &mut self,
         width: u16,
         height: u16,
-    ) -> MergeView<'_> {
+    ) {
         let active = self.active_hunk;
         let scroll = self.scroll;
         let initial = self.needs_initial_scroll;
@@ -181,6 +190,17 @@ impl MergeEditor {
             self.scroll = scroll.min(max_scroll);
         }
         self.last_height = Some(height);
+    }
+
+    /// Produces a renderable view for the current terminal `(width, height)`,
+    /// scrolling the first active hunk into view on initial display and
+    /// clamping scroll to valid bounds.
+    pub fn view(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> MergeView<'_> {
+        self.sync_viewport(width, height);
         let layout = &self.cached_layout.as_ref().expect("layout populated").2;
         MergeView {
             title: &self.title,
@@ -192,6 +212,95 @@ impl MergeEditor {
             hunk_count: self.model.hunk_count(),
             undecided_count: self.model.undecided_count(),
             notice: self.notice.as_deref(),
+        }
+    }
+
+    /// Applies a hunk resolution chosen from a floating right-click menu.
+    pub fn apply_hunk_choice(
+        &mut self,
+        hunk_index: usize,
+        choice: HunkChoice,
+    ) {
+        if hunk_index >= self.model.hunk_count() {
+            return;
+        }
+        self.notice = None;
+        self.active_hunk = hunk_index;
+        self.model.set_decision(hunk_index, choice);
+    }
+
+    /// Handles a mouse event in the Stage 1 diff view:
+    /// - Left-click a diff side to focus that hunk and pick Buffer or Disk.
+    /// - Left-click a hunk header to focus that hunk.
+    /// - Right-click anywhere on a hunk to focus it and open the 4-option menu.
+    /// - Left-click a fold bar to toggle that section anchored in place.
+    /// - Scroll wheel to scroll both panes together.
+    pub fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        width: u16,
+        height: u16,
+    ) -> MergeAction {
+        self.sync_viewport(width, height);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.notice = None;
+                self.scroll_by(-SCROLL_WHEEL_LINES, width, height);
+                MergeAction::Stay
+            }
+            MouseEventKind::ScrollDown => {
+                self.notice = None;
+                self.scroll_by(SCROLL_WHEEL_LINES, width, height);
+                MergeAction::Stay
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let scroll = self.scroll;
+                let hit =
+                    self.ensure_layout(width)
+                        .hit_test(mouse.column, mouse.row, scroll, height);
+                match hit {
+                    Some(HitTarget::HunkSide { hunk_index, side }) => {
+                        self.notice = None;
+                        self.active_hunk = hunk_index;
+                        let choice = match side {
+                            DiffSide::Buffer => HunkChoice::Buffer,
+                            DiffSide::Disk => HunkChoice::Disk,
+                        };
+                        self.model.set_decision(hunk_index, choice);
+                    }
+                    Some(HitTarget::HunkHeader { hunk_index }) => {
+                        self.notice = None;
+                        self.active_hunk = hunk_index;
+                    }
+                    Some(HitTarget::FoldBar { fold_id }) => {
+                        self.notice = None;
+                        self.active_fold = Some(fold_id);
+                        self.toggle_fold(fold_id, width, height);
+                    }
+                    None => {}
+                }
+                MergeAction::Stay
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                let scroll = self.scroll;
+                let hit =
+                    self.ensure_layout(width)
+                        .hit_test(mouse.column, mouse.row, scroll, height);
+                match hit {
+                    Some(HitTarget::HunkSide { hunk_index, .. })
+                    | Some(HitTarget::HunkHeader { hunk_index }) => {
+                        self.notice = None;
+                        self.active_hunk = hunk_index;
+                        MergeAction::OpenHunkMenu {
+                            hunk_index,
+                            current: self.model.decision(hunk_index),
+                            anchor: (mouse.column, mouse.row),
+                        }
+                    }
+                    Some(HitTarget::FoldBar { .. }) | None => MergeAction::Stay,
+                }
+            }
+            _ => MergeAction::Stay,
         }
     }
 
@@ -381,6 +490,15 @@ impl MergeEditor {
         let Some(fold_id) = self.active_fold else {
             return;
         };
+        self.toggle_fold(fold_id, width, height);
+    }
+
+    fn toggle_fold(
+        &mut self,
+        fold_id: usize,
+        width: u16,
+        height: u16,
+    ) {
         self.needs_initial_scroll = false;
         let scroll = self.scroll;
         let old_row = self.ensure_layout(width).fold_row.get(fold_id).copied();
@@ -629,5 +747,97 @@ mod tests {
         let shorter_body = usize::from(shorter.layout.body_height(6));
         let shorter_hunk = shorter.layout.hunk_first_row[shorter.active_hunk];
         assert!(shorter_hunk >= shorter.scroll && shorter_hunk < shorter.scroll + shorter_body);
+    }
+
+    #[test]
+    fn mouse_clicks_select_sides_open_menu_toggle_folds_and_scroll() {
+        use super::HunkChoice;
+        use super::HunkDecision;
+        use super::LayoutMode;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let mut buf = String::new();
+        for i in 1..=12 {
+            buf.push_str(&format!("line {i}\n"));
+        }
+        buf.push_str("buffer hunk\n");
+        let disk = buf.replace("buffer hunk\n", "disk hunk\n");
+        let mut editor = MergeEditor::open(
+            TabId::for_test(9),
+            PathBuf::from("mouse.md"),
+            "\n",
+            Rope::from(buf.as_str()),
+            None,
+            disk,
+        );
+
+        let view = editor.view(100, 24);
+        let LayoutMode::SideBySide { divider_x, .. } = view.layout.mode else {
+            panic!("expected side-by-side");
+        };
+        let header_rows = view.layout.header_rows(24);
+        let scroll = view.scroll;
+        let fold_y = header_rows + (view.layout.fold_row[0] - scroll) as u16;
+        let hunk_line_y = header_rows + (view.layout.hunk_first_row[0] + 1 - scroll) as u16;
+
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // Left-click right pane selects Disk.
+        let res = editor.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                divider_x + 4,
+                hunk_line_y,
+            ),
+            100,
+            24,
+        );
+        assert_eq!(res, MergeAction::Stay);
+        assert_eq!(
+            editor.model.decision(0),
+            HunkDecision::Decided(HunkChoice::Disk)
+        );
+
+        // Right-click left pane requests the 4-option hunk menu with current
+        // decision reflected.
+        let res = editor.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Right), 4, hunk_line_y),
+            100,
+            24,
+        );
+        assert_eq!(
+            res,
+            MergeAction::OpenHunkMenu {
+                hunk_index: 0,
+                current: HunkDecision::Decided(HunkChoice::Disk),
+                anchor: (4, hunk_line_y),
+            }
+        );
+
+        // Left-click fold bar expands it anchored in place.
+        assert!(!editor.model.is_fold_expanded(0));
+        editor.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, fold_y),
+            100,
+            24,
+        );
+        assert!(editor.model.is_fold_expanded(0));
+
+        // Scroll wheel up moves toward the top; scroll wheel down advances
+        // back.
+        let before = editor.view(100, 12).scroll;
+        assert!(before > 0);
+        editor.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 5), 100, 12);
+        let after_up = editor.view(100, 12).scroll;
+        assert!(after_up < before);
+        editor.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 5), 100, 12);
+        assert!(editor.view(100, 12).scroll > after_up);
     }
 }

@@ -254,10 +254,7 @@ impl Editor {
         let height = view.height;
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
-        if (!self.context_menu.is_open()
-            || self.help.is_open()
-            || self.merge.is_some()
-            || self.palette.is_open())
+        if (!self.context_menu.is_open() || self.help.is_open() || self.palette.is_open())
             && matches!(input, Event::Mouse(m) if m.kind == MouseEventKind::Moved)
         {
             return false;
@@ -1088,6 +1085,11 @@ impl Editor {
         screen_height: u16,
         was_scrolled: bool,
     ) {
+        if self.context_menu.is_open()
+            && self.dispatch_merge_context_menu(input, width, screen_height, was_scrolled)
+        {
+            return;
+        }
         let action = match input {
             Event::Key(k) => self
                 .merge
@@ -1095,9 +1097,82 @@ impl Editor {
                 .map_or(crate::merge::MergeAction::Stay, |m| {
                     m.handle_key(*k, width, screen_height)
                 }),
+            Event::Mouse(m) => self
+                .merge
+                .as_mut()
+                .map_or(crate::merge::MergeAction::Stay, |merge| {
+                    merge.handle_mouse(*m, width, screen_height)
+                }),
             _ => crate::merge::MergeAction::Stay,
         };
-        self.apply_merge_action(action, was_scrolled);
+        self.apply_merge_action(action, width, screen_height, was_scrolled);
+    }
+
+    fn dispatch_merge_context_menu(
+        &mut self,
+        input: &Event,
+        width: u16,
+        screen_height: u16,
+        was_scrolled: bool,
+    ) -> bool {
+        if !self.context_menu.fits(width, screen_height) {
+            self.context_menu.close();
+            if matches!(input, Event::Mouse(m) if m.kind == MouseEventKind::Moved) {
+                return true;
+            }
+            return false;
+        }
+        match input {
+            Event::Key(k) => match self.context_menu.handle_key(*k) {
+                context_menu::ContextMenuKey::Handled(action) => {
+                    self.apply_context_menu_action(action, was_scrolled);
+                    true
+                }
+                context_menu::ContextMenuKey::PassThrough => true,
+            },
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let action = if let Some(view) = self.context_menu.view(width, screen_height)
+                        && view.rect.contains(m.column, m.row)
+                    {
+                        if let Some(row_index) = view.item_at(m.column, m.row) {
+                            self.context_menu.activate_row(row_index)
+                        } else {
+                            context_menu::ContextMenuAction::Stay
+                        }
+                    } else {
+                        self.context_menu.close();
+                        context_menu::ContextMenuAction::Closed
+                    };
+                    self.apply_context_menu_action(action, was_scrolled);
+                    true
+                }
+                MouseEventKind::Moved
+                | MouseEventKind::Drag(MouseButton::Left | MouseButton::Right) => {
+                    if let Some(view) = self.context_menu.view(width, screen_height)
+                        && let Some(row_index) = view.item_at(m.column, m.row)
+                    {
+                        self.context_menu.select_row(row_index);
+                    }
+                    true
+                }
+                MouseEventKind::Up(MouseButton::Left | MouseButton::Right) => true,
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.context_menu.close();
+                    false
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.context_menu.close();
+                    false
+                }
+                _ => true,
+            },
+            Event::Paste(_) => {
+                self.context_menu.close();
+                true
+            }
+            _ => true,
+        }
     }
 
     fn dispatch_help_pane(
