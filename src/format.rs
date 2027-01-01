@@ -364,7 +364,6 @@ fn inlines_exceed_max_depth(
 
 /// Formats `source` using `width` and converts LF line endings to `newline`
 /// (such as `"\r\n"` for CRLF files).
-#[cfg(test)]
 pub fn format_markdown_with_newline(
     source: &str,
     width: NonZeroU16,

@@ -127,6 +127,15 @@ Key invariants:
   above, `git cat-file blob` runs directly on the background worker thread via `Command::output()`
   (with `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, and `GIT_TERMINAL_PROMPT=0` to avoid common
   Git stalls) without a nested timeout-supervisor thread or artificial blob-byte/line-count caps.
+- **Normalized-line interactive merge view:** Buffer-vs-disk merging (`src/merge.rs`, `src/merge/`)
+  compares normalized lines (`\r\n` and `\n` treated equivalently via `RopeLines`, matching the
+  sidebar diff) and emits merged output using the active tab's existing newline convention
+  (`tab.newline`). Line-ending-only or trailing-newline-only differences are intentionally not
+  surfaced as separate merge hunks (use `Ctrl-O` to overwrite or `Ctrl-R` to reload for those).
+  Consistent with `md-edit`'s 80x24 minimum terminal size and reasonable-document posture, the merge
+  view renders side by side at `>= 80` columns (degrading gracefully below 80) and visualizes tabs,
+  trailing spaces, control characters, and UTF-8 BOM (`\u{FEFF}`) with distinct marker styling
+  rather than escaping arbitrary invisible Unicode codepoints.
 
 ## Placing New Code
 

@@ -32,18 +32,33 @@ pub(crate) enum ConflictKind {
     ChangedAgain,
     AlreadyExists,
     ChangedOnDisk,
+    LineEndingsOnly { can_reload: bool },
+    FormatOnSaveOnly,
 }
 
 impl ConflictKind {
     pub(crate) fn prompt(self) -> &'static str {
         match self {
             Self::ChangedAgain => {
-                " File changed again on disk. Ctrl-O to overwrite, Esc to cancel."
+                " File changed again on disk. Ctrl-D to merge, Ctrl-O to overwrite, Esc to cancel."
             }
             Self::AlreadyExists => {
-                " File already exists on disk. Ctrl-O to overwrite, Esc to cancel."
+                " File already exists on disk. Ctrl-D to merge, Ctrl-O to overwrite, Esc to cancel."
             }
-            Self::ChangedOnDisk => " File changed on disk. Ctrl-O to overwrite, Esc to cancel.",
+            Self::ChangedOnDisk => {
+                " File changed on disk. Ctrl-D to merge, Ctrl-O to overwrite, Esc to cancel."
+            }
+            Self::LineEndingsOnly { can_reload: true } => {
+                " Only line endings differ on disk. Ctrl-O to overwrite, Ctrl-R to reload, Esc to \
+                 cancel."
+            }
+            Self::LineEndingsOnly { can_reload: false } => {
+                " Only line endings differ on disk. Ctrl-O to overwrite, Esc to cancel."
+            }
+            Self::FormatOnSaveOnly => {
+                " Buffer matches disk; format-on-save would reformat it. Ctrl-O to format and \
+                 overwrite, Esc to cancel."
+            }
         }
     }
 }

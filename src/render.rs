@@ -12,6 +12,7 @@ use crate::layout::BreakHighlight;
 use crate::layout::DetailsRow;
 use crate::layout::Glyph;
 use crate::layout::Page;
+use crate::merge::MergeView;
 use crate::palette::PaletteView;
 use crate::sidebar::SidebarView;
 use crate::style::CURLY_SPELL_EFFECTS;
@@ -34,6 +35,7 @@ mod bars;
 mod context_menu;
 mod help;
 mod kitty;
+mod merge;
 mod palette;
 mod screen;
 mod sidebar;
@@ -130,6 +132,30 @@ pub fn draw_help(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn draw_merge_diff(
+    screen: &mut Screen,
+    size: Size,
+    view: &MergeView<'_>,
+    kitty_graphics: bool,
+    clear_kitty_graphics: bool,
+    images: Option<&mut ImageStore>,
+    theme: &Theme,
+) -> io::Result<()> {
+    write_sync_update(&mut io::stdout(), |out| {
+        draw_merge_diff_frame(
+            screen,
+            out,
+            size,
+            view,
+            kitty_graphics,
+            clear_kitty_graphics,
+            images,
+            theme,
+        )
+    })
+}
+
 fn prepare_frame(
     out: &mut impl Write,
     size: Size,
@@ -182,6 +208,31 @@ pub(crate) fn draw_help_frame(
     )?;
     screen.resize_and_clear_with_style(size.width, size.height, theme.base_style());
     help::draw_help_pane(screen, view, theme);
+    flush_screen(screen, out)?;
+    out.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_merge_diff_frame(
+    screen: &mut Screen,
+    out: &mut impl Write,
+    size: Size,
+    view: &MergeView<'_>,
+    kitty_graphics: bool,
+    clear_kitty_graphics: bool,
+    images: Option<&mut ImageStore>,
+    theme: &Theme,
+) -> io::Result<()> {
+    prepare_frame(
+        out,
+        size,
+        size.height,
+        kitty_graphics,
+        clear_kitty_graphics,
+        images,
+    )?;
+    screen.resize_and_clear_with_style(size.width, size.height, theme.base_style());
+    merge::draw_merge_pane(screen, view, theme);
     flush_screen(screen, out)?;
     out.flush()
 }

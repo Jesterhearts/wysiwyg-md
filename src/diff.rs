@@ -552,6 +552,92 @@ impl<'a> TokenSource for RopeLines<'a> {
     }
 }
 
+/// Returns the number of lines yielded by [`Rope::raw_lines`].
+pub(crate) fn raw_line_count(rope: &Rope) -> usize {
+    rope.line_len()
+}
+
+/// Alternating unchanged or changed 0-based line ranges partitioning a
+/// buffer-vs-disk comparison.
+///
+/// Design policy (see `ARCHITECTURE.md`):
+/// - Comparison normalizes `\r\n` and `\n` line endings using [`RopeLines`],
+///   matching the sidebar diff. Merged output always uses the active tab's
+///   newline convention rather than preserving mixed or line-ending-only diffs.
+/// - `Unchanged` segments satisfy `buffer.len() == disk.len() > 0`.
+/// - `Hunk` segments satisfy `!buffer.is_empty() || !disk.is_empty()` and carry
+///   dense sequential `index` values starting at `0`.
+/// - All segments partition `0..raw_line_count(buffer)` and
+///   `0..raw_line_count(disk)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffSegment {
+    Unchanged {
+        buffer: Range<usize>,
+        disk: Range<usize>,
+    },
+    Hunk {
+        index: usize,
+        buffer: Range<usize>,
+        disk: Range<usize>,
+    },
+}
+
+/// Computes an ordered sequence of [`DiffSegment`]s partitioning `buffer` and
+/// `disk` by normalized lines (`\r\n` and `\n` treated equivalently).
+pub fn diff_segments(
+    buffer: &Rope,
+    disk: &Rope,
+) -> Vec<DiffSegment> {
+    let buffer_lines = raw_line_count(buffer);
+    let disk_lines = raw_line_count(disk);
+    if buffer == disk {
+        if buffer_lines == 0 {
+            return Vec::new();
+        }
+        return vec![DiffSegment::Unchanged {
+            buffer: 0..buffer_lines,
+            disk: 0..disk_lines,
+        }];
+    }
+
+    let input = InternedInput::new(RopeLines(buffer), RopeLines(disk));
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+
+    let mut segments = Vec::new();
+    let mut buf_pos = 0usize;
+    let mut disk_pos = 0usize;
+
+    for (hunk_index, hunk) in diff.hunks().enumerate() {
+        let b_start = hunk.before.start as usize;
+        let b_end = hunk.before.end as usize;
+        let d_start = hunk.after.start as usize;
+        let d_end = hunk.after.end as usize;
+        if b_start > buf_pos || d_start > disk_pos {
+            segments.push(DiffSegment::Unchanged {
+                buffer: buf_pos..b_start,
+                disk: disk_pos..d_start,
+            });
+        }
+        segments.push(DiffSegment::Hunk {
+            index: hunk_index,
+            buffer: b_start..b_end,
+            disk: d_start..d_end,
+        });
+        buf_pos = b_end;
+        disk_pos = d_end;
+    }
+
+    if buf_pos < buffer_lines || disk_pos < disk_lines {
+        segments.push(DiffSegment::Unchanged {
+            buffer: buf_pos..buffer_lines,
+            disk: disk_pos..disk_lines,
+        });
+    }
+
+    segments
+}
+
 /// Computes per-line diff indicators transforming `baseline` into `current`.
 ///
 /// Line endings (`\r\n` and `\n`) are normalized so CRLF/LF differences do not
@@ -1090,5 +1176,60 @@ mod tests {
         let pending_tabs: Vec<TabId> = state.pending.iter().map(|req| req.tab_id).collect();
         assert_eq!(pending_tabs, vec![tab_open]);
         assert_eq!(state.evict_tabs, vec![tab_closed]);
+    }
+
+    #[test]
+    fn diff_segments_partitions_normalized_lines_and_handles_empty_inputs() {
+        for sample in ["", "\n", "\r\n", "a", "a\n", "a\nb", "a\nb\n", "a\r\nb\r\n"] {
+            let rope = Rope::from(sample);
+            assert_eq!(
+                super::raw_line_count(&rope),
+                rope.raw_lines().count(),
+                "sample={sample:?}"
+            );
+        }
+
+        // Line-ending-only differences normalize away and emit no hunks.
+        let segs = super::diff_segments(&Rope::from("a\nb\n"), &Rope::from("a\r\nb\r\n"));
+        assert_eq!(
+            segs,
+            vec![super::DiffSegment::Unchanged {
+                buffer: 0..2,
+                disk: 0..2,
+            }]
+        );
+
+        // Content changes split into alternating unchanged and hunk segments.
+        let segs =
+            super::diff_segments(&Rope::from("a\nold\nc\n"), &Rope::from("a\r\nnew\r\nc\r\n"));
+        assert_eq!(
+            segs,
+            vec![
+                super::DiffSegment::Unchanged {
+                    buffer: 0..1,
+                    disk: 0..1,
+                },
+                super::DiffSegment::Hunk {
+                    index: 0,
+                    buffer: 1..2,
+                    disk: 1..2,
+                },
+                super::DiffSegment::Unchanged {
+                    buffer: 2..3,
+                    disk: 2..3,
+                },
+            ]
+        );
+
+        // Empty vs non-empty produces a pure insertion hunk.
+        let segs = super::diff_segments(&Rope::from(""), &Rope::from("hello\n"));
+        assert_eq!(
+            segs,
+            vec![super::DiffSegment::Hunk {
+                index: 0,
+                buffer: 0..0,
+                disk: 0..1,
+            }]
+        );
     }
 }

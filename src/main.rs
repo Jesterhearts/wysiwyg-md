@@ -20,6 +20,7 @@ mod images;
 mod layout;
 mod line_input;
 mod markdown;
+mod merge;
 mod navigation;
 mod palette;
 mod render;

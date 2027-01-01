@@ -209,7 +209,7 @@ impl Editor {
         self.tabs[self.active].document.break_edit_group();
         self.clicks = Clicks::default();
         self.finish_active_drag();
-        if !self.help.is_open() && !palette_was_open {
+        if !self.help.is_open() && self.merge.is_none() && !palette_was_open {
             self.snap_to_cursor();
         }
     }
@@ -254,12 +254,16 @@ impl Editor {
         let height = view.height;
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
-        if (!self.context_menu.is_open() || self.help.is_open() || self.palette.is_open())
+        if (!self.context_menu.is_open()
+            || self.help.is_open()
+            || self.merge.is_some()
+            || self.palette.is_open())
             && matches!(input, Event::Mouse(m) if m.kind == MouseEventKind::Moved)
         {
             return false;
         }
         if !self.help.is_open()
+            && self.merge.is_none()
             && !self.palette.is_open()
             && !self.context_menu.is_open()
             && let Event::Mouse(m) = input
@@ -346,7 +350,7 @@ impl Editor {
             }
         }
         if matches!(input, Event::FocusLost | Event::FocusGained) {
-            if !self.help.is_open() && !palette_was_open {
+            if !self.help.is_open() && self.merge.is_none() && !palette_was_open {
                 self.snap_to_cursor();
             }
             return false;
@@ -381,6 +385,10 @@ impl Editor {
             dirty,
         };
         if self.help.is_open() && self.dispatch_help_pane(&input, view.width, screen_height) {
+            return false;
+        }
+        if self.merge.is_some() {
+            self.dispatch_merge_editor(&input, view.width, screen_height, was_scrolled);
             return false;
         }
         if self.palette.is_open() {
@@ -830,6 +838,10 @@ impl Editor {
             palette::EditorCommand::Reload => {
                 self.reload_active(false, ctx.was_scrolled);
             }
+            palette::EditorCommand::DiffAgainstDisk => {
+                self.open_diff_against_disk();
+                self.restore_scroll(ctx.was_scrolled);
+            }
             palette::EditorCommand::NewTab => {
                 self.new_untitled_tab();
                 self.snap_to_cursor();
@@ -1067,6 +1079,25 @@ impl Editor {
         if !self.context_menu.fits(ctx.view.width, ctx.screen_height) {
             self.context_menu.close();
         }
+    }
+
+    fn dispatch_merge_editor(
+        &mut self,
+        input: &Event,
+        width: u16,
+        screen_height: u16,
+        was_scrolled: bool,
+    ) {
+        let action = match input {
+            Event::Key(k) => self
+                .merge
+                .as_mut()
+                .map_or(crate::merge::MergeAction::Stay, |m| {
+                    m.handle_key(*k, width, screen_height)
+                }),
+            _ => crate::merge::MergeAction::Stay,
+        };
+        self.apply_merge_action(action, was_scrolled);
     }
 
     fn dispatch_help_pane(
@@ -2002,6 +2033,11 @@ impl Editor {
                     palette::EditorCommand::Redo
                 };
                 let _ = self.run_command(cmd, ctx);
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some(conflict) = pending {
+                    self.open_merge_from_conflict(conflict);
+                }
             }
             KeyCode::Char('o' | 'O') => {
                 if let Some(conflict) = pending {

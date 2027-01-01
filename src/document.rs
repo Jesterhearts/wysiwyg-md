@@ -26,15 +26,59 @@ pub enum SaveOutcome {
     Conflict(String),
 }
 
+enum SavePolicy<'a> {
+    Standard {
+        saved: Option<&'a Rope>,
+        confirmed: Option<&'a str>,
+    },
+    MatchingDisk {
+        expected_disk: &'a str,
+    },
+}
+
 pub fn save(
     path: &Path,
     text: &Rope,
     saved: Option<&Rope>,
     confirmed: Option<&str>,
 ) -> io::Result<SaveOutcome> {
+    save_with_policy(path, text, SavePolicy::Standard { saved, confirmed })
+}
+
+/// Writes `text` to `path` via a synced temp file and atomic rename only if
+/// `path` still exists and its on-disk contents match `expected_disk`
+/// byte-for-byte.
+///
+/// Unlike [`save`], this never accepts a tab's earlier `saved` baseline and
+/// never recreates a file deleted while reviewing a merge. As with [`save`],
+/// POSIX `rename(2)` has no atomic content compare-and-swap, so the check runs
+/// immediately after `sync_all()` to minimize the window before rename.
+pub fn save_matching_disk(
+    path: &Path,
+    text: &Rope,
+    expected_disk: &str,
+) -> io::Result<SaveOutcome> {
+    save_with_policy(path, text, SavePolicy::MatchingDisk { expected_disk })
+}
+
+fn save_with_policy(
+    path: &Path,
+    text: &Rope,
+    policy: SavePolicy<'_>,
+) -> io::Result<SaveOutcome> {
+    let require_existing = matches!(policy, SavePolicy::MatchingDisk { .. });
     let exists = path.try_exists()?;
+    if require_existing && !exists {
+        return Ok(SaveOutcome::Conflict(String::new()));
+    }
     let target = if exists {
-        path.canonicalize()?
+        match path.canonicalize() {
+            Ok(target) => target,
+            Err(err) if require_existing && err.kind() == io::ErrorKind::NotFound => {
+                return Ok(SaveOutcome::Conflict(String::new()));
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         path.to_owned()
     };
@@ -54,8 +98,14 @@ pub fn save(
         file.write_all(chunk.as_bytes())?;
     }
     if exists {
-        file.as_file()
-            .set_permissions(fs::metadata(&target)?.permissions())?;
+        let permissions = match fs::metadata(&target) {
+            Ok(meta) => meta.permissions(),
+            Err(err) if require_existing && err.kind() == io::ErrorKind::NotFound => {
+                return Ok(SaveOutcome::Conflict(String::new()));
+            }
+            Err(err) => return Err(err),
+        };
+        file.as_file().set_permissions(permissions)?;
     }
     file.as_file().sync_all()?;
     if !exists {
@@ -64,11 +114,22 @@ pub fn save(
     }
 
     // Check after syncing to minimize the time between comparison and rename.
-    let disk = fs::read_to_string(&target)?;
-    if !saved.is_some_and(|previous| previous == disk.as_str())
-        && confirmed != Some(disk.as_str())
-        && text != disk.as_str()
-    {
+    let disk = match fs::read_to_string(&target) {
+        Ok(disk) => disk,
+        Err(err) if require_existing && err.kind() == io::ErrorKind::NotFound => {
+            return Ok(SaveOutcome::Conflict(String::new()));
+        }
+        Err(err) => return Err(err),
+    };
+    let conflict = match policy {
+        SavePolicy::Standard { saved, confirmed } => {
+            !saved.is_some_and(|previous| previous == disk.as_str())
+                && confirmed != Some(disk.as_str())
+                && text != disk.as_str()
+        }
+        SavePolicy::MatchingDisk { expected_disk } => disk.as_str() != expected_disk,
+    };
+    if conflict {
         return Ok(SaveOutcome::Conflict(disk));
     }
     file.persist(target)?;
@@ -178,10 +239,19 @@ pub enum History {
     Redo,
 }
 
+enum CleanBaseline {
+    /// Buffer is clean when `Document::text` equals this snapshot.
+    Snapshot(Rope),
+    /// On-disk state diverged or disappeared (for example, the file changed
+    /// again or was deleted during merge review), so the buffer stays dirty
+    /// until saved while retaining `diff_base` for the sidebar diff gutter.
+    Detached { diff_base: Rope },
+}
+
 pub struct Document {
     pub text: Rope,
     pub(crate) saved: Option<Rope>,
-    clean: Rope,
+    clean: CleanBaseline,
     revision: u64,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
@@ -206,7 +276,7 @@ impl Document {
         let text = Rope::from(source.as_str());
         Self {
             saved: Some(text.clone()),
-            clean: text.clone(),
+            clean: CleanBaseline::Snapshot(text.clone()),
             revision: 0,
             text,
             undo: VecDeque::new(),
@@ -225,7 +295,9 @@ impl Document {
 
     /// Returns the document's last clean/saved text snapshot.
     pub fn clean_text(&self) -> &Rope {
-        &self.clean
+        match &self.clean {
+            CleanBaseline::Snapshot(clean) | CleanBaseline::Detached { diff_base: clean } => clean,
+        }
     }
 
     pub fn source(&self) -> &str {
@@ -299,11 +371,55 @@ impl Document {
         save(path, candidate, baseline, confirmed)
     }
 
+    /// Writes `candidate` to `path` only if `path` still exists and matches
+    /// `expected_disk`, without modifying the buffer or clean/saved state.
+    pub fn save_matching_disk(
+        &mut self,
+        path: &Path,
+        candidate: &Rope,
+        expected_disk: &str,
+    ) -> io::Result<SaveOutcome> {
+        self.edit_burst = None;
+        save_matching_disk(path, candidate, expected_disk)
+    }
+
     /// Marks the current buffer text as saved and clean.
     pub fn mark_saved(&mut self) {
         self.edit_burst = None;
         self.saved = Some(self.text.clone());
-        self.clean = self.text.clone();
+        self.clean = CleanBaseline::Snapshot(self.text.clone());
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Records `disk` as the verified on-disk baseline without changing the
+    /// buffer text or undo history.
+    ///
+    /// Used when a same-file merge resolution is applied to the buffer while
+    /// disk still matches the reviewed snapshot so [`Self::dirty`] compares
+    /// against disk rather than an earlier pre-conflict snapshot.
+    pub fn set_disk_baseline(
+        &mut self,
+        disk: Rope,
+    ) {
+        self.edit_burst = None;
+        self.saved = Some(disk.clone());
+        self.clean = CleanBaseline::Snapshot(disk);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Marks the document dirty with no trusted on-disk baseline while keeping
+    /// `diff_base` for the sidebar diff gutter.
+    ///
+    /// Used when a same-file merge is applied to the buffer after disk changed
+    /// again or was removed during review so closing/quitting still prompts and
+    /// subsequent saves preserve overwrite protection.
+    pub fn mark_disk_diverged(
+        &mut self,
+        diff_base: Rope,
+    ) {
+        self.edit_burst = None;
+        self.saved = None;
+        self.clean = CleanBaseline::Detached { diff_base };
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -322,14 +438,17 @@ impl Document {
         let outcome = save(path, &self.text, baseline, confirmed)?;
         if outcome == SaveOutcome::Saved {
             self.saved = Some(self.text.clone());
-            self.clean = self.text.clone();
+            self.clean = CleanBaseline::Snapshot(self.text.clone());
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(outcome)
     }
 
     pub fn dirty(&self) -> bool {
-        self.text != self.clean
+        match &self.clean {
+            CleanBaseline::Snapshot(clean) => self.text != *clean,
+            CleanBaseline::Detached { .. } => true,
+        }
     }
 
     pub fn can_undo(&self) -> bool {

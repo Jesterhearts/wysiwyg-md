@@ -21,6 +21,7 @@ use crate::help;
 use crate::images;
 use crate::layout;
 use crate::markdown;
+use crate::merge;
 use crate::navigation::NavigationHistory;
 use crate::palette;
 use crate::render;
@@ -88,6 +89,7 @@ pub struct Editor {
     pub find: find::Find,
     pub save_as: save_as::SavePrompt,
     pub help: help::HelpPane,
+    pub merge: Option<merge::MergeEditor>,
     pub palette: palette::CommandPalette,
     pub(crate) absorb_left_release: bool,
     pub spell: spell::SpellChecker,
@@ -213,6 +215,7 @@ impl Editor {
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
             help: help::HelpPane::default(),
+            merge: None,
             palette: palette::CommandPalette::default(),
             absorb_left_release: false,
             spell,
@@ -270,6 +273,7 @@ impl Editor {
 
     pub(crate) fn has_modal_overlay(&self) -> bool {
         self.help.is_open()
+            || self.merge.is_some()
             || self.palette.is_open()
             || self.context_menu.is_open()
             || self.find.is_open()
@@ -281,7 +285,7 @@ impl Editor {
         screen_width: u16,
         screen_height: u16,
     ) -> Option<context_menu::ContextMenuView> {
-        (!self.help.is_open() && !self.palette.is_open())
+        (!self.help.is_open() && self.merge.is_none() && !self.palette.is_open())
             .then(|| self.context_menu.view(screen_width, screen_height))
             .flatten()
     }
@@ -951,24 +955,10 @@ impl Editor {
         confirmed: Option<&str>,
     ) {
         let active = self.active;
-        let target_key = startup_path_key(&path);
-        let is_new_target = self.tabs[active]
-            .path
-            .as_deref()
-            .is_none_or(|current| startup_path_key(current) != target_key);
-        if is_new_target {
-            let duplicate = self.tabs.iter().enumerate().any(|(i, tab)| {
-                i != active
-                    && tab
-                        .path
-                        .as_deref()
-                        .is_some_and(|existing| startup_path_key(existing) == target_key)
-            });
-            if duplicate {
-                self.set_message(format!(" Already open in another tab: {}", path.display()));
-                return;
-            }
-        }
+        let Some(is_new_target) = self.check_save_target(active, &path) else {
+            self.set_message(format!(" Already open in another tab: {}", path.display()));
+            return;
+        };
         let mut format_skipped = None;
         let formatted_op = if self.format.on_save {
             match self.format_tab_edit(active, self.format.width) {
@@ -1004,13 +994,7 @@ impl Editor {
                     false
                 };
                 if is_new_target {
-                    let tab_id = self.tabs[active].id;
-                    self.tabs[active].path = Some(path.clone());
-                    self.tabs[active].diff.invalidate_baseline();
-                    self.tabs[active].stable_image_preview = None;
-                    self.diffs.cancel_tab(tab_id);
-                    self.history.update_tab_path(tab_id, &path);
-                    self.save_as.reset();
+                    self.attach_tab_path(active, path.clone());
                 }
                 self.set_message(if formatted {
                     format!(" Formatted and saved {}", path.display())
@@ -1032,6 +1016,297 @@ impl Editor {
             }
             Err(e) => self.set_message(format!(" Save failed: {e}")),
         }
+    }
+
+    pub(crate) fn open_merge_from_conflict(
+        &mut self,
+        conflict: Conflict,
+    ) {
+        self.context_menu.close();
+        self.find.close();
+        self.save_as.close();
+        let tab = &self.tabs[self.active];
+        let can_reload = tab
+            .path
+            .as_deref()
+            .is_some_and(|p| startup_path_key(p) == startup_path_key(&conflict.path));
+        let buffer = tab.document.text.clone();
+        let tab_newline = tab.newline;
+        let tab_id = tab.id;
+        let tree = tab.document.tree();
+        let merge = merge::MergeEditor::open(
+            tab_id,
+            conflict.path.clone(),
+            tab_newline,
+            buffer,
+            Some(tree),
+            conflict.disk.clone(),
+        );
+        if merge.hunk_count() == 0 {
+            let exact_match = self.tabs[self.active].document.text == conflict.disk.as_str();
+            let kind = if exact_match {
+                ConflictKind::FormatOnSaveOnly
+            } else {
+                ConflictKind::LineEndingsOnly { can_reload }
+            };
+            self.status.set_conflict(Conflict {
+                path: conflict.path,
+                disk: conflict.disk,
+                kind,
+            });
+            return;
+        }
+        self.merge = Some(merge);
+    }
+
+    pub(crate) fn open_merge_with_disk(
+        &mut self,
+        path: PathBuf,
+        disk: String,
+    ) {
+        self.context_menu.close();
+        self.find.close();
+        self.save_as.close();
+        let tab = &self.tabs[self.active];
+        if tab.document.text == disk.as_str() {
+            self.set_message(" Buffer matches file on disk");
+            return;
+        }
+        let buffer = tab.document.text.clone();
+        let tab_newline = tab.newline;
+        let tab_id = tab.id;
+        let tree = tab.document.tree();
+        let merge = merge::MergeEditor::open(tab_id, path, tab_newline, buffer, Some(tree), disk);
+        if merge.hunk_count() == 0 {
+            self.set_message(" Buffer matches disk content (only line endings differ)");
+            return;
+        }
+        self.merge = Some(merge);
+    }
+
+    pub(crate) fn open_diff_against_disk(&mut self) {
+        let Some(path) = self.tabs[self.active].path.clone() else {
+            self.set_message(" Save file first to diff against disk");
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(disk) => self.open_merge_with_disk(path, disk),
+            Err(e) => self.set_message(format!(" Could not read {}: {e}", path.display())),
+        }
+    }
+
+    pub(crate) fn apply_merge_action(
+        &mut self,
+        action: merge::MergeAction,
+        was_scrolled: bool,
+    ) {
+        match action {
+            merge::MergeAction::Stay => {}
+            merge::MergeAction::Cancel => {
+                self.merge = None;
+                self.restore_scroll(was_scrolled);
+                self.set_message(" Merge cancelled");
+            }
+            merge::MergeAction::ApplyToBuffer { text } => {
+                let Some((merge_tab_id, merge_path, reviewed_disk)) =
+                    self.merge.as_ref().map(|m| {
+                        (
+                            m.tab_id(),
+                            m.target_path().to_path_buf(),
+                            m.reviewed_disk().clone(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                let mut status = " Applied merge to buffer (unsaved)";
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == merge_tab_id) {
+                    self.active = idx;
+                    let same_file = self.tabs[idx].path.as_deref().is_some_and(|current| {
+                        startup_path_key(current) == startup_path_key(&merge_path)
+                    });
+                    self.replace_active_document_text(text);
+                    if same_file {
+                        match fs::read_to_string(&merge_path) {
+                            Ok(current_disk) if reviewed_disk == current_disk.as_str() => {
+                                self.tabs[idx].document.set_disk_baseline(reviewed_disk);
+                                if !self.tabs[idx].document.dirty() {
+                                    status = " Applied merge to buffer (matches disk)";
+                                }
+                            }
+                            Ok(current_disk) => {
+                                self.tabs[idx]
+                                    .document
+                                    .mark_disk_diverged(crop::Rope::from(current_disk.as_str()));
+                                status = " Applied merge to buffer (unsaved; disk file changed)";
+                            }
+                            Err(_) => {
+                                self.tabs[idx].document.mark_disk_diverged(reviewed_disk);
+                                status =
+                                    " Applied merge to buffer (unsaved; disk file unavailable)";
+                            }
+                        }
+                    }
+                }
+                self.merge = None;
+                self.snap_to_cursor();
+                self.set_message(status);
+            }
+            merge::MergeAction::ApplyAndSave {
+                text,
+                path,
+                confirmed_disk,
+            } => {
+                let Some(merge_tab_id) = self.merge.as_ref().map(merge::MergeEditor::tab_id) else {
+                    return;
+                };
+                let Some(active) = self.tabs.iter().position(|t| t.id == merge_tab_id) else {
+                    self.merge = None;
+                    return;
+                };
+                self.active = active;
+                let Some(is_new_target) = self.check_save_target(active, &path) else {
+                    if let Some(merge) = &mut self.merge {
+                        merge.set_notice(format!(
+                            " Already open in another tab: {}",
+                            path.display()
+                        ));
+                    }
+                    return;
+                };
+                let tab_newline = self.tabs[active].newline;
+                let mut format_skipped = None;
+                let (save_text, formatted) = if self.format.on_save {
+                    match crate::format::format_markdown_with_newline(
+                        &text,
+                        self.format.width,
+                        tab_newline,
+                    ) {
+                        Ok(formatted_text) => {
+                            let changed = formatted_text != text;
+                            (formatted_text, changed)
+                        }
+                        Err(err) => {
+                            format_skipped = Some(err);
+                            (text, false)
+                        }
+                    }
+                } else {
+                    (text, false)
+                };
+                let candidate = crop::Rope::from(save_text.as_str());
+                let outcome = self.tabs[active].document.save_matching_disk(
+                    &path,
+                    &candidate,
+                    &confirmed_disk,
+                );
+                match outcome {
+                    Ok(SaveOutcome::Saved) => {
+                        self.replace_active_document_text(save_text);
+                        self.tabs[active].document.mark_saved();
+                        if is_new_target {
+                            self.attach_tab_path(active, path.clone());
+                        }
+                        self.merge = None;
+                        self.snap_to_cursor();
+                        self.set_message(if formatted {
+                            format!(" Merged, formatted, and saved {}", path.display())
+                        } else if let Some(err) = format_skipped {
+                            format!(
+                                " Merged and saved {} (format skipped: {err})",
+                                path.display()
+                            )
+                        } else {
+                            format!(" Merged and saved {}", path.display())
+                        });
+                    }
+                    Ok(SaveOutcome::Conflict(_)) => {
+                        if let Some(merge) = &mut self.merge {
+                            merge.set_notice(
+                                " Disk file changed or was removed! Press A to apply to buffer, \
+                                 or Esc to cancel.",
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(merge) = &mut self.merge {
+                            merge.set_notice(format!(" Save failed: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_save_target(
+        &self,
+        active: usize,
+        path: &Path,
+    ) -> Option<bool> {
+        let target_key = startup_path_key(path);
+        let is_new_target = self.tabs[active]
+            .path
+            .as_deref()
+            .is_none_or(|current| startup_path_key(current) != target_key);
+        if is_new_target {
+            let duplicate = self.tabs.iter().enumerate().any(|(i, tab)| {
+                i != active
+                    && tab
+                        .path
+                        .as_deref()
+                        .is_some_and(|existing| startup_path_key(existing) == target_key)
+            });
+            if duplicate {
+                return None;
+            }
+        }
+        Some(is_new_target)
+    }
+
+    fn attach_tab_path(
+        &mut self,
+        active: usize,
+        path: PathBuf,
+    ) {
+        let tab_id = self.tabs[active].id;
+        self.tabs[active].path = Some(path.clone());
+        self.tabs[active].diff.invalidate_baseline();
+        self.tabs[active].stable_image_preview = None;
+        self.diffs.cancel_tab(tab_id);
+        self.history.update_tab_path(tab_id, &path);
+        self.save_as.reset();
+    }
+
+    fn replace_active_document_text(
+        &mut self,
+        text: String,
+    ) {
+        let tab = &self.tabs[self.active];
+        if tab.document.text == text.as_str() {
+            return;
+        }
+        let old_len = tab.document.text.byte_len();
+        let new_rope = crop::Rope::from(text.as_str());
+        let raw_deltas = line_edit_deltas(&tab.document.text, &new_rope);
+        let deltas = editing::refine_deltas(0, tab.document.source(), &text, raw_deltas);
+        let mut cursor = tab.selection.cursor;
+        for d in deltas.iter().rev() {
+            cursor = crate::navigation::adjust_offset(
+                cursor,
+                &(d.start..d.start + d.removed_len),
+                d.inserted_len,
+            );
+        }
+        let new_len = text.len();
+        // Clamp cursor to a valid UTF-8 boundary in the new text.
+        let cursor = text.floor_char_boundary(cursor.min(new_len));
+        let op = editing::EditOp {
+            range: 0..old_len,
+            replacement: text,
+            selection: Selection::at(cursor),
+            deltas: Some(deltas),
+        };
+        self.apply_edit(op);
     }
 
     pub(crate) fn open_file_tab(
@@ -1486,6 +1761,64 @@ where
     step_editor_with_source(editor, &mut size, draw_fn, &mut source, now_fn)
 }
 
+fn line_byte_start(
+    rope: &crop::Rope,
+    line: usize,
+) -> usize {
+    if line < rope.line_len() {
+        rope.byte_of_line(line)
+    } else {
+        rope.byte_len()
+    }
+}
+
+fn line_edit_deltas(
+    old: &crop::Rope,
+    new: &crop::Rope,
+) -> Vec<editing::EditDelta> {
+    let mut deltas = Vec::new();
+    for seg in diff::diff_segments(old, new) {
+        match seg {
+            diff::DiffSegment::Hunk { buffer, disk, .. } => {
+                let old_start = line_byte_start(old, buffer.start);
+                let old_end = line_byte_start(old, buffer.end);
+                let new_start = line_byte_start(new, disk.start);
+                let new_end = line_byte_start(new, disk.end);
+                deltas.push(editing::EditDelta {
+                    start: old_start,
+                    removed_len: old_end.saturating_sub(old_start),
+                    inserted_len: new_end.saturating_sub(new_start),
+                });
+            }
+            diff::DiffSegment::Unchanged { buffer, disk } => {
+                let old_start = line_byte_start(old, buffer.start);
+                let old_end = line_byte_start(old, buffer.end);
+                let new_start = line_byte_start(new, disk.start);
+                let new_end = line_byte_start(new, disk.end);
+                if old.byte_slice(old_start..old_end) != new.byte_slice(new_start..new_end) {
+                    // Normalized diff matched lines whose raw line endings
+                    // changed; emit per-line byte deltas so downstream offset
+                    // mapping stays exact.
+                    for (b_line, d_line) in buffer.zip(disk) {
+                        let bs = line_byte_start(old, b_line);
+                        let be = line_byte_start(old, b_line + 1);
+                        let ds = line_byte_start(new, d_line);
+                        let de = line_byte_start(new, d_line + 1);
+                        if old.byte_slice(bs..be) != new.byte_slice(ds..de) {
+                            deltas.push(editing::EditDelta {
+                                start: bs,
+                                removed_len: be.saturating_sub(bs),
+                                inserted_len: de.saturating_sub(ds),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deltas
+}
+
 fn step_editor_with_source<D, S, N>(
     editor: &mut Editor,
     size: &mut Size,
@@ -1728,6 +2061,17 @@ pub fn edit(
                         &mut screen,
                         draw_size,
                         &help_view,
+                        kitty_graphics,
+                        clear_kitty_graphics,
+                        kitty_graphics.then_some(&mut editor.images),
+                        color_theme,
+                    )
+                } else if let Some(merge_editor) = &mut editor.merge {
+                    let merge_view = merge_editor.view(draw_size.width, draw_size.height);
+                    render::draw_merge_diff(
+                        &mut screen,
+                        draw_size,
+                        &merge_view,
                         kitty_graphics,
                         clear_kitty_graphics,
                         kitty_graphics.then_some(&mut editor.images),
@@ -3332,5 +3676,506 @@ mod tests {
         assert_eq!(editor.status_message_deadline(), None);
         assert!(!editor.expire_status_message(t_next + Duration::from_secs(60)));
         assert!(editor.status().contains("Ctrl-O to overwrite"));
+    }
+
+    #[test]
+    fn save_conflict_ctrl_d_opens_merge_editor_and_saves_undoable_result() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "a\nbase1\nb\nbase2\nc\n").unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(
+                path.clone(),
+                Document::new("a\nbase1\nb\nbase2\nc\n".into()),
+            )],
+            false,
+        );
+        // Edit buffer locally, then write a conflicting disk change.
+        editor.replace_active_document_text("a\nbuf1\nb\nbuf2\nc\n".into());
+        std::fs::write(&path, "a\ndisk1\nb\ndisk2\nc\n").unwrap();
+
+        let t0 = Instant::now();
+        // Ctrl-S detects conflict.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.has_conflict());
+        assert!(editor.status().contains("Ctrl-D to merge"));
+
+        // Ctrl-D opens merge editor with both hunks undecided.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_some());
+
+        // Ctrl-S is blocked while hunks remain undecided.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_some());
+
+        // Hunk 0 -> Disk (2), Tab to Hunk 1 -> Buffer (1), Ctrl-S -> Save.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        assert_eq!(editor.tabs[0].document.source(), "a\ndisk1\nb\nbuf2\nc\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a\ndisk1\nb\nbuf2\nc\n"
+        );
+        assert!(!editor.tabs[0].document.dirty());
+
+        // Ctrl-Z reverts the merge as a single undoable step.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert_eq!(editor.tabs[0].document.source(), "a\nbuf1\nb\nbuf2\nc\n");
+    }
+
+    #[test]
+    fn merge_apply_and_save_detects_second_disk_change_without_losing_decisions() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "old\n").unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new("old\n".into()))],
+            false,
+        );
+        editor.replace_active_document_text("buf\n".into());
+        std::fs::write(&path, "disk1\n").unwrap();
+
+        let t0 = Instant::now();
+        editor.open_diff_against_disk();
+        assert!(editor.merge.is_some());
+
+        // Disk changes again while user is reviewing.
+        std::fs::write(&path, "disk2\n").unwrap();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        // Merge stays open and disk2 was not overwritten.
+        assert!(editor.merge.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk2\n");
+        let view = editor.merge.as_mut().unwrap().view(100, 24);
+        assert!(
+            view.notice
+                .unwrap()
+                .contains("Disk file changed or was removed")
+        );
+
+        // Reverting disk back to the original saved baseline (`old\n`) must
+        // STILL conflict because the user reviewed `disk1\n`, not `old\n`.
+        std::fs::write(&path, "old\n").unwrap();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+
+        // Deleting the file on disk during review must also conflict rather
+        // than recreating it.
+        std::fs::remove_file(&path).unwrap();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_some());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn merge_apply_and_save_honors_format_on_save() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "# Title\n\nbase\n").unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(
+                path.clone(),
+                Document::new("# Title\n\nbase\n".into()),
+            )],
+            false,
+        );
+        editor.format.on_save = true;
+        editor.replace_active_document_text("# Title\n\n*   item\n".into());
+        std::fs::write(&path, "# Title\n\n*   disk   item\n").unwrap();
+
+        let t0 = Instant::now();
+        editor.open_diff_against_disk();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        let expected = "# Title\n\n- disk item\n";
+        assert_eq!(editor.tabs[0].document.source(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+        // Merging a CRLF disk file into an LF buffer normalizes line endings to
+        // the active tab's LF convention.
+        std::fs::write(&path, "# Title\r\n\r\n*   crlf   item\r\n").unwrap();
+        editor.open_diff_against_disk();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        assert_eq!(editor.tabs[0].newline, "\n");
+        let expected_lf = "# Title\n\n- crlf item\n";
+        assert_eq!(editor.tabs[0].document.source(), expected_lf);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected_lf);
+    }
+
+    #[test]
+    fn multi_hunk_merge_preserves_details_open_in_unchanged_middle_section() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("details.md");
+        let base =
+            "top old\n\n<details>\n<summary>Info</summary>\n\nbody\n</details>\n\nbottom old\n";
+        let disk = "top new line 1\ntop new line \
+                    2\n\n<details>\n<summary>Info</summary>\n\nbody\n</details>\n\nbottom new\n";
+        std::fs::write(&path, base).unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new(base.into()))],
+            false,
+        );
+        let old_details_offset = base.find("<details>").unwrap();
+        editor.tabs[0].details_open.insert(old_details_offset, true);
+        let old_cursor = base.find("body").unwrap();
+        editor.tabs[0].selection = Selection::at(old_cursor);
+
+        std::fs::write(&path, disk).unwrap();
+        let t0 = Instant::now();
+        editor.open_diff_against_disk();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        let expected_details_offset = disk.find("<details>").unwrap();
+        assert_eq!(
+            editor.tabs[0].details_open.get(&expected_details_offset),
+            Some(&true)
+        );
+        // Cursor inside the unchanged middle section shifts cleanly with the
+        // inserted lines above it.
+        assert_eq!(editor.tabs[0].selection.cursor, disk.find("body").unwrap());
+    }
+
+    #[test]
+    fn line_ending_only_conflict_preserves_ctrl_o_overwrite_after_ctrl_d() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crlf.md");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new("one\ntwo\n".into()))],
+            false,
+        );
+        // Disk changes only line endings from LF to CRLF.
+        std::fs::write(&path, "one\r\ntwo\r\n").unwrap();
+        let t0 = Instant::now();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.has_conflict());
+
+        // Pressing Ctrl-D keeps the conflict armed so Ctrl-O still overwrites.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        assert!(editor.has_conflict());
+        assert!(editor.status().contains("Only line endings differ"));
+        assert!(editor.status().contains("Ctrl-O to overwrite"));
+
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(!editor.has_conflict());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn line_edit_deltas_account_for_mixed_line_ending_normalization() {
+        let old = crop::Rope::from("a\r\nb\nc\n");
+        let new = crop::Rope::from("a\r\nb\r\nchanged\r\n");
+        let raw = super::line_edit_deltas(&old, &new);
+        let refined = crate::editing::refine_deltas(0, &old.to_string(), &new.to_string(), raw);
+        // Verify applying the deltas shifts line 3 (`c` -> `changed`) cleanly.
+        let mut cursor = old.to_string().find('c').unwrap();
+        for d in refined.iter().rev() {
+            cursor = crate::navigation::adjust_offset(
+                cursor,
+                &(d.start..d.start + d.removed_len),
+                d.inserted_len,
+            );
+        }
+        assert_eq!(cursor, new.to_string().find("changed").unwrap());
+    }
+
+    #[test]
+    fn diff_against_disk_reports_identical_and_unnamed_tabs() {
+        use super::Editor;
+
+        let mut untitled = Editor::new(vec![Tab::untitled(Document::untitled())], false);
+        untitled.open_diff_against_disk();
+        assert!(untitled.merge.is_none());
+        assert!(untitled.status().contains("Save file first"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.md");
+        std::fs::write(&path, "hello\n").unwrap();
+        let mut editor = Editor::new(vec![Tab::new(path, Document::new("hello\n".into()))], false);
+        editor.open_diff_against_disk();
+        assert!(editor.merge.is_none());
+        assert!(editor.status().contains("matches file on disk"));
+    }
+
+    #[test]
+    fn apply_merge_to_buffer_stays_dirty_when_result_matches_old_clean_snapshot() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-dirty.md");
+        let original = "first\nmiddle\nlast\n";
+        std::fs::write(&path, original).unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new(original.into()))],
+            false,
+        );
+        // Edit first line locally while disk changes last line.
+        editor.apply_edit(crate::editing::EditOp {
+            range: 0..5,
+            replacement: "local".into(),
+            selection: Selection::at(5),
+            deltas: None,
+        });
+        let disk = "first\nmiddle\ndisk\n";
+        std::fs::write(&path, disk).unwrap();
+
+        let t0 = Instant::now();
+        editor.open_diff_against_disk();
+        assert!(editor.merge.is_some());
+        // Hunk 0 (first vs local): choose Disk ("first").
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        // Move to hunk 1 (last vs disk) and choose Buffer ("last").
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        // Apply to buffer without saving. Result equals the original clean
+        // snapshot ("first\nmiddle\nlast\n"), which differs from disk.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        assert_eq!(editor.tabs[0].document.source(), original);
+        assert!(editor.tabs[0].document.dirty());
+        assert!(editor.status().contains("unsaved"));
+    }
+
+    #[test]
+    fn apply_merge_to_buffer_stays_dirty_and_protected_when_disk_changes_or_disappears() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let t0 = Instant::now();
+
+        // Case 1: file changes again on disk after choosing all Disk hunks.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changed.md");
+        std::fs::write(&path, "base\n").unwrap();
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new("base\n".into()))],
+            false,
+        );
+        std::fs::write(&path, "disk v1\n").unwrap();
+        editor.open_diff_against_disk();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        // External write happens before applying.
+        std::fs::write(&path, "disk v2\n").unwrap();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_some());
+        // Apply to buffer after conflict must stay dirty and protect disk v2.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        assert_eq!(editor.tabs[0].document.source(), "disk v1\n");
+        assert!(editor.tabs[0].document.dirty());
+        assert!(editor.status().contains("unsaved"));
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.has_conflict());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk v2\n");
+
+        // Case 2: file is deleted during review after choosing all Disk hunks.
+        let path2 = dir.path().join("deleted.md");
+        std::fs::write(&path2, "base\n").unwrap();
+        let mut editor2 = Editor::new(
+            vec![Tab::new(path2.clone(), Document::new("base\n".into()))],
+            false,
+        );
+        std::fs::write(&path2, "disk v1\n").unwrap();
+        editor2.open_diff_against_disk();
+        editor2.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        std::fs::remove_file(&path2).unwrap();
+        editor2.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor2.merge.is_none());
+        assert_eq!(editor2.tabs[0].document.source(), "disk v1\n");
+        assert!(editor2.tabs[0].document.dirty());
+        assert!(editor2.status().contains("unsaved"));
     }
 }

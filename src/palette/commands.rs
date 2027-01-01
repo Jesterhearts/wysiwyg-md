@@ -44,6 +44,7 @@ pub enum EditorCommand {
     Save,
     SaveAs,
     Reload,
+    DiffAgainstDisk,
     NewTab,
     NextTab,
     PrevTab,
@@ -258,6 +259,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "File: Reload and Refresh Images",
         shortcut: "Ctrl-R",
         keywords: "revert refresh disk",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::DiffAgainstDisk),
+        title: "File: Diff Against Disk",
+        shortcut: "",
+        keywords: "merge compare conflict changes side by side disk",
     },
     CommandSpec {
         entry: PaletteEntry::Command(EditorCommand::NewTab),
