@@ -1438,6 +1438,15 @@ where
     }
 }
 
+fn sync_active_window_title(
+    out: &mut impl io::Write,
+    last_title: &mut Option<String>,
+    editor: &Editor,
+) -> io::Result<bool> {
+    let tab = &editor.tabs[editor.active];
+    sync_window_title(out, last_title, &tab.label(), tab.document.dirty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn edit(
     tabs: Vec<Tab>,
@@ -1475,11 +1484,7 @@ pub fn edit(
             &mut editor,
             &mut size,
             |editor, page, top, width, height, bar| {
-                if sync_window_title(
-                    &mut io::stdout(),
-                    &mut last_title,
-                    &editor.tabs[editor.active].label(),
-                )? {
+                if sync_active_window_title(&mut io::stdout(), &mut last_title, editor)? {
                     mark_title_modified();
                 }
                 let kitty_graphics = editor.kitty_graphics;
@@ -2260,25 +2265,43 @@ mod tests {
             false,
         );
         let size = crate::style::Size::new(60, 10);
+        let now = Instant::now();
         let events = RefCell::new(VecDeque::from([
-            // Typing in alpha.md should not re-emit the title.
+            // Typing in alpha.md marks it dirty and updates the title with '*'.
             Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
-            // Ctrl-N switches to beta.md.
+            // Additional edits while already dirty should not re-emit the
+            // title.
+            Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)),
+            // Undo back to the initial text clears the dirty marker.
+            Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            // Redo restores the dirty marker.
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            // Ctrl-N switches to clean beta.md.
             Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
-            // Ctrl-T opens a new untitled.md tab.
+            // Ctrl-T opens a new clean untitled.md tab.
             Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
-            // Ctrl-S opens Save As, paste target path, press Enter to save.
+            // Typing in untitled.md marks it dirty.
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            // Ctrl-S opens Save As, paste target path, press Enter to save
+            // cleanly.
             Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
             Event::Paste(saved.display().to_string()),
             Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            // Ctrl-W closes saved.md and returns to beta.md.
+            // Ctrl-W closes saved.md and returns to clean beta.md.
             Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
             // F1 opens help without changing or re-emitting the title.
             Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
-            // Esc closes help; Alt-Left navigates back to alpha.md.
+            // Esc closes help; Alt-Left navigates back to dirty alpha.md.
             Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
-            // Final harmless key so the draw after Alt-Left runs.
+            // Ctrl-S saves alpha.md and clears the dirty marker.
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            // Edit alpha.md again, then confirm reload with Ctrl-R twice to
+            // clear dirty.
+            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            // Final harmless key so the draw after reload runs.
             Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         ]));
 
@@ -2289,19 +2312,15 @@ mod tests {
                 &mut editor,
                 size,
                 |ed, _page, _top, _w, _h, _bar| {
-                    crate::terminal::sync_window_title_with(
-                        &mut last_title,
-                        &ed.tabs[ed.active].label(),
-                        |title| {
-                            emitted.push(title.to_owned());
-                            Ok(())
-                        },
-                    )?;
+                    let mut out = Vec::new();
+                    if crate::editor::sync_active_window_title(&mut out, &mut last_title, ed)? {
+                        emitted.push(String::from_utf8(out).unwrap());
+                    }
                     Ok(())
                 },
                 |_| Ok(!events.borrow().is_empty()),
                 || Ok(events.borrow_mut().pop_front().expect("event")),
-                Instant::now,
+                || now,
             )
             .unwrap();
         }
@@ -2309,12 +2328,19 @@ mod tests {
         assert_eq!(
             emitted,
             vec![
-                "Editing alpha.md",
-                "Editing beta.md",
-                "Editing untitled.md",
-                "Editing saved.md",
-                "Editing beta.md",
-                "Editing alpha.md",
+                "\x1b]0;Editing alpha.md\x07",
+                "\x1b]0;Editing alpha.md*\x07",
+                "\x1b]0;Editing alpha.md\x07",
+                "\x1b]0;Editing alpha.md*\x07",
+                "\x1b]0;Editing beta.md\x07",
+                "\x1b]0;Editing untitled.md\x07",
+                "\x1b]0;Editing untitled.md*\x07",
+                "\x1b]0;Editing saved.md\x07",
+                "\x1b]0;Editing beta.md\x07",
+                "\x1b]0;Editing alpha.md*\x07",
+                "\x1b]0;Editing alpha.md\x07",
+                "\x1b]0;Editing alpha.md*\x07",
+                "\x1b]0;Editing alpha.md\x07",
             ]
         );
     }

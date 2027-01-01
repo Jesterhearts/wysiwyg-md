@@ -127,8 +127,11 @@ pub fn disable_input_modes(out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
-pub fn format_window_title(filename: &str) -> String {
-    let mut title = String::with_capacity("Editing ".len() + filename.len());
+pub fn format_window_title(
+    filename: &str,
+    dirty: bool,
+) -> String {
+    let mut title = String::with_capacity("Editing ".len() + filename.len() + usize::from(dirty));
     title.push_str("Editing ");
     let start_len = title.len();
     // Strip control characters so filenames cannot terminate the OSC sequence
@@ -139,15 +142,19 @@ pub fn format_window_title(filename: &str) -> String {
     if title.len() == start_len {
         title.truncate("Editing".len());
     }
+    if dirty {
+        title.push('*');
+    }
     title
 }
 
 pub(crate) fn sync_window_title_with(
     last_title: &mut Option<String>,
     filename: &str,
+    dirty: bool,
     emit: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let title = format_window_title(filename);
+    let title = format_window_title(filename, dirty);
     if last_title.as_deref() == Some(title.as_str()) {
         return Ok(false);
     }
@@ -160,8 +167,9 @@ pub fn sync_window_title(
     out: &mut impl Write,
     last_title: &mut Option<String>,
     filename: &str,
+    dirty: bool,
 ) -> io::Result<bool> {
-    sync_window_title_with(last_title, filename, |title| {
+    sync_window_title_with(last_title, filename, dirty, |title| {
         write!(out, "\x1b]0;{title}\x07")?;
         out.flush()
     })
@@ -525,17 +533,40 @@ mod tests {
 
     #[test]
     fn format_window_title_handles_plain_special_and_control_filenames() {
-        assert_eq!(format_window_title("notes.md"), "Editing notes.md");
-        assert_eq!(format_window_title("my draft.md"), "Editing my draft.md");
-        assert_eq!(format_window_title("untitled.md"), "Editing untitled.md");
-        assert_eq!(format_window_title("[stdin]"), "Editing [stdin]");
-        assert_eq!(format_window_title("界.md"), "Editing 界.md");
+        assert_eq!(format_window_title("notes.md", false), "Editing notes.md");
+        assert_eq!(format_window_title("GEMINI.md", true), "Editing GEMINI.md*");
         assert_eq!(
-            format_window_title("bad\x1b]0;injected\x07\u{9c}\r\n\x7f.md"),
+            format_window_title("my draft.md", false),
+            "Editing my draft.md"
+        );
+        assert_eq!(
+            format_window_title("my draft.md", true),
+            "Editing my draft.md*"
+        );
+        assert_eq!(
+            format_window_title("untitled.md", false),
+            "Editing untitled.md"
+        );
+        assert_eq!(
+            format_window_title("untitled.md", true),
+            "Editing untitled.md*"
+        );
+        assert_eq!(format_window_title("[stdin]", false), "Editing [stdin]");
+        assert_eq!(format_window_title("[stdin]", true), "Editing [stdin]*");
+        assert_eq!(format_window_title("界.md", false), "Editing 界.md");
+        assert_eq!(format_window_title("界.md", true), "Editing 界.md*");
+        assert_eq!(
+            format_window_title("bad\x1b]0;injected\x07\u{9c}\r\n\x7f.md", false),
             "Editing bad]0;injected.md"
         );
-        assert_eq!(format_window_title(""), "Editing");
-        assert_eq!(format_window_title("\x07\x1b\n"), "Editing");
+        assert_eq!(
+            format_window_title("bad\x1b]0;injected\x07\u{9c}\r\n\x7f.md", true),
+            "Editing bad]0;injected.md*"
+        );
+        assert_eq!(format_window_title("", false), "Editing");
+        assert_eq!(format_window_title("", true), "Editing*");
+        assert_eq!(format_window_title("\x07\x1b\n", false), "Editing");
+        assert_eq!(format_window_title("\x07\x1b\n", true), "Editing*");
     }
 
     #[test]
@@ -592,7 +623,7 @@ mod tests {
         let mut emitted = Vec::new();
         let mut last = None;
 
-        let changed = sync_window_title_with(&mut last, "notes.md", |title| {
+        let changed = sync_window_title_with(&mut last, "notes.md", false, |title| {
             emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
@@ -602,14 +633,41 @@ mod tests {
         assert_eq!(last.as_deref(), Some("Editing notes.md"));
 
         emitted.clear();
-        let changed = sync_window_title_with(&mut last, "notes.md", |_| {
+        let changed = sync_window_title_with(&mut last, "notes.md", false, |_| {
             panic!("unchanged title must not emit")
         })
         .unwrap();
         assert!(!changed);
         assert!(emitted.is_empty());
 
-        let changed = sync_window_title_with(&mut last, "draft.md", |title| {
+        let changed = sync_window_title_with(&mut last, "notes.md", true, |title| {
+            emitted.push(format!("\x1b]0;{title}\x07"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(emitted, vec!["\x1b]0;Editing notes.md*\x07"]);
+        assert_eq!(last.as_deref(), Some("Editing notes.md*"));
+
+        emitted.clear();
+        let changed = sync_window_title_with(&mut last, "notes.md", true, |_| {
+            panic!("unchanged dirty title must not emit")
+        })
+        .unwrap();
+        assert!(!changed);
+        assert!(emitted.is_empty());
+
+        let changed = sync_window_title_with(&mut last, "notes.md", false, |title| {
+            emitted.push(format!("\x1b]0;{title}\x07"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(emitted, vec!["\x1b]0;Editing notes.md\x07"]);
+        assert_eq!(last.as_deref(), Some("Editing notes.md"));
+
+        emitted.clear();
+        let changed = sync_window_title_with(&mut last, "draft.md", false, |title| {
             emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
@@ -619,37 +677,45 @@ mod tests {
         assert_eq!(last.as_deref(), Some("Editing draft.md"));
 
         emitted.clear();
-        sync_window_title_with(&mut last, "a\x07b\x1bc.md", |title| {
+        sync_window_title_with(&mut last, "a\x07b\x1bc.md", false, |title| {
             emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
         .unwrap();
         assert_eq!(emitted, vec!["\x1b]0;Editing abc.md\x07"]);
 
-        let err = sync_window_title_with(&mut last, "retry.md", |_| {
+        let err = sync_window_title_with(&mut last, "retry.md", true, |_| {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
         });
         assert!(err.is_err());
         assert_eq!(last.as_deref(), Some("Editing abc.md"));
         emitted.clear();
-        let changed = sync_window_title_with(&mut last, "retry.md", |title| {
+        let changed = sync_window_title_with(&mut last, "retry.md", true, |title| {
             emitted.push(format!("\x1b]0;{title}\x07"));
             Ok(())
         })
         .unwrap();
         assert!(changed);
-        assert_eq!(emitted, vec!["\x1b]0;Editing retry.md\x07"]);
+        assert_eq!(emitted, vec!["\x1b]0;Editing retry.md*\x07"]);
     }
 
     #[test]
     fn session_and_title_writers_emit_expected_ansi_sequences() {
         let mut set_out = Vec::new();
         let mut last = None;
-        let changed = sync_window_title(&mut set_out, &mut last, "notes.md").unwrap();
+        let changed = sync_window_title(&mut set_out, &mut last, "notes.md", false).unwrap();
         assert!(changed);
         assert_eq!(
             String::from_utf8(set_out).unwrap(),
             "\x1b]0;Editing notes.md\x07"
+        );
+
+        let mut dirty_out = Vec::new();
+        let changed = sync_window_title(&mut dirty_out, &mut last, "notes.md", true).unwrap();
+        assert!(changed);
+        assert_eq!(
+            String::from_utf8(dirty_out).unwrap(),
+            "\x1b]0;Editing notes.md*\x07"
         );
 
         let mut restore_title_both = Vec::new();
