@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use super::HtmlBreakPlacement;
+use super::HtmlContainer;
 use super::HtmlDetailsBlock;
 use super::HtmlDocument;
 use super::HtmlScanner;
@@ -57,6 +58,7 @@ use crate::doc_tree::green::ChildSlot;
 use crate::doc_tree::green::GreenKind;
 use crate::doc_tree::green::GreenNode;
 use crate::source::TextSource;
+use crate::source::is_grapheme_bounded;
 use crate::span::TextRange;
 use crate::sum_tree::SumTree;
 
@@ -70,6 +72,7 @@ pub(crate) struct CachedHtml {
     containers_max_end: Vec<usize>,
     details_max_end: Vec<usize>,
     standalone_container_line_starts: Vec<usize>,
+    leading_container_bounds: Option<(usize, usize)>,
 }
 
 impl CachedHtml {
@@ -81,6 +84,7 @@ impl CachedHtml {
             containers_max_end: Vec::new(),
             details_max_end: Vec::new(),
             standalone_container_line_starts: Vec::new(),
+            leading_container_bounds: None,
         }
     }
 
@@ -124,6 +128,7 @@ impl CachedHtml {
         }
         standalone_container_line_starts.sort_unstable();
         standalone_container_line_starts.dedup();
+        let leading_container_bounds = compute_leading_container_bounds(&doc.containers, source);
         Self {
             doc: Arc::new(doc),
             details,
@@ -131,7 +136,12 @@ impl CachedHtml {
             containers_max_end,
             details_max_end,
             standalone_container_line_starts,
+            leading_container_bounds,
         }
+    }
+
+    pub(crate) fn leading_container_bounds(&self) -> Option<(usize, usize)> {
+        self.leading_container_bounds
     }
 
     pub(crate) fn standalone_container_line_starts_in(
@@ -213,6 +223,77 @@ impl CachedHtml {
         );
         out
     }
+}
+
+fn compute_leading_container_bounds(
+    containers: &[HtmlContainer],
+    source: &dyn TextSource,
+) -> Option<(usize, usize)> {
+    let mut pos = 0usize;
+    let mut has_leading = false;
+    for c in containers {
+        if let Some(open_line) = c.open_standalone_line
+            && open_line.start() == pos
+            && is_clean_lf_line(source, open_line)
+            && let Some(full_end) = clean_lf_line_end(source, open_line.end())
+            && full_end > pos
+        {
+            if !c.tags_have_line_break && c.open_tag.end() < c.close_tag.start() {
+                let valid = if let Some(close_line) = c.close_standalone_line
+                    && is_clean_lf_line(source, close_line)
+                    && clean_lf_line_end(source, close_line.end()).is_some()
+                {
+                    full_end < close_line.start()
+                } else {
+                    full_end < c.close_tag.start() && is_grapheme_bounded(source, c.close_tag)
+                };
+                if valid {
+                    pos = full_end;
+                    has_leading = true;
+                    continue;
+                }
+            }
+            break;
+        }
+        if c.range.start() >= pos
+            && (pos..c.range.start()).all(|i| matches!(source.byte_at(i), Some(b' ' | b'\t')))
+        {
+            if !c.tags_have_line_break
+                && c.open_tag.end() < c.close_tag.start()
+                && c.open_standalone_line.is_none()
+                && let Some(close_line) = c.close_standalone_line
+                && is_clean_lf_line(source, close_line)
+                && clean_lf_line_end(source, close_line.end()).is_some()
+                && trim_trailing_line_end(source, c.open_tag.end(), close_line.start())
+                    > c.open_tag.end()
+                && is_grapheme_bounded(source, c.open_tag)
+            {
+                has_leading = true;
+            }
+            continue;
+        }
+        break;
+    }
+    has_leading.then(|| (pos, line_content_end(source, pos)))
+}
+
+fn line_content_end(
+    source: &dyn TextSource,
+    start: usize,
+) -> usize {
+    let len = source.byte_len();
+    let mut i = start.min(len);
+    while i < len {
+        if source.byte_at(i) == Some(b'\n') {
+            return if i > start && source.byte_at(i - 1) == Some(b'\r') {
+                i - 1
+            } else {
+                i
+            };
+        }
+        i += 1;
+    }
+    len
 }
 
 fn build_prefix_max_end(ranges: impl ExactSizeIterator<Item = TextRange>) -> Vec<usize> {

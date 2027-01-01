@@ -5,8 +5,9 @@ edition     = "2024"
 description = "Incremental GitHub Flavored Markdown parser with on-demand syntax trees."
 
 [dependencies]
-html-escape    = "0.3.1"
-html5gum       = "0.9.2"
-icu_properties = "2.4.0"
-palette        = { version = "0.7.7", default-features = false, features = ["named_from_str", "std"] }
-unicase        = "2.10.0"
+html-escape          = "0.3.1"
+html5gum             = "0.9.2"
+icu_properties       = "2.4.0"
+palette              = { version = "0.7.7", default-features = false, features = ["named_from_str", "std"] }
+unicase              = "2.10.0"
+unicode-segmentation = "1.14.0"

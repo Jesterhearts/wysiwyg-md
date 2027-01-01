@@ -2081,5 +2081,42 @@ mod tests {
         let udoc = analyze(&unmatched);
         assert_eq!(udoc.containers.len(), 1);
         assert_eq!(udoc.containers[0].kind, HtmlContainerKind::Div);
+
+        // `DocumentTree::leading_html_container_bounds` returns the byte range
+        // of the first visible source line when the document starts with
+        // hideable containers (nested standalone tags and/or indented
+        // mixed-line containers) and stays `None` otherwise.
+        let opts = crate::Options::default();
+        let plain_tree = crate::DocumentTree::from_str("before\n<div>\nHi\n</div>", opts);
+        assert_eq!(plain_tree.leading_html_container_bounds(), None);
+
+        let empty_top = crate::DocumentTree::from_str("<div>\n</div>\n<p>\nHi\n</p>", opts);
+        assert_eq!(empty_top.leading_html_container_bounds(), None);
+
+        let inline_only = crate::DocumentTree::from_str("  <p>Hi</p>\nafter", opts);
+        assert_eq!(inline_only.leading_html_container_bounds(), None);
+
+        let nested_src = "<div>\n<p>\n  <figure>Hi\n</figure>\n</p>\n</div>\n<div>\nlater\n</div>";
+        let nested_top = crate::DocumentTree::from_str(nested_src, opts);
+        let (content_start, first_line_end) = nested_top
+            .leading_html_container_bounds()
+            .expect("nested leading containers");
+        assert_eq!(&nested_src[content_start..first_line_end], "  <figure>Hi");
+
+        let indented_src = "  <p>Hi\n</p>\nafter";
+        let indented_top = crate::DocumentTree::from_str(indented_src, opts);
+        let (ind_start, ind_end) = indented_top
+            .leading_html_container_bounds()
+            .expect("indented leading mixed-line container");
+        assert_eq!(&indented_src[ind_start..ind_end], "  <p>Hi");
+
+        // A combining mark attached to the closing tag prevents hiding `<p>`,
+        // so `<p>` itself becomes the first visible source line under `<div>`.
+        let combining_src = "<div>\n<p>\nx</p>\u{0301}\n</div>";
+        let combining_top = crate::DocumentTree::from_str(combining_src, opts);
+        let (comb_start, comb_end) = combining_top
+            .leading_html_container_bounds()
+            .expect("outer leading container above rejected inner container");
+        assert_eq!(&combining_src[comb_start..comb_end], "<p>");
     }
 }

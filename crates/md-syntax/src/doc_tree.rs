@@ -467,6 +467,20 @@ impl DocumentTree {
         self.cached_html().slice_overlapping(range)
     }
 
+    /// Returns `(content_start, first_line_end)` for the first visible source
+    /// line when the document begins with one or more hideable HTML containers
+    /// (contiguous standalone opening tag lines starting at byte 0 and/or an
+    /// indented mixed-line container on that first visible line).
+    ///
+    /// Returns `None` in `O(1)` when [`Self::has_html_syntax`] is false or when
+    /// the document does not begin with a hideable container.
+    pub fn leading_html_container_bounds(&self) -> Option<(usize, usize)> {
+        if !self.has_html_syntax() {
+            return None;
+        }
+        self.cached_html().leading_container_bounds()
+    }
+
     /// Returns the sorted byte start offsets of standalone opening and closing
     /// tag lines belonging to matched HTML containers (with non-empty interior)
     /// whose line start falls within `range`.

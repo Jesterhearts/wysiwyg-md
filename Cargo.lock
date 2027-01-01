@@ -3343,6 +3343,7 @@ dependencies = [
  "icu_properties",
  "palette",
  "unicase",
+ "unicode-segmentation",
 ]
 
 [[package]]
