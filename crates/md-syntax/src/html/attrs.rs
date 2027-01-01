@@ -98,7 +98,7 @@ pub(super) fn build_image(
             size.height = parse_dimension(val);
         }
     }
-    let align = extract_style_attrs(attrs, None).align;
+    let align = extract_style_attrs(attrs).align;
     Some(HtmlImage {
         range,
         src: src?,

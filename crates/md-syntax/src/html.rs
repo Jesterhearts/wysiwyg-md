@@ -9,15 +9,16 @@
 //!   alignment, and any enclosing `<a href="...">` destination).
 //! - `<details>` / `<summary>` collapsible regions and spellcheckable
 //!   `<summary>` text ranges.
-//! - Common block containers (`<p>`, `<div>`, `<center>`, `<section>`,
-//!   `<article>`, `<header>`, `<footer>`, `<main>`, `<aside>`, `<figure>`,
+//! - GitHub-allowed block containers (`<p>`, `<div>`, `<figure>`,
 //!   `<figcaption>`), inline phrasing/styling tags (`<b>`, `<strong>`, `<i>`,
-//!   `<em>`, `<s>`, `<del>`, `<strike>`, `<u>`, `<ins>`, `<mark>`, `<code>`,
-//!   `<kbd>`, `<sup>`, `<sub>`, `<span>`, `<font>`, `<small>`), headings
+//!   `<em>`, `<s>`, `<del>`, `<strike>`, `<ins>`, `<mark>`, `<code>`, `<kbd>`,
+//!   `<tt>`, `<samp>`, `<sup>`, `<sub>`, `<span>`, `<small>`), headings
 //!   (`<h1>`-`<h6>`), links (`<a href="...">`), horizontal rules (`<hr>`), and
-//!   line breaks (`<br>`), along with color and alignment presentation
-//!   attributes (`align`, `color`, and `bgcolor`). Inline CSS `style`
-//!   attributes are intentionally not parsed.
+//!   line breaks (`<br>`), along with `align` and `color` presentation
+//!   attributes. Tags and attributes that GitHub's sanitizer strips (such as
+//!   `<center>`, `<font>`, `<u>`, `<section>`, `<article>`, `<header>`,
+//!   `<footer>`, `<main>`, `<aside>`, `bgcolor`, and inline CSS `style`) are
+//!   intentionally not parsed so editors display them as plain text.
 //! - Cross-block HTML suppression and wrapper intervals (`<!-- ... -->`,
 //!   `<![CDATA[ ... ]]>`, raw-text elements like `<script>` / `<style>`,
 //!   `<code>`, `<pre>`, `<a href="...">`, block containers, and `<details>` /
@@ -71,6 +72,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 pub use analyze::HtmlBreak;
+pub use analyze::HtmlBreakPlacement;
 pub use analyze::HtmlContainer;
 pub use analyze::HtmlContainerKind;
 pub use analyze::HtmlDocument;
@@ -90,6 +92,8 @@ pub use style::HtmlStyleAttrs;
 pub use style::parse_html_align;
 pub use style::parse_html_color;
 
+use self::analyze::container_open_line_start;
+use self::analyze::range_ends_html_line;
 use self::analyze::standalone_container_line;
 use self::analyze::standalone_html_line;
 use self::attrs::build_image;
@@ -119,15 +123,15 @@ enum InlineTagName {
     S = 4,
     Del = 5,
     Strike = 6,
-    U = 7,
-    Ins = 8,
-    Mark = 9,
-    Code = 10,
-    Kbd = 11,
-    Sup = 12,
-    Sub = 13,
-    Span = 14,
-    Font = 15,
+    Ins = 7,
+    Mark = 8,
+    Code = 9,
+    Kbd = 10,
+    Tt = 11,
+    Samp = 12,
+    Sup = 13,
+    Sub = 14,
+    Span = 15,
     Small = 16,
 }
 
@@ -147,15 +151,15 @@ impl InlineTagName {
             b"s" => Some(Self::S),
             b"del" => Some(Self::Del),
             b"strike" => Some(Self::Strike),
-            b"u" => Some(Self::U),
             b"ins" => Some(Self::Ins),
             b"mark" => Some(Self::Mark),
             b"code" => Some(Self::Code),
             b"kbd" => Some(Self::Kbd),
+            b"tt" => Some(Self::Tt),
+            b"samp" => Some(Self::Samp),
             b"sup" => Some(Self::Sup),
             b"sub" => Some(Self::Sub),
             b"span" => Some(Self::Span),
-            b"font" => Some(Self::Font),
             b"small" => Some(Self::Small),
             _ => None,
         }
@@ -166,12 +170,12 @@ impl InlineTagName {
             Self::B | Self::Strong => HtmlInlineKind::Bold,
             Self::I | Self::Em => HtmlInlineKind::Italic,
             Self::S | Self::Del | Self::Strike => HtmlInlineKind::Strikethrough,
-            Self::U | Self::Ins => HtmlInlineKind::Underline,
+            Self::Ins => HtmlInlineKind::Underline,
             Self::Mark => HtmlInlineKind::Highlight,
-            Self::Code | Self::Kbd => HtmlInlineKind::Code,
+            Self::Code | Self::Kbd | Self::Tt | Self::Samp => HtmlInlineKind::Code,
             Self::Sup => HtmlInlineKind::Superscript,
             Self::Sub => HtmlInlineKind::Subscript,
-            Self::Span | Self::Font => HtmlInlineKind::Span,
+            Self::Span => HtmlInlineKind::Span,
             Self::Small => HtmlInlineKind::Small,
         }
     }
@@ -201,6 +205,8 @@ struct OpenContainer {
     kind: HtmlContainerKind,
     open_tag: TextRange,
     open_standalone_line: Option<TextRange>,
+    open_line_start: Option<usize>,
+    open_has_line_break: bool,
     style: HtmlStyleAttrs,
 }
 
@@ -248,6 +254,8 @@ impl ScanScope {
 struct WrapperDepths {
     code: usize,
     kbd: usize,
+    tt: usize,
+    samp: usize,
     pre: usize,
     details: usize,
     /// Enclosing `details` depth for each open `<summary>` element so closing
@@ -277,12 +285,24 @@ impl WrapperDepths {
         was_open
     }
 
+    fn has_code_wrapper(&self) -> bool {
+        self.code > 0 || self.kbd > 0 || self.tt > 0 || self.samp > 0 || self.pre > 0
+    }
+
     fn close_code(&mut self) {
         self.code = self.code.saturating_sub(1);
     }
 
     fn close_kbd(&mut self) {
         self.kbd = self.kbd.saturating_sub(1);
+    }
+
+    fn close_tt(&mut self) {
+        self.tt = self.tt.saturating_sub(1);
+    }
+
+    fn close_samp(&mut self) {
+        self.samp = self.samp.saturating_sub(1);
     }
 
     fn close_pre(&mut self) {
@@ -294,6 +314,8 @@ impl WrapperDepths {
 enum CodeWrapper {
     Code,
     Kbd,
+    Tt,
+    Samp,
     Pre,
 }
 
@@ -355,10 +377,7 @@ impl HtmlScanner {
     }
 
     fn suppresses_spell(&self) -> bool {
-        self.sup_start.is_some()
-            || self.wrappers.code > 0
-            || self.wrappers.kbd > 0
-            || self.wrappers.pre > 0
+        self.sup_start.is_some() || self.wrappers.has_code_wrapper()
     }
 
     fn lex_mode(&self) -> LexMode {
@@ -427,6 +446,8 @@ impl HtmlScanner {
         match wrapper {
             CodeWrapper::Code => self.wrappers.code = self.wrappers.code.saturating_add(1),
             CodeWrapper::Kbd => self.wrappers.kbd = self.wrappers.kbd.saturating_add(1),
+            CodeWrapper::Tt => self.wrappers.tt = self.wrappers.tt.saturating_add(1),
+            CodeWrapper::Samp => self.wrappers.samp = self.wrappers.samp.saturating_add(1),
             CodeWrapper::Pre => self.wrappers.pre = self.wrappers.pre.saturating_add(1),
         }
         if !was_suppressed && self.spell_start.is_none() {
@@ -442,6 +463,8 @@ impl HtmlScanner {
         match wrapper {
             CodeWrapper::Code => self.wrappers.close_code(),
             CodeWrapper::Kbd => self.wrappers.close_kbd(),
+            CodeWrapper::Tt => self.wrappers.close_tt(),
+            CodeWrapper::Samp => self.wrappers.close_samp(),
             CodeWrapper::Pre => self.wrappers.close_pre(),
         }
         if !self.suppresses_spell()
@@ -527,9 +550,7 @@ impl HtmlScanner {
                     }
                     if collect_content
                         && !self.wrappers.summary_depths.is_empty()
-                        && self.wrappers.code == 0
-                        && self.wrappers.kbd == 0
-                        && self.wrappers.pre == 0
+                        && !self.wrappers.has_code_wrapper()
                     {
                         map.push_ranges(range, &mut self.doc.summary_text);
                     }
@@ -548,7 +569,7 @@ impl HtmlScanner {
                                 self.active_link = Some((after, Arc::clone(&href)));
                             }
                             if let Some(mapped) = map.map_range(range) {
-                                let style = extract_style_attrs(attrs, None);
+                                let style = extract_style_attrs(attrs);
                                 self.open_link = Some((mapped, href, style));
                             }
                         }
@@ -587,12 +608,26 @@ impl HtmlScanner {
                             });
                         }
                     } else if name == b"br" {
-                        if let Some(mapped) = map.map_range(range) {
-                            let standalone_line = html_lines
-                                .and_then(|(src, lines)| standalone_html_line(src, lines, mapped));
+                        if let Some(mapped) = map.map_range(range.clone()) {
+                            let has_line_break = html[range]
+                                .as_bytes()
+                                .iter()
+                                .any(|&b| matches!(b, b'\n' | b'\r'));
+                            let placement = if let Some(line) = html_lines
+                                .and_then(|(src, lines)| standalone_html_line(src, lines, mapped))
+                            {
+                                HtmlBreakPlacement::StandaloneLine(line)
+                            } else if html_lines.is_some_and(|(src, lines)| {
+                                range_ends_html_line(src, lines, mapped)
+                            }) {
+                                HtmlBreakPlacement::LineEnd
+                            } else {
+                                HtmlBreakPlacement::Inline
+                            };
                             self.doc.breaks.push(HtmlBreak {
                                 range: mapped,
-                                standalone_line,
+                                placement,
+                                has_line_break,
                             });
                         }
                     } else if name == b"pre" {
@@ -600,10 +635,12 @@ impl HtmlScanner {
                     } else if let Some(container_kind) =
                         HtmlContainerKind::from_lowercase_name(name)
                     {
-                        if collect_content && let Some(mapped) = map.map_range(range) {
-                            let default_align = (container_kind == HtmlContainerKind::Center)
-                                .then_some(HtmlAlign::Center);
-                            let style = extract_style_attrs(attrs, default_align);
+                        if collect_content && let Some(mapped) = map.map_range(range.clone()) {
+                            let style = extract_style_attrs(attrs);
+                            let open_has_line_break = html[range]
+                                .as_bytes()
+                                .iter()
+                                .any(|&b| matches!(b, b'\n' | b'\r'));
                             let open_standalone_line = html_lines.and_then(|(src, lines)| {
                                 standalone_container_line(
                                     src,
@@ -613,28 +650,48 @@ impl HtmlScanner {
                                     self.bounds,
                                 )
                             });
+                            let open_line_start =
+                                open_standalone_line.map(|l| l.start()).or_else(|| {
+                                    html_lines.and_then(|(src, lines)| {
+                                        container_open_line_start(
+                                            src,
+                                            lines,
+                                            mapped,
+                                            self.quote_depth,
+                                            self.bounds,
+                                        )
+                                    })
+                                });
                             self.container_counts[container_kind.index()] += 1;
                             self.container_stack.push(OpenContainer {
                                 kind: container_kind,
                                 open_tag: mapped,
                                 open_standalone_line,
+                                open_line_start,
+                                open_has_line_break,
                                 style,
                             });
                         }
                     } else if let Some(inline_tag) = InlineTagName::from_lowercase_name(name) {
-                        if inline_tag == InlineTagName::Code {
-                            self.on_code_wrapper_open(
+                        match inline_tag {
+                            InlineTagName::Code => self.on_code_wrapper_open(
                                 CodeWrapper::Code,
                                 map.map_byte_end(range.end),
-                            );
-                        } else if inline_tag == InlineTagName::Kbd {
-                            self.on_code_wrapper_open(
+                            ),
+                            InlineTagName::Kbd => self.on_code_wrapper_open(
                                 CodeWrapper::Kbd,
                                 map.map_byte_end(range.end),
-                            );
+                            ),
+                            InlineTagName::Tt => self
+                                .on_code_wrapper_open(CodeWrapper::Tt, map.map_byte_end(range.end)),
+                            InlineTagName::Samp => self.on_code_wrapper_open(
+                                CodeWrapper::Samp,
+                                map.map_byte_end(range.end),
+                            ),
+                            _ => {}
                         }
                         if let Some(mapped) = map.map_range(range) {
-                            let style = extract_style_attrs(attrs, None);
+                            let style = extract_style_attrs(attrs);
                             self.inline_counts[inline_tag.index()] += 1;
                             self.inline_stack.push(OpenInlineTag {
                                 tag: inline_tag,
@@ -649,7 +706,7 @@ impl HtmlScanner {
                             level,
                             open_tag: mapped,
                             id: extract_id(attrs),
-                            style: extract_style_attrs(attrs, None),
+                            style: extract_style_attrs(attrs),
                         });
                     }
                 }
@@ -695,9 +752,13 @@ impl HtmlScanner {
                             while let Some(open) = self.container_stack.pop() {
                                 self.container_counts[open.kind.index()] -= 1;
                                 if open.kind == container_kind {
-                                    if let Some(close_tag) = map.map_range(range)
+                                    if let Some(close_tag) = map.map_range(range.clone())
                                         && open.open_tag.end() <= close_tag.start()
                                     {
+                                        let close_has_line_break = html[range]
+                                            .as_bytes()
+                                            .iter()
+                                            .any(|&b| matches!(b, b'\n' | b'\r'));
                                         let close_standalone_line =
                                             html_lines.and_then(|(src, lines)| {
                                                 standalone_container_line(
@@ -708,6 +769,23 @@ impl HtmlScanner {
                                                     self.bounds,
                                                 )
                                             });
+                                        let open_align_start = open
+                                            .open_standalone_line
+                                            .map(|l| l.end())
+                                            .or(open.open_line_start);
+                                        let close_align_end = close_standalone_line
+                                            .map(|l| l.start())
+                                            .or_else(|| {
+                                                html_lines
+                                                    .is_some_and(|(src, lines)| {
+                                                        range_ends_html_line(src, lines, close_tag)
+                                                    })
+                                                    .then_some(close_tag.end())
+                                            });
+                                        let align_range = open_align_start
+                                            .zip(close_align_end)
+                                            .filter(|(s, e)| s < e)
+                                            .map(|(s, e)| TextRange::new(s, e));
                                         self.doc.containers.push(HtmlContainer {
                                             kind: open.kind,
                                             range: TextRange::new(
@@ -718,6 +796,10 @@ impl HtmlScanner {
                                             close_tag,
                                             open_standalone_line: open.open_standalone_line,
                                             close_standalone_line,
+                                            align_range,
+                                            open_align_start,
+                                            tags_have_line_break: open.open_has_line_break
+                                                || close_has_line_break,
                                             style: open.style,
                                         });
                                     }
@@ -726,16 +808,24 @@ impl HtmlScanner {
                             }
                         }
                     } else if let Some(inline_tag) = InlineTagName::from_lowercase_name(name) {
-                        if inline_tag == InlineTagName::Code {
-                            self.on_code_wrapper_close(
+                        match inline_tag {
+                            InlineTagName::Code => self.on_code_wrapper_close(
                                 CodeWrapper::Code,
                                 map.map_byte_start(range.start),
-                            );
-                        } else if inline_tag == InlineTagName::Kbd {
-                            self.on_code_wrapper_close(
+                            ),
+                            InlineTagName::Kbd => self.on_code_wrapper_close(
                                 CodeWrapper::Kbd,
                                 map.map_byte_start(range.start),
-                            );
+                            ),
+                            InlineTagName::Tt => self.on_code_wrapper_close(
+                                CodeWrapper::Tt,
+                                map.map_byte_start(range.start),
+                            ),
+                            InlineTagName::Samp => self.on_code_wrapper_close(
+                                CodeWrapper::Samp,
+                                map.map_byte_start(range.start),
+                            ),
+                            _ => {}
                         }
                         if self.inline_counts[inline_tag.index()] > 0 {
                             // Unwind any unclosed inner inline tags in O(1)
@@ -1554,7 +1644,8 @@ mod tests {
             "<h1 id=\"intro\">Title <b>bold</b></h1>\n\n",
             "Inline <b class=\"x\">b</b> <strong>s</strong> <i>i</i> <em>e</em> ",
             "<s>s</s> <del>d</del> <strike>k</strike> <u>u</u> <ins>n</ins> ",
-            "<mark>m</mark> <code>c</code> <kbd>Ctrl</kbd> <SUP>2</SuP> <sub>i</sub> ",
+            "<mark>m</mark> <code>c</code> <kbd>Ctrl</kbd> <tt>t</tt> <samp>out</samp> ",
+            "<SUP>2</SuP> <sub>i</sub> ",
             "<a href=\"https://example.com?a=1&amp;b=2\">link</a>\n\n",
             "<hr class=\"sep\">\n\n",
             "> <h2 id=\" spaced \">Quoted</h2>\n\n",
@@ -1610,8 +1701,9 @@ mod tests {
             ]
         );
 
-        // Inline styles: all 14 tag kinds, outer-before-inner order, table cell
-        // isolation, mismatched close unwinding, and unclosed tags excluded.
+        // Inline styles: GitHub-allowed tag kinds (excluding sanitized `<u>`),
+        // outer-before-inner order, table cell isolation, mismatched close
+        // unwinding, and unclosed tags excluded.
         let styles: Vec<(HtmlInlineKind, &str)> = doc
             .inline_styles
             .iter()
@@ -1628,11 +1720,12 @@ mod tests {
                 (HtmlInlineKind::Strikethrough, "<s>s</s>"),
                 (HtmlInlineKind::Strikethrough, "<del>d</del>"),
                 (HtmlInlineKind::Strikethrough, "<strike>k</strike>"),
-                (HtmlInlineKind::Underline, "<u>u</u>"),
                 (HtmlInlineKind::Underline, "<ins>n</ins>"),
                 (HtmlInlineKind::Highlight, "<mark>m</mark>"),
                 (HtmlInlineKind::Code, "<code>c</code>"),
                 (HtmlInlineKind::Code, "<kbd>Ctrl</kbd>"),
+                (HtmlInlineKind::Code, "<tt>t</tt>"),
+                (HtmlInlineKind::Code, "<samp>out</samp>"),
                 (HtmlInlineKind::Superscript, "<SUP>2</SuP>"),
                 (HtmlInlineKind::Subscript, "<sub>i</sub>"),
                 (HtmlInlineKind::Bold, "<b>cell1</b>"),
@@ -1644,8 +1737,11 @@ mod tests {
             ]
         );
 
-        // `<kbd>` suppresses spellchecking just like `<code>`.
+        // `<kbd>`, `<tt>`, and `<samp>` suppress spellchecking just like
+        // `<code>`.
         assert!(doc.is_spell_suppressed(src.find("Ctrl").unwrap()));
+        assert!(doc.is_spell_suppressed(src.find("<tt>t</tt>").unwrap() + 4));
+        assert!(doc.is_spell_suppressed(src.find("out").unwrap()));
         assert!(!doc.is_spell_suppressed(src.find("Inline").unwrap()));
 
         // Cross-block unclosed `<kbd>` suppresses spellcheck across blocks,
@@ -1853,7 +1949,12 @@ mod tests {
         );
         assert_eq!(parse_html_color("transparent"), None);
         assert_eq!(parse_html_color("not-a-color"), None);
+        assert_eq!(parse_html_color("ff0000"), None);
+        assert_eq!(parse_html_color("#éa"), None);
+        assert_eq!(parse_html_color("#ééé"), None);
+        assert_eq!(parse_html_color("#1234"), None);
         assert_eq!(parse_html_color("#12345"), None);
+        assert_eq!(parse_html_color("#12345678"), None);
 
         // Alignment parser.
         assert_eq!(parse_html_align("left"), Some(HtmlAlign::Left));
@@ -1861,22 +1962,30 @@ mod tests {
         assert_eq!(parse_html_align("RIGHT"), Some(HtmlAlign::Right));
         assert_eq!(parse_html_align("justify"), None);
 
-        // Containers, <center>, headings, links, images, inline phrasing, and
-        // <br> across HTML blocks, paragraphs, and tables. Inline CSS `style`
-        // attributes are ignored.
+        // GitHub-allowed containers, headings, links, images, inline phrasing,
+        // and <br> across HTML blocks, paragraphs, and tables. Tags and
+        // attributes that GitHub sanitizes (<center>, <font>, <u>, <section>,
+        // <article>, <header>, <footer>, <main>, <aside>, bgcolor, style) are
+        // ignored so they remain plain text.
         let src = concat!(
             "<p align=\"center\" color=\"#89b4fa\" bgcolor=\"#1e1e2e\">\n",
             "  <h1 align=\"right\" color=\"red\">Title</h1>\n",
             "  <img src=\"logo.png\" align=\"center\" />\n",
             "  <br>\n",
-            "  <font color=\"gold\">Gold</font> and <small>Note</small>\n",
+            "  <font color=\"gold\">Gold</font> and <small color=\"gold\">Note</small>\n",
             "</p>\n\n",
             "<center>Centered</center>\n",
-            "<center align=\"left\">Override</center>\n\n",
+            "<section align=\"center\">Ignored section</section>\n",
+            "<article>Ignored</article><header>H</header><footer>F</footer>",
+            "<main>M</main><aside>A</aside>\n\n",
+            "<figure align=\"center\">\n",
+            "  <figcaption align=\"right\">Caption</figcaption>\n",
+            "</figure>\n\n",
             "<div align=\"center\">\n\n",
             "# Markdown Heading\n\n",
             "Para <span color=\"#0a141e\" bgcolor=\"yellow\" style=\"color: red\">hi</span>",
-            "<br/>next\n\n",
+            "<br/>next\n",
+            "Trail<br>\n\n",
             "| A<br>B | <a href=\"https://example.com\" color=\"cyan\">link</a> |\n",
             "| --- | --- |\n",
             "| 1 | 2 |\n\n",
@@ -1892,19 +2001,20 @@ mod tests {
             doc.containers[0].style.color,
             Some(HtmlColor::new(0x89, 0xb4, 0xfa))
         );
-        assert_eq!(
-            doc.containers[0].style.background,
-            Some(HtmlColor::new(0x1e, 0x1e, 0x2e))
-        );
         assert!(doc.containers[0].open_standalone_line.is_some());
         assert!(doc.containers[0].close_standalone_line.is_some());
+        assert!(doc.containers[0].align_range.is_some());
+        assert!(!doc.containers[0].tags_have_line_break);
 
-        assert_eq!(doc.containers[1].kind, HtmlContainerKind::Center);
+        assert_eq!(doc.containers[1].kind, HtmlContainerKind::Figure);
         assert_eq!(doc.containers[1].style.align, Some(HtmlAlign::Center));
-        assert!(doc.containers[1].open_standalone_line.is_none());
+        assert!(doc.containers[1].open_standalone_line.is_some());
+        assert!(doc.containers[1].close_standalone_line.is_some());
 
-        assert_eq!(doc.containers[2].kind, HtmlContainerKind::Center);
-        assert_eq!(doc.containers[2].style.align, Some(HtmlAlign::Left));
+        assert_eq!(doc.containers[2].kind, HtmlContainerKind::Figcaption);
+        assert_eq!(doc.containers[2].style.align, Some(HtmlAlign::Right));
+        assert!(doc.containers[2].open_standalone_line.is_none());
+        assert!(doc.containers[2].align_range.is_some());
 
         assert_eq!(doc.containers[3].kind, HtmlContainerKind::Div);
         assert_eq!(doc.containers[3].style.align, Some(HtmlAlign::Center));
@@ -1921,13 +2031,19 @@ mod tests {
         assert_eq!(doc.links.len(), 1);
         assert_eq!(doc.links[0].style.color, Some(HtmlColor::new(0, 255, 255)));
 
-        // Three unsuppressed <br> tags: standalone in HtmlBlock, inline in
-        // Paragraph, and inside a GFM table cell (commented <br> excluded).
-        assert_eq!(doc.breaks.len(), 3);
-        assert!(doc.breaks[0].standalone_line.is_some());
-        assert!(doc.breaks[1].standalone_line.is_none());
-        assert!(doc.breaks[2].standalone_line.is_none());
+        // Four unsuppressed <br> tags: standalone in HtmlBlock, mid-line in
+        // Paragraph, trailing at line end in Paragraph, and inside a GFM table
+        // cell (commented <br> excluded).
+        assert_eq!(doc.breaks.len(), 4);
+        assert!(matches!(
+            doc.breaks[0].placement,
+            HtmlBreakPlacement::StandaloneLine(_)
+        ));
+        assert_eq!(doc.breaks[1].placement, HtmlBreakPlacement::Inline);
+        assert_eq!(doc.breaks[2].placement, HtmlBreakPlacement::LineEnd);
+        assert_eq!(doc.breaks[3].placement, HtmlBreakPlacement::Inline);
 
+        // `<font>` is ignored; only `<small>` and `<span>` are parsed.
         let styled: Vec<(HtmlInlineKind, HtmlStyleAttrs)> = doc
             .inline_styles
             .iter()
@@ -1937,20 +2053,17 @@ mod tests {
             styled,
             vec![
                 (
-                    HtmlInlineKind::Span,
+                    HtmlInlineKind::Small,
                     HtmlStyleAttrs {
                         align: None,
                         color: Some(HtmlColor::new(255, 215, 0)),
-                        background: None,
                     }
                 ),
-                (HtmlInlineKind::Small, HtmlStyleAttrs::default()),
                 (
                     HtmlInlineKind::Span,
                     HtmlStyleAttrs {
                         align: None,
                         color: Some(HtmlColor::new(10, 20, 30)),
-                        background: Some(HtmlColor::new(255, 255, 0)),
                     }
                 ),
             ]
@@ -1962,7 +2075,7 @@ mod tests {
             unmatched.push_str("<div>");
         }
         for _ in 0..2_000 {
-            unmatched.push_str("</section>");
+            unmatched.push_str("</figure>");
         }
         unmatched.push_str("</div>");
         let udoc = analyze(&unmatched);

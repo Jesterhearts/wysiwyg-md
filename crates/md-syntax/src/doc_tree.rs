@@ -467,6 +467,30 @@ impl DocumentTree {
         self.cached_html().slice_overlapping(range)
     }
 
+    /// Returns the sorted byte start offsets of standalone opening and closing
+    /// tag lines belonging to matched HTML containers (with non-empty interior)
+    /// whose line start falls within `range`.
+    ///
+    /// Returns an empty slice in `O(1)` when [`Self::has_html_syntax`] is
+    /// false, and answers in `O(log N)` from the cached HTML index after
+    /// warmup.
+    pub fn standalone_html_container_line_starts_in(
+        &self,
+        range: TextRange,
+    ) -> &[usize] {
+        assert!(
+            range.end() <= self.doc_len(),
+            "query range end ({}) exceeds document length ({})",
+            range.end(),
+            self.doc_len()
+        );
+        if range.is_empty() || !self.has_html_syntax() {
+            return &[];
+        }
+        self.cached_html()
+            .standalone_container_line_starts_in(range)
+    }
+
     /// Returns true when `offset` lies inside an HTML comment, CDATA section,
     /// or raw-text element that suppresses Markdown images and math.
     ///

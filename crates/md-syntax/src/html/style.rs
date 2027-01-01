@@ -1,6 +1,10 @@
+use std::str::FromStr;
+
+use palette::Srgb;
+
 use super::lexer::TagAttr;
 
-/// Horizontal alignment parsed from HTML `align` attributes or `<center>`.
+/// Horizontal alignment parsed from HTML `align` attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HtmlAlign {
     Left,
@@ -8,7 +12,7 @@ pub enum HtmlAlign {
     Right,
 }
 
-/// 24-bit sRGB color parsed from an HTML `color` or `bgcolor` attribute.
+/// 24-bit sRGB color parsed from an HTML `color` attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HtmlColor {
     pub r: u8,
@@ -26,23 +30,20 @@ impl HtmlColor {
     }
 }
 
-/// Presentation attributes extracted from an HTML opening tag's `align`,
-/// `color`, and `bgcolor` attributes.
+/// Presentation attributes extracted from an HTML opening tag's `align` and
+/// `color` attributes.
 ///
-/// Design note: inline CSS `style="..."` declarations are deliberately not
-/// parsed. GitHub-flavored Markdown strips `style` attributes and relies on
-/// HTML presentation attributes (`align`, `color`, `bgcolor`) instead, keeping
-/// HTML support simple and predictable for a Markdown editor.
+/// Inline CSS `style` declarations and `bgcolor` attributes are not parsed
+/// because GitHub's HTML sanitization filter strips them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HtmlStyleAttrs {
     pub align: Option<HtmlAlign>,
     pub color: Option<HtmlColor>,
-    pub background: Option<HtmlColor>,
 }
 
 impl HtmlStyleAttrs {
     pub const fn is_empty(self) -> bool {
-        self.align.is_none() && self.color.is_none() && self.background.is_none()
+        self.align.is_none() && self.color.is_none()
     }
 }
 
@@ -64,29 +65,26 @@ pub fn parse_html_align(raw: &str) -> Option<HtmlAlign> {
     }
 }
 
-/// Parses an HTML color attribute value into an [`HtmlColor`].
+/// Parses an HTML color attribute value into an [`HtmlColor`] using `palette`.
 ///
-/// Supports `#rgb`, `#rrggbb`, and CSS named colors via `palette`.
+/// Supports `#rgb`, `#rrggbb`, and CSS named colors.
 pub fn parse_html_color(raw: &str) -> Option<HtmlColor> {
     let trimmed = trim_html_ascii_ws(raw);
     if trimmed.is_empty() {
         return None;
     }
     if let Some(hex) = trimmed.strip_prefix('#') {
-        return parse_hex_color(hex);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let srgb = Srgb::<u8>::from_str(trimmed).ok()?;
+        return Some(HtmlColor::new(srgb.red, srgb.green, srgb.blue));
     }
     parse_named_color(trimmed)
 }
 
-pub(super) fn extract_style_attrs(
-    attrs: &[TagAttr],
-    default_align: Option<HtmlAlign>,
-) -> HtmlStyleAttrs {
-    let mut out = HtmlStyleAttrs {
-        align: default_align,
-        color: None,
-        background: None,
-    };
+pub(super) fn extract_style_attrs(attrs: &[TagAttr]) -> HtmlStyleAttrs {
+    let mut out = HtmlStyleAttrs::default();
     for attr in attrs {
         let Some(val) = attr.value.as_deref() else {
             continue;
@@ -95,38 +93,13 @@ pub(super) fn extract_style_attrs(
             if let Some(align) = parse_html_align(val) {
                 out.align = Some(align);
             }
-        } else if attr.name == b"color" {
-            if let Some(color) = parse_html_color(val) {
-                out.color = Some(color);
-            }
-        } else if attr.name == b"bgcolor"
-            && let Some(bg) = parse_html_color(val)
+        } else if attr.name == b"color"
+            && let Some(color) = parse_html_color(val)
         {
-            out.background = Some(bg);
+            out.color = Some(color);
         }
     }
     out
-}
-
-fn parse_hex_color(hex: &str) -> Option<HtmlColor> {
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-            Some(HtmlColor::new(r * 17, g * 17, b * 17))
-        }
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(HtmlColor::new(r, g, b))
-        }
-        _ => None,
-    }
 }
 
 fn parse_named_color(name: &str) -> Option<HtmlColor> {

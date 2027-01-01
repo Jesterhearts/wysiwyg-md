@@ -25,17 +25,17 @@ pub enum HtmlInlineKind {
     Italic,
     /// `<s>`, `<del>`, or `<strike>`
     Strikethrough,
-    /// `<u>` or `<ins>`
+    /// `<ins>`
     Underline,
     /// `<mark>`
     Highlight,
-    /// `<code>` or `<kbd>`
+    /// `<code>`, `<kbd>`, `<tt>`, or `<samp>`
     Code,
     /// `<sup>`
     Superscript,
     /// `<sub>`
     Subscript,
-    /// `<span>` or `<font>`
+    /// `<span>`
     Span,
     /// `<small>`
     Small,
@@ -57,26 +57,19 @@ pub struct HtmlInlineStyle {
     pub tags_have_line_break: bool,
 }
 
-/// Common HTML block container tag recognized by
+/// GitHub-allowed HTML block container tag recognized by
 /// [`crate::DocumentTree::html_document`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum HtmlContainerKind {
     Paragraph = 0,
     Div = 1,
-    Center = 2,
-    Section = 3,
-    Article = 4,
-    Header = 5,
-    Footer = 6,
-    Main = 7,
-    Aside = 8,
-    Figure = 9,
-    Figcaption = 10,
+    Figure = 2,
+    Figcaption = 3,
 }
 
 impl HtmlContainerKind {
-    pub(super) const COUNT: usize = 11;
+    pub(super) const COUNT: usize = 4;
 
     pub(super) fn index(self) -> usize {
         usize::from(self as u8)
@@ -86,13 +79,6 @@ impl HtmlContainerKind {
         match name {
             b"p" => Some(Self::Paragraph),
             b"div" => Some(Self::Div),
-            b"center" => Some(Self::Center),
-            b"section" => Some(Self::Section),
-            b"article" => Some(Self::Article),
-            b"header" => Some(Self::Header),
-            b"footer" => Some(Self::Footer),
-            b"main" => Some(Self::Main),
-            b"aside" => Some(Self::Aside),
             b"figure" => Some(Self::Figure),
             b"figcaption" => Some(Self::Figcaption),
             _ => None,
@@ -100,10 +86,9 @@ impl HtmlContainerKind {
     }
 }
 
-/// Matched HTML block container element (`<p>`, `<div>`, `<center>`,
-/// `<section>`, `<article>`, `<header>`, `<footer>`, `<main>`, `<aside>`,
-/// `<figure>`, `<figcaption>`) with exact opening and closing tag byte ranges,
-/// optional standalone line ranges, and presentation attributes.
+/// Matched HTML block container element (`<p>`, `<div>`, `<figure>`,
+/// `<figcaption>`) with exact opening and closing tag byte ranges, optional
+/// standalone line ranges, and presentation attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtmlContainer {
     pub kind: HtmlContainerKind,
@@ -120,17 +105,39 @@ pub struct HtmlContainer {
     /// non-whitespace content on a single HTML block line with only horizontal
     /// whitespace or parser-verified blockquote prefixes.
     pub close_standalone_line: Option<TextRange>,
+    /// Source byte range that receives this container's `align` attribute when
+    /// `open_tag` starts its line and `close_tag` ends its line.
+    pub align_range: Option<TextRange>,
+    /// Start offset used when closing in a later paragraph block determines
+    /// whether `close_tag` ends its line.
+    pub(super) open_align_start: Option<usize>,
+    /// True when either `open_tag` or `close_tag` spans a line break.
+    pub tags_have_line_break: bool,
     pub style: HtmlStyleAttrs,
 }
 
-/// HTML `<br>` line-break void tag with exact source byte range and optional
-/// standalone HTML block line range.
+/// Placement of an HTML `<br>` void tag within its source line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HtmlBreakPlacement {
+    /// Sole non-whitespace content on its line, with the full
+    /// container-stripped line range.
+    StandaloneLine(TextRange),
+    /// Trailing on its line (only horizontal ASCII whitespace follows before
+    /// the line ending or end of input, outside tables).
+    LineEnd,
+    /// Inline with visible content following on the same line (or inside a
+    /// table cell).
+    Inline,
+}
+
+/// HTML `<br>` line-break void tag with exact source byte range and line
+/// placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtmlBreak {
     pub range: TextRange,
-    /// Full container-stripped `HtmlBlock` line range when this `<br>` is the
-    /// sole non-whitespace content on a single HTML block line.
-    pub standalone_line: Option<TextRange>,
+    pub placement: HtmlBreakPlacement,
+    /// True when the `<br>` tag itself spans a line break (`\n` or `\r`).
+    pub has_line_break: bool,
 }
 
 /// Matched HTML `<a href="...">...</a>` anchor with exact opening and closing
@@ -211,12 +218,11 @@ pub struct HtmlDocument {
     /// Matched collapsible `<details>` blocks, ordered outer-before-inner.
     pub details: Vec<HtmlDetailsBlock>,
     /// Matched inline HTML formatting elements (`<b>`, `<strong>`, `<i>`,
-    /// `<em>`, `<s>`, `<del>`, `<strike>`, `<u>`, `<ins>`, `<mark>`, `<code>`,
-    /// `<kbd>`, `<sup>`, `<sub>`, `<span>`, `<font>`, `<small>`), ordered
-    /// outer-before-inner in source order.
+    /// `<em>`, `<s>`, `<del>`, `<strike>`, `<ins>`, `<mark>`, `<code>`,
+    /// `<kbd>`, `<tt>`, `<samp>`, `<sup>`, `<sub>`, `<span>`, `<small>`),
+    /// ordered outer-before-inner in source order.
     pub inline_styles: Vec<HtmlInlineStyle>,
-    /// Matched HTML block containers (`<p>`, `<div>`, `<center>`, `<section>`,
-    /// `<article>`, `<header>`, `<footer>`, `<main>`, `<aside>`, `<figure>`,
+    /// Matched HTML block containers (`<p>`, `<div>`, `<figure>`,
     /// `<figcaption>`) outside Markdown headings and tables, ordered
     /// outer-before-inner in source order.
     pub containers: Vec<HtmlContainer>,
@@ -394,26 +400,95 @@ pub(super) fn standalone_container_line(
     bounds: TextRange,
 ) -> Option<TextRange> {
     let line = standalone_html_line(source, lines, range)?;
-    let min_start = bounds.start().min(source.byte_len());
-    let max_end = bounds.end().min(source.byte_len());
-    if line.start() < min_start || line.end() > max_end {
+    let start = container_prefix_line_start(source, line.start(), quote_depth, bounds)?;
+    (start < line.end()).then_some(TextRange::new(start, line.end()))
+}
+
+pub(super) fn container_open_line_start(
+    source: &dyn TextSource,
+    lines: &[HtmlLine],
+    range: TextRange,
+    quote_depth: usize,
+    bounds: TextRange,
+) -> Option<usize> {
+    let idx = lines.partition_point(|line| line.range.end() <= range.start());
+    let line = lines.get(idx)?.range;
+    if line.start() > range.start() || range.start() > line.end() {
         return None;
     }
-    let mut i = line.start();
+    for i in (line.start()..range.start()).rev() {
+        if !matches!(source.byte_at(i), Some(b' ' | b'\t' | b'\x0C')) {
+            return None;
+        }
+    }
+    container_prefix_line_start(source, line.start(), quote_depth, bounds)
+}
+
+fn container_prefix_line_start(
+    source: &dyn TextSource,
+    line_start: usize,
+    quote_depth: usize,
+    bounds: TextRange,
+) -> Option<usize> {
+    let min_start = bounds.start().min(source.byte_len());
+    let max_end = bounds.end().min(source.byte_len());
+    if line_start < min_start || line_start > max_end {
+        return None;
+    }
+    let mut i = line_start;
     let mut quotes = 0usize;
-    let start = loop {
+    loop {
         if i == min_start {
-            break min_start;
+            return Some(min_start);
         }
         i -= 1;
         match source.byte_at(i) {
-            Some(b'\n' | b'\r') => break i + 1,
+            Some(b'\n' | b'\r') => return Some(i + 1),
             Some(b' ' | b'\t') => {}
             Some(b'>') if quotes < quote_depth => quotes += 1,
             _ => return None,
         }
+    }
+}
+
+pub(super) fn range_ends_html_line(
+    source: &dyn TextSource,
+    lines: &[HtmlLine],
+    range: TextRange,
+) -> bool {
+    let idx = lines.partition_point(|line| line.range.end() < range.end());
+    let Some(line) = lines.get(idx).map(|l| l.range) else {
+        return false;
     };
-    (start < line.end()).then_some(TextRange::new(start, line.end()))
+    range_ends_line_in(source, line, range)
+}
+
+pub(super) fn range_ends_text_line(
+    source: &dyn TextSource,
+    lines: &[TextLine],
+    range: TextRange,
+) -> bool {
+    let idx = lines.partition_point(|line| line.range.end() < range.end());
+    let Some(line) = lines.get(idx).map(|l| l.range) else {
+        return false;
+    };
+    range_ends_line_in(source, line, range)
+}
+
+fn range_ends_line_in(
+    source: &dyn TextSource,
+    line: TextRange,
+    range: TextRange,
+) -> bool {
+    if range.end() < line.start() || range.end() > line.end() {
+        return false;
+    }
+    for i in range.end()..line.end() {
+        if !matches!(source.byte_at(i), Some(b' ' | b'\t' | b'\x0C')) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn standalone_html_line(
@@ -720,7 +795,7 @@ fn is_ascii_ws_rev(
         .all(|i| source.byte_at(i).is_some_and(|b| b.is_ascii_whitespace()))
 }
 
-fn is_clean_lf_line(
+pub(super) fn is_clean_lf_line(
     source: &dyn TextSource,
     line: TextRange,
 ) -> bool {

@@ -699,7 +699,6 @@ fn attr_bit(name: &[u8]) -> u16 {
         b"id" => 1 << 6,
         b"align" => 1 << 7,
         b"color" => 1 << 8,
-        b"bgcolor" => 1 << 9,
         _ => 0,
     }
 }

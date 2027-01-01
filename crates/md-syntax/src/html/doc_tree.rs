@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use super::HtmlBreakPlacement;
 use super::HtmlDetailsBlock;
 use super::HtmlDocument;
 use super::HtmlScanner;
@@ -29,6 +30,8 @@ use super::ScanScope;
 use super::analyze::finalize_html_block_elements;
 use super::analyze::finalize_html_block_headings;
 use super::analyze::finalize_text_block_elements;
+use super::analyze::is_clean_lf_line;
+use super::analyze::range_ends_text_line;
 use super::analyze::standalone_html_line;
 use super::analyze::standalone_text_line;
 use super::analyze::visit_inline_html_region;
@@ -66,6 +69,7 @@ pub(crate) struct CachedHtml {
     inline_styles_max_end: Vec<usize>,
     containers_max_end: Vec<usize>,
     details_max_end: Vec<usize>,
+    standalone_container_line_starts: Vec<usize>,
 }
 
 impl CachedHtml {
@@ -76,21 +80,74 @@ impl CachedHtml {
             inline_styles_max_end: Vec::new(),
             containers_max_end: Vec::new(),
             details_max_end: Vec::new(),
+            standalone_container_line_starts: Vec::new(),
         }
     }
 
-    pub(crate) fn new(doc: HtmlDocument) -> Self {
+    pub(crate) fn new(
+        doc: HtmlDocument,
+        source: &dyn TextSource,
+    ) -> Self {
         let details: Arc<[HtmlDetailsBlock]> = Arc::from(doc.details.as_slice());
         let inline_styles_max_end = build_prefix_max_end(doc.inline_styles.iter().map(|s| s.range));
         let containers_max_end = build_prefix_max_end(doc.containers.iter().map(|c| c.range));
         let details_max_end = build_prefix_max_end(details.iter().map(|d| d.range));
+        let mut standalone_container_line_starts = Vec::new();
+        for c in &doc.containers {
+            if c.open_tag.end() >= c.close_tag.start() || c.tags_have_line_break {
+                continue;
+            }
+            let open_line = c
+                .open_standalone_line
+                .filter(|&l| is_clean_lf_line(source, l))
+                .and_then(|l| clean_lf_line_end(source, l.end()).map(|full| (l, full)));
+            let close_line = c
+                .close_standalone_line
+                .filter(|&l| is_clean_lf_line(source, l))
+                .and_then(|l| clean_lf_line_end(source, l.end()).map(|full| (l, full)));
+            match (open_line, close_line) {
+                (Some((ol, open_full_end)), Some((cl, _))) if open_full_end < cl.start() => {
+                    standalone_container_line_starts.push(ol.start());
+                    standalone_container_line_starts.push(cl.start());
+                }
+                (Some((ol, open_full_end)), None) if open_full_end < c.close_tag.start() => {
+                    standalone_container_line_starts.push(ol.start());
+                }
+                (None, Some((cl, _)))
+                    if trim_trailing_line_end(source, c.open_tag.end(), cl.start())
+                        > c.open_tag.end() =>
+                {
+                    standalone_container_line_starts.push(cl.start());
+                }
+                _ => {}
+            }
+        }
+        standalone_container_line_starts.sort_unstable();
+        standalone_container_line_starts.dedup();
         Self {
             doc: Arc::new(doc),
             details,
             inline_styles_max_end,
             containers_max_end,
             details_max_end,
+            standalone_container_line_starts,
         }
+    }
+
+    pub(crate) fn standalone_container_line_starts_in(
+        &self,
+        range: TextRange,
+    ) -> &[usize] {
+        if range.is_empty() || self.standalone_container_line_starts.is_empty() {
+            return &[];
+        }
+        let lo = self
+            .standalone_container_line_starts
+            .partition_point(|&start| start < range.start());
+        let hi = self
+            .standalone_container_line_starts
+            .partition_point(|&start| start < range.end());
+        &self.standalone_container_line_starts[lo..hi]
     }
 
     /// Returns every HTML element and interval overlapping `viewport` without
@@ -195,10 +252,38 @@ fn extend_nested<T: Clone>(
     }
 }
 
+fn trim_trailing_line_end(
+    source: &dyn TextSource,
+    min_start: usize,
+    end: usize,
+) -> usize {
+    if end > min_start && source.byte_at(end - 1) == Some(b'\n') {
+        if end >= min_start + 2 && source.byte_at(end - 2) == Some(b'\r') {
+            end - 2
+        } else {
+            end - 1
+        }
+    } else {
+        end
+    }
+}
+
+fn clean_lf_line_end(
+    source: &dyn TextSource,
+    line_end: usize,
+) -> Option<usize> {
+    match source.byte_at(line_end) {
+        Some(b'\n') => Some(line_end + 1),
+        Some(b'\r') if source.byte_at(line_end + 1) == Some(b'\n') => Some(line_end + 2),
+        None => Some(line_end),
+        _ => None,
+    }
+}
+
 /// Builds a complete [`CachedHtml`] for `root`, skipping non-HTML subtrees in
 /// `O(log N)` whenever no comment or CDATA section is open across blocks.
 pub(crate) fn analyze_tree_html(root: &SyntaxNode) -> CachedHtml {
-    CachedHtml::new(scan_tree_html(root))
+    CachedHtml::new(scan_tree_html(root), root.ctx().source.as_ref())
 }
 
 enum WalkItem {
@@ -405,6 +490,7 @@ fn visit_heading_node(
     };
     let styles_before = scanner.doc.inline_styles.len();
     let links_before = scanner.doc.links.len();
+    let breaks_before = scanner.doc.breaks.len();
     if let Some(inlines) = node.inlines() {
         visit_text_node_inlines(
             source,
@@ -414,6 +500,13 @@ fn visit_heading_node(
             scanner,
             html_spans_buf,
         );
+    }
+    for br in &mut scanner.doc.breaks[breaks_before..] {
+        if br.placement == HtmlBreakPlacement::Inline
+            && range_ends_text_line(source, &lines, br.range)
+        {
+            br.placement = HtmlBreakPlacement::LineEnd;
+        }
     }
     finalize_text_block_elements(
         source,
@@ -440,6 +533,7 @@ fn visit_paragraph_node(
     };
     let images_before = scanner.doc.images.len();
     let styles_before = scanner.doc.inline_styles.len();
+    let containers_before = scanner.doc.containers.len();
     let links_before = scanner.doc.links.len();
     let headings_before = scanner.doc.headings.len();
     let breaks_before = scanner.doc.breaks.len();
@@ -451,9 +545,22 @@ fn visit_paragraph_node(
         scanner,
         html_spans_buf,
     );
+    for container in &mut scanner.doc.containers[containers_before..] {
+        if container.align_range.is_none()
+            && let Some(start) = container.open_align_start
+            && range_ends_text_line(source, &lines, container.close_tag)
+            && start < container.range.end()
+        {
+            container.align_range = Some(TextRange::new(start, container.range.end()));
+        }
+    }
     for br in &mut scanner.doc.breaks[breaks_before..] {
-        if br.standalone_line.is_none() {
-            br.standalone_line = standalone_text_line(source, &lines, br.range);
+        if br.placement == HtmlBreakPlacement::Inline {
+            if let Some(line) = standalone_text_line(source, &lines, br.range) {
+                br.placement = HtmlBreakPlacement::StandaloneLine(line);
+            } else if range_ends_text_line(source, &lines, br.range) {
+                br.placement = HtmlBreakPlacement::LineEnd;
+            }
         }
     }
     if scanner.doc.headings.len() > headings_before {
