@@ -26,6 +26,7 @@ use crate::images::ResolvedSource;
 use crate::images::resolve_source;
 use crate::images::sanitize_text;
 use crate::markdown::Formats;
+use crate::markdown::HtmlAlign;
 use crate::markdown::Image;
 use crate::markdown::ImageKind;
 use crate::render::grapheme_cell_width;
@@ -73,6 +74,7 @@ pub struct InlineImageSpan {
     pub decode_key: Option<usize>,
     pub label: Option<String>,
     pub kind: ImageLabelKind,
+    pub align: Option<HtmlAlign>,
     pub offset: usize,
     pub selected: bool,
     pub matched: bool,
@@ -107,6 +109,7 @@ pub struct StableBlockPreview {
     pub kitty_graphics: bool,
     pub base_dir: Option<PathBuf>,
     pub math_ink: [u8; 3],
+    pub align: Option<HtmlAlign>,
 }
 
 impl StableBlockPreview {
@@ -141,6 +144,7 @@ pub struct ImageContext<'a> {
 pub(super) struct PlannedBlockImage<'a> {
     pub(super) line_range: Range<usize>,
     pub(super) revealed: bool,
+    pub(super) align: Option<HtmlAlign>,
     pub(super) rows: Vec<Row<'a>>,
 }
 
@@ -148,6 +152,7 @@ pub(super) struct PlannedInlineImage {
     pub(super) range: Range<usize>,
     pub(super) display: PlannedDisplay,
     pub(super) decode_key: Option<usize>,
+    pub(super) align: Option<HtmlAlign>,
     pub(super) selected: bool,
     pub(super) matched: bool,
 }
@@ -314,6 +319,7 @@ pub(super) fn plan_images<'a>(
                             kitty_graphics: ctx_kitty_graphics,
                             base_dir: ctx_base_dir.map(Path::to_path_buf),
                             math_ink,
+                            align: image.align(),
                         });
                     }
                     push_ready_block_rows(
@@ -386,6 +392,7 @@ pub(super) fn plan_images<'a>(
                                 kitty_graphics: ctx_kitty_graphics,
                                 base_dir: ctx_base_dir.map(Path::to_path_buf),
                                 math_ink,
+                                align: image.align(),
                             });
                         }
                         let label_pair = loading_label
@@ -466,6 +473,7 @@ pub(super) fn plan_images<'a>(
             planned.blocks.push(PlannedBlockImage {
                 line_range,
                 revealed,
+                align: image.align(),
                 rows,
             });
         } else {
@@ -526,6 +534,7 @@ pub(super) fn plan_images<'a>(
                     range: image.range.clone(),
                     display,
                     decode_key,
+                    align: image.align(),
                     selected: inline_selected,
                     matched: inline_matched,
                 });
@@ -610,6 +619,7 @@ pub(super) fn plan_images<'a>(
             planned.blocks.push(PlannedBlockImage {
                 line_range: stable.line_start..stable.line_end,
                 revealed: true,
+                align: stable.align,
                 rows,
             });
             planned.blocks.sort_by_key(|b| b.line_range.start);
@@ -728,7 +738,7 @@ fn plan_image_display(
                 open_target: None,
             })
         }
-        ImageKind::File { src, alt, size } => {
+        ImageKind::File { src, alt, size, .. } => {
             if let Some(ctx) = ctx {
                 return ctx.store.plan_geometry(
                     src,
@@ -1113,6 +1123,7 @@ pub(super) fn build_inline_item<'a>(
             decode_key: planned.decode_key,
             label,
             kind,
+            align: planned.align,
             offset: planned.range.start,
             selected: planned.selected,
             matched: planned.matched,
@@ -1305,7 +1316,7 @@ mod tests {
             .collect();
         assert!(lines.iter().any(|l| l == "Setext ![H](pic.png)"));
         assert!(lines.iter().any(|l| l.contains("![T](pic.png)")));
-        assert!(lines.iter().any(|l| l == "<p>界</p>"));
+        assert!(lines.iter().any(|l| l == "界"));
     }
 
     #[test]

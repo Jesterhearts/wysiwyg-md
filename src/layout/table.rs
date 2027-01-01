@@ -49,6 +49,9 @@ enum CellSpace {
     /// Decoded breakable whitespace entity (such as `&#32;`) that can break
     /// across wrapped lines without being trimmed as pipe padding.
     Breakable,
+    /// Explicit HTML `<br>` hard break forcing a new visual line inside the
+    /// cell.
+    HardBreak,
 }
 
 struct CellGlyph<'a> {
@@ -126,6 +129,38 @@ fn parse_line<'a>(
             };
         } else if !formats[offset].is_hidden() {
             let format = formats[offset];
+            if let FormatText::LineBreak(source_len) = format.text {
+                let break_end = offset + usize::from(source_len);
+                let mut consumed = offset + raw.len();
+                while let Some((next_i, next_raw)) =
+                    iter.next_if(|(next_i, _)| start + *next_i < break_end)
+                {
+                    escaped = next_raw == "\\";
+                    consumed = start + next_i + next_raw.len();
+                }
+                let span = offset..consumed;
+                cell.glyphs.push(CellGlyph {
+                    glyph: Glyph {
+                        text: GlyphText::Borrowed(""),
+                        x: 0,
+                        width: 0,
+                        explicit_width: None,
+                        offset,
+                        source_end: span.end,
+                        modifiers: format.modifiers,
+                        script: None,
+                        foreground: format.foreground,
+                        background: format.background,
+                        underline_color: format.underline_color,
+                        selected: selected.start < span.end && span.start < selected.end,
+                        matched: has_match(matches, span.clone()),
+                        misspelled: false,
+                    },
+                    active: active_match.is_some_and(|m| m.start < span.end && span.start < m.end),
+                    space: CellSpace::HardBreak,
+                });
+                continue;
+            }
             let (glyph_offset, text, span, match_range, space) = match format.text {
                 FormatText::Entity(entity) => {
                     let entity_end = offset + usize::from(entity.source_len);
@@ -170,7 +205,10 @@ fn parse_line<'a>(
                         CellSpace::None,
                     )
                 }
-                FormatText::Source | FormatText::ListNumber(_) | FormatText::Rule => {
+                FormatText::Source
+                | FormatText::ListNumber(_)
+                | FormatText::Rule
+                | FormatText::LineBreak(_) => {
                     let text = printable(raw);
                     let span = offset..offset + raw.len();
                     let space = if is_breakable_whitespace(text) {
@@ -460,12 +498,19 @@ fn column_widths(
                 continue;
             }
             let mut total = 0;
+            let mut max_line = 0;
             for g in glyphs {
+                if g.space == CellSpace::HardBreak {
+                    max_line = max_line.max(total);
+                    total = 0;
+                    continue;
+                }
                 let size = usize::from(g.glyph.width);
                 widths[column] = widths[column].max(size);
                 total += size;
             }
-            desired[column] = desired[column].max(total);
+            max_line = max_line.max(total);
+            desired[column] = desired[column].max(max_line);
         }
     }
     if !overflow && desired.iter().sum::<usize>() > budget {
@@ -558,9 +603,13 @@ fn place_cell<'a>(
         // closes the row. Padding must not move this insertion point.
         row.width = column;
         row.end = glyphs.first().map_or(cell.range.end, |g| g.glyph.offset);
+        let mut consumed_hard_break = false;
         let mut break_selected = false;
         let mut break_matched = false;
-        while glyphs.first().is_some_and(|g| g.space != CellSpace::None) {
+        while glyphs
+            .first()
+            .is_some_and(|g| matches!(g.space, CellSpace::Padding | CellSpace::Breakable))
+        {
             if pending && cursor <= glyphs[0].glyph.offset {
                 table.caret = Some((y, column));
                 pending = false;
@@ -568,6 +617,19 @@ fn place_cell<'a>(
             break_selected |= glyphs[0].glyph.selected;
             break_matched |= glyphs[0].glyph.matched;
             glyphs = &glyphs[1..];
+        }
+        if glyphs
+            .first()
+            .is_some_and(|g| g.space == CellSpace::HardBreak)
+        {
+            if pending && cursor <= glyphs[0].glyph.offset {
+                table.caret = Some((y, column));
+                pending = false;
+            }
+            break_selected |= glyphs[0].glyph.selected;
+            break_matched |= glyphs[0].glyph.matched;
+            glyphs = &glyphs[1..];
+            consumed_hard_break = true;
         }
         if column < x + width {
             row.glyphs.push(Glyph {
@@ -589,7 +651,7 @@ fn place_cell<'a>(
         } else if break_selected || break_matched {
             edge_highlights.push((y, column, break_selected, break_matched));
         }
-        if glyphs.is_empty() {
+        if glyphs.is_empty() && !consumed_hard_break {
             if pending {
                 table.caret = Some((y, column));
             }
@@ -640,6 +702,9 @@ fn wrap_at(
     let mut used = 0;
     let mut word = None;
     for (i, cell_glyph) in glyphs.iter().enumerate() {
+        if cell_glyph.space == CellSpace::HardBreak {
+            return i;
+        }
         let glyph = &cell_glyph.glyph;
         used += usize::from(glyph.width);
         if used > usize::from(width) {
@@ -1136,5 +1201,81 @@ mod tests {
         assert_eq!(body.hit(circle_x + 1), circle);
         assert!(page.prefer_position((2, circle_x + 1), circle));
         assert_eq!(page.caret, (2, circle_x));
+    }
+
+    #[test]
+    fn table_reflow_splits_html_br_within_cells_and_reveals_on_edit() {
+        let text = "| Col A | Col B |\n| --- | --- |\n| Top<br>Bot | Right |\n\nend";
+        let page = crate::layout::test_layout(text, text.len(), 40, 10, false);
+        let texts = crate::layout::row_texts(&page);
+        assert_eq!(
+            texts,
+            vec![
+                "│Col A│Col B│",
+                "├─────┼─────┤",
+                "│Top │Right│",
+                "│Bot │ │",
+                "",
+                "end",
+            ]
+        );
+        // Column 0 stays 5 cells wide ("Col A"), not widened to "TopBot" (6).
+        assert_eq!(page.rows[0].width, 13);
+
+        // Cursor strictly inside `<br>` reveals it inline in the table cell.
+        let br = text.find("<br>").unwrap();
+        let revealed = crate::layout::test_layout(text, br + 1, 40, 10, false);
+        assert!(
+            crate::layout::row_texts(&revealed)
+                .iter()
+                .any(|row| row.contains("Top<br>Bot"))
+        );
+
+        // A trailing `<br>` at the end of a cell still emits the continuation
+        // row and places a caret immediately after `<br>` on that new row.
+        let trailing = "| A | B |\n| - | - |\n| X<br> | Y |\n\nend";
+        let after_br = trailing.find("<br>").unwrap() + "<br>".len();
+        let tr_page = crate::layout::test_layout(trailing, after_br, 40, 10, false);
+        assert_eq!(
+            crate::layout::row_texts(&tr_page),
+            vec!["│A│B│", "├─┼─┤", "│X│Y│", "│ │ │", "", "end"]
+        );
+        assert_eq!(tr_page.caret, (3, 1));
+
+        // Space right before `<br>` at a wrap boundary does not produce a
+        // spurious blank row before the next line, while consecutive `<br><br>`
+        // keeps its intentional blank row.
+        let ws_br = "| H1 | H2 |\n| --- | --- |\n| ABC <br>DEF | Z |\n\nend";
+        // Width 10 (limit 9): borders take 3 cols -> budget 6, 3 cols per
+        // column.
+        let ws_page = crate::layout::test_layout(ws_br, ws_br.len(), 10, 10, false);
+        assert_eq!(
+            crate::layout::row_texts(&ws_page),
+            vec!["│H1 │H2 │", "├───┼───┤", "│ABC│Z │", "│DEF│ │", "", "end"]
+        );
+
+        let dbl_br = "| H1 | H2 |\n| --- | --- |\n| ABC <br><br>DEF | Z |\n\nend";
+        let dbl_page = crate::layout::test_layout(dbl_br, dbl_br.len(), 10, 10, false);
+        assert_eq!(
+            crate::layout::row_texts(&dbl_page),
+            vec![
+                "│H1 │H2 │",
+                "├───┼───┤",
+                "│ABC│Z │",
+                "│ │ │",
+                "│DEF│ │",
+                "",
+                "end",
+            ]
+        );
+
+        // A trailing `<br>` inside a hidden wrapper at the end of a pipeless
+        // final table cell still emits its continuation row.
+        let pipeless = "A | B\n- | -\nL | <span>X<br></span>\n\nend";
+        let pl_page = crate::layout::test_layout(pipeless, pipeless.len(), 40, 10, false);
+        assert_eq!(
+            crate::layout::row_texts(&pl_page),
+            vec!["A│B", "─┼─", "L│X", " │ ", "", "end"]
+        );
     }
 }

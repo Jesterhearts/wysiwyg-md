@@ -20,6 +20,7 @@ use super::width::measure_glyph;
 use crate::markdown::Format;
 use crate::markdown::FormatText;
 use crate::markdown::Formats;
+use crate::markdown::HtmlAlign;
 use crate::markdown::Visibility;
 use crate::selection::Selection;
 
@@ -53,7 +54,7 @@ pub(super) enum WideBlockKind {
 pub(super) enum LayoutBlock<'a> {
     /// Preview-only `<details>` twisty row inserted before an expanded
     /// single-line `<details>` block without consuming source bytes.
-    DetailsPreview { row: super::Row<'a> },
+    DetailsPreview { offset: usize, row: super::Row<'a> },
     /// Collapsed `<details>` block, header, or footer row replacing its source
     /// byte range (and optional trailing newline).
     Details {
@@ -70,7 +71,7 @@ pub(super) enum LayoutBlock<'a> {
     },
     /// GFM table successfully reflowed by `table::reflow`.
     ReflowedTable {
-        range_end: usize,
+        range: Range<usize>,
         table: table::Table<'a>,
         newline: Option<Range<usize>>,
     },
@@ -78,6 +79,7 @@ pub(super) enum LayoutBlock<'a> {
     /// lines.
     CollapsedBlockImage {
         line_range: Range<usize>,
+        align: Option<HtmlAlign>,
         rows: Vec<super::Row<'a>>,
         newline: Option<Range<usize>>,
     },
@@ -85,6 +87,7 @@ pub(super) enum LayoutBlock<'a> {
     /// followed immediately by its live preview rows.
     RevealedBlockImage {
         line_range: Range<usize>,
+        align: Option<HtmlAlign>,
         lines: Vec<SourceLine<'a>>,
         preview_rows: Vec<super::Row<'a>>,
     },
@@ -148,7 +151,10 @@ pub(super) fn partition_blocks<'a>(
         while let Some(span) =
             details_iter.next_if(|span| span.preview_only && span.range.start == pos)
         {
-            blocks.push(LayoutBlock::DetailsPreview { row: span.row });
+            blocks.push(LayoutBlock::DetailsPreview {
+                offset: span.range.start,
+                row: span.row,
+            });
         }
         if let Some(span) =
             details_iter.next_if(|span| !span.preview_only && span.range.start == pos)
@@ -196,7 +202,7 @@ pub(super) fn partition_blocks<'a>(
                 pos = newline.as_ref().map_or(table_end, |nl| nl.end);
                 need_trailing_empty_line = newline.is_some();
                 blocks.push(LayoutBlock::ReflowedTable {
-                    range_end: table_end,
+                    range: range.start..table_end,
                     table: reflowed,
                     newline,
                 });
@@ -244,6 +250,7 @@ pub(super) fn partition_blocks<'a>(
                 need_trailing_empty_line = newline.is_some();
                 blocks.push(LayoutBlock::CollapsedBlockImage {
                     line_range: block.line_range,
+                    align: block.align,
                     rows: block.rows,
                     newline,
                 });
@@ -271,6 +278,7 @@ pub(super) fn partition_blocks<'a>(
             }
             blocks.push(LayoutBlock::RevealedBlockImage {
                 line_range: block.line_range,
+                align: block.align,
                 lines,
                 preview_rows: block.rows,
             });
@@ -475,6 +483,15 @@ pub(super) enum InlineItem<'a> {
         selected: bool,
         matched: bool,
     },
+    /// Mid-line HTML `<br>` that forces a visual row break without a physical
+    /// newline.
+    LineBreak {
+        offset: usize,
+        end_offset: usize,
+        is_caret: bool,
+        selected: bool,
+        matched: bool,
+    },
     /// Hidden delimiter or trailing hard-break byte span.
     Hidden {
         offset: usize,
@@ -513,6 +530,8 @@ pub(super) struct LineTokenizer<'a, 'b> {
     line_limit: u16,
     scale: u16,
     explicit_width: bool,
+    allow_line_breaks: bool,
+    literal_break_until: usize,
 }
 
 impl<'a, 'b> LineTokenizer<'a, 'b> {
@@ -527,6 +546,7 @@ impl<'a, 'b> LineTokenizer<'a, 'b> {
         line_limit: u16,
         scale: u16,
         explicit_width: bool,
+        allow_line_breaks: bool,
     ) -> Self {
         Self {
             content_start: line.content.start,
@@ -541,6 +561,8 @@ impl<'a, 'b> LineTokenizer<'a, 'b> {
             line_limit,
             scale,
             explicit_width,
+            allow_line_breaks,
+            literal_break_until: 0,
         }
     }
 
@@ -620,7 +642,8 @@ impl<'a> Iterator for LineTokenizer<'a, '_> {
         }
 
         let format = self.formats[i];
-        if format.is_hidden() {
+        let literal_break = i < self.literal_break_until;
+        if format.is_hidden() && !literal_break {
             let hard_break_matched = format.visibility == Visibility::HiddenHardBreak
                 && has_match(self.window_matches, i..end_offset);
             return Some(InlineItem::Hidden {
@@ -633,6 +656,27 @@ impl<'a> Iterator for LineTokenizer<'a, '_> {
         }
 
         match format.text {
+            FormatText::LineBreak(source_len) if self.allow_line_breaks => {
+                let break_end = i + usize::from(source_len);
+                let mut consumed = end_offset;
+                while let Some((off, seg)) = self
+                    .input
+                    .next_if(|(offset, _)| self.content_start + *offset < break_end)
+                {
+                    consumed = self.content_start + off + seg.len();
+                }
+                return Some(InlineItem::LineBreak {
+                    offset: i,
+                    end_offset: consumed,
+                    is_caret: self.cursor == i,
+                    selected: self.selected.start < consumed && i < self.selected.end,
+                    matched: has_match(self.window_matches, i..consumed),
+                });
+            }
+            FormatText::LineBreak(source_len) => {
+                self.literal_break_until =
+                    self.literal_break_until.max(i + usize::from(source_len));
+            }
             FormatText::Rule => {
                 return Some(InlineItem::Rule {
                     offset: i,
@@ -676,7 +720,7 @@ impl<'a> Iterator for LineTokenizer<'a, '_> {
 
         let (glyph_offset, glyph_text, consumed_end, match_range, is_source_text) =
             match format.text {
-                FormatText::Source => (
+                FormatText::Source | FormatText::LineBreak(_) => (
                     i,
                     GlyphText::Borrowed(printable(raw)),
                     end_offset,
@@ -717,7 +761,9 @@ impl<'a> Iterator for LineTokenizer<'a, '_> {
                         true,
                     )
                 }
-                FormatText::Rule | FormatText::ListNumber(_) => unreachable!(),
+                FormatText::Rule | FormatText::ListNumber(_) => {
+                    unreachable!()
+                }
             };
 
         let mut text = glyph_text;
@@ -891,6 +937,7 @@ mod tests {
                 open_target: None,
             }),
             decode_key: None,
+            align: None,
             selected: false,
             matched: false,
         };
@@ -997,6 +1044,7 @@ mod tests {
             80,
             1,
             false,
+            true,
         )
         .collect();
         let rendered: String = items0
@@ -1031,6 +1079,7 @@ mod tests {
             80,
             1,
             false,
+            true,
         )
         .collect();
         assert!(

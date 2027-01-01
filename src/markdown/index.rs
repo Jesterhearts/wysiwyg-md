@@ -112,6 +112,7 @@ pub(super) fn build_viewport_index(
     let mut bullet_depth = 0usize;
     let mut script_candidates: Vec<ScriptCandidate> = Vec::new();
     let mut content_lines: Vec<TextRange> = Vec::new();
+    let mut non_reflowed_tables: Vec<Range<usize>> = Vec::new();
 
     let mut stack: Vec<Action> = tree
         .containers_overlapping(clip_range)
@@ -213,6 +214,8 @@ pub(super) fn build_viewport_index(
                         result.no_image(br.clone());
                         if let Some(table_range) = clean_top_level_table_range_node(source, &node) {
                             result.tables.push(table_range);
+                        } else {
+                            non_reflowed_tables.push(br.clone());
                         }
                         stack.push(Action::ExitTable);
                         for row in node.children_overlapping(clip_range) {
@@ -220,20 +223,22 @@ pub(super) fn build_viewport_index(
                                 for (cell_idx, cell) in cells.iter().enumerate() {
                                     if cell.range.end() > clamped.start
                                         && cell.range.start() < clamped.end
-                                        && let Some(inlines) = row.table_cell_inlines(cell_idx)
                                     {
-                                        visit_inlines(
-                                            tree,
-                                            &inlines,
-                                            &clamped,
-                                            heading_depth,
-                                            table_depth,
-                                            &html_doc,
-                                            &mut html_img_cursor,
-                                            &mut spellable,
-                                            &mut script_candidates,
-                                            &mut result,
-                                        );
+                                        content_lines.push(cell.range);
+                                        if let Some(inlines) = row.table_cell_inlines(cell_idx) {
+                                            visit_inlines(
+                                                tree,
+                                                &inlines,
+                                                &clamped,
+                                                heading_depth,
+                                                table_depth,
+                                                &html_doc,
+                                                &mut html_img_cursor,
+                                                &mut spellable,
+                                                &mut script_candidates,
+                                                &mut result,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -401,6 +406,7 @@ pub(super) fn build_viewport_index(
         source,
         &html_doc,
         &content_lines,
+        &non_reflowed_tables,
         &mut script_candidates,
         &mut result,
     );
@@ -787,6 +793,7 @@ fn visit_inlines(
                                     src: destination.as_ref().to_owned(),
                                     alt: String::new(),
                                     size: ImageSizeHint::default(),
+                                    align: None,
                                 },
                             });
                             image_stack.push(idx);
@@ -867,6 +874,7 @@ fn flush_html_images_before(
                 src: img.src.clone(),
                 alt: img.alt.clone(),
                 size: ImageSizeHint::from(img.size),
+                align: img.align,
             },
         });
     }
@@ -1049,8 +1057,16 @@ pub(super) fn is_clean_lf_line(
     source: &dyn TextSource,
     line: TextRange,
 ) -> bool {
-    lf_line_start_strict(source, line.start()).is_some()
-        && lf_line_end_strict(source, line.end()).is_some()
+    clean_lf_line_full_end(source, line).is_some()
+}
+
+pub(super) fn clean_lf_line_full_end(
+    source: &dyn TextSource,
+    line: TextRange,
+) -> Option<usize> {
+    lf_line_start_strict(source, line.start())?;
+    let (_, full_end) = lf_line_end_strict(source, line.end())?;
+    Some(full_end)
 }
 
 /// Validates that an HTML character entity can safely replace its source span

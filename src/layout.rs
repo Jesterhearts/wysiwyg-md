@@ -11,6 +11,7 @@ use crate::find::Highlights;
 use crate::images::DecodeKey;
 use crate::markdown;
 use crate::markdown::DecodedText;
+use crate::markdown::HtmlAlign;
 use crate::markdown::Link;
 use crate::markdown::Script;
 use crate::markdown::SyntaxCache;
@@ -202,6 +203,22 @@ impl ColumnLayout {
         }
     }
 
+    /// Computes the left screen column for a prose row of width `width`,
+    /// applying an optional HTML `align` override within the prose column.
+    pub fn prose_row_x(
+        self,
+        width: u16,
+        align: Option<HtmlAlign>,
+    ) -> u16 {
+        match align {
+            None | Some(HtmlAlign::Left) => self.prose_margin,
+            Some(HtmlAlign::Center) => {
+                self.prose_margin + self.prose_limit.saturating_sub(width) / 2
+            }
+            Some(HtmlAlign::Right) => self.prose_margin + self.prose_limit.saturating_sub(width),
+        }
+    }
+
     /// Computes the left screen column for a wide block (table, code block, or
     /// block image). Narrow blocks align with the prose left margin; wider
     /// blocks center across the terminal while keeping the trailing caret
@@ -220,6 +237,27 @@ impl ColumnLayout {
                 .saturating_sub(content_width)
                 .min(self.screen_width.saturating_sub(1))
                 / 2
+        }
+    }
+
+    /// Computes the left screen column for a wide block with an optional HTML
+    /// `align` override.
+    pub fn wide_block_aligned_x(
+        self,
+        content_width: u16,
+        align: Option<HtmlAlign>,
+    ) -> u16 {
+        let Some(align) = align else {
+            return self.wide_block_x(content_width);
+        };
+        if content_width <= self.prose_limit {
+            self.prose_row_x(content_width, Some(align))
+        } else {
+            match align {
+                HtmlAlign::Left => 0,
+                HtmlAlign::Center => self.full_limit.saturating_sub(content_width) / 2,
+                HtmlAlign::Right => self.full_limit.saturating_sub(content_width),
+            }
         }
     }
 }
@@ -572,9 +610,10 @@ impl View {
         let max_line = text.line_len();
         let mut first = center_first.saturating_sub(margin);
         let mut last = (center_last + margin).min(max_line);
-        // Collapsed multi-line images and `<details>` blocks produce fewer
-        // displayed rows than source lines. Extend the window incrementally so
-        // each collapsed block is counted once.
+        // Collapsed multi-line images, `<details>` blocks, and standalone HTML
+        // container lines produce fewer displayed rows than source lines.
+        // Extend the window incrementally so each collapsed span is counted
+        // once.
         let mut extra_above = 0usize;
         let mut extra_below = 0usize;
         let mut scanned_above = center_start;
@@ -591,6 +630,11 @@ impl View {
                     start_byte..scanned_above,
                     details_open,
                 );
+                extra_above += markdown::extra_container_lines_in(
+                    tree,
+                    start_byte..scanned_above,
+                    details_open,
+                );
                 scanned_above = start_byte;
             }
             if end_byte > scanned_below {
@@ -602,6 +646,8 @@ impl View {
                     scanned_below..end_byte,
                     details_open,
                 );
+                extra_below +=
+                    markdown::extra_container_lines_in(tree, scanned_below..end_byte, details_open);
                 scanned_below = end_byte;
             }
             let want_first = center_first.saturating_sub(margin + extra_above);

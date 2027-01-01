@@ -126,6 +126,77 @@ pub fn extra_details_lines_ending_in(
     extra_details_lines_in(tree, text, range, open, false)
 }
 
+pub fn extra_container_lines_in(
+    tree: &DocumentTree,
+    range: Range<usize>,
+    open: &HashMap<usize, bool>,
+) -> usize {
+    let len = tree.doc_len();
+    let start = range.start.min(len);
+    let end = range.end.min(len);
+    if start >= end {
+        return 0;
+    }
+    let line_starts = tree.standalone_html_container_line_starts_in(TextRange::new(start, end));
+    if line_starts.is_empty() {
+        return 0;
+    }
+    if !tree.may_have_details() {
+        return line_starts.len();
+    }
+    let details = tree.details_blocks();
+    if details.is_empty() {
+        return line_starts.len();
+    }
+    // Exclude standalone container tag lines already covered by collapsed
+    // `<details>` blocks (or open `<details>` headers) so viewport window
+    // expansion never counts the same hidden lines twice.
+    let mut hidden_ranges: Vec<Range<usize>> = Vec::new();
+    let mut covered_end = 0usize;
+    for block in details.iter() {
+        if block.range.start() >= end {
+            break;
+        }
+        if block.range.start() < covered_end {
+            continue;
+        }
+        let is_open = open
+            .get(&block.open_tag.start())
+            .copied()
+            .unwrap_or(block.default_open);
+        let span = if !is_open {
+            covered_end = block.range.end();
+            block.range.start()..block.range.end()
+        } else if let Some(header) = block.header {
+            covered_end = header.end();
+            header.start()..header.end()
+        } else {
+            continue;
+        };
+        if span.end > start {
+            hidden_ranges.push(span);
+        }
+    }
+    if hidden_ranges.is_empty() {
+        return line_starts.len();
+    }
+    let mut count = 0usize;
+    let mut h_idx = 0usize;
+    for &line_start in line_starts {
+        while h_idx < hidden_ranges.len() && hidden_ranges[h_idx].end <= line_start {
+            h_idx += 1;
+        }
+        if hidden_ranges
+            .get(h_idx)
+            .is_some_and(|r| r.start <= line_start && line_start < r.end)
+        {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
 fn extra_details_lines_in(
     tree: &DocumentTree,
     text: &Rope,

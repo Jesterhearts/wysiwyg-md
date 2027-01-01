@@ -43,12 +43,20 @@ Yet another TUI Markdown editor. What makes this one any different?
 ## Markdown formatting
 
 - **Inline styles**: Move inside **bold** (`**text**`, `<b>`, `<strong>`), *italic* (`*text*`,
-  `<i>`, `<em>`), _**nested emphasis**_, `inline code` (`` `code` ``, `<code>`, `<kbd>`),
-  ~~strikethrough~~ (`~~text~~`, `<s>`, `<del>`, `<strike>`), underline (`++text++`, `<u>`,
-  `<ins>`), or highlight (`==text==`, `<mark>`) to reveal the Markdown delimiters or HTML tags while
-  keeping the style. Move outside to hide them again. Use Ctrl-B (bold), Ctrl-I or Alt-I (italic),
-  Ctrl-E (inline code), and Ctrl-K (link) to toggle or insert formatting around the cursor or
-  selection.
+  `<i>`, `<em>`), _**nested emphasis**_, `inline code` (`` `code` ``, `<code>`, `<kbd>`, `<tt>`,
+  `<samp>`), ~~strikethrough~~ (`~~text~~`, `<s>`, `<del>`, `<strike>`), underline (`++text++`,
+  `<ins>`), highlight (`==text==`, `<mark>`), `<small>` (dimmed), or `<span>` to reveal the Markdown
+  delimiters or HTML tags while keeping the style. Move outside to hide them again. Use Ctrl-B
+  (bold), Ctrl-I or Alt-I (italic), Ctrl-E (inline code), and Ctrl-K (link) to toggle or insert
+  formatting around the cursor or selection.
+- **HTML layout, alignment, colors, and breaks**: GitHub-allowed HTML containers (`<p>`, `<div>`,
+  `<figure>`, `<figcaption>`) and standalone headings (`<h1>` through `<h6>`) support `align`
+  (`left`, `center`, `right`) and `color` (named CSS colors and `#rgb`/`#rrggbb` hex values). HTML
+  images (`<img>`) support `align` (`left`, `center`, `right`). Inline HTML formatting tags,
+  `<span>`, `<small>`, inline headings, and links (`<a>`) support `color`. Standalone container tags
+  hide when the cursor leaves their lines and reveal when editing. HTML `<br>` tags break lines in
+  prose and table cells. Tags and attributes that GitHub's sanitizer strips (such as `<center>`,
+  `<font>`, `<u>`, `<section>`, `bgcolor`, and inline CSS `style`) stay as plain text.
 - **Superscript and subscript**: Use `^sup^` or `<sup>sup</sup>` for superscript and `~sub~` or
   `<sub>sub</sub>` for subscript. Terminals with Kitty text sizing support render the text smaller
   and shifted up or down, hiding the delimiters when the cursor is outside. In `--plain` mode or

@@ -16,7 +16,9 @@ use super::Style;
 use super::Task;
 use super::TaskState;
 use super::Visibility;
+use super::merge_ranges;
 use super::selection::HiddenSyntaxSpan;
+use crate::style::Color;
 use crate::style::Effects;
 use crate::theme::DEFAULT_THEME;
 use crate::theme::Theme;
@@ -88,6 +90,9 @@ impl Index {
         let mut images = Vec::new();
         let mut hidden_lines = Vec::new();
         let mut entity_starts = Vec::new();
+        let mut foregrounds = Vec::new();
+        let mut cached_line_end = 0usize;
+        let mut cached_trimmed_line_end = 0usize;
         let reveal_ctx = RevealContext {
             cursor,
             selection_anchor,
@@ -319,7 +324,7 @@ impl Index {
                         result[local(range.end - 1)].text = FormatText::Escaped { prefix_len };
                     }
                 }
-                Style::HardBreak => {
+                Style::HardBreak | Style::StandaloneBreak { .. } => {
                     if let DelimiterVisibility::Hidden { open, .. } = self.delimiter_visibility(
                         span,
                         text,
@@ -419,6 +424,130 @@ impl Index {
                         format.modifiers |= effects;
                     }
                 }
+                Style::Foreground(rgb) => {
+                    foregrounds.push((local(range.start)..local(range.end), rgb));
+                }
+                Style::Align(align) => {
+                    for format in &mut result[local(range.start)..local(range.end)] {
+                        format.align = Some(align);
+                    }
+                }
+                Style::ContainerLines {
+                    open,
+                    inner_end,
+                    close,
+                } => {
+                    if container_lines_hidden(range, open, inner_end, close, &reveal_ctx) {
+                        match open {
+                            super::ContainerTagHide::StandaloneLine {
+                                start, full_end, ..
+                            } => {
+                                if start >= base && start < window.end {
+                                    let end = full_end.min(window.end);
+                                    if start < end {
+                                        hidden_lines.push(start..end);
+                                    }
+                                }
+                            }
+                            super::ContainerTagHide::InlineTag { start, end } => {
+                                if start < window.end && end > base {
+                                    hide(
+                                        &mut result,
+                                        local(start)..local(end),
+                                        Visibility::HiddenOpening,
+                                    );
+                                }
+                            }
+                        }
+                        match close {
+                            super::ContainerTagHide::StandaloneLine {
+                                start, full_end, ..
+                            } => {
+                                if start >= base && start < window.end {
+                                    let end = full_end.min(window.end);
+                                    if start < end {
+                                        hidden_lines.push(start..end);
+                                    }
+                                }
+                            }
+                            super::ContainerTagHide::InlineTag { start, end } => {
+                                if start < window.end && end > base {
+                                    hide(
+                                        &mut result,
+                                        local(start)..local(end),
+                                        Visibility::HiddenClosing,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Style::InlineBreak => {
+                    if range.start >= base
+                        && range.end <= window.end
+                        && range.start >= revealed
+                        && !active_match.is_some_and(|m| overlaps(m, range.clone()))
+                    {
+                        if range.end > cached_line_end {
+                            let (raw_end, trimmed_end) = line_ends_after(text, base, range.end);
+                            cached_line_end = raw_end;
+                            cached_trimmed_line_end = trimmed_end;
+                        }
+                        let trimmed_end = cached_trimmed_line_end;
+                        let bytes = text.as_bytes();
+                        let trailing_before_hidden_closing = range.end < trimmed_end
+                            && (range.end..trimmed_end).all(|pos| {
+                                result[pos - base].visibility == Visibility::HiddenClosing
+                                    || matches!(bytes[pos - base], b' ' | b'\t' | b'\x0C')
+                            });
+                        if trailing_before_hidden_closing {
+                            if !(range.start..=range.end).contains(&cursor)
+                                && !(range.start..=range.end).contains(&selection_anchor)
+                            {
+                                hide(
+                                    &mut result,
+                                    local(range.start)..local(range.end),
+                                    Visibility::HiddenHardBreak,
+                                );
+                            }
+                        } else if !strictly_inside(range, cursor)
+                            && !strictly_inside(range, selection_anchor)
+                            && let Ok(source_len) = u16::try_from(range.len())
+                        {
+                            let local_start = range.start - base;
+                            let local_end = range.end - base;
+                            result[local_start].text = FormatText::LineBreak(source_len);
+                            if local_start + 1 < local_end {
+                                hide(
+                                    &mut result,
+                                    local_start + 1..local_end,
+                                    Visibility::HiddenClosing,
+                                );
+                            }
+                        }
+                    }
+                }
+                Style::TableBreak => {
+                    if range.start >= base
+                        && range.end <= window.end
+                        && range.start >= revealed
+                        && !strictly_inside(range, cursor)
+                        && !strictly_inside(range, selection_anchor)
+                        && !active_match.is_some_and(|m| overlaps(m, range.clone()))
+                        && let Ok(source_len) = u16::try_from(range.len())
+                    {
+                        let local_start = range.start - base;
+                        let local_end = range.end - base;
+                        result[local_start].text = FormatText::LineBreak(source_len);
+                        if local_start + 1 < local_end {
+                            hide(
+                                &mut result,
+                                local_start + 1..local_end,
+                                Visibility::HiddenClosing,
+                            );
+                        }
+                    }
+                }
                 Style::Inline {
                     open,
                     close,
@@ -442,9 +571,19 @@ impl Index {
                 }
             }
         }
+        // Apply explicit HTML foreground colors after theme styles (such as
+        // links, headings, and inline code) so adjacent merged color runs and
+        // colored containers never lose their explicit color to a theme.
+        for (fg_range, rgb) in foregrounds {
+            let color = ThemeColor::Color(Color::Rgb(rgb));
+            for format in &mut result[fg_range] {
+                format.foreground = color;
+            }
+        }
         if !entity_starts.is_empty() {
             revert_merging_entities(text, &mut result, &entity_starts);
         }
+        merge_ranges(&mut hidden_lines);
         let first_no_img = self.no_images.partition_point(|r| r.end <= base);
         for range in self.no_images[first_no_img..]
             .iter()
@@ -515,6 +654,8 @@ impl Index {
             text_sizing,
         };
         let mut revealed = 0;
+        let mut closing_ranges: Vec<Range<usize>> = Vec::new();
+        let mut inline_breaks: Vec<Range<usize>> = Vec::new();
         let first = self
             .spans
             .partition_point(|s| s.furthest_end <= window.start);
@@ -523,6 +664,19 @@ impl Index {
             .take_while(|s| s.range.start < window.end)
         {
             if span.range.end <= window.start {
+                continue;
+            }
+            if matches!(span.style, Style::InlineBreak) {
+                let range = &span.range;
+                if range.start >= window.start
+                    && range.end <= window.end
+                    && range.start >= revealed
+                    && !(range.start..=range.end).contains(&ctx.cursor)
+                    && !(range.start..=range.end).contains(&ctx.selection_anchor)
+                    && !ctx.active_match.is_some_and(|m| overlaps(m, range.clone()))
+                {
+                    inline_breaks.push(range.clone());
+                }
                 continue;
             }
             if let DelimiterVisibility::Hidden {
@@ -541,9 +695,38 @@ impl Index {
                     && inner.end <= span.range.end
                     && (span.range.start < inner.start || inner.end < span.range.end)
                 {
+                    if !hard_break && inner.end < span.range.end {
+                        closing_ranges.push(inner.end..span.range.end);
+                    }
                     out.push(HiddenSyntaxSpan {
                         outer: span.range.clone(),
                         inner,
+                    });
+                }
+            }
+        }
+        if !inline_breaks.is_empty() && !closing_ranges.is_empty() {
+            merge_ranges(&mut closing_ranges);
+            let mut cached_line_end = 0usize;
+            let mut cached_trimmed_line_end = 0usize;
+            for br in inline_breaks {
+                if br.end > cached_line_end {
+                    let (raw_end, trimmed_end) = line_ends_after(text, 0, br.end);
+                    cached_line_end = raw_end;
+                    cached_trimmed_line_end = trimmed_end;
+                }
+                if br.end < cached_trimmed_line_end
+                    && closing_or_hws_covers(
+                        text.as_bytes(),
+                        0,
+                        &closing_ranges,
+                        br.end,
+                        cached_trimmed_line_end,
+                    )
+                {
+                    out.push(HiddenSyntaxSpan {
+                        outer: br.clone(),
+                        inner: br.start..br.start,
                     });
                 }
             }
@@ -686,6 +869,27 @@ impl Index {
                     }
                 }
             }
+            Style::StandaloneBreak {
+                reveal_start,
+                reveal_end,
+            } => {
+                if range.start < window.start || range.end > window.end {
+                    return DelimiterVisibility::None;
+                }
+                if range.start < *revealed
+                    || (reveal_start..=reveal_end).contains(&ctx.cursor)
+                    || (reveal_start..=reveal_end).contains(&ctx.selection_anchor)
+                    || ctx.active_match.is_some_and(|m| overlaps(m, range.clone()))
+                {
+                    DelimiterVisibility::Revealed
+                } else {
+                    DelimiterVisibility::Hidden {
+                        open: range.clone(),
+                        close: range.end..range.end,
+                        hard_break: true,
+                    }
+                }
+            }
             Style::InlineCode { open, close } | Style::Inline { open, close, .. } => {
                 if (open == 0 && close == 0) || range.len() <= open + close {
                     return DelimiterVisibility::None;
@@ -731,6 +935,24 @@ impl Index {
                     DelimiterVisibility::None
                 }
             }
+            Style::ContainerLines {
+                open,
+                inner_end,
+                close,
+            } => {
+                let inner_start = open.hide_range().end;
+                if container_lines_hidden(range, open, inner_end, close, ctx)
+                    && inner_start <= inner_end
+                {
+                    DelimiterVisibility::Hidden {
+                        open: range.start..inner_start,
+                        close: inner_end..range.end,
+                        hard_break: false,
+                    }
+                } else {
+                    DelimiterVisibility::None
+                }
+            }
             _ => DelimiterVisibility::None,
         }
     }
@@ -753,6 +975,51 @@ enum DelimiterVisibility {
     },
 }
 
+/// Returns true when both opening and closing tags of a `Style::ContainerLines`
+/// span stay hidden as a matched pair.
+///
+/// Moving the cursor onto either tag, matching either tag in find, or making a
+/// non-empty selection that partially crosses either tag without covering the
+/// whole container reveals both tags together so neither tag is ever hidden
+/// while its partner is visible. Full-container selections keep both tags
+/// hidden so cutting removes the matched pair cleanly.
+fn container_lines_hidden(
+    range: &Range<usize>,
+    open: super::ContainerTagHide,
+    inner_end: usize,
+    close: super::ContainerTagHide,
+    ctx: &RevealContext<'_>,
+) -> bool {
+    let open_match = open.match_range();
+    let close_match = close.match_range();
+    if ctx
+        .active_match
+        .is_some_and(|m| overlaps(m, open_match) || overlaps(m, close_match))
+    {
+        return false;
+    }
+    let sel_start = ctx.cursor.min(ctx.selection_anchor);
+    let sel_end = ctx.cursor.max(ctx.selection_anchor);
+    if sel_start < sel_end {
+        if sel_start <= range.start && range.end <= sel_end {
+            return true;
+        }
+        let open_hide = open.hide_range();
+        let close_hide = close.hide_range();
+        let sel_touches_open = sel_start < open_hide.end && range.start < sel_end;
+        let sel_touches_close = sel_start < close_hide.end && inner_end < sel_end;
+        if sel_touches_open || sel_touches_close {
+            return false;
+        }
+    }
+    let open_reveal = open.reveal_range();
+    let close_reveal = close.reveal_range();
+    !open_reveal.contains(&ctx.cursor)
+        && !open_reveal.contains(&ctx.selection_anchor)
+        && !close_reveal.contains(&ctx.cursor)
+        && !close_reveal.contains(&ctx.selection_anchor)
+}
+
 fn strictly_inside(
     range: &Range<usize>,
     offset: usize,
@@ -767,6 +1034,60 @@ fn line_start_before(
 ) -> usize {
     let local = offset.saturating_sub(base).min(text.len());
     base + text[..local].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// Returns `(raw_line_end, trimmed_line_end)` for the physical line containing
+/// `offset`, where `trimmed_line_end` strips trailing horizontal ASCII
+/// whitespace (` `, `\t`, `\x0C`) before the line ending.
+fn line_ends_after(
+    text: &str,
+    base: usize,
+    offset: usize,
+) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let local = offset.saturating_sub(base).min(bytes.len());
+    let rel = bytes[local..]
+        .iter()
+        .position(|&b| matches!(b, b'\n' | b'\r'))
+        .unwrap_or(bytes.len() - local);
+    let raw_local = local + rel;
+    let mut trimmed_local = raw_local;
+    while trimmed_local > local && matches!(bytes[trimmed_local - 1], b' ' | b'\t' | b'\x0C') {
+        trimmed_local -= 1;
+    }
+    (base + raw_local, base + trimmed_local)
+}
+
+fn closing_or_hws_covers(
+    bytes: &[u8],
+    base: usize,
+    closing_ranges: &[Range<usize>],
+    start: usize,
+    end: usize,
+) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut idx = closing_ranges.partition_point(|r| r.end <= start);
+    let mut pos = start;
+    let mut saw_closing = false;
+    while pos < end {
+        if let Some(r) = closing_ranges.get(idx)
+            && r.start <= pos
+            && pos < r.end
+        {
+            saw_closing = true;
+            pos = r.end.min(end);
+            idx += 1;
+            continue;
+        }
+        if matches!(bytes[pos - base], b' ' | b'\t' | b'\x0C') {
+            pos += 1;
+            continue;
+        }
+        return false;
+    }
+    saw_closing
 }
 
 fn overlaps(
@@ -997,7 +1318,9 @@ fn revert_merging_entities(
                 merges = match formats[prev].text {
                     FormatText::Entity(prev_ent) => !two_graphemes(prev_ent.text.as_str(), ent_str),
                     FormatText::Static(s) => !two_graphemes(s, ent_str),
-                    FormatText::ListNumber(_) | FormatText::Rule => false,
+                    FormatText::ListNumber(_) | FormatText::Rule | FormatText::LineBreak(_) => {
+                        false
+                    }
                     FormatText::Source | FormatText::Escaped { .. } => {
                         let end = prev + 1;
                         if text.is_char_boundary(end) {
@@ -1025,7 +1348,9 @@ fn revert_merging_entities(
                 if !formats[n].is_hidden() {
                     merges = match formats[n].text {
                         FormatText::Entity(_) => !two_graphemes(ent_str, "&"),
-                        FormatText::ListNumber(_) | FormatText::Rule => false,
+                        FormatText::ListNumber(_) | FormatText::Rule | FormatText::LineBreak(_) => {
+                            false
+                        }
                         FormatText::Static(s) => !two_graphemes(ent_str, s),
                         FormatText::Source | FormatText::Escaped { .. } => {
                             if text.is_char_boundary(n) {
@@ -1864,11 +2189,13 @@ mod tests {
     #[test]
     fn link_labels_with_inline_html_brackets_keep_full_label() {
         // 2. Link labels containing inline HTML brackets keep the full label
-        //    visible.
+        //    parsed (hiding allowed `<span>` tags while preserving the link).
         let html_link = "[<span title=\"]\">hello</span>](url)\n";
+        assert_eq!(preview(html_link, html_link.len()), "hello\n");
+        let page = layout(html_link, html_link.len(), 80, 10, false);
         assert_eq!(
-            preview(html_link, html_link.len()),
-            "<span title=\"]\">hello</span>\n"
+            page.link(0, page.hit(0, 0, 0, 10).unwrap()),
+            Some(&Target::Url("url".into()))
         );
         let comment_link = "[<!-- ] -->hi](url)\n";
         assert_eq!(preview(comment_link, comment_link.len()), "<!-- ] -->hi\n");
@@ -2578,11 +2905,15 @@ mod tests {
 
     #[test]
     fn html_inline_styles_scripts_links_headings_and_rules_render_and_reveal() {
-        // Inline HTML formatting hides tags when outside and applies effects.
+        // Inline HTML formatting hides GitHub-allowed tags when outside,
+        // applies effects, and leaves sanitized tags like `<u>` as plain text.
         let inline = "<b>b</b> <strong>s</strong> <i>i</i> <em>e</em> <s>x</s> <del>d</del> \
                       <strike>k</strike> <u>u</u> <ins>n</ins> <mark>m</mark> <code>c</code> \
-                      <kbd>K</kbd>";
-        assert_eq!(preview(inline, inline.len()), "b s i e x d k u n m c K");
+                      <kbd>K</kbd> <tt>t</tt> <samp>o</samp> <small>q</small>";
+        assert_eq!(
+            preview(inline, inline.len()),
+            "b s i e x d k <u>u</u> n m c K t o q"
+        );
         let page = layout(inline, inline.len(), 80, 10, true);
         let glyph_mods = |ch: &str| {
             page.rows[0]
@@ -2599,11 +2930,14 @@ mod tests {
         assert!(glyph_mods("x").contains(Effects::STRIKETHROUGH));
         assert!(glyph_mods("d").contains(Effects::STRIKETHROUGH));
         assert!(glyph_mods("k").contains(Effects::STRIKETHROUGH));
-        assert!(glyph_mods("u").contains(Effects::UNDERLINE));
+        assert!(!glyph_mods("u").contains(Effects::UNDERLINE));
         assert!(glyph_mods("n").contains(Effects::UNDERLINE));
         assert!(glyph_mods("m").contains(Effects::INVERT));
         assert!(glyph_mods("c").contains(Effects::INVERT));
         assert!(glyph_mods("K").contains(Effects::INVERT));
+        assert!(glyph_mods("t").contains(Effects::INVERT));
+        assert!(glyph_mods("o").contains(Effects::INVERT));
+        assert!(glyph_mods("q").contains(Effects::DIMMED));
 
         // Cursor inside `<b>b</b>` reveals its tags.
         assert!(preview(inline, 3).starts_with("<b>b</b> s"));
@@ -2930,7 +3264,7 @@ mod tests {
         assert_eq!(he_row0, "Research & Development");
         assert_eq!(he_page.rows[0].heading, Some(2));
         assert_eq!(he_row1, "_config_");
-        assert_eq!(he_row2, "<p>Caf\u{00E9} \u{2014} open</p>");
+        assert_eq!(he_row2, "Caf\u{00E9} \u{2014} open");
         let html_ent_tree =
             md_syntax::DocumentTree::from_str(html_ent_doc, crate::markdown::md_syntax_options());
         assert_eq!(

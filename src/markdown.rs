@@ -10,6 +10,7 @@ use md_syntax::SyntaxKind;
 use md_syntax::SyntaxNode;
 
 use crate::style::Effects;
+use crate::style::RgbColor;
 use crate::theme::SemanticColors;
 use crate::theme::SyntaxToken;
 use crate::theme::ThemeColor;
@@ -38,9 +39,11 @@ pub(crate) fn test_tree(text: &str) -> DocumentTree {
 }
 pub use list_selection::list_item_selection_bounds_at;
 pub use md_syntax::TaskState;
+pub use md_syntax::html::HtmlAlign;
 pub use query::code_block_width;
 pub use query::details_at;
 pub use query::details_blocks;
+pub use query::extra_container_lines_in;
 pub use query::extra_details_lines_ending_in;
 pub use query::extra_details_lines_starting_in;
 pub use query::extra_image_lines_ending_in;
@@ -88,6 +91,7 @@ pub enum ImageKind {
         src: String,
         alt: String,
         size: ImageSizeHint,
+        align: Option<HtmlAlign>,
     },
     Math {
         latex: String,
@@ -102,6 +106,13 @@ pub struct Image {
 }
 
 impl Image {
+    pub fn align(&self) -> Option<HtmlAlign> {
+        match &self.kind {
+            ImageKind::File { align, .. } => *align,
+            ImageKind::Math { .. } => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn file_src(&self) -> &str {
         match &self.kind {
@@ -441,6 +452,9 @@ pub enum FormatText {
     Static(&'static str),
     ListNumber(u64),
     Entity(DecodedEntity),
+    /// Mid-line HTML `<br>` tag that splits the visual row and spans `u16`
+    /// source bytes.
+    LineBreak(u16),
     Rule,
 }
 
@@ -449,6 +463,7 @@ pub struct Format {
     pub visibility: Visibility,
     pub text: FormatText,
     pub heading: Option<usize>,
+    pub align: Option<HtmlAlign>,
     pub modifiers: Effects,
     pub script: Option<Script>,
     pub foreground: ThemeColor,
@@ -525,6 +540,51 @@ impl Callout {
     }
 }
 
+/// How one side (opening or closing tag) of a `Style::ContainerLines` HTML
+/// container hides when collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerTagHide {
+    /// Hides a full standalone line (`start..full_end` in `hidden_lines`),
+    /// revealing while the cursor or anchor sits within `start..=content_end`.
+    StandaloneLine {
+        start: usize,
+        content_end: usize,
+        full_end: usize,
+    },
+    /// Hides an inline tag delimiter (`start..end` via `Visibility`),
+    /// revealing while the cursor or anchor sits within `start..=end`.
+    InlineTag { start: usize, end: usize },
+}
+
+impl ContainerTagHide {
+    fn reveal_range(self) -> std::ops::RangeInclusive<usize> {
+        match self {
+            Self::StandaloneLine {
+                start, content_end, ..
+            } => start..=content_end,
+            Self::InlineTag { start, end } => start..=end,
+        }
+    }
+
+    fn match_range(self) -> Range<usize> {
+        match self {
+            Self::StandaloneLine {
+                start, content_end, ..
+            } => start..content_end,
+            Self::InlineTag { start, end } => start..end,
+        }
+    }
+
+    fn hide_range(self) -> Range<usize> {
+        match self {
+            Self::StandaloneLine {
+                start, full_end, ..
+            } => start..full_end,
+            Self::InlineTag { start, end } => start..end,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Style {
     Link(usize),
@@ -574,6 +634,31 @@ enum Style {
     /// formatting runs (and container-clipped multiline HTML formatting) so
     /// deeply nested HTML tags stay O(N) and skip blockquote prefixes.
     Effect(Effects),
+    /// Overrides the foreground color with an RGB value from an HTML `color`
+    /// attribute.
+    Foreground(RgbColor),
+    /// Sets horizontal alignment from an HTML `align` attribute.
+    Align(HtmlAlign),
+    /// Hides the opening and closing tags of an HTML container when at least
+    /// one tag sits on its own standalone line, keeping both tags paired for
+    /// balanced selection resolution and partial-crossing reveal.
+    ContainerLines {
+        open: ContainerTagHide,
+        inner_end: usize,
+        close: ContainerTagHide,
+    },
+    /// Standalone HTML `<br>` on its own line, revealed while the cursor or
+    /// selection anchor sits anywhere on the line.
+    StandaloneBreak {
+        reveal_start: usize,
+        reveal_end: usize,
+    },
+    /// Mid-line prose HTML `<br>` that splits the visual row unless edited (or
+    /// hides as a hard break when followed only by hidden closing delimiters).
+    InlineBreak,
+    /// Table-cell HTML `<br>` that always splits the cell row in table reflow
+    /// unless edited, even at the end of a pipeless trailing cell.
+    TableBreak,
     Script {
         open: usize,
         close: usize,
