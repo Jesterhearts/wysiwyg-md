@@ -425,27 +425,46 @@ mod tests {
     fn right_click_closes_find_replace_and_release_preserves_scroll_state() {
         let now = Instant::now();
 
-        // 1. Opening spell menu while Find/Replace is open closes Find/Replace
-        //    so stale match offsets cannot corrupt subsequent replacements.
+        // 1. Right-clicking the body while Find/Replace is open closes
+        //    Find/Replace so stale match offsets cannot corrupt subsequent
+        //    edits: an active match selection opens the selection menu, while
+        //    an unmatched query (no selection) opens the spelling menu on a
+        //    misspelled word.
         let mut find_ed = test_editor("Helo world", &["hello", "world"], None, false);
-        find_ed.send(key(KeyCode::Char('h'), KeyModifiers::CONTROL), 40, 10, now);
+        find_ed.send(key(KeyCode::Char('h'), KeyModifiers::CONTROL), 80, 24, now);
         for ch in "world".chars() {
-            find_ed.send(key(KeyCode::Char(ch), KeyModifiers::NONE), 40, 10, now);
+            find_ed.send(key(KeyCode::Char(ch), KeyModifiers::NONE), 80, 24, now);
         }
-        find_ed.send(key(KeyCode::Tab, KeyModifiers::NONE), 40, 10, now);
+        find_ed.send(key(KeyCode::Tab, KeyModifiers::NONE), 80, 24, now);
         for ch in "earth".chars() {
-            find_ed.send(key(KeyCode::Char(ch), KeyModifiers::NONE), 40, 10, now);
+            find_ed.send(key(KeyCode::Char(ch), KeyModifiers::NONE), 80, 24, now);
         }
         assert!(find_ed.find.is_open());
         // Right-clicking the Find/Replace footer bar must NOT dismiss it.
-        find_ed.send(right_click(4, 9), 40, 10, now);
+        find_ed.send(right_click(4, 23), 80, 24, now);
         assert!(find_ed.find.is_open());
         assert!(!find_ed.context_menu.is_open());
-        // Right-clicking the document body closes Find/Replace and opens menu.
-        find_ed.send(right_click(1, 0), 40, 10, now);
+        // Right-clicking the document body closes Find/Replace and opens the
+        // selection menu because the matched text "world" is selected.
+        find_ed.send(right_click(1, 0), 80, 24, now);
+        assert!(!find_ed.find.is_open());
+        assert!(find_ed.context_menu.is_selection_menu());
+        find_ed.send(key(KeyCode::Esc, KeyModifiers::NONE), 80, 24, now);
+        find_ed.send(key(KeyCode::Esc, KeyModifiers::NONE), 80, 24, now);
+        assert!(find_ed.tabs[0].selection.range().is_empty());
+
+        // With Find open and an unmatched query (no active selection),
+        // right-clicking "Helo" closes Find and opens the spelling menu.
+        find_ed.send(key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80, 24, now);
+        for ch in "missing".chars() {
+            find_ed.send(key(KeyCode::Char(ch), KeyModifiers::NONE), 80, 24, now);
+        }
+        assert!(find_ed.find.is_open());
+        assert!(find_ed.tabs[0].selection.range().is_empty());
+        find_ed.send(right_click(1, 0), 80, 24, now);
         assert!(!find_ed.find.is_open());
         assert!(find_ed.context_menu.is_spell_menu());
-        find_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 40, 10, now);
+        find_ed.send(key(KeyCode::Enter, KeyModifiers::NONE), 80, 24, now);
         assert_eq!(find_ed.tabs[0].document.source(), "Hello world");
 
         // Right-clicking the Save As footer bar must NOT dismiss it.

@@ -1045,31 +1045,17 @@ impl Editor {
         }
         self.finish_active_drag();
         let active = self.active;
-        let has_selection = !self.tabs[active].selection.range().is_empty();
-        if has_selection
-            && ctx
-                .page
-                .is_selected_at(m.column, body_row, ctx.top, ctx.view.height)
-        {
+        if !self.tabs[active].selection.range().is_empty() {
             self.context_menu.open_selection((m.column, m.row));
-        } else if self.spell.is_enabled() {
-            let on_row = ctx.page.hit_row(body_row, ctx.top, ctx.view.height);
-            let hit = ctx
+        } else if self.spell.is_enabled()
+            && let Some(on_row) = ctx.page.hit_row(body_row, ctx.top, ctx.view.height)
+            && let Some(hit) = ctx
                 .page
                 .hit(m.column, body_row, ctx.top, ctx.view.height)
-                .filter(|(r, _)| on_row == Some(*r));
-            if let Some(h) = hit
-                && let Some(range) = ctx.page.misspelling_at(m.column, h).cloned()
-            {
-                self.open_spell_menu_for_word(range, (m.column, m.row));
-            } else {
-                let tab = &self.tabs[active];
-                self.context_menu.open_general(
-                    tab.document.can_undo(),
-                    tab.document.can_redo(),
-                    (m.column, m.row),
-                );
-            }
+                .filter(|(r, _)| *r == on_row)
+            && let Some(range) = ctx.page.misspelling_at(m.column, hit).cloned()
+        {
+            self.open_spell_menu_for_word(range, (m.column, m.row));
         } else {
             let tab = &self.tabs[active];
             self.context_menu.open_general(

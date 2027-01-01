@@ -889,23 +889,31 @@ mod tests {
         }
 
         // Right-clicking outside the selection on valid "world" opens the
-        // general menu without clearing the selection.
+        // selection menu without clearing the selection, anchored at the click.
         ed.send(right_click(7, 0), 80, 24, now);
-        assert!(ed.context_menu.is_general_menu());
-        assert_eq!(ed.tabs[0].selection.range(), 0..4);
-
-        // Cut via selection menu removes "Helo" and copies it.
-        ed.send(right_click(1, 0), 80, 24, now);
         assert!(ed.context_menu.is_selection_menu());
-        let cut_view = ed.context_menu.view(80, 24).unwrap();
+        assert_eq!(ed.tabs[0].selection.range(), 0..4);
+        let outside_view = ed.context_menu.view(80, 24).unwrap();
+        assert_eq!(outside_view.rect.x, 7);
+
+        // Right-clicking empty body space below EOF while the menu is open
+        // re-anchors the same selection menu without clearing the selection.
+        ed.send(right_click(15, 8), 80, 24, now);
+        assert!(ed.context_menu.is_selection_menu());
+        assert_eq!(ed.tabs[0].selection.range(), 0..4);
+        let eof_view = ed.context_menu.view(80, 24).unwrap();
+        assert_eq!(eof_view.rect.x, 15);
+
+        // Cut via the selection menu opened outside the selection removes
+        // "Helo" and copies it.
         ed.send(
-            left_click(cut_view.rect.x + 2, cut_view.rect.y + 1 + 1),
+            left_click(eof_view.rect.x + 2, eof_view.rect.y + 1 + 1),
             80,
             24,
             now,
         );
         ed.send(
-            left_up(cut_view.rect.x + 2, cut_view.rect.y + 1 + 1),
+            left_up(eof_view.rect.x + 2, eof_view.rect.y + 1 + 1),
             80,
             24,
             now,
@@ -936,6 +944,95 @@ mod tests {
             now,
         );
         assert_eq!(ed.tabs[0].document.source(), " Helo");
+    }
+
+    #[test]
+    fn selection_right_click_opens_anywhere_in_body_including_misspellings_and_offscreen() {
+        use std::time::Instant;
+
+        use crate::document::Document;
+        use crate::editor::Editor;
+        use crate::selection::Selection;
+        use crate::spell::SpellChecker;
+        use crate::tabs::Tab;
+        use crate::terminal::TerminalCapabilities;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let now = Instant::now();
+        let right_click = |column: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        let mut text = String::from("hello wrld\n");
+        for i in 0..40 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        let mut ed = Editor::with_spell(
+            vec![
+                Tab::new("note.md".into(), Document::new(text)),
+                Tab::untitled(Document::untitled()),
+            ],
+            TerminalCapabilities::PLAIN,
+            SpellChecker::with_test_words(["hello", "world", "line"], None),
+        );
+        // Select "hello" (0..5) on line 0; body starts on row 1 because of the
+        // 2-tab bar, and status bar is row 23.
+        ed.tabs[0].selection = Selection {
+            anchor: 0,
+            cursor: 5,
+            drag_reveal: None,
+        };
+
+        // Right-clicking tab bar or status bar still does not open any menu.
+        ed.send(right_click(2, 0), 80, 24, now);
+        assert!(!ed.context_menu.is_open());
+        ed.send(right_click(2, 23), 80, 24, now);
+        assert!(!ed.context_menu.is_open());
+        assert_eq!(ed.tabs[0].selection.range(), 0..5);
+
+        // Right-clicking misspelled "wrld" outside the selection opens the
+        // selection menu instead of the spelling menu.
+        ed.send(right_click(7, 1), 80, 24, now);
+        assert!(ed.context_menu.is_selection_menu());
+        assert_eq!(ed.tabs[0].selection.range(), 0..5);
+        ed.send(Event::Key(key(KeyCode::Esc)), 80, 24, now);
+        assert!(!ed.context_menu.is_open());
+
+        // Scroll away so the selected line 0 is off-screen, then right-click in
+        // the body: the selection menu still opens and Copy copies "hello"
+        // without snapping scroll back to line 0.
+        for _ in 0..10 {
+            ed.send(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                80,
+                24,
+                now,
+            );
+        }
+        let scrolled_top = ed.tabs[0].top;
+        assert!(scrolled_top.offset > 5);
+        assert!(ed.scrolled);
+
+        ed.send(right_click(12, 10), 80, 24, now);
+        assert!(ed.context_menu.is_selection_menu());
+        ed.send(Event::Key(key(KeyCode::Enter)), 80, 24, now);
+        assert!(!ed.context_menu.is_open());
+        assert_eq!(ed.clipboard.paste().unwrap(), "hello");
+        assert_eq!(ed.tabs[0].top, scrolled_top);
+        assert!(ed.scrolled);
     }
 
     #[test]
