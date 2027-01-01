@@ -52,6 +52,10 @@ pub const SECTIONS: &[Section] = &[
                 action: "Reload file and refresh images",
             },
             Shortcut {
+                keys: "Ctrl-D (conflict)",
+                action: "Open interactive diff and merge view",
+            },
+            Shortcut {
                 keys: "Ctrl-N / Ctrl-Tab",
                 action: "Next tab (or Ctrl-PgDn)",
             },
@@ -307,11 +311,40 @@ pub const SECTIONS: &[Section] = &[
             },
         ],
     },
+    Section {
+        title: "Diff and Merge View",
+        items: &[
+            Shortcut {
+                keys: "Tab / n / Shift-Tab / p",
+                action: "Next or previous diff hunk",
+            },
+            Shortcut {
+                keys: "1-4 / ! / @",
+                action: "Pick Buffer, Disk, or Both (all: ! / @)",
+            },
+            Shortcut {
+                keys: "Click / Right-Click",
+                action: "Pick side or open 4-option hunk menu",
+            },
+            Shortcut {
+                keys: "[ / ] / f / F",
+                action: "Select or toggle collapsed folds",
+            },
+            Shortcut {
+                keys: "Enter / P / B / Esc",
+                action: "Preview, back to diff, or cancel",
+            },
+            Shortcut {
+                keys: "Ctrl-S / A",
+                action: "Apply and save, or apply to buffer",
+            },
+        ],
+    },
 ];
 
 /// Section indices placed in the left and right columns in two-column mode.
 const LEFT_COLUMN_SECTIONS: &[usize] = &[0, 1, 2];
-const RIGHT_COLUMN_SECTIONS: &[usize] = &[3, 4, 5, 6];
+const RIGHT_COLUMN_SECTIONS: &[usize] = &[3, 4, 5, 6, 7];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum HelpState {

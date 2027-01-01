@@ -9,6 +9,7 @@ use crate::merge::HunkChoice;
 use crate::merge::HunkDecision;
 use crate::merge::LayoutMode;
 use crate::merge::LineTone;
+use crate::merge::MergePreviewChrome;
 use crate::merge::MergeView;
 use crate::merge::PaneCell;
 use crate::merge::RowKind;
@@ -141,13 +142,68 @@ fn draw_footer(
         draw_reversed_bar(screen, y, width, notice, None, false, theme);
         return;
     }
-    let hints = if width >= 96 {
-        " Tab/n Next  1-4/Click Choose  Right-Click Menu  [/]/f Fold  A Apply  Ctrl-S Save  Esc \
-         Cancel"
-    } else if width >= 74 {
-        " Tab Next  1-4/Click Choose  [/]/f Fold  A Apply  Ctrl-S Save  Esc Cancel"
+    let hints = if width >= 106 {
+        " Tab/n Next  1-4/Click Choose  Right-Click Menu  [/]/f Fold  Enter Preview  A Apply  \
+         Ctrl-S Save  Esc Cancel"
+    } else if width >= 80 {
+        " 1-4/Click Choose  Right-Click Menu  f Fold  Enter Preview  A Apply  Ctrl-S Save"
     } else {
-        " 1-4 Choose  Ctrl-S Save  Esc Cancel"
+        " 1-4 Choose  Enter Preview  Ctrl-S Save  Esc Cancel"
+    };
+    draw_reversed_bar(screen, y, width, hints, None, false, theme);
+}
+
+pub(crate) fn draw_preview_header(
+    screen: &mut Screen,
+    y: u16,
+    width: u16,
+    chrome: &MergePreviewChrome<'_>,
+    theme: &Theme,
+) {
+    let left = format!(" {} -- Preview Merged Result", chrome.title);
+    let mut parts = Vec::new();
+    if chrome.counts.buffer > 0 {
+        parts.push(format!("{} Buffer", chrome.counts.buffer));
+    }
+    if chrome.counts.disk > 0 {
+        parts.push(format!("{} Disk", chrome.counts.disk));
+    }
+    if chrome.counts.both > 0 {
+        parts.push(format!("{} Both", chrome.counts.both));
+    }
+    let summary = parts.join(", ");
+    let suffix = if chrome.formatted {
+        " [formatted]"
+    } else if chrome.format_skipped {
+        " [unformatted]"
+    } else {
+        ""
+    };
+    let right = if summary.is_empty() {
+        format!(" Preview{suffix} ")
+    } else {
+        format!(" {summary}{suffix} ")
+    };
+    draw_reversed_bar(screen, y, width, &left, Some(&right), true, theme);
+}
+
+pub(crate) fn draw_preview_footer(
+    screen: &mut Screen,
+    y: u16,
+    width: u16,
+    chrome: &MergePreviewChrome<'_>,
+    theme: &Theme,
+) {
+    if let Some(notice) = chrome.notice {
+        draw_reversed_bar(screen, y, width, notice, None, false, theme);
+        return;
+    }
+    let hints = if width >= 84 {
+        " B/Esc Back to Diff  Ctrl-S Apply & Save  A Apply to Buffer  Up/Down/PgUp/PgDn Scroll"
+    } else if width >= 68 {
+        " B/Esc Back to Diff  Ctrl-S Apply & Save  A Apply to Buffer  PgUp/Dn"
+    } else {
+        " B Back  Ctrl-S Save  A Apply"
     };
     draw_reversed_bar(screen, y, width, hints, None, false, theme);
 }
@@ -729,5 +785,102 @@ mod tests {
                 .get_effects()
                 .contains(Effects::UNDERLINE)
         );
+    }
+
+    #[test]
+    fn preview_frame_renders_wysiwyg_without_raw_markdown_markers_or_cursor() {
+        use crate::layout;
+        use crate::merge::DecisionCounts;
+        use crate::merge::MergePreviewChrome;
+        use crate::render::DrawOptions;
+        use crate::render::draw_merge_preview_frame;
+        use crate::selection::Selection;
+        use crate::sidebar;
+        use crate::style::Size;
+
+        let source = "# Heading\n\nHello **bold** world.\n";
+        let rope = Rope::from(source);
+        let tree = md_syntax::DocumentTree::from_str(source, crate::markdown::md_syntax_options());
+        let view = layout::View {
+            width: 80,
+            height: 10,
+            kitty: false,
+            explicit_width: false,
+            prose: layout::ProseMode::FullWidth,
+        };
+        let sb_layout = sidebar::compute_layout(crate::config::SidebarConfig::default(), 3, 80);
+        let window =
+            view.window_with_state(&rope, &tree, 0, None, &std::collections::HashMap::new());
+        let page = view.page_with_gutter(
+            &window,
+            &tree,
+            None,
+            Selection::at(usize::MAX),
+            crate::find::Highlights::default(),
+            None,
+            None,
+            None,
+            &DEFAULT_THEME,
+            sb_layout.total_width,
+        );
+        let diff = crate::diff::diff_ropes(&Rope::from("# Heading\n\nOld text.\n"), &rope);
+        let sb_view = sidebar::build_view_without_cursor(
+            sb_layout,
+            &rope,
+            &page,
+            0,
+            10,
+            sb_layout.diff_col.map(|_| &diff),
+        );
+        assert!(sb_view.rows.iter().all(|r| !r.is_current_line));
+
+        let chrome = MergePreviewChrome {
+            title: "notes.md",
+            counts: DecisionCounts {
+                buffer: 1,
+                disk: 2,
+                both: 0,
+            },
+            formatted: true,
+            format_skipped: false,
+            notice: None,
+        };
+        let mut screen = Screen::new(80, 12);
+        let mut out = Vec::new();
+        draw_merge_preview_frame(
+            &mut screen,
+            &mut out,
+            Size::new(80, 12),
+            &page,
+            0,
+            10,
+            &chrome,
+            DrawOptions {
+                sidebar: Some(&sb_view),
+                theme: &DEFAULT_THEME,
+                ..DrawOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let header = screen_row_text(&screen, 0);
+        assert!(header.contains("notes.md -- Preview Merged Result"));
+        assert!(header.contains("1 Buffer, 2 Disk [formatted]"));
+
+        let body: String = (1..11)
+            .map(|y| screen_row_text(&screen, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Heading and bold render in WYSIWYG mode without revealing `# ` or
+        // `**`.
+        assert!(body.contains("Heading"));
+        assert!(!body.contains("# Heading"));
+        assert!(body.contains("Hello bold world."));
+        assert!(!body.contains("**bold**"));
+
+        let footer = screen_row_text(&screen, 11);
+        assert!(footer.contains("Back to Diff"));
+        assert!(footer.contains("Apply & Save"));
     }
 }

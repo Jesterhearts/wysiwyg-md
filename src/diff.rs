@@ -214,7 +214,7 @@ impl TabDiff {
         self.debounce_due = None;
         let refresh_baseline = std::mem::take(&mut self.refresh_baseline);
         Some(DiffRequest {
-            tab_id,
+            target: DiffTarget::Tab(tab_id),
             path: path.map(Path::to_path_buf),
             refresh_baseline,
             clean: document.clean_text().clone(),
@@ -231,9 +231,17 @@ impl TabDiff {
     }
 }
 
-/// Snapshot delegated to [`DiffWorker`] after the debounce timer expires.
+/// Destination for a background diff job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffTarget {
+    Tab(TabId),
+    MergePreview(u64),
+}
+
+/// Snapshot delegated to [`DiffWorker`] after the debounce timer expires or
+/// when entering Stage 2 merge preview.
 pub struct DiffRequest {
-    tab_id: TabId,
+    target: DiffTarget,
     path: Option<PathBuf>,
     refresh_baseline: bool,
     clean: Rope,
@@ -242,8 +250,8 @@ pub struct DiffRequest {
 
 /// Completed diff result returned by [`DiffWorker`].
 pub struct DiffResponse {
-    pub tab_id: TabId,
-    diff: LineDiff,
+    pub target: DiffTarget,
+    pub diff: LineDiff,
 }
 
 #[derive(Default)]
@@ -251,6 +259,7 @@ struct WorkerQueue {
     pending: VecDeque<DiffRequest>,
     ready: Vec<DiffResponse>,
     evict_tabs: Vec<TabId>,
+    preview_generation: u64,
     working: bool,
     shutdown: bool,
 }
@@ -292,14 +301,19 @@ impl WorkerHandle {
                     };
                     let response = execute_request(&mut baselines, req);
                     if let Ok(mut state) = lock.lock() {
-                        let mut evicted_current = false;
+                        let mut discarded = false;
                         for tab_id in state.evict_tabs.drain(..) {
                             baselines.remove(&tab_id);
-                            if tab_id == response.tab_id {
-                                evicted_current = true;
+                            if response.target == DiffTarget::Tab(tab_id) {
+                                discarded = true;
                             }
                         }
-                        if !state.shutdown && !evicted_current {
+                        if let DiffTarget::MergePreview(generation) = response.target
+                            && generation != state.preview_generation
+                        {
+                            discarded = true;
+                        }
+                        if !state.shutdown && !discarded {
                             state.ready.push(response);
                         }
                         state.working = false;
@@ -328,6 +342,7 @@ impl Drop for WorkerHandle {
 #[derive(Default)]
 pub struct DiffWorker {
     handle: Option<WorkerHandle>,
+    next_preview_generation: u64,
 }
 
 impl DiffWorker {
@@ -351,7 +366,7 @@ impl DiffWorker {
         if let Some(existing) = state
             .pending
             .iter_mut()
-            .find(|pending| pending.tab_id == request.tab_id)
+            .find(|pending| pending.target == request.target)
         {
             let refresh = existing.refresh_baseline || request.refresh_baseline;
             *existing = request;
@@ -360,6 +375,66 @@ impl DiffWorker {
             state.pending.push_back(request);
         }
         cvar.notify_one();
+    }
+
+    /// Queues a background buffer-vs-preview diff for Stage 2 merge preview,
+    /// replacing any queued or completed preview diff from an earlier
+    /// generation. Returns a strictly monotonic generation ID unique across
+    /// merge sessions.
+    pub fn submit_preview(
+        &mut self,
+        baseline: Rope,
+        current: Rope,
+    ) -> u64 {
+        self.next_preview_generation = self.next_preview_generation.wrapping_add(1).max(1);
+        let generation = self.next_preview_generation;
+        if self.handle.is_none() {
+            self.handle = WorkerHandle::spawn();
+        }
+        let Some(handle) = &self.handle else {
+            return generation;
+        };
+        let (lock, cvar) = &*handle.queue;
+        let Ok(mut state) = lock.lock() else {
+            return generation;
+        };
+        state.preview_generation = generation;
+        state
+            .pending
+            .retain(|req| !matches!(req.target, DiffTarget::MergePreview(_)));
+        state
+            .ready
+            .retain(|resp| !matches!(resp.target, DiffTarget::MergePreview(_)));
+        state.pending.push_back(DiffRequest {
+            target: DiffTarget::MergePreview(generation),
+            path: None,
+            refresh_baseline: false,
+            clean: baseline,
+            current,
+        });
+        cvar.notify_one();
+        generation
+    }
+
+    /// Discards any queued, in-flight, or uncollected Stage 2 merge preview
+    /// diff.
+    pub fn cancel_preview(&mut self) {
+        self.next_preview_generation = self.next_preview_generation.wrapping_add(1).max(1);
+        let invalidation = self.next_preview_generation;
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let (lock, cvar) = &*handle.queue;
+        if let Ok(mut state) = lock.lock() {
+            state.preview_generation = invalidation;
+            state
+                .pending
+                .retain(|req| !matches!(req.target, DiffTarget::MergePreview(_)));
+            state
+                .ready
+                .retain(|resp| !matches!(resp.target, DiffTarget::MergePreview(_)));
+            cvar.notify_one();
+        }
     }
 
     /// Discards queued requests, uncollected responses, and any cached Git
@@ -374,8 +449,12 @@ impl DiffWorker {
         };
         let (lock, cvar) = &*handle.queue;
         if let Ok(mut state) = lock.lock() {
-            state.pending.retain(|req| req.tab_id != tab_id);
-            state.ready.retain(|resp| resp.tab_id != tab_id);
+            state
+                .pending
+                .retain(|req| req.target != DiffTarget::Tab(tab_id));
+            state
+                .ready
+                .retain(|resp| resp.target != DiffTarget::Tab(tab_id));
             state.evict_tabs.push(tab_id);
             cvar.notify_one();
         }
@@ -417,21 +496,26 @@ fn execute_request(
     baselines: &mut HashMap<TabId, Option<Rope>>,
     req: DiffRequest,
 ) -> DiffResponse {
-    if req.refresh_baseline || !baselines.contains_key(&req.tab_id) {
-        let head = req
-            .path
-            .as_deref()
-            .and_then(load_git_head)
-            .map(|content| Rope::from(content.as_str()));
-        baselines.insert(req.tab_id, head);
-    }
-    let baseline = baselines
-        .get(&req.tab_id)
-        .and_then(Option::as_ref)
-        .unwrap_or(&req.clean);
-    let diff = diff_ropes(baseline, &req.current);
+    let diff = match req.target {
+        DiffTarget::Tab(tab_id) => {
+            if req.refresh_baseline || !baselines.contains_key(&tab_id) {
+                let head = req
+                    .path
+                    .as_deref()
+                    .and_then(load_git_head)
+                    .map(|content| Rope::from(content.as_str()));
+                baselines.insert(tab_id, head);
+            }
+            let baseline = baselines
+                .get(&tab_id)
+                .and_then(Option::as_ref)
+                .unwrap_or(&req.clean);
+            diff_ropes(baseline, &req.current)
+        }
+        DiffTarget::MergePreview(_) => diff_ropes(&req.clean, &req.current),
+    };
     DiffResponse {
-        tab_id: req.tab_id,
+        target: req.target,
         diff,
     }
 }
@@ -1279,41 +1363,57 @@ mod tests {
         {
             let mut state = queue.0.lock().unwrap();
             state.pending.push_back(DiffRequest {
-                tab_id: tab_closed,
+                target: super::DiffTarget::Tab(tab_closed),
                 path: None,
                 refresh_baseline: true,
                 clean: Rope::from("a\n"),
                 current: Rope::from("b\n"),
             });
             state.pending.push_back(DiffRequest {
-                tab_id: tab_open,
+                target: super::DiffTarget::Tab(tab_open),
                 path: None,
                 refresh_baseline: false,
                 clean: Rope::from("x\n"),
                 current: Rope::from("y\n"),
             });
             state.ready.push(DiffResponse {
-                tab_id: tab_closed,
+                target: super::DiffTarget::Tab(tab_closed),
                 diff: LineDiff::empty(1),
             });
             state.ready.push(DiffResponse {
-                tab_id: tab_open,
+                target: super::DiffTarget::Tab(tab_open),
                 diff: LineDiff::empty(1),
             });
         }
         let mut worker = DiffWorker {
             handle: Some(WorkerHandle { queue }),
+            next_preview_generation: 0,
         };
 
         worker.cancel_tab(tab_closed);
         let ready = worker.take_ready();
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].tab_id, tab_open);
+        assert_eq!(ready[0].target, super::DiffTarget::Tab(tab_open));
 
         let state = worker.handle.as_ref().unwrap().queue.0.lock().unwrap();
-        let pending_tabs: Vec<TabId> = state.pending.iter().map(|req| req.tab_id).collect();
-        assert_eq!(pending_tabs, vec![tab_open]);
+        let pending_targets: Vec<super::DiffTarget> =
+            state.pending.iter().map(|req| req.target).collect();
+        assert_eq!(pending_targets, vec![super::DiffTarget::Tab(tab_open)]);
         assert_eq!(state.evict_tabs, vec![tab_closed]);
+
+        drop(state);
+        let mut live = DiffWorker::default();
+        let gen1 = live.submit_preview(Rope::from("a\nold\n"), Rope::from("a\nnew\n"));
+        let responses = wait_for_response(&mut live);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].target, super::DiffTarget::MergePreview(gen1));
+        assert_eq!(responses[0].diff.mark_at(0), None);
+        assert_eq!(responses[0].diff.mark_at(1), Some(DiffMark::Modified));
+
+        live.cancel_preview();
+        let gen2 = live.submit_preview(Rope::from("x\n"), Rope::from("y\n"));
+        assert!(gen2 > gen1);
+        let _ = wait_for_response(&mut live);
     }
 
     #[test]

@@ -385,7 +385,7 @@ impl Editor {
             return false;
         }
         if self.merge.is_some() {
-            self.dispatch_merge_editor(&input, view.width, screen_height, was_scrolled);
+            self.dispatch_merge_editor(&input, &ctx);
             return false;
         }
         if self.palette.is_open() {
@@ -1081,10 +1081,42 @@ impl Editor {
     fn dispatch_merge_editor(
         &mut self,
         input: &Event,
-        width: u16,
-        screen_height: u16,
-        was_scrolled: bool,
+        ctx: &DispatchContext<'_>,
     ) {
+        let width = ctx.view.width;
+        let screen_height = ctx.screen_height;
+        let was_scrolled = ctx.was_scrolled;
+        if self
+            .merge
+            .as_ref()
+            .is_some_and(crate::merge::MergeEditor::is_preview)
+        {
+            let (header_rows, body_height) = crate::merge::preview_chrome_heights(screen_height);
+            let action = match input {
+                Event::Key(k) => self
+                    .merge
+                    .as_mut()
+                    .map_or(crate::merge::MergeAction::Stay, |m| {
+                        m.handle_preview_key(*k, ctx.page, ctx.top, body_height)
+                    }),
+                Event::Mouse(m) => {
+                    self.merge
+                        .as_mut()
+                        .map_or(crate::merge::MergeAction::Stay, |merge| {
+                            merge.handle_preview_mouse(
+                                *m,
+                                ctx.page,
+                                ctx.top,
+                                header_rows,
+                                body_height,
+                            )
+                        })
+                }
+                _ => crate::merge::MergeAction::Stay,
+            };
+            self.apply_merge_action(action, width, screen_height, was_scrolled);
+            return;
+        }
         if self.context_menu.is_open()
             && self.dispatch_merge_context_menu(input, width, screen_height, was_scrolled)
         {

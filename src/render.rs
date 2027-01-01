@@ -12,6 +12,7 @@ use crate::layout::BreakHighlight;
 use crate::layout::DetailsRow;
 use crate::layout::Glyph;
 use crate::layout::Page;
+use crate::merge::MergePreviewChrome;
 use crate::merge::MergeView;
 use crate::palette::PaletteView;
 use crate::sidebar::SidebarView;
@@ -158,6 +159,24 @@ pub fn draw_merge_diff(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn draw_merge_preview(
+    screen: &mut Screen,
+    size: Size,
+    page: &Page,
+    top: usize,
+    height: u16,
+    chrome: &MergePreviewChrome<'_>,
+    options: DrawOptions<'_>,
+    images: Option<&mut ImageStore>,
+) -> io::Result<()> {
+    write_sync_update(&mut io::stdout(), |out| {
+        draw_merge_preview_frame(
+            screen, out, size, page, top, height, chrome, options, images,
+        )
+    })
+}
+
 fn prepare_frame(
     out: &mut impl Write,
     size: Size,
@@ -240,6 +259,88 @@ pub(crate) fn draw_merge_diff_frame(
         context_menu::draw_context_menu(screen, menu, theme);
     }
     flush_screen(screen, out)?;
+    out.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_merge_preview_frame(
+    screen: &mut Screen,
+    out: &mut impl Write,
+    size: Size,
+    page: &Page,
+    top: usize,
+    height: u16,
+    chrome: &MergePreviewChrome<'_>,
+    options: DrawOptions<'_>,
+    mut images: Option<&mut ImageStore>,
+) -> io::Result<()> {
+    let header_rows: u16 = if size.height >= 2 { 1 } else { 0 };
+    let footer_rows: u16 = if size.height >= 1 { 1 } else { 0 };
+    let min_clear_rows = header_rows
+        .saturating_add(height)
+        .saturating_add(footer_rows);
+    let theme = options.theme;
+    prepare_frame(
+        out,
+        size,
+        min_clear_rows,
+        options.kitty_graphics,
+        options.clear_kitty_graphics,
+        images.as_deref_mut(),
+    )?;
+    screen.resize_and_clear_with_style(size.width, size.height, theme.base_style());
+    if header_rows > 0 && size.width > 0 {
+        merge::draw_preview_header(screen, 0, size.width, chrome, theme);
+    }
+    if height > 0 {
+        paint_page_body(
+            screen,
+            page,
+            top,
+            height,
+            header_rows,
+            options.sidebar,
+            options.curly_underlines,
+            theme,
+        );
+    }
+    if let Some(bottom_y) = size.height.checked_sub(1)
+        && size.width > 0
+    {
+        merge::draw_preview_footer(screen, bottom_y, size.width, chrome, theme);
+    }
+    flush_screen(screen, out)?;
+    if height > 0 {
+        for (_, y, row) in page.visible(top, height) {
+            let y = y + header_rows;
+            if row.scale > 1 {
+                scaled_excluding(out, row, y, options.curly_underlines, None, theme)?;
+            } else if y < size.height {
+                unscaled_osc66_excluding(
+                    out,
+                    row,
+                    y,
+                    size.width,
+                    options.curly_underlines,
+                    None,
+                    theme,
+                )?;
+            }
+        }
+        if options.kitty_graphics
+            && let Some(store) = images
+        {
+            let placements = collect_kitty_placements_excluding(
+                page,
+                top,
+                height,
+                header_rows,
+                None,
+                options.placement_mode,
+            );
+            emit_kitty_placements(out, &placements, store)?;
+        }
+    }
     out.flush()
 }
 
@@ -495,11 +596,65 @@ fn paint_body(
     {
         screen.set_string(x, 0, ">", theme.tab_bar_style().bold());
     }
+    paint_page_body(
+        screen,
+        page,
+        top,
+        height,
+        bar.height(),
+        sidebar_view,
+        curly_underlines,
+        theme,
+    );
+    let Some(bottom_y) = area_height.checked_sub(1) else {
+        return;
+    };
+    match footer {
+        Footer::Status(status) => {
+            let safe: String = status.chars().filter(|c| !c.is_control()).collect();
+            let style = theme.status_bar_style();
+            screen.fill_row(bottom_y, style);
+            screen.set_stringn(0, bottom_y, &safe, usize::from(area_width), style);
+        }
+        Footer::Find(find) => {
+            if let Some(replace_line) = &find.replace_line {
+                if area_height >= 2 {
+                    screen.set_line(0, area_height - 2, &find.line, area_width);
+                    screen.set_line(0, bottom_y, replace_line, area_width);
+                } else if find.cursor_on_replace {
+                    screen.set_line(0, bottom_y, replace_line, area_width);
+                } else {
+                    screen.set_line(0, bottom_y, &find.line, area_width);
+                }
+            } else {
+                screen.set_line(0, bottom_y, &find.line, area_width);
+            }
+        }
+        Footer::Save(save) => {
+            screen.set_line(0, bottom_y, &save.line, area_width);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_page_body(
+    screen: &mut Screen,
+    page: &Page,
+    top: usize,
+    height: u16,
+    top_offset: u16,
+    sidebar_view: Option<&SidebarView>,
+    curly_underlines: bool,
+    theme: &Theme,
+) {
+    let area_width = screen.width();
+    let area_height = screen.height();
+    let base = theme.base_style();
     if let Some(sidebar_view) = sidebar_view {
-        sidebar::draw_sidebar(screen, bar.height(), height, sidebar_view, theme);
+        sidebar::draw_sidebar(screen, top_offset, height, sidebar_view, theme);
     }
     for (_, y, row) in page.visible(top, height) {
-        let y = y + bar.height();
+        let y = y + top_offset;
         if let Some((x, kind)) = row.break_highlight
             && x < area_width
             && y < area_height
@@ -561,34 +716,6 @@ fn paint_body(
                     screen.set_string(inline.x + vis - 1, y, "▐", marker_style);
                 }
             }
-        }
-    }
-    let Some(bottom_y) = area_height.checked_sub(1) else {
-        return;
-    };
-    match footer {
-        Footer::Status(status) => {
-            let safe: String = status.chars().filter(|c| !c.is_control()).collect();
-            let style = theme.status_bar_style();
-            screen.fill_row(bottom_y, style);
-            screen.set_stringn(0, bottom_y, &safe, usize::from(area_width), style);
-        }
-        Footer::Find(find) => {
-            if let Some(replace_line) = &find.replace_line {
-                if area_height >= 2 {
-                    screen.set_line(0, area_height - 2, &find.line, area_width);
-                    screen.set_line(0, bottom_y, replace_line, area_width);
-                } else if find.cursor_on_replace {
-                    screen.set_line(0, bottom_y, replace_line, area_width);
-                } else {
-                    screen.set_line(0, bottom_y, &find.line, area_width);
-                }
-            } else {
-                screen.set_line(0, bottom_y, &find.line, area_width);
-            }
-        }
-        Footer::Save(save) => {
-            screen.set_line(0, bottom_y, &save.line, area_width);
         }
     }
 }

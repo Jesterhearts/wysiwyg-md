@@ -189,10 +189,10 @@ mod tests {
         );
         assert!(buf[(1, 1)].style.get_effects().contains(Effects::BOLD));
 
-        // Wide 120x55 terminal renders two-column separator and "All"
+        // Wide 120x64 terminal renders two-column separator and "All"
         // indicator.
-        let wide_view = pane.view(120, 55);
-        let mut wide_buf = Screen::new(120, 55);
+        let wide_view = pane.view(120, 64);
+        let mut wide_buf = Screen::new(120, 64);
         super::draw_help_pane(&mut wide_buf, &wide_view, &theme);
         let wide_header: String = (0..120).map(|x| wide_buf[(x, 0)].symbol()).collect();
         assert!(wide_header.contains("All"));

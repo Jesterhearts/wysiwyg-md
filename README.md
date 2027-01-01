@@ -227,6 +227,20 @@ renders equation text to match.
   **Config: Theme Background** in the Ctrl-P command palette to change themes for the current
   session.
 - **Undo and redo**: Press Ctrl-Z to undo and Ctrl-Y (or Ctrl-Shift-Z) to redo.
+- **Interactive diff and merge**: When a file changes on disk while open, press Ctrl-D at the save
+  conflict prompt (or run **File: Diff Against Disk** from the Ctrl-P command palette at any time)
+  to open a two-stage merge view:
+  - **Stage 1 (Diff and merge)**: Shows buffer and disk side by side (or unified below 80 columns)
+    with added and removed row tinting, word-level intraline highlights, and collapsible unchanged
+    sections. Every hunk starts undecided so nothing is applied until you review it. Press `1`-`4`
+    (or `!`/`@` for all hunks), left-click a side to pick Buffer or Disk, or right-click a hunk to
+    open a 4-option menu (`Buffer`, `Disk`, `Both (Buffer First)`, `Both (Disk First)`). Click a
+    collapsed section bar (or press `[`/`]` and `f`/`F`) to expand or collapse unchanged lines.
+  - **Stage 2 (Rendered preview)**: Once all hunks are decided, press Enter or `P` to inspect the
+    merged document in full WYSIWYG mode (including headings, images, math, collapsible `<details>`
+    and frontmatter, sidebar diff indicators, and `format_on_save` formatting when enabled). Press
+    `B`, Backspace, or Esc to return to the diff with your decisions and folds intact, Ctrl-S to
+    apply and save, or `A` to apply the merge to the buffer as a single undoable edit.
 - **Shortcut help**: Press F1 at any time to open the keyboard shortcut cheat sheet. Scroll with the
   arrow keys, Page Up and Page Down, Home and End, or the mouse wheel, and press F1, Esc, or `q` to
   close it.

@@ -78,6 +78,14 @@ impl HunkDecision {
     }
 }
 
+/// Summary counts of decided hunks shown in the Stage 2 preview header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecisionCounts {
+    pub buffer: usize,
+    pub disk: usize,
+    pub both: usize,
+}
+
 /// Visual classification for one text run inside a diff pane cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellSpanKind {
@@ -173,6 +181,19 @@ impl MergeModel {
 
     pub fn undecided_count(&self) -> usize {
         self.decisions.iter().filter(|d| !d.is_decided()).count()
+    }
+
+    pub fn decision_counts(&self) -> DecisionCounts {
+        let mut counts = DecisionCounts::default();
+        for decision in &self.decisions {
+            match decision.choice() {
+                Some(HunkChoice::Buffer) => counts.buffer += 1,
+                Some(HunkChoice::Disk) => counts.disk += 1,
+                Some(HunkChoice::BothBufferFirst | HunkChoice::BothDiskFirst) => counts.both += 1,
+                None => {}
+            }
+        }
+        counts
     }
 
     pub fn decision(

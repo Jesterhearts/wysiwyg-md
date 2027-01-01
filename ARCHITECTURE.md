@@ -135,7 +135,11 @@ Key invariants:
   Consistent with `md-edit`'s 80x24 minimum terminal size and reasonable-document posture, the merge
   view renders side by side at `>= 80` columns (degrading gracefully below 80) and visualizes tabs,
   trailing spaces, control characters, and UTF-8 BOM (`\u{FEFF}`) with distinct marker styling
-  rather than escaping arbitrary invisible Unicode codepoints.
+  rather than escaping arbitrary invisible Unicode codepoints. Stage 2 (`MergeStage::Preview`)
+  reuses `md-edit`'s standard WYSIWYG layout, background sidebar diff (`md-edit-diff`, skipped when
+  sidebar diff markers are disabled), and Kitty graphics/text-sizing pipeline with
+  `Selection::at(usize::MAX)` so the candidate renders read-only without cursor syntax reveal and
+  shows the exact bytes (including `format_on_save`) that saving will write.
 
 ## Placing New Code
 

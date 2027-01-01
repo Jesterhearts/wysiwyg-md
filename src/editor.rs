@@ -285,19 +285,28 @@ impl Editor {
         screen_width: u16,
         screen_height: u16,
     ) -> Option<context_menu::ContextMenuView> {
-        (!self.help.is_open() && !self.palette.is_open())
-            .then(|| self.context_menu.view(screen_width, screen_height))
-            .flatten()
+        (!self.help.is_open()
+            && !self.palette.is_open()
+            && !self
+                .merge
+                .as_ref()
+                .is_some_and(merge::MergeEditor::is_preview))
+        .then(|| self.context_menu.view(screen_width, screen_height))
+        .flatten()
     }
 
     pub(crate) fn sidebar_layout(
         &self,
         screen_width: u16,
     ) -> sidebar::SidebarLayout {
-        let total_lines = self
-            .tabs
-            .get(self.active)
-            .map_or(1, |tab| sidebar::total_source_lines(&tab.document.text));
+        let total_lines =
+            if let Some(preview) = self.merge.as_ref().and_then(merge::MergeEditor::preview) {
+                sidebar::total_source_lines(&preview.rope)
+            } else {
+                self.tabs
+                    .get(self.active)
+                    .map_or(1, |tab| sidebar::total_source_lines(&tab.document.text))
+            };
         sidebar::compute_layout(self.sidebar, total_lines, screen_width)
     }
 
@@ -308,6 +317,18 @@ impl Editor {
         screen_width: u16,
         body_height: u16,
     ) -> sidebar::SidebarView {
+        if let Some(preview) = self.merge.as_ref().and_then(merge::MergeEditor::preview) {
+            let layout = self.sidebar_layout(screen_width);
+            let diff = layout.diff_col.map(|_| &preview.diff);
+            return sidebar::build_view_without_cursor(
+                layout,
+                &preview.rope,
+                page,
+                top,
+                body_height,
+                diff,
+            );
+        }
         let layout = self.sidebar_layout(screen_width);
         let Some(tab) = self.tabs.get(self.active) else {
             return sidebar::SidebarView::default();
@@ -326,8 +347,17 @@ impl Editor {
 
     pub(crate) fn apply_finished_diffs(&mut self) {
         for response in self.diffs.take_ready() {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == response.tab_id) {
-                tab.diff.apply_response(response);
+            match response.target {
+                diff::DiffTarget::Tab(tab_id) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.diff.apply_response(response);
+                    }
+                }
+                diff::DiffTarget::MergePreview(generation) => {
+                    if let Some(merge) = &mut self.merge {
+                        merge.apply_preview_diff(generation, response.diff);
+                    }
+                }
             }
         }
     }
@@ -1121,14 +1151,54 @@ impl Editor {
                     self.context_menu.close();
                 }
             }
+            merge::MergeAction::EnterPreview { merged_text } => {
+                self.context_menu.close();
+                let Some(tab_newline) = self.merge.as_ref().map(merge::MergeEditor::tab_newline)
+                else {
+                    return;
+                };
+                let mut format_skipped = None;
+                let (preview_text, formatted) = if self.format.on_save {
+                    match crate::format::format_markdown_with_newline(
+                        &merged_text,
+                        self.format.width,
+                        tab_newline,
+                    ) {
+                        Ok(formatted_text) => {
+                            let changed = formatted_text != merged_text;
+                            (formatted_text, changed)
+                        }
+                        Err(err) => {
+                            format_skipped = Some(err);
+                            (merged_text, false)
+                        }
+                    }
+                } else {
+                    (merged_text, false)
+                };
+                if let Some(merge) = &mut self.merge {
+                    let (buffer_rope, preview_rope) =
+                        merge.enter_preview(preview_text, formatted, format_skipped);
+                    if self.sidebar.enabled && self.sidebar.diff {
+                        let generation = self.diffs.submit_preview(buffer_rope, preview_rope);
+                        merge.set_preview_diff_generation(generation);
+                    }
+                }
+            }
+            merge::MergeAction::ExitPreview => {
+                self.context_menu.close();
+                self.diffs.cancel_preview();
+            }
             merge::MergeAction::Cancel => {
                 self.context_menu.close();
+                self.diffs.cancel_preview();
                 self.merge = None;
                 self.restore_scroll(was_scrolled);
                 self.set_message(" Merge cancelled");
             }
             merge::MergeAction::ApplyToBuffer { text } => {
                 self.context_menu.close();
+                self.diffs.cancel_preview();
                 let Some((merge_tab_id, merge_path, reviewed_disk)) =
                     self.merge.as_ref().map(|m| {
                         (
@@ -1177,12 +1247,14 @@ impl Editor {
                 text,
                 path,
                 confirmed_disk,
+                format_status,
             } => {
                 self.context_menu.close();
                 let Some(merge_tab_id) = self.merge.as_ref().map(merge::MergeEditor::tab_id) else {
                     return;
                 };
                 let Some(active) = self.tabs.iter().position(|t| t.id == merge_tab_id) else {
+                    self.diffs.cancel_preview();
                     self.merge = None;
                     return;
                 };
@@ -1196,25 +1268,29 @@ impl Editor {
                     }
                     return;
                 };
-                let tab_newline = self.tabs[active].newline;
-                let mut format_skipped = None;
-                let (save_text, formatted) = if self.format.on_save {
-                    match crate::format::format_markdown_with_newline(
-                        &text,
-                        self.format.width,
-                        tab_newline,
-                    ) {
-                        Ok(formatted_text) => {
-                            let changed = formatted_text != text;
-                            (formatted_text, changed)
-                        }
-                        Err(err) => {
-                            format_skipped = Some(err);
-                            (text, false)
+                let (save_text, formatted, format_skipped) = match format_status {
+                    merge::MergeFormatStatus::Prepared {
+                        formatted,
+                        format_skipped,
+                    } => (text, formatted, format_skipped),
+                    merge::MergeFormatStatus::Pending => {
+                        let tab_newline = self.tabs[active].newline;
+                        if self.format.on_save {
+                            match crate::format::format_markdown_with_newline(
+                                &text,
+                                self.format.width,
+                                tab_newline,
+                            ) {
+                                Ok(formatted_text) => {
+                                    let changed = formatted_text != text;
+                                    (formatted_text, changed, None)
+                                }
+                                Err(err) => (text, false, Some(err)),
+                            }
+                        } else {
+                            (text, false, None)
                         }
                     }
-                } else {
-                    (text, false)
                 };
                 let candidate = crop::Rope::from(save_text.as_str());
                 let outcome = self.tabs[active].document.save_matching_disk(
@@ -1229,6 +1305,7 @@ impl Editor {
                         if is_new_target {
                             self.attach_tab_path(active, path.clone());
                         }
+                        self.diffs.cancel_preview();
                         self.merge = None;
                         self.snap_to_cursor();
                         self.set_message(if formatted {
@@ -1244,10 +1321,14 @@ impl Editor {
                     }
                     Ok(SaveOutcome::Conflict(_)) => {
                         if let Some(merge) = &mut self.merge {
-                            merge.set_notice(
-                                " Disk file changed or was removed! Press A to apply to buffer, \
-                                 or Esc to cancel.",
-                            );
+                            let notice = if merge.is_preview() {
+                                " Disk file changed or was removed! Press A to apply to buffer, B \
+                                 for diff, or Esc."
+                            } else {
+                                " Disk file changed or was removed! Press A to apply to buffer, or \
+                                 Esc to cancel."
+                            };
+                            merge.set_notice(notice);
                         }
                     }
                     Err(e) => {
@@ -1681,8 +1762,15 @@ impl Editor {
             height,
             &self.color_theme,
         );
-        let body_height =
-            height.saturating_sub(self.footer_height(height, bar.height()) + bar.height());
+        let preview_mode = self
+            .merge
+            .as_ref()
+            .is_some_and(merge::MergeEditor::is_preview);
+        let body_height = if preview_mode {
+            merge::preview_chrome_heights(height).1
+        } else {
+            height.saturating_sub(self.footer_height(height, bar.height()) + bar.height())
+        };
         let view = layout::View {
             width,
             height: body_height,
@@ -1693,9 +1781,57 @@ impl Editor {
         let sidebar_layout = self.sidebar_layout(width);
         let window;
         let mut page;
-        let top;
         let dragging = self.is_dragging();
-        {
+        let top = if preview_mode {
+            let merge = self.merge.as_mut().expect("preview merge");
+            let base_dir = merge.target_path().parent().map(Path::to_path_buf);
+            let preview = merge.preview_mut().expect("preview document");
+            window = view.window_with_state(
+                &preview.rope,
+                &preview.tree,
+                preview.scroll.focus_offset(preview.rope.byte_len()),
+                None,
+                &preview.details_open,
+            );
+            let mut img_ctx = layout::ImageContext {
+                store: &mut self.images,
+                base_dir: base_dir.as_deref(),
+                cell: self.cell,
+                revealed_inline: None,
+                stable_preview: None,
+                kitty_graphics: self.kitty_graphics,
+                theme: self.theme,
+            };
+            let details_ctx = layout::DetailsContext {
+                open: &preview.details_open,
+                revealed: None,
+            };
+            page = view.page_with_gutter(
+                &window,
+                &preview.tree,
+                Some(&self.syntax),
+                Selection::at(usize::MAX),
+                find::Highlights::default(),
+                Some(&mut img_ctx),
+                Some(&details_ctx),
+                None,
+                &self.color_theme,
+                sidebar_layout.total_width,
+            );
+            let mut resolved = match preview.scroll {
+                merge::PreviewScroll::At(anchor) => page.resolve(anchor),
+                merge::PreviewScroll::ToEnd if !page.rows.is_empty() => {
+                    page.first_visible_above(page.rows.len() - 1, body_height)
+                }
+                merge::PreviewScroll::ToEnd => 0,
+            };
+            if page.start + page.source.len() == preview.rope.byte_len() && !page.rows.is_empty() {
+                resolved = resolved.min(page.first_visible_above(page.rows.len() - 1, body_height));
+            }
+            page.prepare_visible_images(&mut self.images, resolved, body_height);
+            preview.scroll = merge::PreviewScroll::At(page.wrap_anchor(resolved));
+            resolved
+        } else {
             let tab = &mut self.tabs[self.active];
             let tree = tab.document.tree();
             let focus = if self.follow {
@@ -1749,8 +1885,8 @@ impl Editor {
             page.prepare_visible_images(&mut self.images, resolved, body_height);
             sync_tab_image_state(tab, &page);
             tab.top = page.anchor(resolved);
-            top = resolved;
-        }
+            resolved
+        };
         let quit = self.dispatch(input, &bar, view, sidebar_layout, height, page, top, now);
         self.images.set_gesture_frozen(self.is_dragging());
         quit
@@ -1868,9 +2004,17 @@ where
         current_size.height,
         &editor.color_theme,
     );
-    let height = current_size
-        .height
-        .saturating_sub(editor.footer_height(current_size.height, bar.height()) + bar.height());
+    let preview_mode = editor
+        .merge
+        .as_ref()
+        .is_some_and(merge::MergeEditor::is_preview);
+    let height = if preview_mode {
+        merge::preview_chrome_heights(current_size.height).1
+    } else {
+        current_size
+            .height
+            .saturating_sub(editor.footer_height(current_size.height, bar.height()) + bar.height())
+    };
     let view = layout::View {
         width: current_size.width,
         height,
@@ -1881,8 +2025,56 @@ where
     let sidebar_layout = editor.sidebar_layout(current_size.width);
     let window;
     let mut page;
-    let top;
-    {
+    let top = if preview_mode {
+        let merge = editor.merge.as_mut().expect("preview merge");
+        let base_dir = merge.target_path().parent().map(Path::to_path_buf);
+        let preview = merge.preview_mut().expect("preview document");
+        window = view.window_with_state(
+            &preview.rope,
+            &preview.tree,
+            preview.scroll.focus_offset(preview.rope.byte_len()),
+            None,
+            &preview.details_open,
+        );
+        let mut img_ctx = layout::ImageContext {
+            store: &mut editor.images,
+            base_dir: base_dir.as_deref(),
+            cell: editor.cell,
+            revealed_inline: None,
+            stable_preview: None,
+            kitty_graphics: editor.kitty_graphics,
+            theme: editor.theme,
+        };
+        let details_ctx = layout::DetailsContext {
+            open: &preview.details_open,
+            revealed: None,
+        };
+        page = view.page_with_gutter(
+            &window,
+            &preview.tree,
+            Some(&editor.syntax),
+            Selection::at(usize::MAX),
+            find::Highlights::default(),
+            Some(&mut img_ctx),
+            Some(&details_ctx),
+            None,
+            &editor.color_theme,
+            sidebar_layout.total_width,
+        );
+        let mut resolved = match preview.scroll {
+            merge::PreviewScroll::At(anchor) => page.resolve(anchor),
+            merge::PreviewScroll::ToEnd if !page.rows.is_empty() => {
+                page.first_visible_above(page.rows.len() - 1, height)
+            }
+            merge::PreviewScroll::ToEnd => 0,
+        };
+        if page.start + page.source.len() == preview.rope.byte_len() && !page.rows.is_empty() {
+            resolved = resolved.min(page.first_visible_above(page.rows.len() - 1, height));
+        }
+        page.prepare_visible_images(&mut editor.images, resolved, height);
+        preview.scroll = merge::PreviewScroll::At(page.wrap_anchor(resolved));
+        resolved
+    } else {
         let dragging = editor.is_dragging();
         let tab = &mut editor.tabs[editor.active];
         let tree = tab.document.tree();
@@ -1937,8 +2129,8 @@ where
         page.prepare_visible_images(&mut editor.images, resolved, height);
         sync_tab_image_state(tab, &page);
         tab.top = page.anchor(resolved);
-        top = resolved;
-    }
+        resolved
+    };
     if editor.status.deadline().is_some() {
         editor.status.expire(now_fn());
     }
@@ -2089,17 +2281,35 @@ pub fn edit(
                         color_theme,
                     )
                 } else if let Some(merge_editor) = &mut editor.merge {
-                    let merge_view = merge_editor.view(draw_size.width, draw_size.height);
-                    render::draw_merge_diff(
-                        &mut screen,
-                        draw_size,
-                        &merge_view,
-                        context_menu.as_ref(),
-                        kitty_graphics,
-                        clear_kitty_graphics,
-                        kitty_graphics.then_some(&mut editor.images),
-                        color_theme,
-                    )
+                    if let Some(chrome) = merge_editor.preview_chrome() {
+                        let preview_options = render::DrawOptions {
+                            context_menu: None,
+                            palette: None,
+                            ..draw_options
+                        };
+                        render::draw_merge_preview(
+                            &mut screen,
+                            draw_size,
+                            page,
+                            top,
+                            height,
+                            &chrome,
+                            preview_options,
+                            kitty_graphics.then_some(&mut editor.images),
+                        )
+                    } else {
+                        let merge_view = merge_editor.view(draw_size.width, draw_size.height);
+                        render::draw_merge_diff(
+                            &mut screen,
+                            draw_size,
+                            &merge_view,
+                            context_menu.as_ref(),
+                            kitty_graphics,
+                            clear_kitty_graphics,
+                            kitty_graphics.then_some(&mut editor.images),
+                            color_theme,
+                        )
+                    }
                 } else if editor.save_as.is_open() {
                     let save_bar =
                         render::SaveBar::new_with_theme(&editor.save_as.view(), width, color_theme);
@@ -4329,5 +4539,129 @@ mod tests {
         let expected = "a\nbuf1\nb\ndisk2\nbuf2\nc\n";
         assert_eq!(editor.tabs[0].document.source(), expected);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn merge_stage2_preview_formats_preserves_diff_state_toggles_details_and_saves_exact_bytes() {
+        use super::Editor;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.md");
+        let base =
+            "# Title\n\n<details>\n<summary>Notes</summary>\n\nhidden body\n</details>\n\nold\n";
+        std::fs::write(&path, base).unwrap();
+
+        let mut editor = Editor::new(
+            vec![Tab::new(path.clone(), Document::new(base.into()))],
+            false,
+        );
+        editor.format.on_save = true;
+        // Disk replaces `old` with an unformatted `* item` bullet so
+        // `format_on_save` normalizes it to `- item` in Stage 2 preview.
+        let disk = base.replace("old\n", "*   disk item\n");
+        std::fs::write(&path, &disk).unwrap();
+
+        let t0 = Instant::now();
+        editor.open_diff_against_disk();
+        assert!(editor.merge.is_some());
+
+        // Enter is blocked while hunk 0 is still undecided.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(!editor.merge.as_ref().unwrap().is_preview());
+
+        // Pick Disk and enter Stage 2 preview via Enter.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        let merge = editor.merge.as_ref().unwrap();
+        assert!(merge.is_preview());
+        let preview = merge.preview().unwrap();
+        assert!(preview.formatted);
+        assert!(preview.text.contains("- disk item\n"));
+        assert!(!preview.text.contains("*   disk item"));
+        let previewed_bytes = preview.text.clone();
+
+        // Click the `<details>` summary row (row 0 = header, row 1 = `# Title`,
+        // row 2 = blank, row 3 = `> Notes`) to expand it in preview without
+        // mutating the underlying tab's `details_open`.
+        let sb_w = editor.sidebar_layout(100).total_width;
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sb_w + 2,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            100,
+            24,
+            t0,
+        );
+        assert!(
+            !editor
+                .merge
+                .as_ref()
+                .unwrap()
+                .preview()
+                .unwrap()
+                .details_open
+                .is_empty()
+        );
+        assert!(editor.tabs[0].details_open.is_empty());
+
+        // Press B to return to Stage 1 diff; decisions are preserved.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(!editor.merge.as_ref().unwrap().is_preview());
+
+        // Re-enter preview via `P`. Pressing Enter in Stage 2 must not
+        // accidentally save (guards against Enter key repeats from Stage 1);
+        // Ctrl-S writes the exact previewed bytes.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.as_ref().unwrap().is_preview());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.as_ref().unwrap().is_preview());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            100,
+            24,
+            t0,
+        );
+        assert!(editor.merge.is_none());
+        assert_eq!(editor.tabs[0].document.source(), previewed_bytes);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), previewed_bytes);
+        assert!(editor.status().contains("Merged, formatted, and saved"));
     }
 }

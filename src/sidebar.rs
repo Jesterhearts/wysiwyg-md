@@ -133,11 +133,44 @@ pub fn build_view(
     body_height: u16,
     line_diff: Option<&LineDiff>,
 ) -> SidebarView {
+    build_view_inner(
+        layout,
+        text,
+        Some(cursor),
+        page,
+        top,
+        body_height,
+        line_diff,
+    )
+}
+
+/// Projects the visible rows of a read-only preview `page` into a
+/// [`SidebarView`] without highlighting any line as the active cursor line.
+pub fn build_view_without_cursor(
+    layout: SidebarLayout,
+    text: &Rope,
+    page: &Page<'_>,
+    top: usize,
+    body_height: u16,
+    line_diff: Option<&LineDiff>,
+) -> SidebarView {
+    build_view_inner(layout, text, None, page, top, body_height, line_diff)
+}
+
+fn build_view_inner(
+    layout: SidebarLayout,
+    text: &Rope,
+    cursor: Option<usize>,
+    page: &Page<'_>,
+    top: usize,
+    body_height: u16,
+    line_diff: Option<&LineDiff>,
+) -> SidebarView {
     if layout.total_width == 0 || body_height == 0 {
         return SidebarView::default();
     }
     let max_byte = text.byte_len();
-    let cursor_line = text.line_of_byte(cursor.min(max_byte));
+    let cursor_line = cursor.map(|c| text.line_of_byte(c.min(max_byte)));
     let window_start_line = text.line_of_byte(page.start.min(max_byte));
     let window_end_byte = (page.start + page.source.len()).min(max_byte);
     let window_last_line = if window_end_byte == max_byte {
@@ -167,7 +200,7 @@ pub fn build_view(
                 });
                 (
                     Some(start_line + 1),
-                    (start_line..=end_line).contains(&cursor_line),
+                    cursor_line.is_some_and(|line| (start_line..=end_line).contains(&line)),
                     diff,
                 )
             }
