@@ -7,6 +7,7 @@ use super::ColumnLayout;
 use super::DetailsContext;
 use super::Glyph;
 use super::GlyphText;
+use super::HiddenContainerStop;
 use super::ImageContext;
 use super::ImageLabelKind;
 use super::InlineImageSpan;
@@ -28,6 +29,7 @@ use super::table;
 use crate::find::Highlights;
 use crate::markdown;
 use crate::markdown::Formats;
+use crate::markdown::HiddenLineKind;
 use crate::markdown::HtmlAlign;
 use crate::markdown::SyntaxCache;
 use crate::markdown::Visibility;
@@ -645,6 +647,7 @@ struct LayoutContext<'a> {
 struct LayoutOutput<'a> {
     rows: Vec<Row<'a>>,
     groups: Vec<(usize, usize)>,
+    hidden_container_stops: Vec<HiddenContainerStop>,
     caret: (usize, u16),
     active_match_rows: Option<(usize, usize)>,
     active_preview_rows: Option<(usize, usize)>,
@@ -706,11 +709,19 @@ fn layout_details<'a>(
 
 fn layout_hidden_line<'a>(
     range: Range<usize>,
+    kind: HiddenLineKind,
     ends_with_newline: bool,
     at_eof: bool,
     ctx: &LayoutContext<'_>,
     out: &mut LayoutOutput<'a>,
 ) {
+    if let HiddenLineKind::HtmlContainer { content_end } = kind {
+        out.hidden_container_stops.push(HiddenContainerStop {
+            row_slot: out.rows.len(),
+            start: range.start,
+            content_end,
+        });
+    }
     if ends_with_newline {
         if range.start <= ctx.cursor && ctx.cursor < range.end {
             out.caret = out.rows.last().map_or((0, ctx.cols.prose_margin), |r| {
@@ -1220,9 +1231,13 @@ pub(super) fn rows<'a>(
         drag_reveal_active: selection.drag_reveal.is_some(),
         tree,
     };
+    let leading_reveal_content_start = (window.start == 0 && selection.drag_reveal.is_none())
+        .then_some(markdown.leading_reveal_content_start)
+        .flatten();
     let mut out = LayoutOutput {
         rows: Vec::new(),
         groups: vec![(window.start, 0)],
+        hidden_container_stops: Vec::new(),
         caret: (0, 0),
         active_match_rows: None,
         active_preview_rows: None,
@@ -1241,9 +1256,10 @@ pub(super) fn rows<'a>(
             } => layout_details(range, row, newline, &ctx, &mut out),
             LayoutBlock::HiddenLine {
                 range,
+                kind,
                 ends_with_newline,
                 at_eof,
-            } => layout_hidden_line(range, ends_with_newline, at_eof, &ctx, &mut out),
+            } => layout_hidden_line(range, kind, ends_with_newline, at_eof, &ctx, &mut out),
             LayoutBlock::ReflowedTable {
                 range,
                 table,
@@ -1279,7 +1295,11 @@ pub(super) fn rows<'a>(
         caret: out.caret,
         active_match_rows: out.active_match_rows,
         active_preview_rows: out.active_preview_rows,
+        leading_reveal_content_start,
         revealed_details_headers,
+        hidden_container_stops: out.hidden_container_stops,
+        prose_margin: cols.prose_margin,
+        explicit_width: view.explicit_width,
         links,
         tasks,
         image_hits,
@@ -3073,16 +3093,36 @@ mod tests {
         assert_eq!(row_texts(&revealed)[0], "<p align=\"center\">Hello</p>");
         assert_eq!(revealed.rows[0].x, (40 - 27) / 2);
 
-        // Multi-line `<p align="center">` hides standalone wrapper tag lines
-        // when editing inner content and reveals them when cursor moves onto
-        // the opening or closing line.
+        // Multi-line `<p align="center">` starting at row 0 hides wrapper tags
+        // when the cursor is elsewhere, and reveals them whenever the cursor
+        // rests on its first visible source line (row 0) or on either tag.
         let multi = "<p align=\"center\">\nHello\n</p>\nend";
+        let page_outside = layout(multi, multi.len(), 41, 10, false);
+        assert_eq!(row_texts(&page_outside), vec!["Hello", "end"]);
+        assert_eq!(page_outside.rows[0].x, (40 - 5) / 2);
+        assert_eq!(page_outside.rows[1].x, 0);
+
         let hello_pos = multi.find("Hello").unwrap();
-        let page_inner = layout(multi, hello_pos, 41, 10, false);
-        assert_eq!(row_texts(&page_inner), vec!["Hello", "end"]);
-        assert_eq!(page_inner.rows[0].x, (40 - 5) / 2);
-        assert_eq!(page_inner.caret, (0, (40 - 5) / 2));
-        assert_eq!(page_inner.rows[1].x, 0);
+        let page_row0 = layout(multi, hello_pos, 41, 10, false);
+        assert_eq!(
+            row_texts(&page_row0),
+            vec!["<p align=\"center\">", "Hello", "</p>", "end"]
+        );
+        assert_eq!(page_row0.rows[0].x, 0);
+        assert_eq!(page_row0.rows[1].x, (40 - 5) / 2);
+        assert_eq!(page_row0.caret, (1, (40 - 5) / 2));
+        assert_eq!(page_row0.rows[2].x, 0);
+
+        // Multi-line `<p align="center">` below row 0 hides standalone wrapper
+        // tag lines while editing inner content and reveals them when the
+        // cursor rests on the opening or closing tag line.
+        let mid_multi = "before\n<p align=\"center\">\nHello\n</p>\nend";
+        let mid_hello = mid_multi.find("Hello").unwrap();
+        let page_inner = layout(mid_multi, mid_hello, 41, 10, false);
+        assert_eq!(row_texts(&page_inner), vec!["before", "Hello", "end"]);
+        assert_eq!(page_inner.rows[1].x, (40 - 5) / 2);
+        assert_eq!(page_inner.caret, (1, (40 - 5) / 2));
+        assert_eq!(page_inner.rows[2].x, 0);
 
         let page_open = layout(multi, 0, 41, 10, false);
         assert_eq!(

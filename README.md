@@ -54,8 +54,9 @@ Yet another TUI Markdown editor. What makes this one any different?
   (`left`, `center`, `right`) and `color` (named CSS colors and `#rgb`/`#rrggbb` hex values). HTML
   images (`<img>`) support `align` (`left`, `center`, `right`). Inline HTML formatting tags,
   `<span>`, `<small>`, inline headings, and links (`<a>`) support `color`. Standalone container tags
-  hide when the cursor leaves their lines and reveal when editing. HTML `<br>` tags break lines in
-  prose and table cells. Tags and attributes that GitHub's sanitizer strips (such as `<center>`,
+  hide when the cursor leaves their lines and reveal when moving onto them with Up or Down arrows
+  (containers starting on the first line also reveal while on row 0). HTML `<br>` tags break lines
+  in prose and table cells. Tags and attributes that GitHub's sanitizer strips (such as `<center>`,
   `<font>`, `<u>`, `<section>`, `bgcolor`, and inline CSS `style`) stay as plain text.
 - **Superscript and subscript**: Use `^sup^` or `<sup>sup</sup>` for superscript and `~sub~` or
   `<sub>sub</sub>` for subscript. Terminals with Kitty text sizing support render the text smaller

@@ -494,6 +494,25 @@ impl std::ops::Index<usize> for Formats {
     }
 }
 
+/// Why a physical source line is hidden from visual layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenLineKind {
+    /// Collapsed Setext heading underline (`===` or `---`).
+    SetextUnderline,
+    /// Collapsed standalone HTML container tag line (`<div>`, `</p>`, etc.)
+    /// whose tag content ends at `content_end` (before any trailing newline).
+    HtmlContainer { content_end: usize },
+}
+
+/// One hidden physical source line inside a viewport window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenLine {
+    /// Full source byte range consumed by the hidden line (including any
+    /// trailing newline inside the window).
+    pub range: Range<usize>,
+    pub kind: HiddenLineKind,
+}
+
 pub struct Markdown {
     pub formats: Formats,
     pub links: Vec<Link>,
@@ -502,7 +521,12 @@ pub struct Markdown {
     pub tables: Vec<Range<usize>>,
     pub code_blocks: Vec<Range<usize>>,
     pub details: Vec<DetailsBlock>,
-    pub hidden_lines: Vec<Range<usize>>,
+    pub hidden_lines: Vec<HiddenLine>,
+    /// Byte offset where the first visible content line starts when a leading
+    /// row-0 standalone HTML container was revealed by the cursor resting on
+    /// that line (or an inner leading standalone tag), so `Page::follow` can
+    /// keep row 0 in view when the caret is on visual row 0.
+    pub leading_reveal_content_start: Option<usize>,
     pub no_spell: Vec<Range<usize>>,
 }
 
@@ -646,6 +670,11 @@ enum Style {
         open: ContainerTagHide,
         inner_end: usize,
         close: ContainerTagHide,
+        /// Set for containers starting at the top of the document (row 0,
+        /// including nested leading standalone container tags). Holds
+        /// `(content_start, first_line_end)` for the first visible source line
+        /// after any contiguous leading standalone opening tags.
+        leading_reveal: Option<(usize, usize)>,
     },
     /// Standalone HTML `<br>` on its own line, revealed while the cursor or
     /// selection anchor sits anywhere on the line.

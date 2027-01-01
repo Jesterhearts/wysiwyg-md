@@ -1,14 +1,20 @@
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::Anchor;
 use super::AnchorKind;
 use super::BlockImageRow;
 use super::BreakHighlight;
 use super::CaretHint;
 use super::DetailsRow;
+use super::HiddenContainerStop;
 use super::ImageHit;
 use super::Page;
 use super::Row;
+use super::VerticalStep;
+use super::measure_glyph;
+use super::printable;
 use crate::images::DecodeKey;
 use crate::images::ImageMode;
 use crate::images::ImageStore;
@@ -105,6 +111,93 @@ impl Page<'_> {
         index: usize,
     ) -> Option<usize> {
         (index + 1..self.rows.len()).find(|&i| !self.rows[i].preview_only)
+    }
+
+    /// Moves one visual step up or down from `index` at column `x`.
+    ///
+    /// When `include_hidden` is true, stops on collapsed standalone HTML
+    /// container tag lines that lie between `index` and the next editable row
+    /// (or past the last row at EOF) so the next frame reveals their tags.
+    pub fn step_vertical(
+        &self,
+        index: usize,
+        x: u16,
+        down: bool,
+        include_hidden: bool,
+    ) -> Option<VerticalStep> {
+        if down {
+            let next = self.row_below(index);
+            if include_hidden {
+                let max_slot = next.unwrap_or(self.rows.len());
+                let pos = self
+                    .hidden_container_stops
+                    .partition_point(|stop| stop.row_slot <= index);
+                if let Some(&stop) = self.hidden_container_stops.get(pos)
+                    && stop.row_slot <= max_slot
+                {
+                    return Some(VerticalStep::HiddenLine {
+                        offset: self.hit_hidden_stop(stop, x),
+                    });
+                }
+            }
+            next.map(|row| VerticalStep::Row {
+                row,
+                offset: self.rows[row].hit(x),
+            })
+        } else {
+            let prev = self.row_above(index);
+            if include_hidden {
+                let min_slot = prev.map_or(0, |row| row + 1);
+                let pos = self
+                    .hidden_container_stops
+                    .partition_point(|stop| stop.row_slot <= index);
+                if let Some(last) = pos.checked_sub(1) {
+                    let stop = self.hidden_container_stops[last];
+                    if stop.row_slot >= min_slot {
+                        return Some(VerticalStep::HiddenLine {
+                            offset: self.hit_hidden_stop(stop, x),
+                        });
+                    }
+                }
+            }
+            prev.map(|row| VerticalStep::Row {
+                row,
+                offset: self.rows[row].hit(x),
+            })
+        }
+    }
+
+    fn hit_hidden_stop(
+        &self,
+        stop: HiddenContainerStop,
+        x: u16,
+    ) -> usize {
+        // Design rationale: map `x` across the hidden tag line as a single
+        // unwrapped line relative to `prose_margin` instead of running a
+        // separate wrap/alignment layout pass. In narrow viewports where a
+        // standalone tag wraps across multiple rows, stepping Up may land on
+        // an earlier wrapped row, keeping `Page` free of duplicate wrapping
+        // machinery and layout state.
+        let local_start = stop.start.saturating_sub(self.start);
+        let local_end = stop
+            .content_end
+            .saturating_sub(self.start)
+            .min(self.source.len());
+        if local_start >= local_end {
+            return stop.start;
+        }
+        let target_col = x.saturating_sub(self.prose_margin);
+        let slice = &self.source[local_start..local_end];
+        let mut col = 0u16;
+        for (rel, grapheme) in slice.grapheme_indices(true) {
+            let text = printable(grapheme);
+            let width = u16::from(measure_glyph(text, self.explicit_width).base_width);
+            if col >= target_col || col.saturating_add(width) > target_col {
+                return stop.start + rel;
+            }
+            col = col.saturating_add(width);
+        }
+        stop.content_end
     }
 
     pub fn page_jump(
@@ -769,12 +862,23 @@ impl Page<'_> {
             let high = first.clamp(low, max_top);
             return top.clamp(low, high);
         }
+        let pull_leading_top = self
+            .leading_reveal_content_start
+            .is_some_and(|content_start| {
+                let anchor = self.anchor(self.caret.0);
+                anchor.offset <= content_start && anchor.kind == AnchorKind::Row(0)
+            });
         if let Some((first, last)) = self.active_preview_rows {
+            let first = if pull_leading_top { 0 } else { first };
             let low = self
                 .first_visible_above(last, height)
                 .clamp(min_top, max_top);
             let high = first.clamp(low, max_top);
             return top.clamp(low, high);
+        }
+        if pull_leading_top {
+            let high = 0usize.clamp(min_top, max_top);
+            return top.clamp(min_top, high);
         }
         top.clamp(min_top, max_top)
     }

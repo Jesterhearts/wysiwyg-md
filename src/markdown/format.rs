@@ -8,6 +8,8 @@ use super::DecodedEntity;
 use super::Format;
 use super::FormatText;
 use super::Formats;
+use super::HiddenLine;
+use super::HiddenLineKind;
 use super::Index;
 use super::Link;
 use super::LinkSyntax;
@@ -89,6 +91,7 @@ impl Index {
         let mut tasks = Vec::new();
         let mut images = Vec::new();
         let mut hidden_lines = Vec::new();
+        let mut leading_reveal_content_start = None;
         let mut entity_starts = Vec::new();
         let mut foregrounds = Vec::new();
         let mut cached_line_end = 0usize;
@@ -436,16 +439,31 @@ impl Index {
                     open,
                     inner_end,
                     close,
+                    leading_reveal,
                 } => {
-                    if container_lines_hidden(range, open, inner_end, close, &reveal_ctx) {
+                    if container_lines_hidden(
+                        range,
+                        open,
+                        inner_end,
+                        close,
+                        leading_reveal,
+                        &reveal_ctx,
+                    ) {
                         match open {
                             super::ContainerTagHide::StandaloneLine {
-                                start, full_end, ..
+                                start,
+                                content_end,
+                                full_end,
                             } => {
                                 if start >= base && start < window.end {
                                     let end = full_end.min(window.end);
                                     if start < end {
-                                        hidden_lines.push(start..end);
+                                        hidden_lines.push(HiddenLine {
+                                            range: start..end,
+                                            kind: HiddenLineKind::HtmlContainer {
+                                                content_end: content_end.min(end),
+                                            },
+                                        });
                                     }
                                 }
                             }
@@ -461,12 +479,19 @@ impl Index {
                         }
                         match close {
                             super::ContainerTagHide::StandaloneLine {
-                                start, full_end, ..
+                                start,
+                                content_end,
+                                full_end,
                             } => {
                                 if start >= base && start < window.end {
                                     let end = full_end.min(window.end);
                                     if start < end {
-                                        hidden_lines.push(start..end);
+                                        hidden_lines.push(HiddenLine {
+                                            range: start..end,
+                                            kind: HiddenLineKind::HtmlContainer {
+                                                content_end: content_end.min(end),
+                                            },
+                                        });
                                     }
                                 }
                             }
@@ -480,6 +505,11 @@ impl Index {
                                 }
                             }
                         }
+                    } else if let Some((content_start, first_line_end)) = leading_reveal
+                        && let super::ContainerTagHide::StandaloneLine { full_end, .. } = open
+                        && (full_end..=first_line_end).contains(&cursor)
+                    {
+                        leading_reveal_content_start = Some(content_start);
                     }
                 }
                 Style::InlineBreak => {
@@ -583,7 +613,7 @@ impl Index {
         if !entity_starts.is_empty() {
             revert_merging_entities(text, &mut result, &entity_starts);
         }
-        merge_ranges(&mut hidden_lines);
+        sort_hidden_lines(&mut hidden_lines);
         let first_no_img = self.no_images.partition_point(|r| r.end <= base);
         for range in self.no_images[first_no_img..]
             .iter()
@@ -629,6 +659,7 @@ impl Index {
             code_blocks,
             details,
             hidden_lines,
+            leading_reveal_content_start,
             no_spell,
         }
     }
@@ -939,9 +970,10 @@ impl Index {
                 open,
                 inner_end,
                 close,
+                leading_reveal,
             } => {
                 let inner_start = open.hide_range().end;
-                if container_lines_hidden(range, open, inner_end, close, ctx)
+                if container_lines_hidden(range, open, inner_end, close, leading_reveal, ctx)
                     && inner_start <= inner_end
                 {
                     DelimiterVisibility::Hidden {
@@ -978,16 +1010,29 @@ enum DelimiterVisibility {
 /// Returns true when both opening and closing tags of a `Style::ContainerLines`
 /// span stay hidden as a matched pair.
 ///
-/// Moving the cursor onto either tag, matching either tag in find, or making a
+/// Moving the cursor onto either tag, onto the first visible source line when
+/// the container starts at byte 0, matching either tag in find, or making a
 /// non-empty selection that partially crosses either tag without covering the
 /// whole container reveals both tags together so neither tag is ever hidden
 /// while its partner is visible. Full-container selections keep both tags
 /// hidden so cutting removes the matched pair cleanly.
+///
+/// Design rationale: row-0 reveal for leading HTML containers intentionally
+/// uses the first visible physical source line (`leading_reveal`) rather than
+/// soft-wrapped visual row 0. Keeping delimiter visibility a pure function of
+/// source offsets matches headings, Setext headings, `<br>`, and inline styles,
+/// preserves one-way `md-syntax -> markdown -> layout -> editor` data flow
+/// without two-pass viewport formatting, avoids per-frame source scans by
+/// caching the first-line bounds in `md-syntax`, and keeps closing tags
+/// revealed when scrolled far below row 0. `Page::follow` separately restricts
+/// pulling row 0 into view to visual row 0 so wrapped continuation rows never
+/// yank the viewport upward.
 fn container_lines_hidden(
     range: &Range<usize>,
     open: super::ContainerTagHide,
     inner_end: usize,
     close: super::ContainerTagHide,
+    leading_reveal: Option<(usize, usize)>,
     ctx: &RevealContext<'_>,
 ) -> bool {
     let open_match = open.match_range();
@@ -1014,10 +1059,35 @@ fn container_lines_hidden(
     }
     let open_reveal = open.reveal_range();
     let close_reveal = close.reveal_range();
-    !open_reveal.contains(&ctx.cursor)
-        && !open_reveal.contains(&ctx.selection_anchor)
+    let mut open_revealed =
+        open_reveal.contains(&ctx.cursor) || open_reveal.contains(&ctx.selection_anchor);
+    if !open_revealed && let Some((content_start, first_line_end)) = leading_reveal {
+        let leading_range = (*open_reveal.start()).min(content_start)..=first_line_end;
+        if leading_range.contains(&ctx.cursor) || leading_range.contains(&ctx.selection_anchor) {
+            open_revealed = true;
+        }
+    }
+    !open_revealed
         && !close_reveal.contains(&ctx.cursor)
         && !close_reveal.contains(&ctx.selection_anchor)
+}
+
+/// Sorts hidden lines in document order while keeping consecutive hidden lines
+/// separate (so nested or adjacent standalone HTML container tags remain
+/// individual vertical cursor stops) and dropping any overlapping duplicate.
+fn sort_hidden_lines(hidden_lines: &mut Vec<HiddenLine>) {
+    if hidden_lines.len() <= 1 {
+        return;
+    }
+    hidden_lines.sort_unstable_by_key(|h| (h.range.start, h.range.end));
+    let mut write = 0usize;
+    for read in 1..hidden_lines.len() {
+        if hidden_lines[read].range.start >= hidden_lines[write].range.end {
+            write += 1;
+            hidden_lines[write] = hidden_lines[read].clone();
+        }
+    }
+    hidden_lines.truncate(write + 1);
 }
 
 fn strictly_inside(
@@ -1466,7 +1536,7 @@ fn setext_heading(
     active_match: Option<&Range<usize>>,
     color: ThemeColor,
     formats: &mut [Format],
-    hidden_lines: &mut Vec<Range<usize>>,
+    hidden_lines: &mut Vec<HiddenLine>,
 ) {
     if content.end >= window.start && range.start <= window.end {
         let local_start = range.start.clamp(window.start, window.end) - window.start;
@@ -1492,7 +1562,10 @@ fn setext_heading(
     {
         let end = underline.end.min(window.end);
         if underline.start < end {
-            hidden_lines.push(underline.start..end);
+            hidden_lines.push(HiddenLine {
+                range: underline.start..end,
+                kind: HiddenLineKind::SetextUnderline,
+            });
         }
     }
 }

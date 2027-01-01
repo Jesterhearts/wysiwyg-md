@@ -460,6 +460,30 @@ impl Row<'_> {
     }
 }
 
+/// A collapsed standalone HTML container tag line positioned at a visual row
+/// boundary so Up/Down navigation can stop on it and reveal its tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HiddenContainerStop {
+    /// Visual row index immediately after this hidden line (between
+    /// `row_slot - 1` and `row_slot`, or `rows.len()` at EOF).
+    pub(super) row_slot: usize,
+    /// Source byte start of the hidden tag line.
+    pub(super) start: usize,
+    /// Exclusive source byte end of the hidden tag line's content (before any
+    /// trailing newline).
+    pub(super) content_end: usize,
+}
+
+/// Result of moving one visual step vertically (`Up` or `Down`) from a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalStep {
+    /// Landed on an existing visible row at `(row, offset)`.
+    Row { row: usize, offset: usize },
+    /// Landed on a collapsed standalone HTML container tag line at `offset` so
+    /// the next layout frame reveals its tags.
+    HiddenLine { offset: usize },
+}
+
 pub struct Page<'a> {
     pub source: &'a str,
     pub start: usize,
@@ -471,7 +495,11 @@ pub struct Page<'a> {
     pub caret: (usize, u16),
     active_match_rows: Option<(usize, usize)>,
     active_preview_rows: Option<(usize, usize)>,
+    leading_reveal_content_start: Option<usize>,
     revealed_details_headers: Vec<(usize, Range<usize>)>,
+    hidden_container_stops: Vec<HiddenContainerStop>,
+    prose_margin: u16,
+    explicit_width: bool,
     groups: Vec<(usize, usize)>,
     pub contains_cursor: bool,
     pub active_block_preview: Option<StableBlockPreview>,

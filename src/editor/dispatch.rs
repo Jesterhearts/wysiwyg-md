@@ -79,6 +79,7 @@ pub enum Action {
     Replace(Range<usize>, String),
 }
 
+#[cfg(test)]
 pub fn key_action<'a>(
     code: KeyCode,
     page: &layout::Page,
@@ -87,8 +88,19 @@ pub fn key_action<'a>(
     newline: &str,
     modifiers: KeyModifiers,
 ) -> Action {
+    resolve_key_action(code, page, source, selection, newline, modifiers).0
+}
+
+fn resolve_key_action<'a>(
+    code: KeyCode,
+    page: &layout::Page,
+    source: impl FnOnce() -> &'a str,
+    selection: Selection,
+    newline: &str,
+    modifiers: KeyModifiers,
+) -> (Action, Option<layout::VerticalStep>) {
     if modifiers.contains(KeyModifiers::ALT) {
-        return Action::Ignore;
+        return (Action::Ignore, None);
     }
     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
     let extend = modifiers.contains(KeyModifiers::SHIFT);
@@ -108,46 +120,57 @@ pub fn key_action<'a>(
     };
     let next = || cursor + text[local..].graphemes(true).next().map_or(0, str::len);
     match code {
-        KeyCode::Left | KeyCode::Right if ctrl => Action::Move(selection::word_jump(
-            source(),
-            cursor,
-            code == KeyCode::Right,
-        )),
-        KeyCode::Esc => Action::Move(cursor),
-        KeyCode::Left if !extend && !range.is_empty() => Action::Move(range.start),
-        KeyCode::Right if !extend && !range.is_empty() => Action::Move(range.end),
-        KeyCode::Left => Action::Move(previous()),
-        KeyCode::Right => Action::Move(next()),
-        KeyCode::Up => match page.row_above(index) {
-            Some(prev) => Action::Move(page.rows[prev].hit(x)),
-            None => Action::Ignore,
-        },
-        KeyCode::Down => match page.row_below(index) {
-            Some(next) => Action::Move(page.rows[next].hit(x)),
-            None => Action::Ignore,
-        },
-        KeyCode::Home => Action::Move(row.home()),
-        KeyCode::End => Action::Move(row.hit(u16::MAX)),
+        KeyCode::Left | KeyCode::Right if ctrl => (
+            Action::Move(selection::word_jump(
+                source(),
+                cursor,
+                code == KeyCode::Right,
+            )),
+            None,
+        ),
+        KeyCode::Esc => (Action::Move(cursor), None),
+        KeyCode::Left if !extend && !range.is_empty() => (Action::Move(range.start), None),
+        KeyCode::Right if !extend && !range.is_empty() => (Action::Move(range.end), None),
+        KeyCode::Left => (Action::Move(previous()), None),
+        KeyCode::Right => (Action::Move(next()), None),
+        KeyCode::Up | KeyCode::Down => {
+            let step = page.step_vertical(index, x, code == KeyCode::Down, !extend);
+            let action = match step {
+                Some(
+                    layout::VerticalStep::Row { offset, .. }
+                    | layout::VerticalStep::HiddenLine { offset },
+                ) => Action::Move(offset),
+                None => Action::Ignore,
+            };
+            (action, step)
+        }
+        KeyCode::Home => (Action::Move(row.home()), None),
+        KeyCode::End => (Action::Move(row.hit(u16::MAX)), None),
         KeyCode::Backspace | KeyCode::Delete if !range.is_empty() => {
-            Action::Replace(range, String::new())
+            (Action::Replace(range, String::new()), None)
         }
         KeyCode::Backspace | KeyCode::Delete if ctrl => {
             let delete = selection::word_delete_range(text, local, code == KeyCode::Delete);
-            if delete.is_empty() {
+            let action = if delete.is_empty() {
                 Action::Ignore
             } else {
                 Action::Replace(
                     page.start + delete.start..page.start + delete.end,
                     String::new(),
                 )
-            }
+            };
+            (action, None)
         }
-        KeyCode::Backspace if cursor > 0 => Action::Replace(previous()..cursor, String::new()),
-        KeyCode::Delete if local < text.len() => Action::Replace(cursor..next(), String::new()),
-        KeyCode::Char(c) if !c.is_control() => Action::Replace(range, c.to_string()),
-        KeyCode::Enter => Action::Replace(range, newline.into()),
-        KeyCode::Tab => Action::Replace(range, "\t".into()),
-        _ => Action::Ignore,
+        KeyCode::Backspace if cursor > 0 => {
+            (Action::Replace(previous()..cursor, String::new()), None)
+        }
+        KeyCode::Delete if local < text.len() => {
+            (Action::Replace(cursor..next(), String::new()), None)
+        }
+        KeyCode::Char(c) if !c.is_control() => (Action::Replace(range, c.to_string()), None),
+        KeyCode::Enter => (Action::Replace(range, newline.into()), None),
+        KeyCode::Tab => (Action::Replace(range, "\t".into()), None),
+        _ => (Action::Ignore, None),
     }
 }
 
@@ -2097,9 +2120,9 @@ impl Editor {
                 return;
             }
         }
-        let action = {
+        let (action, vertical_step) = {
             let tab = &self.tabs[active];
-            key_action(
+            resolve_key_action(
                 k.code,
                 page,
                 || tab.document.source(),
@@ -2118,8 +2141,12 @@ impl Editor {
                 let target_end = match k.code {
                     KeyCode::Home => Some(offset),
                     KeyCode::End => Some(page.rows[row].hit_end(u16::MAX)),
-                    KeyCode::Up => page.row_above(row).map(|i| page.rows[i].hit_end(x)),
-                    KeyCode::Down => page.row_below(row).map(|i| page.rows[i].hit_end(x)),
+                    KeyCode::Up | KeyCode::Down => match vertical_step {
+                        Some(layout::VerticalStep::Row { row: target, .. }) => {
+                            Some(page.rows[target].hit_end(x))
+                        }
+                        _ => None,
+                    },
                     _ => None,
                 };
                 let resolved = if extend && let Some(end_offset) = target_end {
@@ -2140,8 +2167,10 @@ impl Editor {
                 tab.preferred_caret = match k.code {
                     KeyCode::Home => Some((row, 0)),
                     KeyCode::End => Some((row, u16::MAX)),
-                    KeyCode::Up => page.row_above(row).map(|i| (i, x)),
-                    KeyCode::Down => page.row_below(row).map(|i| (i, x)),
+                    KeyCode::Up | KeyCode::Down => match vertical_step {
+                        Some(layout::VerticalStep::Row { row: target, .. }) => Some((target, x)),
+                        _ => None,
+                    },
                     _ => None,
                 }
                 .map(|(i, col)| page.caret_hint(i, col, cursor));
@@ -6357,5 +6386,415 @@ mod tests {
                 &img_comb[..img_comb_end]
             );
         }
+    }
+
+    #[test]
+    fn up_down_stops_on_hidden_html_container_lines_and_row_zero_reveals_container() {
+        use std::num::NonZeroU16;
+
+        use crate::ProseConfig;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let now = Instant::now();
+        let send_key = |ed: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            ed.send(Event::Key(KeyEvent::new(code, mods)), 80, 12, now);
+        };
+        let render_state = |ed: &mut crate::editor::Editor, width: u16, height: u16| {
+            let view = crate::layout::View {
+                width,
+                height,
+                kitty: ed.kitty,
+                explicit_width: ed.explicit_width,
+                prose: ed.prose.mode(),
+            };
+            let tab = &ed.tabs[0];
+            let tree = tab.document.tree();
+            let window = view.window_with_state(
+                &tab.document.text,
+                tree,
+                tab.selection.cursor,
+                tab.stable_image_preview.as_ref(),
+                &tab.details_open,
+            );
+            let mut img_ctx = crate::layout::ImageContext {
+                store: &mut ed.images,
+                base_dir: tab.path.as_deref().and_then(std::path::Path::parent),
+                cell: ed.cell,
+                revealed_inline: tab.revealed_inline_image,
+                stable_preview: tab.stable_image_preview.as_ref(),
+                kitty_graphics: ed.kitty_graphics,
+                theme: ed.theme,
+            };
+            let details_ctx = crate::layout::DetailsContext {
+                open: &tab.details_open,
+                revealed: tab.revealed_details,
+            };
+            let mut page = view.page_with_state(
+                &window,
+                tree,
+                tab.selection,
+                Default::default(),
+                Some(&mut img_ctx),
+                Some(&details_ctx),
+                None,
+            );
+            page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
+            let top = page.follow(page.resolve(tab.top), height);
+            (crate::layout::row_texts(&page), page.caret, top)
+        };
+
+        // 1. Mid-document container: Up/Down stops on opening and closing tag
+        //    lines and reveals them without needing Left/Right arrows.
+        let mid = "before\n<div align=\"center\">\nHello\n</div>\nafter";
+        let open_start = mid.find("<div").unwrap();
+        let hello_start = mid.find("Hello").unwrap();
+        let close_start = mid.find("</div>").unwrap();
+        let after_start = mid.find("after").unwrap();
+        let mut ed = crate::editor::Editor::new(
+            vec![Tab::new("mid.md".into(), Document::new(mid.into()))],
+            false,
+        );
+        ed.tabs[0].selection = Selection::at(2); // "be|fore"
+        let (rows, _, _) = render_state(&mut ed, 80, 10);
+        assert_eq!(rows, vec!["before", "Hello", "after"]);
+
+        // Down from "be|fore" stops at column 2 on `<div align="center">`.
+        send_key(&mut ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(ed.tabs[0].selection.cursor, open_start + 2);
+        let (rows, caret, _) = render_state(&mut ed, 80, 10);
+        assert_eq!(
+            rows,
+            vec![
+                "before",
+                "<div align=\"center\">",
+                "Hello",
+                "</div>",
+                "after"
+            ]
+        );
+        assert_eq!(caret, (1, 2));
+
+        // Down again moves into `Hello`, hiding the tags again.
+        send_key(&mut ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(ed.tabs[0].selection.cursor, hello_start);
+        let (rows, _, _) = render_state(&mut ed, 80, 10);
+        assert_eq!(rows, vec!["before", "Hello", "after"]);
+
+        // Down from `Hello` stops on `</div>` and reveals both tags.
+        send_key(&mut ed, KeyCode::Down, KeyModifiers::NONE);
+        assert!(
+            (close_start..=close_start + "</div>".len()).contains(&ed.tabs[0].selection.cursor)
+        );
+        let (rows, _, _) = render_state(&mut ed, 80, 10);
+        assert_eq!(
+            rows,
+            vec![
+                "before",
+                "<div align=\"center\">",
+                "Hello",
+                "</div>",
+                "after"
+            ]
+        );
+
+        // Down again moves to `after`, hiding both tags.
+        send_key(&mut ed, KeyCode::Down, KeyModifiers::NONE);
+        assert!(ed.tabs[0].selection.cursor >= after_start);
+        let (rows, _, _) = render_state(&mut ed, 80, 10);
+        assert_eq!(rows, vec!["before", "Hello", "after"]);
+
+        // Up from `after` stops on `</div>`, then `Hello`, then `<div ...>`,
+        // then `before`.
+        send_key(&mut ed, KeyCode::Up, KeyModifiers::NONE);
+        assert!(
+            (close_start..=close_start + "</div>".len()).contains(&ed.tabs[0].selection.cursor)
+        );
+        send_key(&mut ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(ed.tabs[0].selection.cursor, hello_start);
+        send_key(&mut ed, KeyCode::Up, KeyModifiers::NONE);
+        assert!(
+            (open_start..=open_start + "<div align=\"center\">".len())
+                .contains(&ed.tabs[0].selection.cursor)
+        );
+        send_key(&mut ed, KeyCode::Up, KeyModifiers::NONE);
+        assert!(ed.tabs[0].selection.cursor <= "before".len());
+
+        // Centered prose mode maps column relative to `prose_margin`.
+        ed.prose = ProseConfig {
+            centered: true,
+            line_wrap: NonZeroU16::new(40).unwrap(),
+        };
+        ed.tabs[0].selection = Selection::at(2); // "be|fore" at prose_margin + 2
+        send_key(&mut ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(ed.tabs[0].selection.cursor, open_start + 2);
+        ed.prose = ProseConfig {
+            centered: false,
+            line_wrap: NonZeroU16::new(80).unwrap(),
+        };
+
+        // 2. Shift+Down extends selection across visible rows without getting
+        //    stuck on hidden container lines, preserving balanced selection.
+        ed.tabs[0].selection = Selection::at(hello_start);
+        send_key(&mut ed, KeyCode::Down, KeyModifiers::SHIFT);
+        assert!(ed.tabs[0].selection.cursor >= after_start);
+
+        // 3. Container starting at row 0: moving Up onto row 0 reveals the
+        //    opening tag AND keeps row 0 visible in the viewport (`top == 0`).
+        let top_div = "<div align=\"center\">\nLine 1\nLine 2\n</div>\nafter";
+        let line1 = top_div.find("Line 1").unwrap();
+        let line2 = top_div.find("Line 2").unwrap();
+        let top_close = top_div.find("</div>").unwrap();
+        let mut top_ed = crate::editor::Editor::new(
+            vec![Tab::new("top.md".into(), Document::new(top_div.into()))],
+            false,
+        );
+        top_ed.tabs[0].selection = Selection::at(line2);
+        top_ed.tabs[0].top = crate::layout::Anchor::at_offset(line1);
+        let (rows, _, top) = render_state(&mut top_ed, 80, 10);
+        assert_eq!(rows, vec!["Line 1", "Line 2", "after"]);
+        assert_eq!(top, 0);
+
+        send_key(&mut top_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(top_ed.tabs[0].selection.cursor, line1);
+        let (rows, caret, top) = render_state(&mut top_ed, 80, 10);
+        assert_eq!(
+            rows,
+            vec![
+                "<div align=\"center\">",
+                "Line 1",
+                "Line 2",
+                "</div>",
+                "after"
+            ]
+        );
+        assert_eq!(caret.0, 1);
+        assert_eq!(top, 0);
+
+        send_key(&mut top_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert!(top_ed.tabs[0].selection.cursor < line1);
+        let (_, caret, top) = render_state(&mut top_ed, 80, 10);
+        assert_eq!(caret.0, 0);
+        assert_eq!(top, 0);
+
+        top_ed.tabs[0].selection = Selection::at(line2);
+        send_key(&mut top_ed, KeyCode::Down, KeyModifiers::NONE);
+        assert!(
+            (top_close..=top_close + "</div>".len()).contains(&top_ed.tabs[0].selection.cursor)
+        );
+
+        // 4. Nested containers at row 0 and mid-document stop on every tag in
+        //    document order.
+        let nested_top = "<div>\n<p>\nHello\n</p>\n</div>\nafter";
+        let nt_hello = nested_top.find("Hello").unwrap();
+        let nt_p = nested_top.find("<p>").unwrap();
+        let nt_p_close = nested_top.find("</p>").unwrap();
+        let nt_div_close = nested_top.find("</div>").unwrap();
+        let nt_after = nested_top.find("after").unwrap();
+        let mut nt_ed = crate::editor::Editor::new(
+            vec![Tab::new("nt.md".into(), Document::new(nested_top.into()))],
+            false,
+        );
+        nt_ed.tabs[0].selection = Selection::at(nt_after);
+        let (rows, _, _) = render_state(&mut nt_ed, 80, 10);
+        assert_eq!(rows, vec!["Hello", "after"]);
+        send_key(&mut nt_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(nt_ed.tabs[0].selection.cursor, nt_div_close);
+        send_key(&mut nt_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(nt_ed.tabs[0].selection.cursor, nt_p_close);
+        send_key(&mut nt_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(nt_ed.tabs[0].selection.cursor, nt_hello);
+        let (rows, _, top) = render_state(&mut nt_ed, 80, 10);
+        assert_eq!(
+            rows,
+            vec!["<div>", "<p>", "Hello", "</p>", "</div>", "after"]
+        );
+        assert_eq!(top, 0);
+        send_key(&mut nt_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(nt_ed.tabs[0].selection.cursor, nt_p);
+        let (rows, _, top) = render_state(&mut nt_ed, 80, 10);
+        assert_eq!(
+            rows,
+            vec!["<div>", "<p>", "Hello", "</p>", "</div>", "after"]
+        );
+        assert_eq!(top, 0);
+        send_key(&mut nt_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(nt_ed.tabs[0].selection.cursor, 0);
+
+        let nested_mid = "before\n<div>\n<p>\nHello\n</p>\n</div>\nafter";
+        let nm_div = nested_mid.find("<div>").unwrap();
+        let nm_p = nested_mid.find("<p>").unwrap();
+        let nm_hello = nested_mid.find("Hello").unwrap();
+        let nm_p_close = nested_mid.find("</p>").unwrap();
+        let nm_div_close = nested_mid.find("</div>").unwrap();
+        let nm_after = nested_mid.find("after").unwrap();
+        let mut nm_ed = crate::editor::Editor::new(
+            vec![Tab::new("nm.md".into(), Document::new(nested_mid.into()))],
+            false,
+        );
+        nm_ed.tabs[0].selection = Selection::at(0);
+        for expected in [nm_div, nm_p, nm_hello, nm_p_close, nm_div_close, nm_after] {
+            send_key(&mut nm_ed, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(nm_ed.tabs[0].selection.cursor, expected);
+        }
+        for expected in [nm_div_close, nm_p_close, nm_hello, nm_p, nm_div, 0] {
+            send_key(&mut nm_ed, KeyCode::Up, KeyModifiers::NONE);
+            assert_eq!(nm_ed.tabs[0].selection.cursor, expected);
+        }
+
+        // 5. Closing container tag at EOF without a trailing newline is
+        //    reachable by pressing Down from the last visible row.
+        let eof_div = "before\n<div>\nHello\n</div>";
+        let eof_hello = eof_div.find("Hello").unwrap();
+        let eof_close = eof_div.find("</div>").unwrap();
+        let mut eof_ed = crate::editor::Editor::new(
+            vec![Tab::new("eof.md".into(), Document::new(eof_div.into()))],
+            false,
+        );
+        eof_ed.tabs[0].selection = Selection::at(eof_hello);
+        send_key(&mut eof_ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(eof_ed.tabs[0].selection.cursor, eof_close);
+        let (rows, _, _) = render_state(&mut eof_ed, 80, 10);
+        assert_eq!(rows, vec!["before", "<div>", "Hello", "</div>"]);
+
+        // 6. Indented mixed-line container at row 0 reveals when resting on
+        //    leading whitespace (bytes 0 and 1) or anywhere on line 0, and
+        //    stops on `</p>` when moving Up from below.
+        let mixed_top = "  <p>Hello\n</p>\nafter";
+        let mixed_close = mixed_top.find("</p>").unwrap();
+        let mixed_after = mixed_top.find("after").unwrap();
+        let mut mixed_ed = crate::editor::Editor::new(
+            vec![Tab::new("mx.md".into(), Document::new(mixed_top.into()))],
+            false,
+        );
+        mixed_ed.tabs[0].selection = Selection::at(mixed_after);
+        let (rows, _, _) = render_state(&mut mixed_ed, 80, 10);
+        assert_eq!(rows, vec!["  Hello", "after"]);
+        send_key(&mut mixed_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(mixed_ed.tabs[0].selection.cursor, mixed_close);
+        let (rows, _, _) = render_state(&mut mixed_ed, 80, 10);
+        assert_eq!(rows, vec!["  <p>Hello", "</p>", "after"]);
+        for pos in [0, 1, mixed_top.find("llo").unwrap()] {
+            mixed_ed.tabs[0].selection = Selection::at(pos);
+            let (rows, _, _) = render_state(&mut mixed_ed, 80, 10);
+            assert_eq!(rows, vec!["  <p>Hello", "</p>", "after"]);
+        }
+
+        // 7. Setext underlines and containers inside collapsed `<details>` are
+        //    not treated as hidden HTML container stops.
+        let setext = "Title\n===\nafter";
+        let mut sx_ed = crate::editor::Editor::new(
+            vec![Tab::new("sx.md".into(), Document::new(setext.into()))],
+            false,
+        );
+        sx_ed.tabs[0].selection = Selection::at(setext.find("after").unwrap());
+        send_key(&mut sx_ed, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(sx_ed.tabs[0].selection.cursor, 0);
+
+        let folded =
+            "before\n<details>\n<summary>Fold</summary>\n<div>\ninner\n</div>\n</details>\nafter";
+        let folded_details = folded.find("<details>").unwrap();
+        let folded_after = folded.find("after").unwrap();
+        let mut fd_ed = crate::editor::Editor::new(
+            vec![Tab::new("fd.md".into(), Document::new(folded.into()))],
+            false,
+        );
+        fd_ed.tabs[0].selection = Selection::at(0);
+        send_key(&mut fd_ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(fd_ed.tabs[0].selection.cursor, folded_details);
+        send_key(&mut fd_ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(fd_ed.tabs[0].selection.cursor, folded_after);
+
+        // 8. Revealed block image preview rows do not block stopping on a
+        //    hidden `</div>` directly after the image.
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("logo.png");
+        write_test_png(&img_path, 100, 40, [40, 80, 120, 255]);
+        let img_div = "before\n<div>\n<img src=\"logo.png\" alt=\"Logo\" />\n</div>\nafter";
+        let img_line = img_div.find("<img").unwrap();
+        let img_close = img_div.find("</div>").unwrap();
+        let mut img_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                dir.path().join("img.md"),
+                Document::new(img_div.into()),
+            )],
+            true,
+        );
+        img_ed.images = crate::images::ImageStore::synchronous();
+        img_ed.kitty_graphics = true;
+        img_ed.tabs[0].selection = Selection::at(img_line);
+        send_key(&mut img_ed, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(img_ed.tabs[0].selection.cursor, img_close);
+
+        // 9. Wrapped first line in a leading row-0 container keeps tags
+        //    revealed across line 1 (source-line-0 rule), while `Page::follow`
+        //    only pulls `top` back to 0 when the caret is on visual row 0.
+        let wrap_top = "<div>\nalpha beta gamma delta epsilon zeta\n</div>";
+        let wt_alpha = wrap_top.find("alpha").unwrap();
+        let wt_gamma = wrap_top.find("gamma").unwrap();
+        let wt_zeta = wrap_top.find("zeta").unwrap();
+        let mut wt_ed = crate::editor::Editor::new(
+            vec![Tab::new("wt_top.md".into(), Document::new(wrap_top.into()))],
+            false,
+        );
+        wt_ed.tabs[0].selection = Selection::at(wt_zeta);
+        wt_ed.tabs[0].top = crate::layout::Anchor::at_offset(wt_zeta);
+        let (rows, caret, top) = render_state(&mut wt_ed, 16, 3);
+        assert_eq!(
+            rows,
+            vec![
+                "<div>",
+                "alpha beta",
+                "gamma delta",
+                "epsilon zeta",
+                "</div>"
+            ]
+        );
+        assert_eq!(caret.0, 3);
+        // On wrapped continuation row 2 (`epsilon zeta`), `follow` does not
+        // yank `top` back to row 0.
+        assert!(
+            top >= 1,
+            "expected wrapped continuation not to yank top to 0, got {top}"
+        );
+
+        // Moving onto visual row 0 (`alpha`) pulls `top` to 0 so `<div>` shows.
+        wt_ed.tabs[0].selection = Selection::at(wt_gamma);
+        wt_ed.tabs[0].top = crate::layout::Anchor::at_offset(wt_alpha);
+        wt_ed.send(
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            16,
+            6,
+            now,
+        );
+        assert_eq!(wt_ed.tabs[0].selection.cursor, wt_alpha);
+        let (_, caret, top) = render_state(&mut wt_ed, 16, 6);
+        assert_eq!(caret, (1, 0));
+        assert_eq!(top, 0);
+
+        // 10. Scrolling far below row 0 (`window.start > 0`) while the cursor
+        //     stays on line 1 keeps the closing `</div>` revealed.
+        let mut long_div = String::from("<div>\nfirst line\n");
+        for i in 0..80 {
+            long_div.push_str(&format!("line {i}\n"));
+        }
+        long_div.push_str("</div>\nend");
+        let long_tree = crate::markdown::test_tree(&long_div);
+        let tail_start = long_div.find("line 70").unwrap();
+        let md_tail = crate::markdown::viewport_markdown(
+            &long_tree,
+            &long_div[tail_start..],
+            tail_start..long_div.len(),
+            long_div.find("first").unwrap(),
+            long_div.find("first").unwrap(),
+            None,
+            false,
+            None,
+            &crate::theme::DEFAULT_THEME,
+        );
+        assert!(
+            md_tail.hidden_lines.is_empty(),
+            "closing </div> must remain revealed when scrolled away from row 0"
+        );
     }
 }

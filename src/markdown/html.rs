@@ -9,6 +9,7 @@ use md_syntax::TextSource;
 use md_syntax::html::HtmlAlign;
 use md_syntax::html::HtmlBreakPlacement;
 use md_syntax::html::HtmlColor;
+use md_syntax::html::HtmlContainer;
 use md_syntax::html::HtmlDocument;
 use md_syntax::html::HtmlInlineKind;
 
@@ -64,7 +65,14 @@ pub(super) fn apply_html_elements(
     let mut color_runs: Vec<ColorRun> = Vec::new();
     let mut align_runs: Vec<(Range<usize>, HtmlAlign)> = Vec::new();
 
-    apply_html_containers(source, html_doc, &mut color_runs, &mut align_runs, result);
+    apply_html_containers(
+        tree,
+        source,
+        html_doc,
+        &mut color_runs,
+        &mut align_runs,
+        result,
+    );
     apply_html_inline_styles(
         source,
         html_doc,
@@ -101,13 +109,128 @@ pub(super) fn apply_html_elements(
     apply_html_rules_breaks_and_entities(source, html_doc, non_reflowed_tables, result);
 }
 
+enum ContainerHidePlan {
+    Lines {
+        range: Range<usize>,
+        open: ContainerTagHide,
+        inner_end: usize,
+        close: ContainerTagHide,
+    },
+    Inline,
+}
+
+fn classify_container_hide(
+    source: &dyn TextSource,
+    container: &HtmlContainer,
+) -> Option<ContainerHidePlan> {
+    if container.open_tag.end() >= container.close_tag.start() || container.tags_have_line_break {
+        return None;
+    }
+    let open_standalone = container
+        .open_standalone_line
+        .and_then(|line| clean_lf_line_full_end(source, line).map(|full_end| (line, full_end)));
+    let close_standalone = container
+        .close_standalone_line
+        .and_then(|line| clean_lf_line_full_end(source, line).map(|full_end| (line, full_end)));
+    match (open_standalone, close_standalone) {
+        (Some((open_line, open_full_end)), Some((close_line, close_full_end))) => {
+            if open_full_end < close_line.start() {
+                let inner_end =
+                    trim_trailing_line_end_in(source, open_full_end, close_line.start());
+                Some(ContainerHidePlan::Lines {
+                    range: open_line.start()..close_line.end(),
+                    open: ContainerTagHide::StandaloneLine {
+                        start: open_line.start(),
+                        content_end: open_line.end(),
+                        full_end: open_full_end,
+                    },
+                    inner_end,
+                    close: ContainerTagHide::StandaloneLine {
+                        start: close_line.start(),
+                        content_end: close_line.end(),
+                        full_end: close_full_end,
+                    },
+                })
+            } else {
+                None
+            }
+        }
+        (Some((open_line, open_full_end)), None) => {
+            if open_full_end < container.close_tag.start()
+                && is_standalone_delimiter(source, container.close_tag)
+            {
+                Some(ContainerHidePlan::Lines {
+                    range: open_line.start()..container.close_tag.end(),
+                    open: ContainerTagHide::StandaloneLine {
+                        start: open_line.start(),
+                        content_end: open_line.end(),
+                        full_end: open_full_end,
+                    },
+                    inner_end: container.close_tag.start(),
+                    close: ContainerTagHide::InlineTag {
+                        start: container.close_tag.start(),
+                        end: container.close_tag.end(),
+                    },
+                })
+            } else {
+                None
+            }
+        }
+        (None, Some((close_line, close_full_end))) => {
+            let inner_end =
+                trim_trailing_line_end(source, container.open_tag.end(), close_line.start());
+            if container.open_tag.end() < inner_end
+                && is_standalone_delimiter(source, container.open_tag)
+            {
+                Some(ContainerHidePlan::Lines {
+                    range: container.open_tag.start()..close_line.end(),
+                    open: ContainerTagHide::InlineTag {
+                        start: container.open_tag.start(),
+                        end: container.open_tag.end(),
+                    },
+                    inner_end,
+                    close: ContainerTagHide::StandaloneLine {
+                        start: close_line.start(),
+                        content_end: close_line.end(),
+                        full_end: close_full_end,
+                    },
+                })
+            } else {
+                None
+            }
+        }
+        (None, None) => {
+            if is_standalone_delimiter(source, container.open_tag)
+                && is_standalone_delimiter(source, container.close_tag)
+            {
+                Some(ContainerHidePlan::Inline)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_horizontal_whitespace_range(
+    source: &dyn TextSource,
+    start: usize,
+    end: usize,
+) -> bool {
+    (start..end).all(|i| matches!(source.byte_at(i), Some(b' ' | b'\t')))
+}
+
 fn apply_html_containers(
+    tree: &DocumentTree,
     source: &dyn TextSource,
     html_doc: &HtmlDocument,
     color_runs: &mut Vec<ColorRun>,
     align_runs: &mut Vec<(Range<usize>, HtmlAlign)>,
     result: &mut Index,
 ) {
+    if html_doc.containers.is_empty() {
+        return;
+    }
+    let leading_bounds = tree.leading_html_container_bounds();
     for container in &html_doc.containers {
         if container.open_tag.end() >= container.close_tag.start() {
             continue;
@@ -125,96 +248,48 @@ fn apply_html_containers(
                 rgb: to_rgb(color),
             });
         }
-        if container.tags_have_line_break {
-            continue;
-        }
-        let open_standalone = container
-            .open_standalone_line
-            .and_then(|line| clean_lf_line_full_end(source, line).map(|full_end| (line, full_end)));
-        let close_standalone = container
-            .close_standalone_line
-            .and_then(|line| clean_lf_line_full_end(source, line).map(|full_end| (line, full_end)));
-        match (open_standalone, close_standalone) {
-            (Some((open_line, open_full_end)), Some((close_line, close_full_end))) => {
-                if open_full_end < close_line.start() {
-                    let inner_end =
-                        trim_trailing_line_end_in(source, open_full_end, close_line.start());
-                    result.push(
-                        open_line.start()..close_line.end(),
-                        Style::ContainerLines {
-                            open: ContainerTagHide::StandaloneLine {
-                                start: open_line.start(),
-                                content_end: open_line.end(),
-                                full_end: open_full_end,
-                            },
-                            inner_end,
-                            close: ContainerTagHide::StandaloneLine {
-                                start: close_line.start(),
-                                content_end: close_line.end(),
-                                full_end: close_full_end,
-                            },
-                        },
-                    );
-                }
+        match classify_container_hide(source, container) {
+            Some(ContainerHidePlan::Lines {
+                range,
+                open,
+                inner_end,
+                close,
+            }) => {
+                let leading_reveal =
+                    leading_bounds.and_then(|(leading_end, first_line_end)| match open {
+                        ContainerTagHide::StandaloneLine { start, .. } if start < leading_end => {
+                            Some((leading_end, first_line_end))
+                        }
+                        ContainerTagHide::InlineTag { start, .. }
+                            if start >= leading_end
+                                && start <= first_line_end
+                                && is_horizontal_whitespace_range(source, leading_end, start) =>
+                        {
+                            Some((leading_end, first_line_end))
+                        }
+                        _ => None,
+                    });
+                result.push(
+                    range,
+                    Style::ContainerLines {
+                        open,
+                        inner_end,
+                        close,
+                        leading_reveal,
+                    },
+                );
             }
-            (Some((open_line, open_full_end)), None) => {
-                if open_full_end < container.close_tag.start()
-                    && is_standalone_delimiter(source, container.close_tag)
-                {
-                    result.push(
-                        open_line.start()..container.close_tag.end(),
-                        Style::ContainerLines {
-                            open: ContainerTagHide::StandaloneLine {
-                                start: open_line.start(),
-                                content_end: open_line.end(),
-                                full_end: open_full_end,
-                            },
-                            inner_end: container.close_tag.start(),
-                            close: ContainerTagHide::InlineTag {
-                                start: container.close_tag.start(),
-                                end: container.close_tag.end(),
-                            },
-                        },
-                    );
-                }
+            Some(ContainerHidePlan::Inline) => {
+                result.push(
+                    container.range.start()..container.range.end(),
+                    Style::Inline {
+                        open: container.open_tag.len(),
+                        close: container.close_tag.len(),
+                        effects: Effects::new(),
+                    },
+                );
             }
-            (None, Some((close_line, close_full_end))) => {
-                let inner_end =
-                    trim_trailing_line_end(source, container.open_tag.end(), close_line.start());
-                if container.open_tag.end() < inner_end
-                    && is_standalone_delimiter(source, container.open_tag)
-                {
-                    result.push(
-                        container.open_tag.start()..close_line.end(),
-                        Style::ContainerLines {
-                            open: ContainerTagHide::InlineTag {
-                                start: container.open_tag.start(),
-                                end: container.open_tag.end(),
-                            },
-                            inner_end,
-                            close: ContainerTagHide::StandaloneLine {
-                                start: close_line.start(),
-                                content_end: close_line.end(),
-                                full_end: close_full_end,
-                            },
-                        },
-                    );
-                }
-            }
-            (None, None) => {
-                if is_standalone_delimiter(source, container.open_tag)
-                    && is_standalone_delimiter(source, container.close_tag)
-                {
-                    result.push(
-                        container.range.start()..container.range.end(),
-                        Style::Inline {
-                            open: container.open_tag.len(),
-                            close: container.close_tag.len(),
-                            effects: Effects::new(),
-                        },
-                    );
-                }
-            }
+            None => {}
         }
     }
 }

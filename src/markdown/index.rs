@@ -1103,67 +1103,7 @@ pub(super) fn is_standalone_delimiter(
     source: &dyn TextSource,
     delim: TextRange,
 ) -> bool {
-    is_grapheme_boundary_in_source(source, delim.start())
-        && is_grapheme_boundary_in_source(source, delim.end())
-}
-
-fn floor_char_boundary(
-    source: &dyn TextSource,
-    mut pos: usize,
-) -> usize {
-    while pos > 0 && source.byte_at(pos).is_some_and(|b| b & 0xC0 == 0x80) {
-        pos -= 1;
-    }
-    pos
-}
-
-fn ceil_char_boundary(
-    source: &dyn TextSource,
-    mut pos: usize,
-) -> usize {
-    let len = source.byte_len();
-    while pos < len && source.byte_at(pos).is_some_and(|b| b & 0xC0 == 0x80) {
-        pos += 1;
-    }
-    pos
-}
-
-fn is_grapheme_boundary_in_source(
-    source: &dyn TextSource,
-    offset: usize,
-) -> bool {
-    let len = source.byte_len();
-    if offset == 0 || offset >= len {
-        return true;
-    }
-    let Some(prev) = source.byte_at(offset - 1) else {
-        return true;
-    };
-    let Some(next) = source.byte_at(offset) else {
-        return true;
-    };
-    if prev.is_ascii() && next.is_ascii() {
-        return !(prev == b'\r' && next == b'\n');
-    }
-    const CHUNK: usize = 64;
-    let chunk_start = floor_char_boundary(source, offset.saturating_sub(CHUNK));
-    let chunk_end = ceil_char_boundary(source, (offset + CHUNK).min(len));
-    let chunk = source.slice_range(TextRange::new(chunk_start, chunk_end));
-    let mut cursor = unicode_segmentation::GraphemeCursor::new(offset, len, true);
-    loop {
-        match cursor.is_boundary(&chunk, chunk_start) {
-            Ok(is_boundary) => return is_boundary,
-            Err(unicode_segmentation::GraphemeIncomplete::PreContext(needed)) => {
-                if needed == 0 {
-                    return false;
-                }
-                let prev_start = floor_char_boundary(source, needed.saturating_sub(CHUNK));
-                let prev_chunk = source.slice_range(TextRange::new(prev_start, needed));
-                cursor.provide_context(&prev_chunk, prev_start);
-            }
-            Err(_) => return false,
-        }
-    }
+    md_syntax::source::is_grapheme_bounded(source, delim)
 }
 
 fn clip_overlaps(

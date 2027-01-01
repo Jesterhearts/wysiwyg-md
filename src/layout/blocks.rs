@@ -20,6 +20,8 @@ use super::width::measure_glyph;
 use crate::markdown::Format;
 use crate::markdown::FormatText;
 use crate::markdown::Formats;
+use crate::markdown::HiddenLine;
+use crate::markdown::HiddenLineKind;
 use crate::markdown::HtmlAlign;
 use crate::markdown::Visibility;
 use crate::selection::Selection;
@@ -62,10 +64,11 @@ pub(super) enum LayoutBlock<'a> {
         row: super::Row<'a>,
         newline: Option<Range<usize>>,
     },
-    /// Hidden physical line (such as a collapsed Setext heading underline)
-    /// that produces no visual rows.
+    /// Hidden physical line (such as a collapsed Setext heading underline or
+    /// standalone HTML container tag) that produces no visual rows.
     HiddenLine {
         range: Range<usize>,
+        kind: HiddenLineKind,
         ends_with_newline: bool,
         at_eof: bool,
     },
@@ -124,7 +127,7 @@ pub(super) fn partition_blocks<'a>(
     tables: Vec<Range<usize>>,
     code_blocks: &[Range<usize>],
     plain_display_math: &[Range<usize>],
-    hidden_lines: Vec<Range<usize>>,
+    hidden_lines: Vec<HiddenLine>,
     details_spans: Vec<PlannedDetailsSpan<'a>>,
     block_images: Vec<PlannedBlockImage<'a>>,
     inline_images: Vec<PlannedInlineImage>,
@@ -143,7 +146,7 @@ pub(super) fn partition_blocks<'a>(
     let mut need_trailing_empty_line = true;
 
     while pos < window.end {
-        while hidden_iter.next_if(|r| r.start < pos).is_some() {}
+        while hidden_iter.next_if(|h| h.range.start < pos).is_some() {}
         while details_iter
             .next_if(|span| span.range.start < pos)
             .is_some()
@@ -170,15 +173,16 @@ pub(super) fn partition_blocks<'a>(
             });
             continue;
         }
-        if let Some(hidden) = hidden_iter.next_if(|r| r.start == pos) {
-            let end = hidden.end.min(window.end);
-            let slice = &text[hidden.start - window.start..end - window.start];
+        if let Some(hidden) = hidden_iter.next_if(|h| h.range.start == pos) {
+            let end = hidden.range.end.min(window.end);
+            let slice = &text[hidden.range.start - window.start..end - window.start];
             let ends_with_newline = slice.ends_with('\n');
             let at_eof = end >= window.end;
             pos = end;
             need_trailing_empty_line = ends_with_newline;
             blocks.push(LayoutBlock::HiddenLine {
-                range: hidden.start..end,
+                range: hidden.range.start..end,
+                kind: hidden.kind,
                 ends_with_newline,
                 at_eof,
             });
@@ -375,7 +379,7 @@ fn next_line_ending_at(
 
 fn next_planned_block_start(
     details_iter: &mut Peekable<std::vec::IntoIter<PlannedDetailsSpan<'_>>>,
-    hidden_iter: &mut Peekable<std::vec::IntoIter<Range<usize>>>,
+    hidden_iter: &mut Peekable<std::vec::IntoIter<HiddenLine>>,
     tables_iter: &mut Peekable<std::vec::IntoIter<Range<usize>>>,
     block_img_iter: &mut Peekable<std::vec::IntoIter<PlannedBlockImage<'_>>>,
     pos: usize,
@@ -388,9 +392,9 @@ fn next_planned_block_start(
         stop = stop.min(span.range.start);
     }
     if let Some(hidden) = hidden_iter.peek()
-        && hidden.start > pos
+        && hidden.range.start > pos
     {
-        stop = stop.min(hidden.start);
+        stop = stop.min(hidden.range.start);
     }
     if let Some(table) = tables_iter.peek()
         && table.start > pos
