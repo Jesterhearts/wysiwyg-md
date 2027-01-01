@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crop::Rope;
 use md_syntax::DocumentTree;
 use md_syntax::SyntaxKind;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::diff::DiffSegment;
 use crate::diff::diff_segments;
@@ -80,8 +81,10 @@ impl HunkDecision {
 /// Visual classification for one text run inside a diff pane cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellSpanKind {
-    /// Literal document text.
+    /// Literal unchanged document text.
     Text,
+    /// Literal document text highlighted as an intraline change.
+    ChangedText,
     /// Editor-synthesized metadata marker (tab arrow, trailing-space dot,
     /// UTF-8 BOM tag, or escaped control character).
     Marker,
@@ -107,6 +110,13 @@ impl CellSpan {
         Self {
             text: text.into(),
             kind: CellSpanKind::Marker,
+        }
+    }
+
+    pub fn changed(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: CellSpanKind::ChangedText,
         }
     }
 }
@@ -288,26 +298,49 @@ impl MergeModel {
         ))
     }
 
+    /// Returns the raw line text for 0-based `line` of `side` with any trailing
+    /// `\r\n` or `\n` stripped.
+    pub fn stripped_line(
+        &self,
+        side: DiffSide,
+        line: usize,
+    ) -> String {
+        let rope = match side {
+            DiffSide::Buffer => &self.buffer,
+            DiffSide::Disk => &self.disk,
+        };
+        let raw = raw_line_slice(rope, line).to_string();
+        strip_line_ending(&raw).to_owned()
+    }
+
     /// Returns the display spans for 0-based raw `line` of `side` (stripping
     /// trailing `\r\n` or `\n`).
     ///
     /// Synthesized whitespace markers (`→   `, `·`), UTF-8 BOM (`[BOM]`), and
-    /// control-character placeholders (`?`) are tagged [`CellSpanKind::Marker`]
-    /// so the renderer styles them distinctly from literal document text.
-    /// Consistent with `ARCHITECTURE.md`, arbitrary other invisible Unicode
-    /// codepoints are not escaped.
+    /// escaped control characters are tagged [`CellSpanKind::Marker`] so the
+    /// renderer styles them distinctly from literal document text. Consistent
+    /// with `ARCHITECTURE.md`, arbitrary other invisible Unicode codepoints are
+    /// not escaped.
     pub fn display_line_spans(
         &self,
         side: DiffSide,
         line: usize,
         visible_whitespace: bool,
     ) -> Vec<CellSpan> {
-        let rope = match side {
-            DiffSide::Buffer => &self.buffer,
-            DiffSide::Disk => &self.disk,
-        };
-        let raw = raw_line_slice(rope, line).to_string();
-        let body = strip_line_ending(&raw);
+        self.display_line_spans_with_changes(side, line, visible_whitespace, &[])
+    }
+
+    /// Like [`Self::display_line_spans`], additionally tagging literal text
+    /// inside sorted, non-overlapping `changed` byte ranges (indexed into the
+    /// stripped line body) as [`CellSpanKind::ChangedText`].
+    pub fn display_line_spans_with_changes(
+        &self,
+        side: DiffSide,
+        line: usize,
+        visible_whitespace: bool,
+        changed: &[Range<usize>],
+    ) -> Vec<CellSpan> {
+        let body = self.stripped_line(side, line);
         let trailing_spaces = if visible_whitespace {
             body.bytes().rev().take_while(|&b| b == b' ').count()
         } else {
@@ -331,18 +364,40 @@ impl MergeModel {
             }
         };
         let mut buf = [0u8; 4];
-        for ch in body[..main_end].chars() {
-            match ch {
-                '\u{FEFF}' => push_span(&mut spans, CellSpanKind::Marker, "[BOM]"),
-                '\t' if visible_whitespace => {
+        let mut change_idx = 0usize;
+        for (byte_idx, grapheme) in body[..main_end].grapheme_indices(true) {
+            let grapheme_end = byte_idx + grapheme.len();
+            while changed
+                .get(change_idx)
+                .is_some_and(|range| range.end <= byte_idx)
+            {
+                change_idx += 1;
+            }
+            let text_kind = if changed
+                .get(change_idx)
+                .is_some_and(|range| range.start < grapheme_end && byte_idx < range.end)
+            {
+                CellSpanKind::ChangedText
+            } else {
+                CellSpanKind::Text
+            };
+            match grapheme {
+                "\u{FEFF}" => push_span(&mut spans, CellSpanKind::Marker, "[BOM]"),
+                "\t" if visible_whitespace => {
                     push_span(&mut spans, CellSpanKind::Marker, "\u{2192}   ")
                 }
-                '\t' => push_span(&mut spans, CellSpanKind::Text, "    "),
-                c if c.is_control() => {
-                    let escaped = c.escape_default().to_string();
-                    push_span(&mut spans, CellSpanKind::Marker, &escaped);
+                "\t" => push_span(&mut spans, text_kind, "    "),
+                g if g.chars().any(char::is_control) => {
+                    for ch in g.chars() {
+                        if ch.is_control() {
+                            let escaped = ch.escape_default().to_string();
+                            push_span(&mut spans, CellSpanKind::Marker, &escaped);
+                        } else {
+                            push_span(&mut spans, text_kind, ch.encode_utf8(&mut buf));
+                        }
+                    }
                 }
-                c => push_span(&mut spans, CellSpanKind::Text, c.encode_utf8(&mut buf)),
+                g => push_span(&mut spans, text_kind, g),
             }
         }
         if trailing_spaces > 0 {
@@ -791,6 +846,43 @@ mod tests {
             ]
         );
         assert_ne!(left_ctrl, right_ctrl);
+
+        // Intraline changed byte ranges split literal text into Text and
+        // ChangedText spans cleanly.
+        let model = MergeModel::new(
+            Rope::from("hello old world\n"),
+            Rope::from("hello new world\n"),
+            None,
+        );
+        assert_eq!(
+            model.display_line_spans_with_changes(
+                super::DiffSide::Buffer,
+                0,
+                false,
+                std::slice::from_ref(&(6..9))
+            ),
+            vec![
+                super::CellSpan::text("hello "),
+                super::CellSpan::changed("old"),
+                super::CellSpan::text(" world"),
+            ]
+        );
+
+        // Even a mid-cluster changed range expands to cover the whole grapheme
+        // cluster so combining accents are never split off.
+        let combining = MergeModel::new(Rope::from("cafe\u{0301}\n"), Rope::from("cafe\n"), None);
+        assert_eq!(
+            combining.display_line_spans_with_changes(
+                super::DiffSide::Buffer,
+                0,
+                false,
+                std::slice::from_ref(&(4..6))
+            ),
+            vec![
+                super::CellSpan::text("caf"),
+                super::CellSpan::changed("e\u{0301}"),
+            ]
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::model::CellSpan;
 use super::model::DiffSide;
 use super::model::MergeModel;
 use crate::diff::DiffSegment;
+use crate::diff::intraline_diff;
 use crate::diff::raw_line_count;
 use crate::render::grapheme_cell_width;
 
@@ -44,7 +45,6 @@ pub enum LineTone {
     Context,
     Added,
     Removed,
-    Modified,
     Filler,
 }
 
@@ -401,19 +401,13 @@ fn emit_hunk_segment(
     rows: &mut Vec<RowKind>,
 ) {
     let visible_ws = model.hunk_needs_visible_whitespace(buffer, disk);
-    let is_modified = !buffer.is_empty() && !disk.is_empty();
-    let left_tone = if is_modified {
-        LineTone::Modified
-    } else {
-        LineTone::Removed
-    };
-    let right_tone = if is_modified {
-        LineTone::Modified
-    } else {
-        LineTone::Added
-    };
-    let left_sign = if is_modified { '~' } else { '-' };
-    let right_sign = if is_modified { '~' } else { '+' };
+    let paired = buffer.len().min(disk.len());
+    let mut paired_changes = Vec::with_capacity(paired);
+    for offset in 0..paired {
+        let left_text = model.stripped_line(DiffSide::Buffer, buffer.start + offset);
+        let right_text = model.stripped_line(DiffSide::Disk, disk.start + offset);
+        paired_changes.push(intraline_diff(&left_text, &right_text));
+    }
 
     match mode {
         LayoutMode::SideBySide {
@@ -424,12 +418,21 @@ fn emit_hunk_segment(
         } => {
             let left_text_w = pane_text_width(left_pane_w, line_num_w);
             let right_text_w = pane_text_width(right_pane_w, line_num_w);
-            let paired = buffer.len().min(disk.len());
-            for offset in 0..paired {
+            for (offset, (left_changed, right_changed)) in paired_changes.iter().enumerate() {
                 let b_line = buffer.start + offset;
                 let d_line = disk.start + offset;
-                let b_spans = model.display_line_spans(DiffSide::Buffer, b_line, visible_ws);
-                let d_spans = model.display_line_spans(DiffSide::Disk, d_line, visible_ws);
+                let b_spans = model.display_line_spans_with_changes(
+                    DiffSide::Buffer,
+                    b_line,
+                    visible_ws,
+                    left_changed,
+                );
+                let d_spans = model.display_line_spans_with_changes(
+                    DiffSide::Disk,
+                    d_line,
+                    visible_ws,
+                    right_changed,
+                );
                 let left_wraps = wrap_spans(&b_spans, left_text_w);
                 let right_wraps = wrap_spans(&d_spans, right_text_w);
                 let count = left_wraps.len().max(right_wraps.len());
@@ -437,18 +440,18 @@ fn emit_hunk_segment(
                     let left = match left_wraps.get(i) {
                         Some(seg) => PaneCell {
                             line_number: (i == 0).then_some(b_line + 1),
-                            sign: if i == 0 { left_sign } else { ' ' },
+                            sign: if i == 0 { '-' } else { ' ' },
                             spans: seg.clone(),
-                            tone: left_tone,
+                            tone: LineTone::Removed,
                         },
                         None => PaneCell::filler(),
                     };
                     let right = match right_wraps.get(i) {
                         Some(seg) => PaneCell {
                             line_number: (i == 0).then_some(d_line + 1),
-                            sign: if i == 0 { right_sign } else { ' ' },
+                            sign: if i == 0 { '+' } else { ' ' },
                             spans: seg.clone(),
-                            tone: right_tone,
+                            tone: LineTone::Added,
                         },
                         None => PaneCell::filler(),
                     };
@@ -468,7 +471,7 @@ fn emit_hunk_segment(
                             line_number: (i == 0).then_some(b_line + 1),
                             sign: if i == 0 { '-' } else { ' ' },
                             spans: seg,
-                            tone: left_tone,
+                            tone: LineTone::Removed,
                         },
                         right: PaneCell::filler(),
                     });
@@ -484,7 +487,7 @@ fn emit_hunk_segment(
                             line_number: (i == 0).then_some(d_line + 1),
                             sign: if i == 0 { '+' } else { ' ' },
                             spans: seg,
-                            tone: right_tone,
+                            tone: LineTone::Added,
                         },
                     });
                 }
@@ -492,8 +495,17 @@ fn emit_hunk_segment(
         }
         LayoutMode::Unified { pane_w, line_num_w } => {
             let text_w = pane_text_width(pane_w, line_num_w);
-            for b_line in buffer.clone() {
-                let b_spans = model.display_line_spans(DiffSide::Buffer, b_line, visible_ws);
+            for (offset, b_line) in buffer.clone().enumerate() {
+                let changed = paired_changes
+                    .get(offset)
+                    .map(|(left, _)| left.as_slice())
+                    .unwrap_or(&[]);
+                let b_spans = model.display_line_spans_with_changes(
+                    DiffSide::Buffer,
+                    b_line,
+                    visible_ws,
+                    changed,
+                );
                 for (i, seg) in wrap_spans(&b_spans, text_w).into_iter().enumerate() {
                     rows.push(RowKind::Unified {
                         hunk_index: Some(hunk_index),
@@ -502,13 +514,22 @@ fn emit_hunk_segment(
                             line_number: (i == 0).then_some(b_line + 1),
                             sign: if i == 0 { '-' } else { ' ' },
                             spans: seg,
-                            tone: left_tone,
+                            tone: LineTone::Removed,
                         },
                     });
                 }
             }
-            for d_line in disk.clone() {
-                let d_spans = model.display_line_spans(DiffSide::Disk, d_line, visible_ws);
+            for (offset, d_line) in disk.clone().enumerate() {
+                let changed = paired_changes
+                    .get(offset)
+                    .map(|(_, right)| right.as_slice())
+                    .unwrap_or(&[]);
+                let d_spans = model.display_line_spans_with_changes(
+                    DiffSide::Disk,
+                    d_line,
+                    visible_ws,
+                    changed,
+                );
                 for (i, seg) in wrap_spans(&d_spans, text_w).into_iter().enumerate() {
                     rows.push(RowKind::Unified {
                         hunk_index: Some(hunk_index),
@@ -517,7 +538,7 @@ fn emit_hunk_segment(
                             line_number: (i == 0).then_some(d_line + 1),
                             sign: if i == 0 { '+' } else { ' ' },
                             spans: seg,
-                            tone: right_tone,
+                            tone: LineTone::Added,
                         },
                     });
                 }
@@ -656,5 +677,47 @@ mod tests {
         // Height 4 in side-by-side mode -> 1 body row.
         let scroll_one = layout.scroll_for_hunk(1, 0, 4);
         assert_eq!(scroll_one, hunk_row);
+    }
+
+    #[test]
+    fn paired_hunk_lines_use_removed_added_tones_and_intraline_spans() {
+        let model = MergeModel::new(
+            Rope::from("keep old word\n"),
+            Rope::from("keep new word\n"),
+            None,
+        );
+        let layout = build_layout(&model, 100);
+        let (left, right) = layout
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                RowKind::SideBySide {
+                    hunk_index: Some(0),
+                    left,
+                    right,
+                } => Some((left, right)),
+                _ => None,
+            })
+            .expect("hunk row");
+        assert_eq!(left.tone, LineTone::Removed);
+        assert_eq!(left.sign, '-');
+        assert_eq!(right.tone, LineTone::Added);
+        assert_eq!(right.sign, '+');
+        assert_eq!(
+            left.spans,
+            vec![
+                crate::merge::model::CellSpan::text("keep "),
+                crate::merge::model::CellSpan::changed("old"),
+                crate::merge::model::CellSpan::text(" word"),
+            ]
+        );
+        assert_eq!(
+            right.spans,
+            vec![
+                crate::merge::model::CellSpan::text("keep "),
+                crate::merge::model::CellSpan::changed("new"),
+                crate::merge::model::CellSpan::text(" word"),
+            ]
+        );
     }
 }

@@ -638,6 +638,144 @@ pub fn diff_segments(
     segments
 }
 
+const MAX_INTRALINE_TOKENS: usize = 2048;
+
+struct StrTokens<'a>(&'a [(Range<usize>, &'a str)]);
+
+impl<'a> TokenSource for StrTokens<'a> {
+    type Token = &'a str;
+    type Tokenizer = std::iter::Map<
+        std::slice::Iter<'a, (Range<usize>, &'a str)>,
+        fn(&'a (Range<usize>, &'a str)) -> &'a str,
+    >;
+
+    fn tokenize(&self) -> Self::Tokenizer {
+        self.0.iter().map(|(_, s)| *s)
+    }
+
+    fn estimate_tokens(&self) -> u32 {
+        u32::try_from(self.0.len()).unwrap_or(u32::MAX)
+    }
+}
+
+fn is_word_grapheme(grapheme: &str) -> bool {
+    grapheme
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn is_space_grapheme(grapheme: &str) -> bool {
+    grapheme == " " || grapheme == "\t"
+}
+
+fn tokenize_intraline(
+    line: &str,
+    max_tokens: usize,
+) -> Option<Vec<(Range<usize>, &str)>> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut tokens = Vec::new();
+    let mut graphemes = line.grapheme_indices(true).peekable();
+    while let Some((start, g)) = graphemes.next() {
+        if tokens.len() >= max_tokens {
+            return None;
+        }
+        let mut end = start + g.len();
+        if is_word_grapheme(g) {
+            while let Some(&(next_i, next_g)) = graphemes.peek() {
+                if is_word_grapheme(next_g) {
+                    end = next_i + next_g.len();
+                    graphemes.next();
+                } else {
+                    break;
+                }
+            }
+        } else if is_space_grapheme(g) {
+            while let Some(&(next_i, next_g)) = graphemes.peek() {
+                if is_space_grapheme(next_g) {
+                    end = next_i + next_g.len();
+                    graphemes.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        tokens.push((start..end, &line[start..end]));
+    }
+    Some(tokens)
+}
+
+fn push_merged_range(
+    ranges: &mut Vec<Range<usize>>,
+    range: Range<usize>,
+) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && last.end >= range.start
+    {
+        last.end = last.end.max(range.end);
+    } else {
+        ranges.push(range);
+    }
+}
+
+/// Computes word- and punctuation-level changed byte ranges between two paired
+/// single-line strings.
+///
+/// Returns empty vectors when either side is empty, token counts exceed
+/// [`MAX_INTRALINE_TOKENS`], or more than 60% of both lines changed (avoiding
+/// noisy partial highlights on completely rewritten lines).
+pub(crate) fn intraline_diff(
+    left: &str,
+    right: &str,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if left.is_empty() || right.is_empty() || left == right {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(left_tokens) = tokenize_intraline(left, MAX_INTRALINE_TOKENS) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(right_tokens) = tokenize_intraline(
+        right,
+        MAX_INTRALINE_TOKENS.saturating_sub(left_tokens.len()),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let input = InternedInput::new(StrTokens(&left_tokens), StrTokens(&right_tokens));
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+
+    let mut left_ranges = Vec::new();
+    let mut right_ranges = Vec::new();
+    for hunk in diff.hunks() {
+        let b_start = hunk.before.start as usize;
+        let b_end = hunk.before.end as usize;
+        if b_start < b_end {
+            push_merged_range(
+                &mut left_ranges,
+                left_tokens[b_start].0.start..left_tokens[b_end - 1].0.end,
+            );
+        }
+        let a_start = hunk.after.start as usize;
+        let a_end = hunk.after.end as usize;
+        if a_start < a_end {
+            push_merged_range(
+                &mut right_ranges,
+                right_tokens[a_start].0.start..right_tokens[a_end - 1].0.end,
+            );
+        }
+    }
+
+    let left_changed: usize = left_ranges.iter().map(|r| r.len()).sum();
+    let right_changed: usize = right_ranges.iter().map(|r| r.len()).sum();
+    if left_changed * 10 > left.len() * 6 && right_changed * 10 > right.len() * 6 {
+        return (Vec::new(), Vec::new());
+    }
+    (left_ranges, right_ranges)
+}
+
 /// Computes per-line diff indicators transforming `baseline` into `current`.
 ///
 /// Line endings (`\r\n` and `\n`) are normalized so CRLF/LF differences do not
@@ -1231,5 +1369,45 @@ mod tests {
                 disk: 0..1,
             }]
         );
+    }
+
+    #[test]
+    fn intraline_diff_highlights_changed_words_utf8_and_suppresses_noisy_rewrites() {
+        let (left, right) = super::intraline_diff("hello old world", "hello new world");
+        assert_eq!(left, vec![6..9]);
+        assert_eq!(right, vec![6..9]);
+
+        // Pure insertion keeps emphasis even when the inserted tail is long.
+        let (left, right) = super::intraline_diff("hello", "hello wonderful world");
+        assert!(left.is_empty());
+        assert_eq!(right, vec![5..21]);
+
+        // Multibyte UTF-8 tokens stay on char boundaries.
+        let l = "café noir";
+        let r = "café crème";
+        let (left, right) = super::intraline_diff(l, r);
+        assert_eq!(left, vec![l.find("noir").unwrap()..l.len()]);
+        assert_eq!(right, vec![r.find("crème").unwrap()..r.len()]);
+
+        // Combining marks stay attached to their base word token instead of
+        // splitting a grapheme cluster.
+        let l = "drink cafe today";
+        let r = "drink cafe\u{0301} today";
+        let (left, right) = super::intraline_diff(l, r);
+        assert_eq!(left, vec![6..10]);
+        assert_eq!(right, vec![6..12]);
+
+        // Completely rewritten lines (>60% changed on both sides) skip noisy
+        // word highlights.
+        let (left, right) = super::intraline_diff("alpha beta gamma", "one two three");
+        assert!(left.is_empty());
+        assert!(right.is_empty());
+
+        // Lines exceeding the token budget bail out early without highlights.
+        let many_punct_l = "!".repeat(super::MAX_INTRALINE_TOKENS + 10);
+        let many_punct_r = "?".repeat(super::MAX_INTRALINE_TOKENS + 10);
+        let (left, right) = super::intraline_diff(&many_punct_l, &many_punct_r);
+        assert!(left.is_empty());
+        assert!(right.is_empty());
     }
 }

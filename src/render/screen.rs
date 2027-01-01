@@ -272,6 +272,28 @@ impl Screen {
         }
     }
 
+    pub fn fill_span(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        style: Style,
+    ) {
+        if y >= self.height || x >= self.width || width == 0 {
+            return;
+        }
+        let end = x.saturating_add(width).min(self.width);
+        self.clear_overlapping_wide(x, y);
+        self.clear_overlapping_wide(end - 1, y);
+        for col in x..end {
+            let cell = &mut self[(col, y)];
+            cell.symbol = CellSymbol::Space;
+            cell.style = style;
+            cell.width = 1;
+            cell.skip = false;
+        }
+    }
+
     pub fn set_string(
         &mut self,
         x: u16,
