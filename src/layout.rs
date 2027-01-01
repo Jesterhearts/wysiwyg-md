@@ -159,10 +159,13 @@ pub enum ProseMode {
     },
 }
 
-/// Column geometry derived from the terminal width and [`ProseMode`].
+/// Column geometry derived from the terminal width, optional left gutter
+/// width, and [`ProseMode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColumnLayout {
     pub screen_width: u16,
+    pub gutter_width: u16,
+    pub content_width: u16,
     pub full_limit: u16,
     pub prose_limit: u16,
     pub prose_view_width: u16,
@@ -173,26 +176,34 @@ pub(crate) struct ColumnLayout {
 impl ColumnLayout {
     pub fn new(
         screen_width: u16,
+        gutter_width: u16,
         prose: ProseMode,
     ) -> Self {
-        let full_limit = screen_width.saturating_sub(1).max(1);
+        let gutter_width = gutter_width.min(screen_width.saturating_sub(1));
+        let content_width = screen_width.saturating_sub(gutter_width);
+        let full_limit = content_width.saturating_sub(1).max(1);
         match prose {
             ProseMode::FullWidth => Self {
                 screen_width,
+                gutter_width,
+                content_width,
                 full_limit,
                 prose_limit: full_limit,
-                prose_view_width: screen_width,
-                prose_margin: 0,
+                prose_view_width: content_width,
+                prose_margin: gutter_width,
                 centered: false,
             },
             ProseMode::Centered { wrap_width } => {
                 let target = wrap_width.get();
                 let prose_limit = target.min(full_limit).max(1);
-                let prose_view_width = target.saturating_add(1).min(screen_width);
-                let prose_margin = screen_width.saturating_sub(target) / 2;
-                let centered = screen_width > target;
+                let prose_view_width = target.saturating_add(1).min(content_width);
+                let prose_margin =
+                    gutter_width.saturating_add(content_width.saturating_sub(target) / 2);
+                let centered = content_width > target;
                 Self {
                     screen_width,
+                    gutter_width,
+                    content_width,
                     full_limit,
                     prose_limit,
                     prose_view_width,
@@ -221,22 +232,24 @@ impl ColumnLayout {
 
     /// Computes the left screen column for a wide block (table, code block, or
     /// block image). Narrow blocks align with the prose left margin; wider
-    /// blocks center across the terminal while keeping the trailing caret
+    /// blocks center across the content area while keeping the trailing caret
     /// column in bounds.
     pub fn wide_block_x(
         self,
         content_width: u16,
     ) -> u16 {
         if !self.centered {
-            return 0;
+            return self.gutter_width;
         }
         if content_width <= self.prose_limit {
             self.prose_margin
         } else {
-            self.screen_width
-                .saturating_sub(content_width)
-                .min(self.screen_width.saturating_sub(1))
-                / 2
+            self.gutter_width.saturating_add(
+                self.content_width
+                    .saturating_sub(content_width)
+                    .min(self.content_width.saturating_sub(1))
+                    / 2,
+            )
         }
     }
 
@@ -254,9 +267,13 @@ impl ColumnLayout {
             self.prose_row_x(content_width, Some(align))
         } else {
             match align {
-                HtmlAlign::Left => 0,
-                HtmlAlign::Center => self.full_limit.saturating_sub(content_width) / 2,
-                HtmlAlign::Right => self.full_limit.saturating_sub(content_width),
+                HtmlAlign::Left => self.gutter_width,
+                HtmlAlign::Center => {
+                    self.gutter_width + self.full_limit.saturating_sub(content_width) / 2
+                }
+                HtmlAlign::Right => {
+                    self.gutter_width + self.full_limit.saturating_sub(content_width)
+                }
             }
         }
     }
@@ -266,6 +283,9 @@ pub struct Row<'a> {
     pub glyphs: Vec<Glyph<'a>>,
     pub scale: u16,
     pub heading: Option<usize>,
+    /// Source byte span of the physical line(s) represented by this primary
+    /// visual row, or `None` for wrapped continuations and preview-only rows.
+    pub source_line_range: Option<Range<usize>>,
     // Source offset where a continuation row begins (may precede the first
     // visible glyph when hidden opening delimiters start the wrapped word).
     wrap_start: Option<usize>,
@@ -292,7 +312,7 @@ pub(super) fn row_scale(
         Some(_) => 2,
         None => 1,
     };
-    let effective_width = ColumnLayout::new(view.width, view.prose).prose_view_width;
+    let effective_width = ColumnLayout::new(view.width, 0, view.prose).prose_view_width;
     if view.kitty && effective_width > scale * 2 && view.height >= scale {
         scale
     } else {
@@ -321,6 +341,7 @@ impl Row<'_> {
             glyphs: Vec::new(),
             scale,
             heading,
+            source_line_range: None,
             wrap_start: None,
             end: 0,
             x: 0,
@@ -783,6 +804,7 @@ impl View {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn page_with_theme<'a>(
         self,
@@ -796,12 +818,32 @@ impl View {
         spell: Option<&mut SpellChecker>,
         theme: &Theme,
     ) -> Page<'a> {
+        self.page_with_gutter(
+            window, tree, syntax, selection, highlights, images, details, spell, theme, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn page_with_gutter<'a>(
+        self,
+        window: &'a Window,
+        tree: &DocumentTree,
+        syntax: Option<&SyntaxCache>,
+        selection: Selection,
+        highlights: Highlights<'_>,
+        images: Option<&mut ImageContext<'_>>,
+        details: Option<&DetailsContext<'_>>,
+        spell: Option<&mut SpellChecker>,
+        theme: &Theme,
+        gutter_width: u16,
+    ) -> Page<'a> {
         let range = window.start..window.start + window.text.len();
         rows(
             &window.text,
             selection,
             highlights,
             self,
+            gutter_width,
             tree,
             syntax,
             range,
@@ -852,6 +894,7 @@ pub fn layout_with_images<'a>(
             explicit_width: kitty,
             prose: ProseMode::FullWidth,
         },
+        0,
         &tree,
         Some(cache),
         0..text.len(),
@@ -937,6 +980,7 @@ pub(crate) fn test_layout_with_caps(
             explicit_width,
             prose: crate::layout::ProseMode::FullWidth,
         },
+        0,
         &tree,
         Some(&cache),
         0..text.len(),

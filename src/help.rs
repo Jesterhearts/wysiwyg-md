@@ -113,6 +113,10 @@ pub const SECTIONS: &[Section] = &[
                 action: "Indent or outdent list items",
             },
             Shortcut {
+                keys: "F6",
+                action: "Toggle sidebar",
+            },
+            Shortcut {
                 keys: "F7",
                 action: "Toggle spellcheck",
             },

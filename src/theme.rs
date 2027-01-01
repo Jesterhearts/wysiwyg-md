@@ -403,6 +403,10 @@ pub struct UiTheme {
     pub popup_title: ThemeStyle,
     pub popup_selected: ThemeStyle,
     pub heading: ThemeStyle,
+    pub(crate) gutter_bg: Option<Color>,
+    pub line_number: ThemeStyle,
+    pub line_number_selected: ThemeStyle,
+    pub sidebar_border: ThemeStyle,
 }
 
 impl UiTheme {
@@ -412,6 +416,7 @@ impl UiTheme {
                 .fg_color(Some(Color::Ansi(AnsiColor::Cyan)))
                 .bold(),
         );
+        let dim = ThemeStyle::from_style(Style::new().dimmed());
         Self {
             selection: ThemeStyle::from_style(SELECTION_STYLE),
             search_match: ThemeStyle::from_style(MATCH_STYLE),
@@ -425,6 +430,10 @@ impl UiTheme {
             popup_title: cyan_bold,
             popup_selected: ThemeStyle::from_style(Style::new().invert()),
             heading: cyan_bold,
+            gutter_bg: None,
+            line_number: dim,
+            line_number_selected: ThemeStyle::from_style(Style::new().bold()),
+            sidebar_border: dim,
         }
     }
 
@@ -525,6 +534,40 @@ impl Theme {
         style: ThemeStyle,
     ) -> Style {
         style.layer_over(self.base_style())
+    }
+
+    /// Effective background color for the sidebar gutter after applying
+    /// `theme_background`. Falls back to the canvas background when the theme
+    /// does not author `ui.gutter`.
+    pub const fn gutter_bg(&self) -> Option<Color> {
+        if self.use_background {
+            match self.ui.gutter_bg {
+                Some(bg) => Some(bg),
+                None => self.surface.bg,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Effective base style for sidebar gutter cells.
+    pub const fn gutter_base_style(&self) -> Style {
+        Style::new()
+            .fg_color(self.surface.fg)
+            .bg_color(self.gutter_bg())
+    }
+
+    /// Layers `style` over the sidebar gutter base style.
+    pub const fn on_gutter(
+        &self,
+        style: ThemeStyle,
+    ) -> Style {
+        let resolved = style.layer_over(self.gutter_base_style());
+        if self.use_background {
+            resolved
+        } else {
+            resolved.bg_color(None)
+        }
     }
 
     /// Effective background color for floating popups (command palette and

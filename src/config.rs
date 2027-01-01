@@ -36,6 +36,8 @@ pub struct Config {
     pub theme_dark: Option<String>,
     pub theme_light: Option<String>,
     pub theme_background: bool,
+    pub sidebar: bool,
+    pub sidebar_line_numbers: bool,
 }
 
 impl Default for Config {
@@ -52,7 +54,45 @@ impl Default for Config {
             theme_dark: None,
             theme_light: None,
             theme_background: true,
+            sidebar: true,
+            sidebar_line_numbers: true,
         }
+    }
+}
+
+/// Runtime sidebar gutter settings stored by the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidebarConfig {
+    pub enabled: bool,
+    pub line_numbers: bool,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            line_numbers: true,
+        }
+    }
+}
+
+impl SidebarConfig {
+    #[cfg(test)]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            line_numbers: true,
+        }
+    }
+
+    pub fn toggle(&mut self) -> bool {
+        self.enabled = !self.enabled;
+        self.enabled
+    }
+
+    pub fn toggle_line_numbers(&mut self) -> bool {
+        self.line_numbers = !self.line_numbers;
+        self.line_numbers
     }
 }
 
@@ -140,6 +180,8 @@ pub struct CliOverrides {
     pub format_width: Option<NonZeroU16>,
     pub theme: Option<String>,
     pub theme_background: Option<bool>,
+    pub sidebar: Option<bool>,
+    pub sidebar_line_numbers: Option<bool>,
 }
 
 impl Config {
@@ -165,6 +207,10 @@ impl Config {
             theme_dark,
             theme_light,
             theme_background: overrides.theme_background.unwrap_or(self.theme_background),
+            sidebar: overrides.sidebar.unwrap_or(self.sidebar),
+            sidebar_line_numbers: overrides
+                .sidebar_line_numbers
+                .unwrap_or(self.sidebar_line_numbers),
         }
     }
 
@@ -190,6 +236,13 @@ impl Config {
             theme_background: self.theme_background,
         }
     }
+
+    pub fn sidebar_config(&self) -> SidebarConfig {
+        SidebarConfig {
+            enabled: self.sidebar,
+            line_numbers: self.sidebar_line_numbers,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +259,8 @@ struct RawConfig {
     theme_dark: Option<String>,
     theme_light: Option<String>,
     theme_background: Option<bool>,
+    sidebar: Option<bool>,
+    sidebar_line_numbers: Option<bool>,
 }
 
 /// Returns the platform-appropriate configuration directory for `md-edit`
@@ -263,6 +318,10 @@ pub fn parse_str(input: &str) -> io::Result<Config> {
         theme_dark,
         theme_light,
         theme_background: raw.theme_background.unwrap_or(defaults.theme_background),
+        sidebar: raw.sidebar.unwrap_or(defaults.sidebar),
+        sidebar_line_numbers: raw
+            .sidebar_line_numbers
+            .unwrap_or(defaults.sidebar_line_numbers),
     })
 }
 
@@ -364,6 +423,8 @@ mod tests {
             theme_dark = "catppuccin_mocha"
             theme_light = "catppuccin_latte"
             theme_background = false
+            sidebar = false
+            sidebar_line_numbers = false
             "#,
         )
         .unwrap();
@@ -381,6 +442,8 @@ mod tests {
                 theme_dark: Some("catppuccin_mocha".into()),
                 theme_light: Some("catppuccin_latte".into()),
                 theme_background: false,
+                sidebar: false,
+                sidebar_line_numbers: false,
             }
         );
         assert_eq!(
@@ -464,6 +527,8 @@ mod tests {
             theme_dark: Some("catppuccin_mocha".into()),
             theme_light: Some("catppuccin_latte".into()),
             theme_background: true,
+            sidebar: true,
+            sidebar_line_numbers: true,
         };
         let merged = base.clone().with_overrides(CliOverrides {
             kitty: Some(false),
@@ -475,6 +540,8 @@ mod tests {
             format_width: Some(NonZeroU16::new(80).unwrap()),
             theme: Some("tokyonight".into()),
             theme_background: Some(false),
+            sidebar: Some(false),
+            sidebar_line_numbers: Some(false),
         });
         assert_eq!(
             merged,
@@ -490,6 +557,8 @@ mod tests {
                 theme_dark: None,
                 theme_light: None,
                 theme_background: false,
+                sidebar: false,
+                sidebar_line_numbers: false,
             }
         );
 

@@ -698,6 +698,7 @@ fn layout_details<'a>(
     let align = ctx.formats[range.start].align;
     let dx = ctx.cols.prose_row_x(row.width, align);
     row.shift_x(dx);
+    row.source_line_range = Some(range.clone());
     if (range.start..=range.end).contains(&ctx.cursor) {
         out.caret = (out.rows.len(), dx);
     }
@@ -742,6 +743,7 @@ fn layout_hidden_line<'a>(
                 ctx.prose_view.height,
             );
             row.end = range.end;
+            row.source_line_range = Some(range.clone());
             row.shift_x(ctx.cols.prose_margin);
             if (range.start..=range.end).contains(&ctx.cursor) {
                 out.caret = (0, ctx.cols.prose_margin);
@@ -801,6 +803,9 @@ fn layout_collapsed_block_image<'a>(
 ) {
     let effective_align = align.or(ctx.formats[line_range.start].align);
     shift_block_image_rows(&mut rows, ctx.cols, effective_align);
+    if let Some(first) = rows.first_mut() {
+        first.source_line_range = Some(line_range.clone());
+    }
     let caret_x = rows.first().map_or(ctx.cols.prose_margin, |r| r.x);
     if (line_range.start..=line_range.end).contains(&ctx.cursor) {
         out.caret = (out.rows.len(), caret_x);
@@ -887,7 +892,11 @@ fn layout_wide_block<'a>(
         }
     }
     let range = first_row..out.rows.len();
-    if range.is_empty() || (!ctx.cols.centered && align.is_none()) {
+    if range.is_empty() {
+        return;
+    }
+    if !ctx.cols.centered && align.is_none() {
+        shift_rows(&mut out.rows, range, ctx.cols.gutter_width, &mut out.caret);
         return;
     }
     let window_max = out.rows[range.clone()]
@@ -953,6 +962,7 @@ fn layout_source_line<'a>(
     ctx: &LayoutContext<'_>,
     out: &mut LayoutOutput<'a>,
 ) {
+    let first_row = out.rows.len();
     let line_start = line.content.start;
     let line_end = line.content.end;
     let newline = line.newline.clone();
@@ -1091,6 +1101,7 @@ fn layout_source_line<'a>(
     }
     row.end = line_end;
     out.rows.push(row);
+    out.rows[first_row].source_line_range = Some(line_start..line_end);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1099,6 +1110,7 @@ pub(super) fn rows<'a>(
     selection: Selection,
     highlights: Highlights<'_>,
     view: View,
+    gutter_width: u16,
     tree: &DocumentTree,
     syntax: Option<&SyntaxCache>,
     window: Range<usize>,
@@ -1133,8 +1145,9 @@ pub(super) fn rows<'a>(
     let tasks = markdown.tasks;
     let code_blocks = markdown.code_blocks;
     let no_spell = markdown.no_spell;
-    let cols = ColumnLayout::new(view.width, view.prose);
+    let cols = ColumnLayout::new(view.width, gutter_width, view.prose);
     let full_view = View {
+        width: cols.content_width,
         prose: ProseMode::FullWidth,
         ..view
     };
@@ -1238,7 +1251,7 @@ pub(super) fn rows<'a>(
         rows: Vec::new(),
         groups: vec![(window.start, 0)],
         hidden_container_stops: Vec::new(),
-        caret: (0, 0),
+        caret: (0, cols.prose_margin),
         active_match_rows: None,
         active_preview_rows: None,
         wrapper: LineWrapper::new(None, prose_view),

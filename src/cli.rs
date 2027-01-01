@@ -13,9 +13,10 @@ use crate::tabs::Tab;
 
 pub const USAGE: &str = concat!(
     env!("CARGO_PKG_NAME"),
-    " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] \
-     [--format-on-save|--no-format-on-save] [--format-width COLS] [--spell|--no-spell] [--lang \
-     LANG] [--theme NAME] [--theme-background|--no-theme-background] [FILE|- ...]"
+    " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] [--sidebar|--no-sidebar] \
+     [--sidebar-line-numbers|--no-sidebar-line-numbers] [--format-on-save|--no-format-on-save] \
+     [--format-width COLS] [--spell|--no-spell] [--lang LANG] [--theme NAME] \
+     [--theme-background|--no-theme-background] [FILE|- ...]"
 );
 
 #[derive(Debug, PartialEq)]
@@ -131,6 +132,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             }
             Some("--theme-background") => overrides.theme_background = Some(true),
             Some("--no-theme-background") => overrides.theme_background = Some(false),
+            Some("--sidebar") => overrides.sidebar = Some(true),
+            Some("--no-sidebar") => overrides.sidebar = Some(false),
+            Some("--sidebar-line-numbers") => overrides.sidebar_line_numbers = Some(true),
+            Some("--no-sidebar-line-numbers") => overrides.sidebar_line_numbers = Some(false),
             Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(io::Error::other(format!("Usage: {USAGE}")));
@@ -310,6 +315,8 @@ mod tests {
                 "--theme",
                 "catppuccin_mocha",
                 "--no-theme-background",
+                "--no-sidebar",
+                "--no-sidebar-line-numbers",
                 "notes.md"
             ])
             .unwrap(),
@@ -324,6 +331,8 @@ mod tests {
                     format_width: Some(NonZeroU16::new(80).unwrap()),
                     theme: Some("catppuccin_mocha".into()),
                     theme_background: Some(false),
+                    sidebar: Some(false),
+                    sidebar_line_numbers: Some(false),
                 },
                 inputs: vec![Input::File(PathBuf::from("notes.md"))],
             }
@@ -337,7 +346,9 @@ mod tests {
                 "--spell",
                 "--lang=de_DE",
                 "--theme=gruvbox",
-                "--theme-background"
+                "--theme-background",
+                "--sidebar",
+                "--sidebar-line-numbers"
             ])
             .unwrap(),
             CliAction::Open {
@@ -351,6 +362,8 @@ mod tests {
                     format_width: Some(NonZeroU16::new(120).unwrap()),
                     theme: Some("gruvbox".into()),
                     theme_background: Some(true),
+                    sidebar: Some(true),
+                    sidebar_line_numbers: Some(true),
                 },
                 inputs: vec![],
             }

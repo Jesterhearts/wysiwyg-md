@@ -353,6 +353,9 @@ pub(super) fn reflow<'a>(
         }
         let closed = line.cells.last()?.range.end < line.end;
         let last = table.rows.len() - 1;
+        if let Some(first_row) = table.rows.get_mut(first) {
+            first_row.source_line_range = Some(line.start..line.end);
+        }
         for (i, row) in table.rows[first..].iter_mut().enumerate() {
             if closed && first + i == last {
                 row.end = line.end;

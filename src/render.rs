@@ -13,6 +13,7 @@ use crate::layout::DetailsRow;
 use crate::layout::Glyph;
 use crate::layout::Page;
 use crate::palette::PaletteView;
+use crate::sidebar::SidebarView;
 use crate::style::CURLY_SPELL_EFFECTS;
 use crate::style::Effects;
 use crate::style::Reset;
@@ -35,6 +36,7 @@ mod help;
 mod kitty;
 mod palette;
 mod screen;
+mod sidebar;
 
 pub(crate) use bars::FindBar;
 pub(crate) use bars::Footer;
@@ -66,6 +68,7 @@ pub struct DrawOptions<'a> {
     pub placement_mode: PlacementMode,
     pub context_menu: Option<&'a ContextMenuView>,
     pub palette: Option<&'a PaletteView>,
+    pub sidebar: Option<&'a SidebarView>,
     pub theme: &'a Theme,
 }
 
@@ -78,6 +81,7 @@ impl Default for DrawOptions<'_> {
             placement_mode: PlacementMode::FitCells,
             context_menu: None,
             palette: None,
+            sidebar: None,
             theme: &DEFAULT_THEME,
         }
     }
@@ -247,6 +251,7 @@ pub(crate) fn draw_frame_with_options(
         height,
         &footer,
         bar,
+        options.sidebar,
         options.curly_underlines,
         theme,
     );
@@ -399,6 +404,7 @@ pub(crate) fn body(
         height,
         footer,
         bar,
+        None,
         false,
         &DEFAULT_THEME,
     );
@@ -412,6 +418,7 @@ fn paint_body(
     height: u16,
     footer: &Footer<'_>,
     bar: &TabBar,
+    sidebar_view: Option<&SidebarView>,
     curly_underlines: bool,
     theme: &Theme,
 ) {
@@ -430,6 +437,9 @@ fn paint_body(
         && area_height > 0
     {
         screen.set_string(x, 0, ">", theme.tab_bar_style().bold());
+    }
+    if let Some(sidebar_view) = sidebar_view {
+        sidebar::draw_sidebar(screen, bar.height(), height, sidebar_view, theme);
     }
     for (_, y, row) in page.visible(top, height) {
         let y = y + bar.height();

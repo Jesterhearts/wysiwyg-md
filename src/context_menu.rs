@@ -456,7 +456,7 @@ impl ContextMenu {
                 self.close();
                 ContextMenuKey::PassThrough
             }
-            KeyCode::F(1) | KeyCode::F(7) | KeyCode::F(8) if !ctrl && !alt => {
+            KeyCode::F(1) | KeyCode::F(6) | KeyCode::F(7) | KeyCode::F(8) if !ctrl && !alt => {
                 self.close();
                 ContextMenuKey::PassThrough
             }

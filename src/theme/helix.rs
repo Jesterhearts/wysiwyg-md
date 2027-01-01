@@ -575,6 +575,26 @@ fn map_helix_scopes(
     )
     .or(accent);
 
+    let gutter_bg = lookup_color(scopes, &["ui.gutter"], |s| s.bg).explicit();
+    let line_number =
+        lookup_exact_style(scopes, "ui.linenr").map_or(dim_style, HelixStyle::to_theme_style);
+    let line_number_selected = lookup_exact_style(scopes, "ui.linenr.selected").map_or(
+        ThemeStyle {
+            effects: Effects::BOLD,
+            ..ThemeStyle::inherit()
+        },
+        HelixStyle::to_theme_style,
+    );
+    let sidebar_border_fg = lookup_color(scopes, &["ui.window", "ui.gutter"], |s| s.fg);
+    let sidebar_border = if sidebar_border_fg != ThemeColor::Inherit {
+        ThemeStyle {
+            fg: sidebar_border_fg,
+            ..ThemeStyle::inherit()
+        }
+    } else {
+        dim_style
+    };
+
     let ui = UiTheme {
         selection,
         search_match,
@@ -599,6 +619,10 @@ fn map_helix_scopes(
             effects: Effects::BOLD,
             ..ThemeStyle::inherit()
         },
+        gutter_bg,
+        line_number,
+        line_number_selected,
+        sidebar_border,
     };
 
     let headings = [

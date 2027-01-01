@@ -22,6 +22,8 @@ pub struct ConfigSnapshot {
     pub format_width: NonZeroU16,
     pub theme_name: String,
     pub theme_background: bool,
+    pub sidebar: bool,
+    pub sidebar_line_numbers: bool,
 }
 
 /// Directly executable editor action surfaced in the command palette.
@@ -33,6 +35,8 @@ pub enum EditorCommand {
     SetKittyMode(KittyMode),
     ToggleFormatOnSave,
     ToggleThemeBackground,
+    ToggleSidebar,
+    ToggleSidebarLineNumbers,
     // Files and tabs
     OpenFile,
     Save,
@@ -209,6 +213,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Config: Theme Background",
         shortcut: "",
         keywords: "setting option theme_background transparent canvas bg toggle",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::ToggleSidebar),
+        title: "Config: Sidebar",
+        shortcut: "F6",
+        keywords: "setting option sidebar gutter margin line numbers toggle",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::ToggleSidebarLineNumbers),
+        title: "Config: Sidebar Line Numbers",
+        shortcut: "",
+        keywords: "setting option sidebar_line_numbers linenr gutter numbers toggle",
     },
     // Files and tabs
     CommandSpec {
@@ -459,6 +475,17 @@ pub(crate) fn command_badge(
         PaletteEntry::Command(EditorCommand::ToggleThemeBackground) => {
             Some(if config.theme_background { "on" } else { "off" }.into())
         }
+        PaletteEntry::Command(EditorCommand::ToggleSidebar) => {
+            Some(if config.sidebar { "on" } else { "off" }.into())
+        }
+        PaletteEntry::Command(EditorCommand::ToggleSidebarLineNumbers) => Some(
+            if config.sidebar_line_numbers {
+                "on"
+            } else {
+                "off"
+            }
+            .into(),
+        ),
         _ => None,
     }
 }

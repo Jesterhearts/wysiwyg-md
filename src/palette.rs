@@ -789,6 +789,8 @@ mod tests {
             format_width: NonZeroU16::new(100).unwrap(),
             theme_name: "default".into(),
             theme_background: true,
+            sidebar: true,
+            sidebar_line_numbers: true,
         }
     }
 
@@ -1007,6 +1009,7 @@ mod tests {
             spell,
             ProseConfig::default(),
             crate::config::FormatConfig::default(),
+            crate::config::SidebarConfig::disabled(),
             crate::theme::Theme::default_ansi(),
         );
         assert!(editor.status().contains("^P Commands"));

@@ -24,6 +24,7 @@ mod palette;
 mod render;
 mod save_as;
 mod selection;
+mod sidebar;
 mod spell;
 mod style;
 mod tabs;
@@ -42,6 +43,7 @@ use cli::read_stdin;
 use config::FormatConfig;
 use config::KittyMode;
 use config::ProseConfig;
+use config::SidebarConfig;
 use editor::edit;
 use spell::SpellChecker;
 use spell::SpellConfig;
@@ -120,6 +122,7 @@ fn run_editor(
     spell: SpellChecker,
     prose: ProseConfig,
     format: FormatConfig,
+    sidebar: SidebarConfig,
     theme_config: ThemeConfig,
 ) -> io::Result<()> {
     let _session = TerminalSession::enter()?;
@@ -139,6 +142,7 @@ fn run_editor(
         spell,
         prose,
         format,
+        sidebar,
         color_theme,
     )
 }
@@ -154,10 +158,10 @@ fn main() -> io::Result<()> {
              Alt-Right move back and forward in navigation history.\nCtrl-C copies. Ctrl-X cuts. \
              Ctrl-V pastes. Ctrl-R reloads. Ctrl-F finds. Ctrl-H replaces.\nCtrl-B bolds. Ctrl-I \
              italicizes. Ctrl-E codes. Ctrl-K links. Ctrl-1..6 set headings.\nCtrl-Z undoes. \
-             Ctrl-Y redoes. Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits.\nF7 toggles \
-             spellcheck. Right-click opens context menus (selection, spelling, or \
-             general).\nAlt-. opens spelling suggestions. F8 toggles centered prose mode.\nF1 \
-             opens the keyboard shortcuts help pane."
+             Ctrl-Y redoes. Ctrl-S saves. Ctrl-Shift-S saves as. Ctrl-Q quits.\nF6 toggles the \
+             sidebar. F7 toggles spellcheck. Right-click opens context menus (selection, \
+             spelling, or general).\nAlt-. opens spelling suggestions. F8 toggles centered prose \
+             mode.\nF1 opens the keyboard shortcuts help pane."
         );
         return Ok(());
     };
@@ -174,6 +178,7 @@ fn main() -> io::Result<()> {
         spell,
         config.prose_config(),
         config.format_config(),
+        config.sidebar_config(),
         config.theme_config(),
     )
 }

@@ -31,6 +31,7 @@ use crate::selection::DragAction;
 use crate::selection::DragMode;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
+use crate::sidebar;
 use crate::terminal::event::Event;
 use crate::terminal::event::KeyCode;
 use crate::terminal::event::KeyEvent;
@@ -183,6 +184,7 @@ enum PaletteDispatch {
 struct DispatchContext<'a> {
     bar: &'a render::TabBar,
     view: layout::View,
+    sidebar_layout: sidebar::SidebarLayout,
     page: &'a layout::Page<'a>,
     top: usize,
     screen_height: u16,
@@ -218,13 +220,23 @@ impl Editor {
         input: Event,
         bar: &render::TabBar,
         view: layout::View,
+        sidebar_layout: sidebar::SidebarLayout,
         screen_height: u16,
         page: layout::Page<'_>,
         top: usize,
         now: Instant,
     ) -> bool {
         self.status.expire(now);
-        self.dispatch_inner(input, bar, view, screen_height, page, top, now)
+        self.dispatch_inner(
+            input,
+            bar,
+            view,
+            sidebar_layout,
+            screen_height,
+            page,
+            top,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,6 +245,7 @@ impl Editor {
         input: Event,
         bar: &render::TabBar,
         view: layout::View,
+        sidebar_layout: sidebar::SidebarLayout,
         screen_height: u16,
         page: layout::Page<'_>,
         top: usize,
@@ -282,7 +295,7 @@ impl Editor {
         let wrap_anchor = page.wrap_anchor(top);
         // Scrolling leaves the editing cursor in place, possibly far outside
         // the displayed window. Keyboard movement needs its neighboring rows.
-        // Plain F1/F7/F8 and Ctrl-P toggle UI modes without consulting the
+        // Plain F1/F6/F7/F8 and Ctrl-P toggle UI modes without consulting the
         // caret window.
         let caret_window;
         let caret_page;
@@ -291,7 +304,10 @@ impl Editor {
             && matches!(
                 input,
                 Event::Key(k)
-                    if !(matches!(k.code, KeyCode::F(1) | KeyCode::F(7) | KeyCode::F(8))
+                    if !(matches!(
+                        k.code,
+                        KeyCode::F(1) | KeyCode::F(6) | KeyCode::F(7) | KeyCode::F(8)
+                    )
                         && !k.modifiers.contains(KeyModifiers::CONTROL)
                         && !k.modifiers.contains(KeyModifiers::ALT))
                         && !(matches!(k.code, KeyCode::Char('p' | 'P'))
@@ -300,7 +316,8 @@ impl Editor {
             ) {
             let cursor = self.tabs[active].selection.cursor;
             caret_window = self.build_caret_window(view, cursor);
-            caret_page = self.build_page_for_window(view, &caret_window, cursor);
+            caret_page =
+                self.build_page_for_window(view, sidebar_layout.total_width, &caret_window, cursor);
             &caret_page
         } else {
             &page
@@ -355,6 +372,7 @@ impl Editor {
         let ctx = DispatchContext {
             bar,
             view,
+            sidebar_layout,
             page,
             top,
             screen_height,
@@ -401,6 +419,17 @@ impl Editor {
                     && !k.modifiers.contains(KeyModifiers::ALT)
         ) {
             self.open_palette(view.width, screen_height);
+            self.restore_scroll(was_scrolled);
+            return false;
+        }
+        if matches!(
+            input,
+            Event::Key(k)
+                if k.code == KeyCode::F(6)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT)
+        ) {
+            self.toggle_sidebar(wrap_anchor, was_scrolled);
             self.restore_scroll(was_scrolled);
             return false;
         }
@@ -581,6 +610,7 @@ impl Editor {
     fn build_page_for_window<'a>(
         &mut self,
         view: layout::View,
+        gutter_width: u16,
         window: &'a layout::Window,
         cursor: usize,
     ) -> layout::Page<'a> {
@@ -598,7 +628,7 @@ impl Editor {
             open: &tab.details_open,
             revealed: tab.revealed_details,
         };
-        let mut next = view.page_with_theme(
+        let mut next = view.page_with_gutter(
             window,
             tab.document.tree(),
             Some(&self.syntax),
@@ -608,6 +638,7 @@ impl Editor {
             Some(&details_ctx),
             Some(&mut self.spell),
             &self.color_theme,
+            gutter_width,
         );
         next.prefer_hint(tab.preferred_caret, cursor);
         next
@@ -773,6 +804,14 @@ impl Editor {
             }
             palette::EditorCommand::ToggleThemeBackground => {
                 self.toggle_theme_background();
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::ToggleSidebar => {
+                self.toggle_sidebar(ctx.wrap_anchor, ctx.was_scrolled);
+                self.restore_scroll(ctx.was_scrolled);
+            }
+            palette::EditorCommand::ToggleSidebarLineNumbers => {
+                self.toggle_sidebar_line_numbers(ctx.wrap_anchor, ctx.was_scrolled);
                 self.restore_scroll(ctx.was_scrolled);
             }
             palette::EditorCommand::OpenFile => {
@@ -1905,7 +1944,8 @@ impl Editor {
             return;
         }
         let caret_window = self.build_caret_window(view, cursor);
-        let caret_page = self.build_page_for_window(view, &caret_window, cursor);
+        let caret_page =
+            self.build_page_for_window(view, ctx.sidebar_layout.total_width, &caret_window, cursor);
         if let Some(range) = caret_page.misspelling_at_cursor(cursor).cloned() {
             let caret_top = caret_page.follow(caret_page.resolve(self.tabs[active].top), height);
             let anchor = caret_page

@@ -27,6 +27,7 @@ use crate::save_as;
 use crate::selection::Clicks;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
+use crate::sidebar;
 use crate::spell;
 use crate::style::Size;
 use crate::tabs;
@@ -107,6 +108,7 @@ pub struct Editor {
     pub color_theme: theme::Theme,
     pub prose: config::ProseConfig,
     pub format: config::FormatConfig,
+    pub sidebar: config::SidebarConfig,
 }
 
 impl Editor {
@@ -175,6 +177,7 @@ impl Editor {
             spell,
             prose,
             config::FormatConfig::default(),
+            config::SidebarConfig::disabled(),
             theme::Theme::default_ansi(),
         )
     }
@@ -188,6 +191,7 @@ impl Editor {
         spell: spell::SpellChecker,
         prose: config::ProseConfig,
         format: config::FormatConfig,
+        sidebar: config::SidebarConfig,
         color_theme: theme::Theme,
     ) -> Self {
         let history = tabs
@@ -231,6 +235,7 @@ impl Editor {
             color_theme,
             prose,
             format,
+            sidebar,
         }
     }
 
@@ -278,6 +283,38 @@ impl Editor {
             .flatten()
     }
 
+    pub(crate) fn sidebar_layout(
+        &self,
+        screen_width: u16,
+    ) -> sidebar::SidebarLayout {
+        let total_lines = self
+            .tabs
+            .get(self.active)
+            .map_or(1, |tab| sidebar::total_source_lines(&tab.document.text));
+        sidebar::compute_layout(self.sidebar, total_lines, screen_width)
+    }
+
+    pub(crate) fn sidebar_view(
+        &self,
+        page: &layout::Page<'_>,
+        top: usize,
+        screen_width: u16,
+        body_height: u16,
+    ) -> sidebar::SidebarView {
+        let layout = self.sidebar_layout(screen_width);
+        let Some(tab) = self.tabs.get(self.active) else {
+            return sidebar::SidebarView::default();
+        };
+        sidebar::build_view(
+            layout,
+            &tab.document.text,
+            tab.selection.cursor,
+            page,
+            top,
+            body_height,
+        )
+    }
+
     pub(crate) fn config_snapshot(&self) -> palette::ConfigSnapshot {
         palette::ConfigSnapshot {
             centered: self.prose.centered,
@@ -290,6 +327,8 @@ impl Editor {
             format_width: self.format.width,
             theme_name: self.color_theme.name.to_string(),
             theme_background: self.color_theme.use_background(),
+            sidebar: self.sidebar.enabled,
+            sidebar_line_numbers: self.sidebar.line_numbers,
         }
     }
 
@@ -441,6 +480,50 @@ impl Editor {
         // Defer resolving the wrap-independent anchor to the next normal frame
         // so we avoid running a duplicate layout pass or an unbalanced
         // `ImageStore::begin_frame()`.
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
+        }
+    }
+
+    pub(crate) fn toggle_sidebar(
+        &mut self,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        self.context_menu.close();
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+        }
+        let enabled = self.sidebar.toggle();
+        self.set_message(if enabled {
+            " Sidebar on"
+        } else {
+            " Sidebar off"
+        });
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
+        }
+    }
+
+    pub(crate) fn toggle_sidebar_line_numbers(
+        &mut self,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        self.context_menu.close();
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+        }
+        let enabled = self.sidebar.toggle_line_numbers();
+        self.set_message(if enabled {
+            if self.sidebar.enabled {
+                " Sidebar line numbers on"
+            } else {
+                " Sidebar line numbers on (sidebar is off)"
+            }
+        } else {
+            " Sidebar line numbers off"
+        });
         if was_scrolled {
             self.tabs[self.active].top = wrap_anchor;
         }
@@ -1235,6 +1318,7 @@ impl Editor {
             explicit_width: self.explicit_width,
             prose: self.prose.mode(),
         };
+        let sidebar_layout = self.sidebar_layout(width);
         let window;
         let mut page;
         let top;
@@ -1267,7 +1351,7 @@ impl Editor {
                 open: &tab.details_open,
                 revealed: tab.revealed_details,
             };
-            page = view.page_with_theme(
+            page = view.page_with_gutter(
                 &window,
                 tree,
                 Some(&self.syntax),
@@ -1277,6 +1361,7 @@ impl Editor {
                 Some(&details_ctx),
                 Some(&mut self.spell),
                 &self.color_theme,
+                sidebar_layout.total_width,
             );
             page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
@@ -1294,7 +1379,7 @@ impl Editor {
             tab.top = page.anchor(resolved);
             top = resolved;
         }
-        let quit = self.dispatch(input, &bar, view, height, page, top, now);
+        let quit = self.dispatch(input, &bar, view, sidebar_layout, height, page, top, now);
         self.images.set_gesture_frozen(self.is_dragging());
         quit
     }
@@ -1363,6 +1448,7 @@ where
         explicit_width: editor.explicit_width,
         prose: editor.prose.mode(),
     };
+    let sidebar_layout = editor.sidebar_layout(current_size.width);
     let window;
     let mut page;
     let top;
@@ -1395,7 +1481,7 @@ where
             open: &tab.details_open,
             revealed: tab.revealed_details,
         };
-        page = view.page_with_theme(
+        page = view.page_with_gutter(
             &window,
             tree,
             Some(&editor.syntax),
@@ -1405,6 +1491,7 @@ where
             Some(&details_ctx),
             Some(&mut editor.spell),
             &editor.color_theme,
+            sidebar_layout.total_width,
         );
         page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
         let mut resolved = page.resolve(tab.top);
@@ -1467,7 +1554,16 @@ where
                     *size = Size::new(width, height);
                 }
             }
-            let quit = editor.dispatch(input, &bar, view, current_size.height, page, top, now_fn());
+            let quit = editor.dispatch(
+                input,
+                &bar,
+                view,
+                sidebar_layout,
+                current_size.height,
+                page,
+                top,
+                now_fn(),
+            );
             Ok(quit)
         }
     }
@@ -1491,6 +1587,7 @@ pub fn edit(
     spell: spell::SpellChecker,
     prose: config::ProseConfig,
     format: config::FormatConfig,
+    sidebar: config::SidebarConfig,
     color_theme: theme::Theme,
 ) -> io::Result<()> {
     let mut capture = Capture::enter(caps.graphics)?;
@@ -1504,6 +1601,7 @@ pub fn edit(
         spell,
         prose,
         format,
+        sidebar,
         color_theme,
     );
     editor.apply_window_pixels(initial_pixels);
@@ -1529,6 +1627,7 @@ pub fn edit(
                 let context_menu = editor.visible_context_menu(draw_size.width, draw_size.height);
                 sync_mouse_motion(&mut io::stdout(), &mut mouse_motion, context_menu.is_some())?;
                 let palette_view = editor.palette.view(draw_size.width, draw_size.height);
+                let sidebar_view = editor.sidebar_view(page, top, width, height);
                 let color_theme = &editor.color_theme;
                 let draw_options = render::DrawOptions {
                     kitty_graphics,
@@ -1537,6 +1636,7 @@ pub fn edit(
                     placement_mode: editor.placement_mode(),
                     context_menu: context_menu.as_ref(),
                     palette: palette_view.as_ref(),
+                    sidebar: (sidebar_view.layout.total_width > 0).then_some(&sidebar_view),
                     theme: color_theme,
                 };
                 if editor.help.is_open() {

@@ -624,6 +624,8 @@ mod tests {
             format_width: NonZeroU16::new(100).unwrap(),
             theme_name: "default".into(),
             theme_background: true,
+            sidebar: true,
+            sidebar_line_numbers: true,
         }
     }
 
