@@ -183,10 +183,13 @@ renders equation text to match.
   standalone images or display math blocks expand up to the terminal width and center when wider
   than the prose column (very large code blocks over 16 KB use full terminal width).
 - **Sidebar**: Press F6 to toggle the left sidebar on or off, or start with `--sidebar` /
-  `--no-sidebar` and `--sidebar-line-numbers` / `--no-sidebar-line-numbers`. The sidebar shows
-  right-aligned source line numbers (highlighting the active line and leaving wrapped continuations
-  blank) and automatically hides when the terminal is too narrow. You can also toggle the sidebar
-  and line numbers from the Ctrl-P command palette.
+  `--no-sidebar`, `--sidebar-line-numbers` / `--no-sidebar-line-numbers`, and `--sidebar-diff` /
+  `--no-sidebar-diff`. The sidebar shows right-aligned source line numbers (highlighting the active
+  line and leaving wrapped continuations blank) and live diff indicators (`+` green for added lines,
+  `-` red for deleted lines, `~` yellow for modified lines, comparing against Git `HEAD` for tracked
+  files, refreshed on Ctrl-R reload, and against the last saved state otherwise). It automatically
+  hides when the terminal is too narrow. You can also toggle the sidebar and each indicator from the
+  Ctrl-P command palette.
 - **Spellcheck**: Misspelled words in prose, headings, lists, blockquotes, tables, and link text
   appear with a red curly underline (or a red underline in `--plain` mode). Code blocks, inline
   code, `<kbd>` tags, YAML and TOML frontmatter, math equations, HTML tags, URLs, emails, and
@@ -210,10 +213,10 @@ renders equation text to match.
   `--format-width COLS`, or **Config: Format Width**. Formatting is undoable with Ctrl-Z.
 - **Command palette**: Press Ctrl-P to open a searchable command palette. Type to fuzzy-filter
   editor actions (files, tabs, search, formatting, navigation, and help) and session configuration
-  options (`centered`, `line_wrap`, `sidebar`, `sidebar_line_numbers`, `format_on_save`,
-  `format_width`, `spellcheck`, `lang`, `kitty` mode, `theme`, and `theme_background`). Use Up/Down,
-  Tab, Page Up/Page Down, or the mouse wheel to move through matches, Enter or click to run an item,
-  and Esc or Ctrl-P to close.
+  options (`centered`, `line_wrap`, `sidebar`, `sidebar_line_numbers`, `sidebar_diff`,
+  `format_on_save`, `format_width`, `spellcheck`, `lang`, `kitty` mode, `theme`, and
+  `theme_background`). Use Up/Down, Tab, Page Up/Page Down, or the mouse wheel to move through
+  matches, Enter or click to run an item, and Esc or Ctrl-P to close.
 - **Themes**: Import Helix `.toml` color themes (including `[palette]` definitions, nested scope
   tables, and `inherits`). Place theme files in `md-edit/themes/` inside your platform configuration
   directory; `md-edit` also falls back to `helix/themes/` in the same configuration directory. Set
@@ -279,6 +282,9 @@ sidebar = true
 
 # Show source line numbers inside the sidebar (default: true)
 sidebar_line_numbers = true
+
+# Show diff indicators (+, -, ~) inside the sidebar (default: true)
+sidebar_diff = true
 ```
 
 </details>

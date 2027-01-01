@@ -14,9 +14,9 @@ use crate::tabs::Tab;
 pub const USAGE: &str = concat!(
     env!("CARGO_PKG_NAME"),
     " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] [--sidebar|--no-sidebar] \
-     [--sidebar-line-numbers|--no-sidebar-line-numbers] [--format-on-save|--no-format-on-save] \
-     [--format-width COLS] [--spell|--no-spell] [--lang LANG] [--theme NAME] \
-     [--theme-background|--no-theme-background] [FILE|- ...]"
+     [--sidebar-line-numbers|--no-sidebar-line-numbers] [--sidebar-diff|--no-sidebar-diff] \
+     [--format-on-save|--no-format-on-save] [--format-width COLS] [--spell|--no-spell] [--lang \
+     LANG] [--theme NAME] [--theme-background|--no-theme-background] [FILE|- ...]"
 );
 
 #[derive(Debug, PartialEq)]
@@ -136,6 +136,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("--no-sidebar") => overrides.sidebar = Some(false),
             Some("--sidebar-line-numbers") => overrides.sidebar_line_numbers = Some(true),
             Some("--no-sidebar-line-numbers") => overrides.sidebar_line_numbers = Some(false),
+            Some("--sidebar-diff") => overrides.sidebar_diff = Some(true),
+            Some("--no-sidebar-diff") => overrides.sidebar_diff = Some(false),
             Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(io::Error::other(format!("Usage: {USAGE}")));
@@ -317,6 +319,7 @@ mod tests {
                 "--no-theme-background",
                 "--no-sidebar",
                 "--no-sidebar-line-numbers",
+                "--no-sidebar-diff",
                 "notes.md"
             ])
             .unwrap(),
@@ -333,6 +336,7 @@ mod tests {
                     theme_background: Some(false),
                     sidebar: Some(false),
                     sidebar_line_numbers: Some(false),
+                    sidebar_diff: Some(false),
                 },
                 inputs: vec![Input::File(PathBuf::from("notes.md"))],
             }
@@ -348,7 +352,8 @@ mod tests {
                 "--theme=gruvbox",
                 "--theme-background",
                 "--sidebar",
-                "--sidebar-line-numbers"
+                "--sidebar-line-numbers",
+                "--sidebar-diff"
             ])
             .unwrap(),
             CliAction::Open {
@@ -364,6 +369,7 @@ mod tests {
                     theme_background: Some(true),
                     sidebar: Some(true),
                     sidebar_line_numbers: Some(true),
+                    sidebar_diff: Some(true),
                 },
                 inputs: vec![],
             }

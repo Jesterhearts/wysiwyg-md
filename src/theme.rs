@@ -407,6 +407,9 @@ pub struct UiTheme {
     pub line_number: ThemeStyle,
     pub line_number_selected: ThemeStyle,
     pub sidebar_border: ThemeStyle,
+    pub diff_added: ThemeColor,
+    pub diff_removed: ThemeColor,
+    pub diff_modified: ThemeColor,
 }
 
 impl UiTheme {
@@ -434,6 +437,9 @@ impl UiTheme {
             line_number: dim,
             line_number_selected: ThemeStyle::from_style(Style::new().bold()),
             sidebar_border: dim,
+            diff_added: ThemeColor::Color(Color::Ansi(AnsiColor::Green)),
+            diff_removed: ThemeColor::Color(Color::Ansi(AnsiColor::Red)),
+            diff_modified: ThemeColor::Color(Color::Ansi(AnsiColor::Yellow)),
         }
     }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::context_menu::ContextMenuView;
+use crate::diff;
 use crate::editor::is_selection_event;
 use crate::images;
 
@@ -353,6 +354,7 @@ impl TerminalCapabilities {
 pub enum LoopEvent {
     Input(Event),
     ImageUpdate,
+    DiffUpdate,
     DragScrollTick,
     StatusTimeout,
 }
@@ -415,9 +417,12 @@ where
     R: FnMut() -> io::Result<Event>,
 {
     let mut source = FnEventSource { poll_fn, read_fn };
+    let mut diffs = diff::DiffWorker::default();
     match poll_next_event_from(
         images,
+        &mut diffs,
         defer_images,
+        None,
         None,
         None,
         None,
@@ -425,7 +430,10 @@ where
         Instant::now,
     )? {
         LoopEvent::Input(event) => Ok(Some(event)),
-        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick | LoopEvent::StatusTimeout => Ok(None),
+        LoopEvent::ImageUpdate
+        | LoopEvent::DiffUpdate
+        | LoopEvent::DragScrollTick
+        | LoopEvent::StatusTimeout => Ok(None),
     }
 }
 
@@ -452,9 +460,11 @@ fn should_dispatch_mouse(
 #[allow(clippy::too_many_arguments)]
 pub fn poll_next_event_from<S, N>(
     images: &mut images::ImageStore,
+    diffs: &mut diff::DiffWorker,
     defer_images: bool,
     drag_scroll_at: Option<Instant>,
     status_timeout_at: Option<Instant>,
+    diff_debounce_at: Option<Instant>,
     hover_menu: Option<&ContextMenuView>,
     source: &mut S,
     mut now_fn: N,
@@ -465,14 +475,21 @@ where
 {
     loop {
         // Always drain already-queued terminal input before applying completed
-        // or failed background image updates, drag-scroll ticks, or status
-        // message timeouts so a mouse release or move targets the rendered rows
-        // it was issued against and rapid typing is never delayed.
+        // or failed background image updates, diff updates, drag-scroll ticks,
+        // or status message timeouts so a mouse release or move targets the
+        // rendered rows it was issued against and rapid typing is never
+        // delayed.
         if !source.poll(Duration::ZERO)? {
             if !defer_images && drag_scroll_at.is_none() && images.poll_finished() {
                 return Ok(LoopEvent::ImageUpdate);
             }
-            let now = (drag_scroll_at.is_some() || status_timeout_at.is_some()).then(&mut now_fn);
+            if diffs.has_ready() {
+                return Ok(LoopEvent::DiffUpdate);
+            }
+            let now = (drag_scroll_at.is_some()
+                || status_timeout_at.is_some()
+                || diff_debounce_at.is_some())
+            .then(&mut now_fn);
             if let Some(now) = now {
                 if drag_scroll_at.is_some_and(|d| d <= now) {
                     return Ok(LoopEvent::DragScrollTick);
@@ -480,17 +497,29 @@ where
                 if status_timeout_at.is_some_and(|d| d <= now) {
                     return Ok(LoopEvent::StatusTimeout);
                 }
+                if diff_debounce_at.is_some_and(|d| d <= now) {
+                    return Ok(LoopEvent::DiffUpdate);
+                }
             }
             let image_wait = (!defer_images && drag_scroll_at.is_none() && images.has_pending())
                 .then_some(Duration::from_millis(16));
+            let diff_in_flight_wait = diffs.has_pending().then_some(Duration::from_millis(16));
             let drag_wait =
                 drag_scroll_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
             let status_wait =
                 status_timeout_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
-            let wait = [drag_wait, status_wait, image_wait]
-                .into_iter()
-                .flatten()
-                .min();
+            let diff_debounce_wait =
+                diff_debounce_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
+            let wait = [
+                drag_wait,
+                status_wait,
+                diff_debounce_wait,
+                image_wait,
+                diff_in_flight_wait,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             if let Some(wait) = wait
                 && !source.poll(wait)?
             {
@@ -551,6 +580,7 @@ mod tests {
     use super::write_restore_sequences;
     use super::write_restore_title_sequences;
     use crate::context_menu::ContextMenu;
+    use crate::diff::DiffWorker;
     use crate::images::ImageStore;
 
     #[test]
@@ -827,9 +857,12 @@ mod tests {
             poll_fn: |_| Ok(true),
             read_fn: || Ok(queue.pop_front().expect("queued event")),
         };
+        let mut diffs = DiffWorker::default();
         let received = poll_next_event_from(
             &mut store,
+            &mut diffs,
             false,
+            None,
             None,
             None,
             Some(&view),
@@ -857,7 +890,9 @@ mod tests {
         };
         let received = poll_next_event_from(
             &mut store,
+            &mut diffs,
             false,
+            None,
             None,
             None,
             None,
@@ -881,6 +916,7 @@ mod tests {
         use super::event::KeyEventKind;
 
         let mut store = ImageStore::default();
+        let mut diffs = DiffWorker::default();
         let t0 = Instant::now();
         let clock = Cell::new(t0);
         let deadline = t0 + Duration::from_secs(4);
@@ -917,9 +953,11 @@ mod tests {
         };
         let event = poll_next_event_from(
             &mut store,
+            &mut diffs,
             false,
             None,
             Some(deadline),
+            None,
             None,
             &mut source,
             || clock.get(),
@@ -937,9 +975,11 @@ mod tests {
         };
         let event = poll_next_event_from(
             &mut store,
+            &mut diffs,
             false,
             None,
             Some(t0),
+            None,
             None,
             &mut queued_source,
             || t0 + Duration::from_secs(10),
@@ -963,9 +1003,11 @@ mod tests {
         };
         let event = poll_next_event_from(
             &mut store,
+            &mut diffs,
             false,
             Some(t0 + Duration::from_millis(50)),
             Some(t0 + Duration::from_secs(4)),
+            None,
             None,
             &mut drag_source,
             || drag_clock.get(),

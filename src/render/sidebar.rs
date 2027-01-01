@@ -1,6 +1,8 @@
 use super::Screen;
+use crate::diff::DiffMark;
 use crate::sidebar::SidebarView;
 use crate::theme::Theme;
+use crate::theme::fg_style;
 
 /// Paints the left sidebar gutter (background, border, and source line numbers)
 /// for body rows `y_offset..y_offset + body_height`.
@@ -46,14 +48,6 @@ pub(super) fn draw_sidebar(
         }
     }
 
-    let Some((col_x, col_w)) = layout.line_number_col else {
-        return;
-    };
-    if col_x >= gutter_width || col_w == 0 {
-        return;
-    }
-    let avail = gutter_width.saturating_sub(col_x).min(col_w);
-
     for row in &sidebar.rows {
         if row.y >= body_height {
             continue;
@@ -62,7 +56,11 @@ pub(super) fn draw_sidebar(
         if y >= area_height {
             continue;
         }
-        if let Some(number) = row.line_number {
+        if let (Some((col_x, col_w)), Some(number)) = (layout.line_number_col, row.line_number)
+            && col_x < gutter_width
+            && col_w > 0
+        {
+            let avail = gutter_width.saturating_sub(col_x).min(col_w);
             let text = format!("{number:>width$}", width = usize::from(col_w));
             let style = if row.is_current_line {
                 active_num_style
@@ -70,6 +68,16 @@ pub(super) fn draw_sidebar(
                 num_style
             };
             screen.set_stringn(col_x, y, &text, usize::from(avail), style);
+        }
+        if let (Some(diff_x), Some(mark)) = (layout.diff_col, row.diff)
+            && diff_x < gutter_width
+        {
+            let color = match mark {
+                DiffMark::Added => theme.ui.diff_added,
+                DiffMark::Modified => theme.ui.diff_modified,
+                DiffMark::Deleted => theme.ui.diff_removed,
+            };
+            screen.set_string(diff_x, y, mark.symbol(), theme.on_gutter(fg_style(color)));
         }
     }
 }

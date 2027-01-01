@@ -595,6 +595,13 @@ fn map_helix_scopes(
         dim_style
     };
 
+    let diff_added = lookup_color(scopes, &["diff.plus.gutter", "diff.plus"], |s| s.fg)
+        .or_color(Color::Ansi(AnsiColor::Green));
+    let diff_removed = lookup_color(scopes, &["diff.minus.gutter", "diff.minus"], |s| s.fg)
+        .or_color(Color::Ansi(AnsiColor::Red));
+    let diff_modified = lookup_color(scopes, &["diff.delta.gutter", "diff.delta"], |s| s.fg)
+        .or_color(Color::Ansi(AnsiColor::Yellow));
+
     let ui = UiTheme {
         selection,
         search_match,
@@ -623,6 +630,9 @@ fn map_helix_scopes(
         line_number,
         line_number_selected,
         sidebar_border,
+        diff_added,
+        diff_removed,
+        diff_modified,
     };
 
     let headings = [

@@ -24,6 +24,7 @@ pub struct ConfigSnapshot {
     pub theme_background: bool,
     pub sidebar: bool,
     pub sidebar_line_numbers: bool,
+    pub sidebar_diff: bool,
 }
 
 /// Directly executable editor action surfaced in the command palette.
@@ -37,6 +38,7 @@ pub enum EditorCommand {
     ToggleThemeBackground,
     ToggleSidebar,
     ToggleSidebarLineNumbers,
+    ToggleSidebarDiff,
     // Files and tabs
     OpenFile,
     Save,
@@ -225,6 +227,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Config: Sidebar Line Numbers",
         shortcut: "",
         keywords: "setting option sidebar_line_numbers linenr gutter numbers toggle",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::ToggleSidebarDiff),
+        title: "Config: Sidebar Diff Indicators",
+        shortcut: "",
+        keywords: "setting option sidebar_diff git gutter changes plus minus tilde toggle",
     },
     // Files and tabs
     CommandSpec {
@@ -486,6 +494,9 @@ pub(crate) fn command_badge(
             }
             .into(),
         ),
+        PaletteEntry::Command(EditorCommand::ToggleSidebarDiff) => {
+            Some(if config.sidebar_diff { "on" } else { "off" }.into())
+        }
         _ => None,
     }
 }

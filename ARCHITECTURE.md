@@ -115,6 +115,18 @@ Key invariants:
   caches pause eviction during mouse drag gestures alongside a per-frame filesystem cache of
   resolved paths, file stamps, and transient probe errors. Opening images runs header validation and
   OS launcher handoff synchronously on click, matching URL links.
+- **Debounced background sidebar diffs:** Sidebar diff computation (`src/diff.rs`) runs off the UI
+  thread on a single lazily spawned FIFO background worker (`md-edit-diff`) after a 150ms debounce
+  timeout. The worker thread owns the per-tab cached Git `HEAD` baseline map
+  (`TabId -> Option<Rope>`), probing `git cat-file blob HEAD:./<file>` only on initial load,
+  `Save As` to a new path, or `Ctrl-R` reload (it intentionally does not poll `.git/HEAD` or refs
+  between explicit refreshes). Because debouncing and FIFO execution keep the worker ordered and
+  baseline state worker-owned, completed `DiffResponse`s are applied immediately on arrival without
+  generation tracking on the UI thread (accepting that saving an untracked file clears markers after
+  the normal 150ms debounce). Consistent with the trusted-local-file and reasonable-document posture
+  above, `git cat-file blob` runs directly on the background worker thread via `Command::output()`
+  (with `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, and `GIT_TERMINAL_PROMPT=0` to avoid common
+  Git stalls) without a nested timeout-supervisor thread or artificial blob-byte/line-count caps.
 
 ## Placing New Code
 

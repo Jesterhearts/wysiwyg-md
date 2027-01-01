@@ -9,6 +9,7 @@ mod cli;
 mod clipboard;
 mod config;
 mod context_menu;
+mod diff;
 mod document;
 mod editing;
 mod editor;

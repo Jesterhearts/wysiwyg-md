@@ -814,6 +814,10 @@ impl Editor {
                 self.toggle_sidebar_line_numbers(ctx.wrap_anchor, ctx.was_scrolled);
                 self.restore_scroll(ctx.was_scrolled);
             }
+            palette::EditorCommand::ToggleSidebarDiff => {
+                self.toggle_sidebar_diff(ctx.wrap_anchor, ctx.was_scrolled);
+                self.restore_scroll(ctx.was_scrolled);
+            }
             palette::EditorCommand::OpenFile => {
                 self.open_file_prompt();
             }
@@ -1795,6 +1799,7 @@ impl Editor {
         } else {
             let closed_id = self.tabs[active].id;
             self.tabs.remove(active);
+            self.diffs.cancel_tab(closed_id);
             self.first_visible = None;
             self.active = active.min(self.tabs.len() - 1);
             let next_active = self.current_location();

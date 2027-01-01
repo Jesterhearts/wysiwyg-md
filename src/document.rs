@@ -182,6 +182,7 @@ pub struct Document {
     pub text: Rope,
     pub(crate) saved: Option<Rope>,
     clean: Rope,
+    revision: u64,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     edit_burst: Option<EditBurst>,
@@ -206,6 +207,7 @@ impl Document {
         Self {
             saved: Some(text.clone()),
             clean: text.clone(),
+            revision: 0,
             text,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -213,6 +215,17 @@ impl Document {
             source: OnceCell::from(source),
             tree: OnceCell::new(),
         }
+    }
+
+    /// Monotonic counter bumped whenever buffer contents or clean baseline
+    /// state change.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns the document's last clean/saved text snapshot.
+    pub fn clean_text(&self) -> &Rope {
+        &self.clean
     }
 
     pub fn source(&self) -> &str {
@@ -291,6 +304,7 @@ impl Document {
         self.edit_burst = None;
         self.saved = Some(self.text.clone());
         self.clean = self.text.clone();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn break_edit_group(&mut self) {
@@ -309,6 +323,7 @@ impl Document {
         if outcome == SaveOutcome::Saved {
             self.saved = Some(self.text.clone());
             self.clean = self.text.clone();
+            self.revision = self.revision.wrapping_add(1);
         }
         Ok(outcome)
     }
@@ -383,6 +398,7 @@ impl Document {
             }
         };
         self.source.take();
+        self.revision = self.revision.wrapping_add(1);
         self.tree = match restored_tree {
             Some(tree) => OnceCell::from(tree),
             None => OnceCell::new(),
@@ -501,6 +517,7 @@ impl Document {
         let old_tree = self.tree.take();
         self.text.replace(range.clone(), insert);
         self.source.take();
+        self.revision = self.revision.wrapping_add(1);
         let before_tree = old_tree.as_ref().map(DocumentTree::without_derived_caches);
         if let Some(old_tree) = old_tree {
             let edit = TextEdit::new(range.clone(), insert.len());

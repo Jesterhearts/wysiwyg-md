@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 
 use percent_encoding::percent_decode_str;
 
+use crate::diff::TabDiff;
 use crate::document::Document;
 use crate::find::MatchReveal;
 use crate::layout::Anchor;
@@ -47,6 +48,7 @@ pub struct Tab {
     pub stable_image_preview: Option<StableBlockPreview>,
     pub details_open: HashMap<usize, bool>,
     pub revealed_details: Option<usize>,
+    pub diff: TabDiff,
     pub top: Anchor,
     pub newline: &'static str,
 }
@@ -97,6 +99,7 @@ impl Tab {
             stable_image_preview: None,
             details_open: HashMap::new(),
             revealed_details: None,
+            diff: TabDiff::default(),
             top: Anchor::default(),
         }
     }

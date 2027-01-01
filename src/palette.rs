@@ -791,6 +791,7 @@ mod tests {
             theme_background: true,
             sidebar: true,
             sidebar_line_numbers: true,
+            sidebar_diff: true,
         }
     }
 

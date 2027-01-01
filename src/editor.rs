@@ -11,6 +11,7 @@ use crate::cli::startup_path_key;
 use crate::clipboard;
 use crate::config;
 use crate::context_menu;
+use crate::diff;
 use crate::document::Document;
 use crate::document::History;
 use crate::document::SaveOutcome;
@@ -94,6 +95,7 @@ pub struct Editor {
     pub history: NavigationHistory,
     pub syntax: markdown::SyntaxCache,
     pub images: images::ImageStore,
+    pub diffs: diff::DiffWorker,
     pub clipboard: clipboard::Clipboard,
     pub cell: images::CellSize,
     pub placement_sizing: images::PlacementSizing,
@@ -218,6 +220,7 @@ impl Editor {
             history,
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
+            diffs: diff::DiffWorker::default(),
             #[cfg(test)]
             clipboard: clipboard::Clipboard::in_memory(),
             #[cfg(not(test))]
@@ -305,6 +308,7 @@ impl Editor {
         let Some(tab) = self.tabs.get(self.active) else {
             return sidebar::SidebarView::default();
         };
+        let diff = layout.diff_col.map(|_| tab.diff.current());
         sidebar::build_view(
             layout,
             &tab.document.text,
@@ -312,7 +316,48 @@ impl Editor {
             page,
             top,
             body_height,
+            diff,
         )
+    }
+
+    pub(crate) fn apply_finished_diffs(&mut self) {
+        for response in self.diffs.take_ready() {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == response.tab_id) {
+                tab.diff.apply_response(response);
+            }
+        }
+    }
+
+    pub(crate) fn sync_active_diff(
+        &mut self,
+        screen_width: u16,
+        now: Instant,
+    ) {
+        self.apply_finished_diffs();
+        let layout = self.sidebar_layout(screen_width);
+        if layout.diff_col.is_none() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.diff.observe(&tab.document, now);
+        if let Some(req) =
+            tab.diff
+                .take_due_request(tab.id, tab.path.as_deref(), &tab.document, now)
+        {
+            self.diffs.submit(req);
+        }
+    }
+
+    pub(crate) fn diff_debounce_deadline(
+        &self,
+        screen_width: u16,
+    ) -> Option<Instant> {
+        self.sidebar_layout(screen_width).diff_col?;
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.diff.debounce_deadline())
     }
 
     pub(crate) fn config_snapshot(&self) -> palette::ConfigSnapshot {
@@ -329,6 +374,7 @@ impl Editor {
             theme_background: self.color_theme.use_background(),
             sidebar: self.sidebar.enabled,
             sidebar_line_numbers: self.sidebar.line_numbers,
+            sidebar_diff: self.sidebar.diff,
         }
     }
 
@@ -523,6 +569,30 @@ impl Editor {
             }
         } else {
             " Sidebar line numbers off"
+        });
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
+        }
+    }
+
+    pub(crate) fn toggle_sidebar_diff(
+        &mut self,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        self.context_menu.close();
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+        }
+        let enabled = self.sidebar.toggle_diff();
+        self.set_message(if enabled {
+            if self.sidebar.enabled {
+                " Sidebar diff indicators on"
+            } else {
+                " Sidebar diff indicators on (sidebar is off)"
+            }
+        } else {
+            " Sidebar diff indicators off"
         });
         if was_scrolled {
             self.tabs[self.active].top = wrap_anchor;
@@ -858,7 +928,9 @@ impl Editor {
                 tab.revealed_inline_image = None;
                 tab.revealed_details = None;
                 tab.details_open.clear();
+                tab.diff.invalidate_baseline();
                 tab.stable_image_preview = None;
+                self.diffs.cancel_tab(tab_id);
                 self.history.clamp_tab(tab_id, max_offset, new_cursor);
                 self.images.refresh();
                 self.follow = !was_scrolled;
@@ -934,7 +1006,9 @@ impl Editor {
                 if is_new_target {
                     let tab_id = self.tabs[active].id;
                     self.tabs[active].path = Some(path.clone());
+                    self.tabs[active].diff.invalidate_baseline();
                     self.tabs[active].stable_image_preview = None;
+                    self.diffs.cancel_tab(tab_id);
                     self.history.update_tab_path(tab_id, &path);
                     self.save_as.reset();
                 }
@@ -994,6 +1068,7 @@ impl Editor {
         if self.tabs[self.active].is_empty_untitled() {
             let replaced_id = self.tabs[self.active].id;
             self.tabs[self.active] = tab;
+            self.diffs.cancel_tab(replaced_id);
             self.rebind_path_in_history(new_id, &path);
             let next_active = self.current_location();
             self.history.replace_removed_tab(replaced_id, next_active);
@@ -1512,6 +1587,7 @@ where
     if editor.status.deadline().is_some() {
         editor.status.expire(now_fn());
     }
+    editor.sync_active_diff(current_size.width, now_fn());
     draw_fn(editor, &page, top, current_size.width, height, &bar)?;
     if editor.status.is_pending_message() {
         editor.status.arm_deadline(now_fn());
@@ -1519,17 +1595,24 @@ where
     let defer_images = editor.is_dragging();
     let drag_scroll_at = editor.drag_scroll_deadline();
     let status_timeout_at = editor.status_message_deadline();
+    let diff_debounce_at = editor.diff_debounce_deadline(current_size.width);
     let hover_menu = editor.visible_context_menu(current_size.width, current_size.height);
     match poll_next_event_from(
         &mut editor.images,
+        &mut editor.diffs,
         defer_images,
         drag_scroll_at,
         status_timeout_at,
+        diff_debounce_at,
         hover_menu.as_ref(),
         source,
         &mut now_fn,
     )? {
         LoopEvent::ImageUpdate => Ok(false),
+        LoopEvent::DiffUpdate => {
+            editor.sync_active_diff(current_size.width, now_fn());
+            Ok(false)
+        }
         LoopEvent::DragScrollTick => {
             editor.tick_drag_scroll(&page, top, height, now_fn());
             Ok(false)
@@ -2958,6 +3041,100 @@ mod tests {
             editor.placement_mode(),
             crate::images::PlacementMode::FitCells
         );
+    }
+
+    #[test]
+    fn step_editor_debounces_and_applies_background_diff_updates() {
+        use std::cell::Cell;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        use crate::diff::DIFF_DEBOUNCE;
+        use crate::diff::DiffMark;
+        use crate::style::Size;
+        use crate::terminal::FnEventSource;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyCode;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::KeyModifiers;
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::untitled(Document::new("alpha\nbeta\n".into()))],
+            true,
+        );
+        editor.sidebar.enabled = true;
+        editor.sidebar.line_numbers = true;
+        editor.sidebar.diff = true;
+
+        let mut size = Size::new(80, 24);
+        let now = Cell::new(Instant::now());
+        let events = RefCell::new(VecDeque::from([Event::Key(KeyEvent::new(
+            KeyCode::Char('X'),
+            KeyModifiers::NONE,
+        ))]));
+        let mut source = FnEventSource {
+            poll_fn: |timeout| {
+                if !events.borrow().is_empty() {
+                    Ok(true)
+                } else {
+                    if timeout > Duration::ZERO {
+                        now.set(now.get() + timeout);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(false)
+                }
+            },
+            read_fn: || {
+                Ok(events
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or(Event::FocusGained))
+            },
+        };
+
+        // First step delivers the key edit without running the worker yet.
+        super::step_editor_with_source(
+            &mut editor,
+            &mut size,
+            |_, _, _, _, _, _| Ok(()),
+            &mut source,
+            || now.get(),
+        )
+        .unwrap();
+        assert_eq!(editor.tabs[0].document.text.to_string(), "Xalpha\nbeta\n");
+        assert!(!editor.diffs.has_pending());
+        assert_eq!(editor.tabs[0].diff.current().mark_at(0), None);
+
+        // Step until the debounce expires, the background worker finishes, and
+        // the draw callback observes the applied diff marker.
+        let mut saw_modified_in_draw = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_modified_in_draw {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for debounced background diff update"
+            );
+            super::step_editor_with_source(
+                &mut editor,
+                &mut size,
+                |ed, page, top, width, height, _| {
+                    let view = ed.sidebar_view(page, top, width, height);
+                    if view.rows.first().and_then(|r| r.diff) == Some(DiffMark::Modified) {
+                        saw_modified_in_draw = true;
+                    }
+                    Ok(())
+                },
+                &mut source,
+                || now.get(),
+            )
+            .unwrap();
+            now.set(now.get() + DIFF_DEBOUNCE);
+        }
+        assert_eq!(
+            editor.tabs[0].diff.current().mark_at(0),
+            Some(DiffMark::Modified)
+        );
+        assert_eq!(editor.tabs[0].diff.current().mark_at(1), None);
     }
 
     #[test]

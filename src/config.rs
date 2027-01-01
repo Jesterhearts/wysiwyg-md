@@ -38,6 +38,7 @@ pub struct Config {
     pub theme_background: bool,
     pub sidebar: bool,
     pub sidebar_line_numbers: bool,
+    pub sidebar_diff: bool,
 }
 
 impl Default for Config {
@@ -56,6 +57,7 @@ impl Default for Config {
             theme_background: true,
             sidebar: true,
             sidebar_line_numbers: true,
+            sidebar_diff: true,
         }
     }
 }
@@ -65,6 +67,7 @@ impl Default for Config {
 pub struct SidebarConfig {
     pub enabled: bool,
     pub line_numbers: bool,
+    pub diff: bool,
 }
 
 impl Default for SidebarConfig {
@@ -72,6 +75,7 @@ impl Default for SidebarConfig {
         Self {
             enabled: true,
             line_numbers: true,
+            diff: true,
         }
     }
 }
@@ -82,6 +86,7 @@ impl SidebarConfig {
         Self {
             enabled: false,
             line_numbers: true,
+            diff: true,
         }
     }
 
@@ -93,6 +98,11 @@ impl SidebarConfig {
     pub fn toggle_line_numbers(&mut self) -> bool {
         self.line_numbers = !self.line_numbers;
         self.line_numbers
+    }
+
+    pub fn toggle_diff(&mut self) -> bool {
+        self.diff = !self.diff;
+        self.diff
     }
 }
 
@@ -182,6 +192,7 @@ pub struct CliOverrides {
     pub theme_background: Option<bool>,
     pub sidebar: Option<bool>,
     pub sidebar_line_numbers: Option<bool>,
+    pub sidebar_diff: Option<bool>,
 }
 
 impl Config {
@@ -211,6 +222,7 @@ impl Config {
             sidebar_line_numbers: overrides
                 .sidebar_line_numbers
                 .unwrap_or(self.sidebar_line_numbers),
+            sidebar_diff: overrides.sidebar_diff.unwrap_or(self.sidebar_diff),
         }
     }
 
@@ -241,6 +253,7 @@ impl Config {
         SidebarConfig {
             enabled: self.sidebar,
             line_numbers: self.sidebar_line_numbers,
+            diff: self.sidebar_diff,
         }
     }
 }
@@ -261,6 +274,7 @@ struct RawConfig {
     theme_background: Option<bool>,
     sidebar: Option<bool>,
     sidebar_line_numbers: Option<bool>,
+    sidebar_diff: Option<bool>,
 }
 
 /// Returns the platform-appropriate configuration directory for `md-edit`
@@ -322,6 +336,7 @@ pub fn parse_str(input: &str) -> io::Result<Config> {
         sidebar_line_numbers: raw
             .sidebar_line_numbers
             .unwrap_or(defaults.sidebar_line_numbers),
+        sidebar_diff: raw.sidebar_diff.unwrap_or(defaults.sidebar_diff),
     })
 }
 
@@ -425,6 +440,7 @@ mod tests {
             theme_background = false
             sidebar = false
             sidebar_line_numbers = false
+            sidebar_diff = false
             "#,
         )
         .unwrap();
@@ -444,6 +460,7 @@ mod tests {
                 theme_background: false,
                 sidebar: false,
                 sidebar_line_numbers: false,
+                sidebar_diff: false,
             }
         );
         assert_eq!(
@@ -529,6 +546,7 @@ mod tests {
             theme_background: true,
             sidebar: true,
             sidebar_line_numbers: true,
+            sidebar_diff: true,
         };
         let merged = base.clone().with_overrides(CliOverrides {
             kitty: Some(false),
@@ -542,6 +560,7 @@ mod tests {
             theme_background: Some(false),
             sidebar: Some(false),
             sidebar_line_numbers: Some(false),
+            sidebar_diff: Some(false),
         });
         assert_eq!(
             merged,
@@ -559,6 +578,7 @@ mod tests {
                 theme_background: false,
                 sidebar: false,
                 sidebar_line_numbers: false,
+                sidebar_diff: false,
             }
         );
 

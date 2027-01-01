@@ -1,6 +1,8 @@
 use crop::Rope;
 
 use crate::config::SidebarConfig;
+use crate::diff::DiffMark;
+use crate::diff::LineDiff;
 use crate::layout::Page;
 
 /// Minimum document content columns required before the sidebar is shown.
@@ -17,6 +19,8 @@ pub struct SidebarLayout {
     pub total_width: u16,
     /// `(start_x, width)` of the right-aligned source line number column.
     pub line_number_col: Option<(u16, u16)>,
+    /// Terminal column of the diff indicator (`+`, `-`, `~`) when enabled.
+    pub diff_col: Option<u16>,
     /// Terminal column of the vertical separator (`│`) when visible.
     pub border_x: Option<u16>,
 }
@@ -32,6 +36,9 @@ pub struct SidebarRow {
     pub line_number: Option<usize>,
     /// True when this visual row's source line contains the active cursor.
     pub is_current_line: bool,
+    /// Aggregated diff indicator for the source line(s) represented by this
+    /// row.
+    pub diff: Option<DiffMark>,
 }
 
 /// Fully computed sidebar frame ready for rendering.
@@ -85,6 +92,17 @@ pub fn compute_layout(
         None
     };
 
+    let diff_col = if config.diff {
+        if x > 0 {
+            x = x.saturating_add(1);
+        }
+        let col = x;
+        x = x.saturating_add(1);
+        Some(col)
+    } else {
+        None
+    };
+
     if x == 0 {
         return SidebarLayout::default();
     }
@@ -100,6 +118,7 @@ pub fn compute_layout(
     SidebarLayout {
         total_width,
         line_number_col,
+        diff_col,
         border_x: Some(border_x),
     }
 }
@@ -112,38 +131,105 @@ pub fn build_view(
     page: &Page<'_>,
     top: usize,
     body_height: u16,
+    line_diff: Option<&LineDiff>,
 ) -> SidebarView {
     if layout.total_width == 0 || body_height == 0 {
         return SidebarView::default();
     }
     let max_byte = text.byte_len();
     let cursor_line = text.line_of_byte(cursor.min(max_byte));
+    let window_start_line = text.line_of_byte(page.start.min(max_byte));
+    let window_end_byte = (page.start + page.source.len()).min(max_byte);
+    let window_last_line = if window_end_byte == max_byte {
+        total_source_lines(text).saturating_sub(1)
+    } else if window_end_byte > page.start && text.byte(window_end_byte - 1) == b'\n' {
+        text.line_of_byte(window_end_byte - 1)
+    } else {
+        text.line_of_byte(window_end_byte)
+    };
     let mut rows = Vec::new();
-    for (_, y, row) in page.visible(top, body_height) {
-        let (line_number, is_current_line) = match &row.source_line_range {
+    for (row_idx, y, row) in page.visible(top, body_height) {
+        let (line_number, is_current_line, diff) = match &row.source_line_range {
             Some(range) => {
-                let start_byte = range.start.min(max_byte);
-                let mut end_byte = range.end.min(max_byte);
-                if end_byte > start_byte && text.byte(end_byte - 1) == b'\n' {
-                    end_byte -= 1;
-                }
-                let start_line = text.line_of_byte(start_byte);
-                let end_line = text.line_of_byte(end_byte);
+                let (start_line, end_line) = source_line_bounds(text, range, max_byte);
+                let diff = line_diff.and_then(|d| {
+                    let (diff_start, diff_end) = hidden_inclusive_diff_bounds(
+                        page,
+                        row_idx,
+                        start_line,
+                        end_line,
+                        window_start_line,
+                        window_last_line,
+                        text,
+                        max_byte,
+                    );
+                    d.range_mark(diff_start, diff_end)
+                });
                 (
                     Some(start_line + 1),
                     (start_line..=end_line).contains(&cursor_line),
+                    diff,
                 )
             }
-            None => (None, false),
+            None => (None, false, None),
         };
         rows.push(SidebarRow {
             y,
             height: row.scale,
             line_number,
             is_current_line,
+            diff,
         });
     }
     SidebarView { layout, rows }
+}
+
+fn source_line_bounds(
+    text: &Rope,
+    range: &std::ops::Range<usize>,
+    max_byte: usize,
+) -> (usize, usize) {
+    let start_byte = range.start.min(max_byte);
+    let mut end_byte = range.end.min(max_byte);
+    if end_byte > start_byte && text.byte(end_byte - 1) == b'\n' {
+        end_byte -= 1;
+    }
+    (text.line_of_byte(start_byte), text.line_of_byte(end_byte))
+}
+
+/// Extends a primary row's diff aggregation range to include adjacent hidden
+/// source lines (such as collapsed Setext underlines, standalone HTML container
+/// tags, or table delimiter rows) that emit no primary row of their own.
+#[allow(clippy::too_many_arguments)]
+fn hidden_inclusive_diff_bounds(
+    page: &Page<'_>,
+    row_idx: usize,
+    start_line: usize,
+    end_line: usize,
+    window_start_line: usize,
+    window_last_line: usize,
+    text: &Rope,
+    max_byte: usize,
+) -> (usize, usize) {
+    let has_prev_primary = page.rows[..row_idx]
+        .iter()
+        .any(|row| row.source_line_range.is_some());
+    let diff_start = if has_prev_primary {
+        start_line
+    } else {
+        window_start_line.min(start_line)
+    };
+    let diff_end = match page.rows[row_idx + 1..]
+        .iter()
+        .find_map(|row| row.source_line_range.as_ref())
+    {
+        Some(next_range) => {
+            let next_start_line = text.line_of_byte(next_range.start.min(max_byte));
+            end_line.max(next_start_line.saturating_sub(1))
+        }
+        None => end_line.max(window_last_line),
+    };
+    (diff_start, diff_end)
 }
 
 #[cfg(test)]
@@ -170,41 +256,82 @@ mod tests {
     fn compute_layout_scales_digits_and_hides_when_disabled_or_narrow() {
         let cfg = SidebarConfig::default();
 
-        // 1..=99 lines use 2 digits: [num:2][space:1][border:1][gap:1] = 5.
+        // 1..=99 lines with line numbers + diff:
+        // [num:2][sp][diff:1][sp][border:1][gap:1] = 7.
         assert_eq!(
             compute_layout(cfg, 1, 80),
             SidebarLayout {
-                total_width: 5,
+                total_width: 7,
                 line_number_col: Some((0, 2)),
-                border_x: Some(3),
+                diff_col: Some(3),
+                border_x: Some(5),
             }
         );
         assert_eq!(
             compute_layout(cfg, 99, 80),
             SidebarLayout {
-                total_width: 5,
+                total_width: 7,
                 line_number_col: Some((0, 2)),
-                border_x: Some(3),
+                diff_col: Some(3),
+                border_x: Some(5),
             }
         );
 
-        // 100 lines expand to 3 digits -> width 6.
+        // 100 lines expand to 3 digits -> width 8.
         assert_eq!(
             compute_layout(cfg, 100, 80),
             SidebarLayout {
-                total_width: 6,
+                total_width: 8,
                 line_number_col: Some((0, 3)),
-                border_x: Some(4),
+                diff_col: Some(4),
+                border_x: Some(6),
             }
         );
 
-        // 10_000 lines expand to 5 digits -> width 8.
+        // 10_000 lines expand to 5 digits -> width 10.
         assert_eq!(
             compute_layout(cfg, 10_000, 80),
             SidebarLayout {
-                total_width: 8,
+                total_width: 10,
                 line_number_col: Some((0, 5)),
-                border_x: Some(6),
+                diff_col: Some(6),
+                border_x: Some(8),
+            }
+        );
+
+        // Line numbers only -> width 5; diff only -> width 4.
+        assert_eq!(
+            compute_layout(
+                SidebarConfig {
+                    enabled: true,
+                    line_numbers: true,
+                    diff: false,
+                },
+                10,
+                80
+            ),
+            SidebarLayout {
+                total_width: 5,
+                line_number_col: Some((0, 2)),
+                diff_col: None,
+                border_x: Some(3),
+            }
+        );
+        assert_eq!(
+            compute_layout(
+                SidebarConfig {
+                    enabled: true,
+                    line_numbers: false,
+                    diff: true,
+                },
+                10,
+                80
+            ),
+            SidebarLayout {
+                total_width: 4,
+                line_number_col: None,
+                diff_col: Some(0),
+                border_x: Some(2),
             }
         );
 
@@ -218,6 +345,7 @@ mod tests {
                 SidebarConfig {
                     enabled: true,
                     line_numbers: false,
+                    diff: false,
                 },
                 50,
                 80
@@ -228,12 +356,12 @@ mod tests {
         // Narrow terminal suppresses sidebar when content would shrink below
         // MIN_CONTENT_WIDTH.
         assert_eq!(
-            compute_layout(cfg, 10, 5 + MIN_CONTENT_WIDTH - 1),
+            compute_layout(cfg, 10, 7 + MIN_CONTENT_WIDTH - 1),
             SidebarLayout::default()
         );
         assert_eq!(
-            compute_layout(cfg, 10, 5 + MIN_CONTENT_WIDTH).total_width,
-            5
+            compute_layout(cfg, 10, 7 + MIN_CONTENT_WIDTH).total_width,
+            7
         );
     }
 
@@ -272,7 +400,11 @@ mod tests {
         let height = 14u16;
         let body_height = height - 1;
         let layout = compute_layout(
-            SidebarConfig::default(),
+            SidebarConfig {
+                enabled: true,
+                line_numbers: true,
+                diff: false,
+            },
             total_source_lines(&doc.text),
             width,
         );
@@ -303,7 +435,7 @@ mod tests {
             &Theme::default_ansi(),
             layout.total_width,
         );
-        let sidebar = super::build_view(layout, &doc.text, 0, &page, 0, body_height);
+        let sidebar = super::build_view(layout, &doc.text, 0, &page, 0, body_height, None);
 
         let mut screen = Screen::new(0, 0);
         let mut wire = Vec::new();
@@ -406,7 +538,7 @@ mod tests {
         );
         assert_eq!(kitty_page.rows[0].scale, 3);
         assert_eq!(kitty_page.rows[0].x, layout.total_width);
-        let kitty_sidebar = super::build_view(layout, &kitty_doc.text, 6, &kitty_page, 0, 10);
+        let kitty_sidebar = super::build_view(layout, &kitty_doc.text, 6, &kitty_page, 0, 10, None);
         assert_eq!(kitty_sidebar.rows.len(), 2);
         assert_eq!(kitty_sidebar.rows[0].y, 0);
         assert_eq!(kitty_sidebar.rows[0].height, 3);
@@ -448,8 +580,15 @@ mod tests {
             &Theme::default_ansi(),
             layout.total_width,
         );
-        let multi_sidebar =
-            super::build_view(layout, &multi_doc.text, after_offset, &multi_page, 0, 6);
+        let multi_sidebar = super::build_view(
+            layout,
+            &multi_doc.text,
+            after_offset,
+            &multi_page,
+            0,
+            6,
+            None,
+        );
         assert_eq!(multi_sidebar.rows[0].line_number, Some(1));
         assert!(multi_sidebar.rows[0].is_current_line);
         assert_eq!(multi_sidebar.rows[1].line_number, Some(3));
@@ -491,8 +630,9 @@ mod tests {
         assert!(editor.sidebar.enabled);
         assert_eq!(editor.message(), " Sidebar on");
 
-        // Clicking on 'w' in "word" (rendered as "link word" starting at col 5,
-        // so "link " is cols 5..10 and 'w' is col 10) places cursor at 'w'.
+        // Clicking on 'w' in "word" (rendered as "link word" starting at col 7
+        // with line numbers + diff enabled, so "link " is cols 7..12 and 'w' is
+        // col 12) places cursor at 'w'.
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
@@ -500,7 +640,7 @@ mod tests {
             editor.send(
                 Event::Mouse(MouseEvent {
                     kind,
-                    column: 10,
+                    column: 12,
                     row: 0,
                     modifiers: KeyModifiers::NONE,
                 }),
@@ -532,7 +672,8 @@ mod tests {
         }
         assert_eq!(editor.tabs[0].selection.cursor, 1);
 
-        // Toggle line numbers off via Command Palette.
+        // Toggle line numbers off via Command Palette; diff column stays active
+        // (width 4).
         editor.send(
             Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
             60,
@@ -547,6 +688,24 @@ mod tests {
             now,
         );
         assert!(!editor.sidebar.line_numbers);
+        assert_eq!(editor.sidebar_layout(60).total_width, 4);
+
+        // Toggle diff indicators off via Command Palette; sidebar width drops
+        // to 0.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            60,
+            10,
+            now,
+        );
+        editor.send(Event::Paste("Sidebar Diff Indicators".into()), 60, 10, now);
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            60,
+            10,
+            now,
+        );
+        assert!(!editor.sidebar.diff);
         assert_eq!(editor.sidebar_layout(60).total_width, 0);
 
         // Toggle sidebar off via F6.
@@ -585,7 +744,15 @@ mod tests {
         "##;
         let theme = parse_helix_theme("test", theme_toml).unwrap();
         let doc = Document::new("first\nsecond\n".into());
-        let layout = compute_layout(SidebarConfig::default(), total_source_lines(&doc.text), 40);
+        let layout = compute_layout(
+            SidebarConfig {
+                enabled: true,
+                line_numbers: true,
+                diff: false,
+            },
+            total_source_lines(&doc.text),
+            40,
+        );
         let view = View {
             width: 40,
             height: 5,
@@ -607,7 +774,7 @@ mod tests {
             &theme,
             layout.total_width,
         );
-        let sidebar = super::build_view(layout, &doc.text, 0, &page, 0, 5);
+        let sidebar = super::build_view(layout, &doc.text, 0, &page, 0, 5, None);
 
         let mut screen = Screen::new(0, 0);
         let mut wire = Vec::new();
@@ -672,5 +839,302 @@ mod tests {
         .unwrap();
         assert_eq!(screen[(1, 0)].style.get_bg_color(), None);
         assert_eq!(screen[(3, 0)].style.get_bg_color(), None);
+    }
+
+    #[test]
+    fn sidebar_renders_diff_indicators_in_green_red_yellow_and_collapsed_details() {
+        use crate::diff::diff_lines;
+        use crate::document::Document;
+        use crate::layout::DetailsContext;
+        use crate::layout::ProseMode;
+        use crate::layout::View;
+        use crate::render::DrawOptions;
+        use crate::render::Footer;
+        use crate::render::Screen;
+        use crate::render::TabBar;
+        use crate::render::draw_frame_with_options;
+        use crate::selection::Selection;
+        use crate::style::AnsiColor;
+        use crate::style::Color;
+        use crate::style::RgbColor;
+        use crate::style::Size;
+        use crate::theme::Theme;
+        use crate::theme::parse_helix_theme;
+
+        let baseline = concat!(
+            "keep\n",
+            "old line\n",
+            "after remove\n",
+            "<details>\n",
+            "<summary>Box</summary>\n",
+            "inner\n",
+            "</details>\n",
+        );
+        let current = concat!(
+            "keep\n",
+            "changed line\n",
+            "added line\n",
+            "after remove\n",
+            "<details>\n",
+            "<summary>Box</summary>\n",
+            "inner edited\n",
+            "</details>\n",
+        );
+        let doc = Document::new(current.into());
+        let line_diff = diff_lines(baseline, current);
+        let width = 40u16;
+        let height = 9u16;
+        let body_height = height - 1;
+        let layout = compute_layout(
+            SidebarConfig::default(),
+            total_source_lines(&doc.text),
+            width,
+        );
+        assert_eq!(layout.diff_col, Some(3));
+        assert_eq!(layout.total_width, 7);
+
+        let view = View {
+            width,
+            height: body_height,
+            kitty: false,
+            explicit_width: false,
+            prose: ProseMode::FullWidth,
+        };
+        let empty = std::collections::HashMap::new();
+        let win = view.window_with_state(&doc.text, doc.tree(), 0, None, &empty);
+        let details_ctx = DetailsContext {
+            open: &empty,
+            revealed: None,
+        };
+        let page = view.page_with_gutter(
+            &win,
+            doc.tree(),
+            None,
+            Selection::at(0),
+            Default::default(),
+            None,
+            Some(&details_ctx),
+            None,
+            &Theme::default_ansi(),
+            layout.total_width,
+        );
+        let sidebar = super::build_view(
+            layout,
+            &doc.text,
+            0,
+            &page,
+            0,
+            body_height,
+            Some(&line_diff),
+        );
+
+        let del_doc = Document::new("keep\nafter\n".into());
+        let del_diff = diff_lines("keep\ngone\nafter\n", "keep\nafter\n");
+        let del_win = view.window_with_state(&del_doc.text, del_doc.tree(), 0, None, &empty);
+        let del_page = view.page_with_gutter(
+            &del_win,
+            del_doc.tree(),
+            None,
+            Selection::at(0),
+            Default::default(),
+            None,
+            None,
+            None,
+            &Theme::default_ansi(),
+            layout.total_width,
+        );
+        let del_sidebar = super::build_view(
+            layout,
+            &del_doc.text,
+            0,
+            &del_page,
+            0,
+            body_height,
+            Some(&del_diff),
+        );
+
+        let mut screen = Screen::new(0, 0);
+        let mut wire = Vec::new();
+        draw_frame_with_options(
+            &mut screen,
+            &mut wire,
+            Size::new(width, height),
+            &page,
+            0,
+            body_height,
+            Footer::Status(""),
+            &TabBar::default(),
+            DrawOptions {
+                sidebar: Some(&sidebar),
+                ..DrawOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        // Line 1 unchanged, line 2 modified (~ yellow), line 3 added (+ green),
+        // line 4 unchanged, collapsed <details> at line 5 aggregates inner edit
+        // (~ yellow).
+        assert_eq!(screen[(3, 0)].symbol(), " ");
+        assert_eq!(screen[(3, 1)].symbol(), "~");
+        assert_eq!(
+            screen[(3, 1)].style.get_fg_color(),
+            Some(Color::Ansi(AnsiColor::Yellow))
+        );
+        assert_eq!(screen[(3, 2)].symbol(), "+");
+        assert_eq!(
+            screen[(3, 2)].style.get_fg_color(),
+            Some(Color::Ansi(AnsiColor::Green))
+        );
+        assert_eq!(screen[(3, 3)].symbol(), " ");
+        assert_eq!(screen[(3, 4)].symbol(), "~");
+        assert_eq!(
+            screen[(3, 4)].style.get_fg_color(),
+            Some(Color::Ansi(AnsiColor::Yellow))
+        );
+
+        // Deleted marker renders `-` in red on the deletion boundary line.
+        draw_frame_with_options(
+            &mut screen,
+            &mut wire,
+            Size::new(width, height),
+            &del_page,
+            0,
+            body_height,
+            Footer::Status(""),
+            &TabBar::default(),
+            DrawOptions {
+                sidebar: Some(&del_sidebar),
+                ..DrawOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(screen[(3, 1)].symbol(), "-");
+        assert_eq!(
+            screen[(3, 1)].style.get_fg_color(),
+            Some(Color::Ansi(AnsiColor::Red))
+        );
+
+        // Helix diff scopes recolor +, -, ~ markers.
+        let helix_theme = parse_helix_theme(
+            "diff-test",
+            r##"
+            "diff.plus" = "#a6e3a1"
+            "diff.minus" = "#f38ba8"
+            "diff.delta" = "#f9e2af"
+            "##,
+        )
+        .unwrap();
+        draw_frame_with_options(
+            &mut screen,
+            &mut wire,
+            Size::new(width, height),
+            &page,
+            0,
+            body_height,
+            Footer::Status(""),
+            &TabBar::default(),
+            DrawOptions {
+                sidebar: Some(&sidebar),
+                theme: &helix_theme,
+                ..DrawOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            screen[(3, 1)].style.get_fg_color(),
+            Some(Color::Rgb(RgbColor(0xf9, 0xe2, 0xaf)))
+        );
+        assert_eq!(
+            screen[(3, 2)].style.get_fg_color(),
+            Some(Color::Rgb(RgbColor(0xa6, 0xe3, 0xa1)))
+        );
+    }
+
+    #[test]
+    fn build_view_surfaces_diff_marks_from_hidden_source_lines() {
+        use crate::diff::DiffMark;
+        use crate::diff::diff_lines;
+        use crate::document::Document;
+        use crate::layout::ProseMode;
+        use crate::layout::View;
+        use crate::selection::Selection;
+        use crate::theme::Theme;
+
+        let cfg = SidebarConfig {
+            enabled: true,
+            line_numbers: true,
+            diff: true,
+        };
+        let view = View {
+            width: 80,
+            height: 10,
+            kitty: false,
+            explicit_width: false,
+            prose: ProseMode::FullWidth,
+        };
+        let theme = Theme::default_ansi();
+
+        // Changing a collapsed Setext underline (`===` -> `---`) surfaces on
+        // the heading row once the cursor moves away.
+        let setext_base = "Heading\n===\nBody\n";
+        let setext_curr = "Heading\n---\nBody\n";
+        let doc = Document::new(setext_curr.into());
+        let cursor = setext_curr.len();
+        let window = view.window(&doc.text, doc.tree(), cursor);
+        let layout = compute_layout(cfg, total_source_lines(&doc.text), 80);
+        let page = view.page_with_gutter(
+            &window,
+            doc.tree(),
+            None,
+            Selection::at(cursor),
+            Default::default(),
+            None,
+            None,
+            None,
+            &theme,
+            layout.total_width,
+        );
+        let diff = diff_lines(setext_base, setext_curr);
+        let sidebar = super::build_view(layout, &doc.text, cursor, &page, 0, 10, Some(&diff));
+        assert_eq!(sidebar.rows[0].line_number, Some(1));
+        assert_eq!(sidebar.rows[0].diff, Some(DiffMark::Modified));
+        assert_eq!(sidebar.rows[1].line_number, Some(3));
+        assert_eq!(sidebar.rows[1].diff, None);
+
+        // Leading and trailing hidden HTML container lines attach to their
+        // neighboring visible row without leaking across unaffected lines.
+        let html_base = "<div>\n\nHello\n\nWorld\n\n</div>";
+        let html_curr = "<div align=\"center\">\n\nHello\n\nWorld\n\n</div> ";
+        let doc = Document::new(html_curr.into());
+        let cursor = html_curr.find("Hello").unwrap();
+        let window = view.window(&doc.text, doc.tree(), cursor);
+        let layout = compute_layout(cfg, total_source_lines(&doc.text), 80);
+        let page = view.page_with_gutter(
+            &window,
+            doc.tree(),
+            None,
+            Selection::at(cursor),
+            Default::default(),
+            None,
+            None,
+            None,
+            &theme,
+            layout.total_width,
+        );
+        let diff = diff_lines(html_base, html_curr);
+        let sidebar = super::build_view(layout, &doc.text, cursor, &page, 0, 10, Some(&diff));
+        assert_eq!(sidebar.rows[0].line_number, Some(2));
+        assert_eq!(sidebar.rows[0].diff, Some(DiffMark::Modified));
+        let hello_row = sidebar
+            .rows
+            .iter()
+            .find(|r| r.line_number == Some(3))
+            .expect("Hello row");
+        assert_eq!(hello_row.diff, None);
+        let last_visible = sidebar.rows.last().expect("trailing visible row");
+        assert_eq!(last_visible.diff, Some(DiffMark::Modified));
     }
 }
