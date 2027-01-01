@@ -1601,9 +1601,9 @@ mod tests {
             "Ctrl-clicking a link to a local image must not open it as a Markdown tab"
         );
         assert!(
-            !link_editor.message.contains("Cannot follow link"),
+            !link_editor.message().contains("Cannot follow link"),
             "linked local image must not fail UTF-8 tab loading (got: {})",
-            link_editor.message
+            link_editor.message()
         );
         assert!(
             link_editor.status().contains("Cannot open image:"),

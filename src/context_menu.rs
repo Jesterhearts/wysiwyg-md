@@ -1459,12 +1459,12 @@ mod tests {
 
         // Moving the mouse when no menu is open leaves messages, scroll, and
         // absorb_left_release intact.
-        ed.message = " Saved".into();
+        ed.set_message(" Saved");
         ed.scrolled = true;
         ed.follow = false;
         ed.absorb_left_release = true;
         ed.send(mouse(MouseEventKind::Moved, 10, 5), 80, 24, now);
-        assert_eq!(ed.message, " Saved");
+        assert_eq!(ed.message(), " Saved");
         assert!(ed.scrolled);
         assert!(!ed.follow);
         assert!(ed.absorb_left_release);

@@ -1326,7 +1326,10 @@ mod tests {
             now,
         );
         assert!(!quit);
-        assert_eq!(editor.confirm, Some('q'));
+        assert_eq!(
+            editor.confirm(),
+            Some(crate::editor::ConfirmAction::QuitAll)
+        );
     }
 
     #[test]
@@ -1869,7 +1872,7 @@ mod tests {
             24,
             now,
         );
-        assert!(editor.conflict.is_some());
+        assert!(editor.has_conflict());
         assert_eq!(editor.tabs[0].document.source(), initial);
 
         // Confirm overwrite with Ctrl-O formats and writes cleanly.
@@ -1879,7 +1882,7 @@ mod tests {
             24,
             now,
         );
-        assert!(editor.conflict.is_none());
+        assert!(!editor.has_conflict());
         assert_eq!(editor.tabs[0].document.source(), expected);
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         assert!(!editor.tabs[0].document.dirty());

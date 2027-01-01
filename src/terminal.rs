@@ -354,6 +354,7 @@ pub enum LoopEvent {
     Input(Event),
     ImageUpdate,
     DragScrollTick,
+    StatusTimeout,
 }
 
 pub trait EventSource {
@@ -414,9 +415,17 @@ where
     R: FnMut() -> io::Result<Event>,
 {
     let mut source = FnEventSource { poll_fn, read_fn };
-    match poll_next_event_from(images, defer_images, None, None, &mut source, Instant::now)? {
+    match poll_next_event_from(
+        images,
+        defer_images,
+        None,
+        None,
+        None,
+        &mut source,
+        Instant::now,
+    )? {
         LoopEvent::Input(event) => Ok(Some(event)),
-        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick => Ok(None),
+        LoopEvent::ImageUpdate | LoopEvent::DragScrollTick | LoopEvent::StatusTimeout => Ok(None),
     }
 }
 
@@ -440,10 +449,12 @@ fn should_dispatch_mouse(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn poll_next_event_from<S, N>(
     images: &mut images::ImageStore,
     defer_images: bool,
     drag_scroll_at: Option<Instant>,
+    status_timeout_at: Option<Instant>,
     hover_menu: Option<&ContextMenuView>,
     source: &mut S,
     mut now_fn: N,
@@ -454,25 +465,36 @@ where
 {
     loop {
         // Always drain already-queued terminal input before applying completed
-        // or failed background image updates or drag-scroll ticks so a mouse
-        // release or move targets the rendered rows it was issued against and
-        // rapid typing is never delayed by image decode bursts.
+        // or failed background image updates, drag-scroll ticks, or status
+        // message timeouts so a mouse release or move targets the rendered rows
+        // it was issued against and rapid typing is never delayed.
         if !source.poll(Duration::ZERO)? {
-            if let Some(deadline) = drag_scroll_at {
-                let remaining = deadline.saturating_duration_since(now_fn());
-                if remaining.is_zero() {
+            if !defer_images && drag_scroll_at.is_none() && images.poll_finished() {
+                return Ok(LoopEvent::ImageUpdate);
+            }
+            let now = (drag_scroll_at.is_some() || status_timeout_at.is_some()).then(&mut now_fn);
+            if let Some(now) = now {
+                if drag_scroll_at.is_some_and(|d| d <= now) {
                     return Ok(LoopEvent::DragScrollTick);
                 }
-                if !source.poll(remaining)? {
-                    continue;
+                if status_timeout_at.is_some_and(|d| d <= now) {
+                    return Ok(LoopEvent::StatusTimeout);
                 }
-            } else if !defer_images {
-                if images.poll_finished() {
-                    return Ok(LoopEvent::ImageUpdate);
-                }
-                if images.has_pending() && !source.poll(Duration::from_millis(16))? {
-                    continue;
-                }
+            }
+            let image_wait = (!defer_images && drag_scroll_at.is_none() && images.has_pending())
+                .then_some(Duration::from_millis(16));
+            let drag_wait =
+                drag_scroll_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
+            let status_wait =
+                status_timeout_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
+            let wait = [drag_wait, status_wait, image_wait]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(wait) = wait
+                && !source.poll(wait)?
+            {
+                continue;
             }
         }
         match source.read()? {
@@ -809,6 +831,7 @@ mod tests {
             &mut store,
             false,
             None,
+            None,
             Some(&view),
             &mut source,
             Instant::now,
@@ -837,11 +860,118 @@ mod tests {
             false,
             None,
             None,
+            None,
             &mut closed_source,
             Instant::now,
         )
         .unwrap();
         assert!(matches!(received, LoopEvent::Input(e) if e == click));
         assert!(closed_queue.is_empty());
+    }
+
+    #[test]
+    fn poll_next_event_from_handles_status_timeout_filtered_events_and_deadline_priority() {
+        use std::cell::Cell;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        use super::event::KeyCode;
+        use super::event::KeyEvent;
+        use super::event::KeyEventKind;
+
+        let mut store = ImageStore::default();
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let deadline = t0 + Duration::from_secs(4);
+
+        // Filtered KeyRelease after 1s is skipped, and the next poll waits only
+        // the remaining 3s before returning StatusTimeout.
+        let release = Event::Key(KeyEvent {
+            code: KeyCode::Char('s'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Release,
+        });
+        let queue = RefCell::new(VecDeque::new());
+        let mut polls = Vec::new();
+        let mut sent_release = false;
+        let mut source = FnEventSource {
+            poll_fn: |timeout: Duration| {
+                if !queue.borrow().is_empty() {
+                    return Ok(true);
+                }
+                if timeout.is_zero() {
+                    return Ok(false);
+                }
+                polls.push(timeout);
+                if !sent_release {
+                    sent_release = true;
+                    clock.set(clock.get() + Duration::from_secs(1));
+                    queue.borrow_mut().push_back(release.clone());
+                    return Ok(true);
+                }
+                clock.set(clock.get() + timeout);
+                Ok(false)
+            },
+            read_fn: || Ok(queue.borrow_mut().pop_front().expect("queued release")),
+        };
+        let event = poll_next_event_from(
+            &mut store,
+            false,
+            None,
+            Some(deadline),
+            None,
+            &mut source,
+            || clock.get(),
+        )
+        .unwrap();
+        assert!(matches!(event, LoopEvent::StatusTimeout));
+        assert_eq!(polls, vec![Duration::from_secs(4), Duration::from_secs(3)]);
+
+        // Queued real input drains ahead of an already-elapsed status timeout.
+        let key = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let queued = RefCell::new(VecDeque::from([key.clone()]));
+        let mut queued_source = FnEventSource {
+            poll_fn: |_| Ok(!queued.borrow().is_empty()),
+            read_fn: || Ok(queued.borrow_mut().pop_front().expect("queued key")),
+        };
+        let event = poll_next_event_from(
+            &mut store,
+            false,
+            None,
+            Some(t0),
+            None,
+            &mut queued_source,
+            || t0 + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(matches!(event, LoopEvent::Input(e) if e == key));
+
+        // When both drag-scroll and status deadlines exist, the earlier one
+        // governs the poll timeout and fires first.
+        let drag_clock = Cell::new(t0);
+        let mut drag_polls = Vec::new();
+        let mut drag_source = FnEventSource {
+            poll_fn: |timeout: Duration| {
+                if !timeout.is_zero() {
+                    drag_polls.push(timeout);
+                    drag_clock.set(drag_clock.get() + timeout);
+                }
+                Ok(false)
+            },
+            read_fn: || panic!("no input expected"),
+        };
+        let event = poll_next_event_from(
+            &mut store,
+            false,
+            Some(t0 + Duration::from_millis(50)),
+            Some(t0 + Duration::from_secs(4)),
+            None,
+            &mut drag_source,
+            || drag_clock.get(),
+        )
+        .unwrap();
+        assert!(matches!(event, LoopEvent::DragScrollTick));
+        assert_eq!(drag_polls, vec![Duration::from_millis(50)]);
     }
 }

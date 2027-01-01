@@ -304,11 +304,11 @@ impl Editor {
             self.find
                 .after_replace(&self.tabs[self.active].document.text, search_from, end);
         self.apply_find_outcome(outcome, true);
-        self.message = format!(
+        self.set_message(format!(
             " Replaced {} match{}",
             matches.len(),
             if matches.len() == 1 { "" } else { "es" }
-        );
+        ));
     }
 }
 
@@ -704,7 +704,7 @@ mod tests {
             now,
         );
         assert_eq!(combining.tabs[0].selection.range(), 0..5);
-        assert_eq!(combining.message, " Match 2/3");
+        assert_eq!(combining.message(), " Match 2/3");
         combining.send(
             Event::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
             40,
@@ -712,7 +712,7 @@ mod tests {
             now,
         );
         assert_eq!(combining.tabs[0].selection.range(), 6..9);
-        assert_eq!(combining.message, " Match 3/3");
+        assert_eq!(combining.message(), " Match 3/3");
 
         // Restoring a stepped closing-delimiter origin after a non-matching
         // query preserves the reveal when Find closes.

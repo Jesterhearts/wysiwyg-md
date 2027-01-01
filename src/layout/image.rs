@@ -2057,7 +2057,7 @@ mod tests {
             10,
             now,
         );
-        assert!(editor.message.is_empty());
+        assert!(editor.message().is_empty());
 
         // Plain click reveals `$x^2$`.
         editor.send(

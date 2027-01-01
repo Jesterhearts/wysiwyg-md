@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::ConfirmAction;
 use super::Conflict;
 use super::Editor;
 use super::drag::page_scroll_bounds;
@@ -201,7 +202,7 @@ impl Editor {
         self.context_menu.close();
         if self.palette.is_open() && !palette::CommandPalette::can_display(w, h) {
             self.palette.close();
-            self.message = " Palette needs 24x5".into();
+            self.set_message(" Palette needs 24x5");
         }
         self.tabs[self.active].document.break_edit_group();
         self.clicks = Clicks::default();
@@ -213,6 +214,21 @@ impl Editor {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch(
+        &mut self,
+        input: Event,
+        bar: &render::TabBar,
+        view: layout::View,
+        screen_height: u16,
+        page: layout::Page<'_>,
+        top: usize,
+        now: Instant,
+    ) -> bool {
+        self.status.expire(now);
+        self.dispatch_inner(input, bar, view, screen_height, page, top, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_inner(
         &mut self,
         input: Event,
         bar: &render::TabBar,
@@ -334,9 +350,7 @@ impl Editor {
             }
             return false;
         }
-        let quitting = self.confirm.take();
-        let pending = self.conflict.take();
-        self.message.clear();
+        let (quitting, pending) = self.status.take_for_input();
         self.absorb_left_release = false;
         let ctx = DispatchContext {
             bar,
@@ -608,7 +622,7 @@ impl Editor {
         let screen_height = ctx.screen_height;
         if !palette::CommandPalette::can_display(width, screen_height) {
             self.palette.close();
-            self.message = " Palette needs 24x5".into();
+            self.set_message(" Palette needs 24x5");
             self.restore_scroll(ctx.was_scrolled);
             return PaletteDispatch::Handled { quit: false };
         }
@@ -684,16 +698,16 @@ impl Editor {
                 if let Some(selected) = self.palette.selected_text().map(str::to_owned)
                     && !self.copy_text(&selected)
                 {
-                    self.palette.set_error(self.message.trim().to_owned());
+                    self.palette.set_error(self.message().trim().to_owned());
                 }
             }
             palette::PaletteOutcome::Cut => {
                 if let Some(selected) = self.palette.selected_text().map(str::to_owned) {
                     if self.copy_text(&selected) {
                         let _ = self.palette.cut_selected();
-                        self.message = " Cut".into();
+                        self.set_message(" Cut");
                     } else {
-                        self.palette.set_error(self.message.trim().to_owned());
+                        self.palette.set_error(self.message().trim().to_owned());
                     }
                 }
             }
@@ -702,7 +716,7 @@ impl Editor {
                 Ok(_) => {}
                 Err(e) => {
                     let msg = format!("Paste failed: {e}");
-                    self.message = format!(" {msg}");
+                    self.set_message(format!(" {msg}"));
                     self.palette.set_error(msg);
                 }
             },
@@ -789,7 +803,7 @@ impl Editor {
                 if self.close_active_tab(None, ctx.dirty) {
                     return true;
                 }
-                if self.confirm.is_some() {
+                if self.status.confirm().is_some() {
                     self.restore_scroll(ctx.was_scrolled);
                 } else {
                     self.snap_to_cursor();
@@ -1085,7 +1099,7 @@ impl Editor {
                                 && self.copy_text(&selected)
                             {
                                 let _ = self.save_as.cut_selected();
-                                self.message = " Cut".into();
+                                self.set_message(" Cut");
                             }
                             self.follow = false;
                         }
@@ -1093,7 +1107,7 @@ impl Editor {
                             match self.clipboard.paste() {
                                 Ok(value) if !value.is_empty() => self.save_as.paste(&value),
                                 Ok(_) => {}
-                                Err(e) => self.message = format!(" Paste failed: {e}"),
+                                Err(e) => self.set_message(format!(" Paste failed: {e}")),
                             }
                             self.follow = false;
                         }
@@ -1190,7 +1204,7 @@ impl Editor {
                                     self.find.cut_selected(&self.tabs[active].document.text)
                             {
                                 self.apply_find_outcome(outcome, false);
-                                self.message = " Cut".into();
+                                self.set_message(" Cut");
                             } else {
                                 self.follow = false;
                             }
@@ -1212,7 +1226,7 @@ impl Editor {
                             }
                             Ok(_) => self.follow = false,
                             Err(e) => {
-                                self.message = format!(" Paste failed: {e}");
+                                self.set_message(format!(" Paste failed: {e}"));
                                 self.follow = false;
                             }
                         },
@@ -1643,7 +1657,7 @@ impl Editor {
             } else if let Some(target) = image_hit.and_then(|h| h.open_target.as_ref()) {
                 self.clicks.followed();
                 if let Err(e) = target.open_detached() {
-                    self.message = format!(" Cannot open image: {e}");
+                    self.set_message(format!(" Cannot open image: {e}"));
                 }
             }
         } else if modifiers.is_empty() {
@@ -1685,20 +1699,21 @@ impl Editor {
             tab.preferred_caret = None;
             tab.revealed_inline_image = None;
             self.record_jump_from(origin);
-            self.message = format!(" Match {index}/{total}");
+            self.set_message(format!(" Match {index}/{total}"));
         } else if self.find.has_query() {
-            self.message = " No matches".into();
+            self.set_message(" No matches");
         }
     }
 
     fn quit_editor(
         &mut self,
-        quitting: Option<char>,
+        quitting: Option<ConfirmAction>,
     ) -> bool {
-        if quitting == Some('q') || !self.tabs.iter().any(|t| t.document.dirty()) {
+        if quitting == Some(ConfirmAction::QuitAll) || !self.tabs.iter().any(|t| t.document.dirty())
+        {
             return true;
         }
-        self.confirm = Some('q');
+        self.status.set_confirm(ConfirmAction::QuitAll);
         false
     }
 
@@ -1728,13 +1743,13 @@ impl Editor {
 
     fn close_active_tab(
         &mut self,
-        quitting: Option<char>,
+        quitting: Option<ConfirmAction>,
         dirty: bool,
     ) -> bool {
         let count = self.tabs.len();
         let active = self.active;
-        if dirty && quitting != Some('w') {
-            self.confirm = Some('w');
+        if dirty && quitting != Some(ConfirmAction::CloseTab) {
+            self.status.set_confirm(ConfirmAction::CloseTab);
             false
         } else if count == 1 {
             true
@@ -1856,7 +1871,7 @@ impl Editor {
         let height = ctx.view.height;
         let was_scrolled = ctx.was_scrolled;
         if !self.spell.is_enabled() {
-            self.message = " Spellcheck is off (press F7 to enable)".into();
+            self.set_message(" Spellcheck is off (press F7 to enable)");
             self.follow = !was_scrolled;
             self.scrolled = was_scrolled;
             return;
@@ -1883,7 +1898,7 @@ impl Editor {
                     self.restore_scroll(was_scrolled);
                 }
             } else {
-                self.message = " No misspelled word at cursor".into();
+                self.set_message(" No misspelled word at cursor");
                 self.follow = !was_scrolled;
                 self.scrolled = was_scrolled;
             }
@@ -1905,7 +1920,7 @@ impl Editor {
                 self.restore_scroll(was_scrolled);
             }
         } else {
-            self.message = " No misspelled word at cursor".into();
+            self.set_message(" No misspelled word at cursor");
             self.follow = !was_scrolled;
             self.scrolled = was_scrolled;
         }
@@ -1914,7 +1929,7 @@ impl Editor {
     fn dispatch_ctrl_key(
         &mut self,
         k: KeyEvent,
-        quitting: Option<char>,
+        quitting: Option<ConfirmAction>,
         pending: Option<Conflict>,
         ctx: &DispatchContext<'_>,
     ) -> bool {
@@ -1968,7 +1983,7 @@ impl Editor {
                 let _ = self.run_command(palette::EditorCommand::NewTab, ctx);
             }
             KeyCode::Char('r' | 'R') => {
-                self.reload_active(quitting == Some('r'), ctx.was_scrolled);
+                self.reload_active(quitting == Some(ConfirmAction::ReloadTab), ctx.was_scrolled);
             }
             KeyCode::Char('b' | 'B') => {
                 let _ = self.run_command(palette::EditorCommand::Bold, ctx);
@@ -3596,7 +3611,7 @@ mod tests {
         );
         assert!(!quit);
         assert!(!editor.find.is_open());
-        assert!(editor.conflict.is_some());
+        assert!(editor.has_conflict());
         assert!(editor.status().contains("Ctrl-O to overwrite"));
 
         editor.send(
@@ -3613,7 +3628,7 @@ mod tests {
         );
         assert!(!quit);
         assert!(!editor.find.is_open());
-        assert_eq!(editor.confirm, Some('w'));
+        assert_eq!(editor.confirm(), Some(super::ConfirmAction::CloseTab));
         assert!(editor.status().contains("Press Ctrl-W again"));
 
         editor.send(
@@ -3630,7 +3645,7 @@ mod tests {
         );
         assert!(!quit);
         assert!(!editor.find.is_open());
-        assert_eq!(editor.confirm, Some('q'));
+        assert_eq!(editor.confirm(), Some(super::ConfirmAction::QuitAll));
         assert!(editor.status().contains("Press Ctrl-Q again"));
     }
 
@@ -4238,7 +4253,7 @@ mod tests {
             now,
         ));
         assert!(!editor.help.is_open());
-        assert_eq!(editor.confirm, Some('q'));
+        assert_eq!(editor.confirm(), Some(super::ConfirmAction::QuitAll));
     }
 
     #[test]
@@ -4766,9 +4781,9 @@ mod tests {
             Selection::at(usize::from(url_col))
         );
         assert!(
-            !ctrl_k_ed.message.contains("Cannot follow link"),
+            !ctrl_k_ed.message().contains("Cannot follow link"),
             "unexpected message: {}",
-            ctrl_k_ed.message
+            ctrl_k_ed.message()
         );
     }
 

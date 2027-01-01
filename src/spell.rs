@@ -873,9 +873,9 @@ hiddenbody
         fail_ed.send(left_click(add_x, add_y), 60, 12, now);
         assert!(!fail_ed.context_menu.is_open());
         assert!(
-            fail_ed.message.contains("save failed"),
+            fail_ed.message().contains("save failed"),
             "expected save failure warning, got: {:?}",
-            fail_ed.message
+            fail_ed.message()
         );
         fail_ed.send(
             Event::Mouse(MouseEvent {
@@ -889,9 +889,9 @@ hiddenbody
             now,
         );
         assert!(
-            fail_ed.message.contains("save failed"),
+            fail_ed.message().contains("save failed"),
             "mouse release must preserve save failure warning, got: {:?}",
-            fail_ed.message
+            fail_ed.message()
         );
     }
 }

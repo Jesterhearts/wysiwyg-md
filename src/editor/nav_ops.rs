@@ -146,7 +146,7 @@ impl Editor {
         self.follow = !was_scrolled;
         self.scrolled = was_scrolled;
         if let Some(msg) = last_error {
-            self.message = msg;
+            self.set_message(msg);
         }
     }
 
@@ -650,7 +650,7 @@ mod tests {
         std::fs::remove_file(&c_path).unwrap();
         alt_right(&mut editor, now);
         assert_eq!(editor.tabs[0].path.as_deref(), Some(a_path.as_path()));
-        assert!(editor.message.contains("Cannot open"));
+        assert!(editor.message().contains("Cannot open"));
 
         // Reload a shorter multibyte file and navigate back safely without
         // panicking on out-of-bounds or mid-codepoint offsets.

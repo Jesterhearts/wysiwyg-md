@@ -54,6 +54,7 @@ mod drag;
 mod find_ops;
 mod image_sync;
 mod nav_ops;
+mod status;
 
 #[cfg(test)]
 pub use dispatch::Action;
@@ -66,11 +67,12 @@ pub use find_ops::apply_find;
 pub(crate) use image_sync::contains_blank_line;
 pub(crate) use image_sync::sync_tab_image_state;
 pub(crate) use image_sync::update_stable_preview;
-
-pub(crate) struct Conflict {
-    pub(crate) path: PathBuf,
-    pub(crate) disk: String,
-}
+pub(crate) use status::ConfirmAction;
+pub(crate) use status::Conflict;
+pub(crate) use status::ConflictKind;
+#[cfg(test)]
+pub(crate) use status::STATUS_MESSAGE_TIMEOUT;
+pub(crate) use status::StatusOverride;
 
 pub struct Editor {
     pub tabs: Vec<Tab>,
@@ -80,9 +82,7 @@ pub struct Editor {
     pub drag_scroll: DragScroll,
     pub follow: bool,
     pub scrolled: bool,
-    pub confirm: Option<char>,
-    pub(crate) conflict: Option<Conflict>,
-    pub message: String,
+    pub(crate) status: StatusOverride,
     pub find: find::Find,
     pub save_as: save_as::SavePrompt,
     pub help: help::HelpPane,
@@ -203,9 +203,7 @@ impl Editor {
             drag_scroll: DragScroll::default(),
             follow: true,
             scrolled: false,
-            confirm: None,
-            conflict: None,
-            message: String::new(),
+            status: StatusOverride::default(),
             find: find::Find::default(),
             save_as: save_as::SavePrompt::default(),
             help: help::HelpPane::default(),
@@ -307,7 +305,7 @@ impl Editor {
         };
         let label = loaded.name.clone();
         self.color_theme = loaded;
-        self.message = format!(" Theme set to {label}");
+        self.set_message(format!(" Theme set to {label}"));
         Ok(())
     }
 
@@ -315,11 +313,11 @@ impl Editor {
         self.context_menu.close();
         let next = !self.color_theme.use_background();
         self.color_theme.set_background(next);
-        self.message = if next {
-            " Theme background on".into()
+        self.set_message(if next {
+            " Theme background on"
         } else {
-            " Theme background off (transparent)".into()
-        };
+            " Theme background off (transparent)"
+        });
     }
 
     /// Opens the command palette, or reports a status-bar message when the
@@ -334,7 +332,7 @@ impl Editor {
     ) {
         self.context_menu.close();
         if !palette::CommandPalette::can_display(screen_width, screen_height) {
-            self.message = " Palette needs 24x5".into();
+            self.set_message(" Palette needs 24x5");
             return;
         }
         let snapshot = self.config_snapshot();
@@ -355,11 +353,11 @@ impl Editor {
         if was_scrolled {
             self.tabs[self.active].top = wrap_anchor;
         }
-        self.message = if self.prose.centered {
+        self.set_message(if self.prose.centered {
             format!(" Line wrap width set to {width}")
         } else {
             format!(" Line wrap width set to {width} (centered mode is off)")
-        };
+        });
     }
 
     pub(crate) fn set_spell_lang(
@@ -368,13 +366,13 @@ impl Editor {
     ) -> io::Result<()> {
         self.context_menu.close();
         self.spell.set_lang(lang)?;
-        self.message = if self.spell.is_enabled() {
+        self.set_message(if self.spell.is_enabled() {
             format!(" Spellcheck language: {}", self.spell.source_label())
         } else if let Some(requested) = self.spell.requested_lang() {
             format!(" Spellcheck language set to {requested} (spellcheck is off)")
         } else {
             " Spellcheck language reset to auto (spellcheck is off)".into()
-        };
+        });
         Ok(())
     }
 
@@ -416,11 +414,11 @@ impl Editor {
         if was_scrolled {
             self.tabs[self.active].top = wrap_anchor;
         }
-        self.message = match mode {
-            config::KittyMode::Auto => " Kitty mode set to auto".into(),
-            config::KittyMode::On => " Kitty mode on".into(),
-            config::KittyMode::Off => " Kitty mode off (plain)".into(),
-        };
+        self.set_message(match mode {
+            config::KittyMode::Auto => " Kitty mode set to auto",
+            config::KittyMode::On => " Kitty mode on",
+            config::KittyMode::Off => " Kitty mode off (plain)",
+        });
     }
 
     pub(crate) fn toggle_prose_mode(
@@ -434,10 +432,10 @@ impl Editor {
         }
         match self.prose.toggle() {
             layout::ProseMode::Centered { wrap_width } => {
-                self.message = format!(" Centered prose mode on (wrap: {wrap_width})");
+                self.set_message(format!(" Centered prose mode on (wrap: {wrap_width})"));
             }
             layout::ProseMode::FullWidth => {
-                self.message = " Centered prose mode off".into();
+                self.set_message(" Centered prose mode off");
             }
         }
         // Defer resolving the wrap-independent anchor to the next normal frame
@@ -451,11 +449,11 @@ impl Editor {
     pub(crate) fn toggle_format_on_save(&mut self) {
         self.context_menu.close();
         self.format.on_save = !self.format.on_save;
-        self.message = if self.format.on_save {
-            " Format on save on".into()
+        self.set_message(if self.format.on_save {
+            " Format on save on"
         } else {
-            " Format on save off".into()
-        };
+            " Format on save off"
+        });
     }
 
     pub(crate) fn set_format_width(
@@ -464,7 +462,7 @@ impl Editor {
     ) {
         self.context_menu.close();
         self.format.width = width;
-        self.message = format!(" Format width set to {width}");
+        self.set_message(format!(" Format width set to {width}"));
     }
 
     /// Builds a single undoable format edit for `tab_idx`.
@@ -502,16 +500,16 @@ impl Editor {
         let op = match self.format_tab_edit(self.active, width) {
             Ok(Some(op)) => op,
             Ok(None) => {
-                self.message = " Already formatted".into();
+                self.set_message(" Already formatted");
                 return false;
             }
             Err(err) => {
-                self.message = format!(" Format skipped: {err}");
+                self.set_message(format!(" Format skipped: {err}"));
                 return false;
             }
         };
         self.apply_edit(op);
-        self.message = format!(" Formatted document (width: {width})");
+        self.set_message(format!(" Formatted document (width: {width})"));
         true
     }
 
@@ -519,13 +517,13 @@ impl Editor {
         self.context_menu.close();
         match self.spell.toggle() {
             Ok(true) => {
-                self.message = format!(" Spellcheck on ({})", self.spell.source_label());
+                self.set_message(format!(" Spellcheck on ({})", self.spell.source_label()));
             }
             Ok(false) => {
-                self.message = " Spellcheck off".into();
+                self.set_message(" Spellcheck off");
             }
             Err(e) => {
-                self.message = format!(" Spellcheck error: {e}");
+                self.set_message(format!(" Spellcheck error: {e}"));
             }
         }
     }
@@ -577,17 +575,19 @@ impl Editor {
             context_menu::ContextMenuCommand::SpellAddToDictionary { word } => {
                 match self.spell.add_to_dictionary(&word) {
                     Ok(()) => {
-                        self.message = format!(" Added \"{word}\" to dictionary");
+                        self.set_message(format!(" Added \"{word}\" to dictionary"));
                     }
                     Err(e) => {
-                        self.message = format!(" Added \"{word}\" for session (save failed: {e})");
+                        self.set_message(format!(
+                            " Added \"{word}\" for session (save failed: {e})"
+                        ));
                     }
                 }
                 self.restore_scroll(was_scrolled);
             }
             context_menu::ContextMenuCommand::SpellIgnoreSession { word } => {
                 self.spell.ignore_in_session(&word);
-                self.message = format!(" Ignored \"{word}\" for this session");
+                self.set_message(format!(" Ignored \"{word}\" for this session"));
                 self.restore_scroll(was_scrolled);
             }
             context_menu::ContextMenuCommand::Copy => {
@@ -659,6 +659,38 @@ impl Editor {
         self.apply_edit(op);
     }
 
+    pub(crate) fn set_message(
+        &mut self,
+        text: impl Into<String>,
+    ) {
+        self.status.set_message(text);
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        self.status.message()
+    }
+
+    pub(crate) fn status_message_deadline(&self) -> Option<Instant> {
+        self.status.deadline()
+    }
+
+    pub(crate) fn expire_status_message(
+        &mut self,
+        now: Instant,
+    ) -> bool {
+        self.status.expire(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm(&self) -> Option<ConfirmAction> {
+        self.status.confirm()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_conflict(&self) -> bool {
+        self.status.has_conflict()
+    }
+
     #[cfg(test)]
     pub(crate) fn status(&self) -> String {
         self.status_for(None)
@@ -668,43 +700,34 @@ impl Editor {
         &self,
         link: Option<&markdown::Target>,
     ) -> String {
-        if let Some(key) = self.confirm {
-            if key == 'w' {
-                " Unsaved edits. Press Ctrl-W again to discard this tab or Ctrl-S to save.".into()
-            } else if key == 'r' {
-                " Unsaved edits. Press Ctrl-R again to reload from disk and discard edits.".into()
-            } else {
-                " Unsaved edits. Press Ctrl-Q again to discard edits in ALL tabs.".into()
-            }
-        } else if self.message.is_empty() {
-            let count = self.tabs.len();
-            let indicator = if count > 1 {
-                format!(
-                    "[{}/{count}] ^PgDn Next ^PgUp Prev ^W Close | ",
-                    self.active + 1
-                )
-            } else {
-                String::new()
-            };
-            let tab = &self.tabs[self.active];
-            let dirty = if tab.document.dirty() { " *" } else { "" };
-            if let Some(target) = link {
-                let preview = match target {
-                    markdown::Target::Url(url) => format!("-> {url}"),
-                    markdown::Target::Definition(name) | markdown::Target::Reference(name) => {
-                        format!("-> [^{name}]")
-                    }
-                };
-                format!(" {indicator}{}{dirty}  |  {preview}", tab.display_path())
-            } else {
-                format!(
-                    " {indicator}{}{dirty}  |  ^P Commands  F1 Help  ^F Find  ^S Save  ^Q Quit  \
-                     ^Z Undo  ^Y Redo",
-                    tab.display_path()
-                )
-            }
+        if let Some(text) = self.status.override_text() {
+            return text.to_owned();
+        }
+        let count = self.tabs.len();
+        let indicator = if count > 1 {
+            format!(
+                "[{}/{count}] ^PgDn Next ^PgUp Prev ^W Close | ",
+                self.active + 1
+            )
         } else {
-            self.message.clone()
+            String::new()
+        };
+        let tab = &self.tabs[self.active];
+        let dirty = if tab.document.dirty() { " *" } else { "" };
+        if let Some(target) = link {
+            let preview = match target {
+                markdown::Target::Url(url) => format!("-> {url}"),
+                markdown::Target::Definition(name) | markdown::Target::Reference(name) => {
+                    format!("-> [^{name}]")
+                }
+            };
+            format!(" {indicator}{}{dirty}  |  {preview}", tab.display_path())
+        } else {
+            format!(
+                " {indicator}{}{dirty}  |  ^P Commands  F1 Help  ^F Find  ^S Save  ^Q Quit  ^Z \
+                 Undo  ^Y Redo",
+                tab.display_path()
+            )
         }
     }
 
@@ -719,11 +742,11 @@ impl Editor {
             self.images.refresh();
             self.follow = !was_scrolled;
             self.scrolled = was_scrolled;
-            self.message = " Refreshed images; [stdin] has no file to reload.".into();
+            self.set_message(" Refreshed images; [stdin] has no file to reload.");
             return;
         };
         if self.tabs[active].document.dirty() && !confirmed {
-            self.confirm = Some('r');
+            self.status.set_confirm(ConfirmAction::ReloadTab);
             self.follow = !was_scrolled;
             self.scrolled = was_scrolled;
             return;
@@ -757,12 +780,12 @@ impl Editor {
                 self.images.refresh();
                 self.follow = !was_scrolled;
                 self.scrolled = was_scrolled;
-                self.message = format!(" Reloaded {}", path.display());
+                self.set_message(format!(" Reloaded {}", path.display()));
             }
             Err(e) => {
                 self.follow = !was_scrolled;
                 self.scrolled = was_scrolled;
-                self.message = format!(" Reload failed: {e}");
+                self.set_message(format!(" Reload failed: {e}"));
             }
         }
     }
@@ -787,7 +810,7 @@ impl Editor {
                         .is_some_and(|existing| startup_path_key(existing) == target_key)
             });
             if duplicate {
-                self.message = format!(" Already open in another tab: {}", path.display());
+                self.set_message(format!(" Already open in another tab: {}", path.display()));
                 return;
             }
         }
@@ -832,25 +855,25 @@ impl Editor {
                     self.history.update_tab_path(tab_id, &path);
                     self.save_as.reset();
                 }
-                self.message = if formatted {
+                self.set_message(if formatted {
                     format!(" Formatted and saved {}", path.display())
                 } else if let Some(err) = format_skipped {
                     format!(" Saved {} (format skipped: {err})", path.display())
                 } else {
                     format!(" Saved {}", path.display())
-                };
+                });
             }
             Ok(SaveOutcome::Conflict(disk)) => {
-                self.message = if confirmed.is_some() {
-                    " File changed again on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                let kind = if confirmed.is_some() {
+                    ConflictKind::ChangedAgain
                 } else if is_new_target {
-                    " File already exists on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                    ConflictKind::AlreadyExists
                 } else {
-                    " File changed on disk. Ctrl-O to overwrite, Esc to cancel.".into()
+                    ConflictKind::ChangedOnDisk
                 };
-                self.conflict = Some(Conflict { path, disk });
+                self.status.set_conflict(Conflict { path, disk, kind });
             }
-            Err(e) => self.message = format!(" Save failed: {e}"),
+            Err(e) => self.set_message(format!(" Save failed: {e}")),
         }
     }
 
@@ -872,14 +895,14 @@ impl Editor {
             } else {
                 self.first_visible = None;
             }
-            self.message = format!(" Switched to {}", path.display());
+            self.set_message(format!(" Switched to {}", path.display()));
             return;
         }
         let document = match fs::read_to_string(&path) {
             Ok(text) => Document::new(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Document::untitled(),
             Err(e) => {
-                self.message = format!(" Open failed: {e}");
+                self.set_message(format!(" Open failed: {e}"));
                 return;
             }
         };
@@ -899,7 +922,7 @@ impl Editor {
             self.rebind_path_in_history(new_id, &path);
             self.record_jump_from(origin);
         }
-        self.message = format!(" Opened {}", path.display());
+        self.set_message(format!(" Opened {}", path.display()));
     }
 
     pub(crate) fn new_untitled_tab(&mut self) {
@@ -931,11 +954,11 @@ impl Editor {
     ) -> bool {
         match self.clipboard.copy(text) {
             Ok(()) => {
-                self.message = " Copied".into();
+                self.set_message(" Copied");
                 true
             }
             Err(e) => {
-                self.message = format!(" Copy failed: {e}");
+                self.set_message(format!(" Copy failed: {e}"));
                 false
             }
         }
@@ -981,7 +1004,7 @@ impl Editor {
         tab.revealed_inline_image = None;
         self.history.adjust_after_edit(tab_id, &range, 0);
         self.record_edit();
-        self.message = " Cut".into();
+        self.set_message(" Cut");
         true
     }
 
@@ -993,7 +1016,7 @@ impl Editor {
             }
             Ok(_) => false,
             Err(e) => {
-                self.message = format!(" Paste failed: {e}");
+                self.set_message(format!(" Paste failed: {e}"));
                 false
             }
         }
@@ -1148,7 +1171,7 @@ impl Editor {
             && let Some(open_target) = images::local_image_open_target(url, base_dir)
         {
             if let Err(e) = open_target.open_detached() {
-                self.message = format!(" Cannot open image: {e}");
+                self.set_message(format!(" Cannot open image: {e}"));
             }
             return;
         }
@@ -1156,7 +1179,7 @@ impl Editor {
         let origin_dist = self.origin_line_distance_to_current(&origin);
         self.first_visible = None;
         if let Err(e) = tabs::follow(&mut self.tabs, &mut self.active, target, new_tab) {
-            self.message = format!(" Cannot follow link: {e}");
+            self.set_message(format!(" Cannot follow link: {e}"));
         } else {
             let tab = &mut self.tabs[self.active];
             let cursor = tab.selection.cursor;
@@ -1399,14 +1422,22 @@ where
         tab.top = page.anchor(resolved);
         top = resolved;
     }
+    if editor.status.deadline().is_some() {
+        editor.status.expire(now_fn());
+    }
     draw_fn(editor, &page, top, current_size.width, height, &bar)?;
+    if editor.status.is_pending_message() {
+        editor.status.arm_deadline(now_fn());
+    }
     let defer_images = editor.is_dragging();
     let drag_scroll_at = editor.drag_scroll_deadline();
+    let status_timeout_at = editor.status_message_deadline();
     let hover_menu = editor.visible_context_menu(current_size.width, current_size.height);
     match poll_next_event_from(
         &mut editor.images,
         defer_images,
         drag_scroll_at,
+        status_timeout_at,
         hover_menu.as_ref(),
         source,
         &mut now_fn,
@@ -1414,6 +1445,10 @@ where
         LoopEvent::ImageUpdate => Ok(false),
         LoopEvent::DragScrollTick => {
             editor.tick_drag_scroll(&page, top, height, now_fn());
+            Ok(false)
+        }
+        LoopEvent::StatusTimeout => {
+            editor.expire_status_message(now_fn());
             Ok(false)
         }
         LoopEvent::Input(input) => {
@@ -1801,7 +1836,7 @@ mod tests {
         assert!(editor.tabs[0].document.dirty());
         assert!(editor.status().contains("[stdin] *"));
         assert!(!editor.send(ctrl('q'), 60, 10, now));
-        assert_eq!(editor.confirm, Some('q'));
+        assert_eq!(editor.confirm(), Some(super::ConfirmAction::QuitAll));
         assert!(editor.send(ctrl('q'), 60, 10, now));
         editor.send(ctrl('z'), 60, 10, now);
         assert!(!editor.tabs[0].document.dirty());
@@ -1878,13 +1913,13 @@ mod tests {
         editor.send(ctrl('s'), 60, 10, now);
         editor.send(Event::Paste(existing.to_string_lossy().into()), 60, 10, now);
         editor.send(key(KeyCode::Enter), 60, 10, now);
-        assert!(editor.conflict.is_some());
+        assert!(editor.has_conflict());
         assert_eq!(editor.tabs[0].path, None);
         assert!(editor.status().contains("File already exists on disk"));
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "on disk");
 
         editor.send(key(KeyCode::Esc), 60, 10, now);
-        assert!(editor.conflict.is_none());
+        assert!(!editor.has_conflict());
         assert_eq!(editor.tabs[0].path, None);
 
         // Reopening Ctrl-S remembers the previous path; confirming with Ctrl-O
@@ -1892,10 +1927,10 @@ mod tests {
         editor.send(ctrl('s'), 60, 10, now);
         assert_eq!(editor.save_as.view().path, existing.to_string_lossy());
         editor.send(key(KeyCode::Enter), 60, 10, now);
-        assert!(editor.conflict.is_some());
+        assert!(editor.has_conflict());
         std::fs::write(&existing, "changed again").unwrap();
         editor.send(ctrl('o'), 60, 10, now);
-        assert!(editor.conflict.is_some());
+        assert!(editor.has_conflict());
         assert_eq!(editor.tabs[0].path, None);
         assert!(editor.status().contains("File changed again on disk"));
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "changed again");
@@ -1938,11 +1973,11 @@ mod tests {
         editor.send(ctrl('s'), 60, 10, now);
         editor.send(Event::Paste(existing.to_string_lossy().into()), 60, 10, now);
         editor.send(key(KeyCode::Enter), 60, 10, now);
-        assert!(editor.conflict.is_some());
+        assert!(editor.has_conflict());
         assert_eq!(editor.tabs[0].path, None);
 
         editor.send(ctrl('o'), 60, 10, now);
-        assert!(editor.conflict.is_none());
+        assert!(!editor.has_conflict());
         assert_eq!(editor.tabs[0].path.as_deref(), Some(existing.as_path()));
         assert!(!editor.tabs[0].document.dirty());
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "new content");
@@ -2701,7 +2736,7 @@ mod tests {
         );
         assert!(!ed.context_menu.is_open());
         assert!(ed.prose.centered);
-        assert_eq!(ed.message, " Centered prose mode on (wrap: 40)");
+        assert_eq!(ed.message(), " Centered prose mode on (wrap: 40)");
     }
 
     #[test]
@@ -2823,5 +2858,202 @@ mod tests {
             editor.placement_mode(),
             crate::images::PlacementMode::FitCells
         );
+    }
+
+    #[test]
+    fn status_messages_revert_to_default_ribbon_after_timeout_while_prompts_persist() {
+        use std::cell::Cell;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "hello world\n").unwrap();
+
+        let mut editor = crate::editor::Editor::new(
+            vec![Tab::new(
+                path.clone(),
+                Document::new("hello world\n".into()),
+            )],
+            false,
+        );
+        let size = crate::style::Size::new(80, 10);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let events = RefCell::new(VecDeque::new());
+
+        let step = |editor: &mut crate::editor::Editor, draw_cost: Duration| {
+            let mut drawn_status = String::new();
+            let quit = crate::editor::step_editor(
+                editor,
+                size,
+                |ed, page, _top, _w, _h, _bar| {
+                    let link = page.link_at_cursor(ed.tabs[ed.active].selection.cursor);
+                    drawn_status = ed.status_for(link);
+                    if !draw_cost.is_zero() {
+                        clock.set(clock.get() + draw_cost);
+                    }
+                    Ok(())
+                },
+                |timeout| {
+                    if !events.borrow().is_empty() {
+                        return Ok(true);
+                    }
+                    if !timeout.is_zero() {
+                        clock.set(clock.get() + timeout);
+                    }
+                    Ok(false)
+                },
+                || Ok(events.borrow_mut().pop_front().expect("queued event")),
+                || clock.get(),
+            )
+            .unwrap();
+            assert!(!quit);
+            drawn_status
+        };
+
+        // 1. Ctrl-S sets "Saved <path>" as pending; even if the command and the
+        //    first draw (for example, transmitting Kitty images) take longer
+        //    than STATUS_MESSAGE_TIMEOUT, the countdown starts after the draw
+        //    finishes and reverts to the default ribbon after a full timeout.
+        events.borrow_mut().push_back(Event::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL,
+        )));
+        let before_save = step(&mut editor, Duration::ZERO);
+        assert!(before_save.contains("^P Commands"));
+        assert!(editor.status().starts_with(" Saved "));
+        assert_eq!(editor.status_message_deadline(), None);
+
+        let t_draw_start = t0 + super::STATUS_MESSAGE_TIMEOUT + Duration::from_secs(1);
+        let draw_cost = super::STATUS_MESSAGE_TIMEOUT + Duration::from_secs(1);
+        clock.set(t_draw_start);
+        let save_deadline = t_draw_start + draw_cost + super::STATUS_MESSAGE_TIMEOUT;
+
+        // Next step draws "Saved <path>", arms the deadline after draw
+        // finishes, and waits for the full timeout to expire.
+        let while_saved = step(&mut editor, draw_cost);
+        assert!(while_saved.starts_with(" Saved "));
+        assert_eq!(clock.get(), save_deadline);
+        assert!(editor.message().is_empty());
+        assert_eq!(editor.status_message_deadline(), None);
+        assert!(editor.status().contains("^P Commands"));
+
+        // 2. Ctrl-A + Ctrl-C sets "Copied"; once displayed, no-op events
+        //    (MouseMoved, FocusLost, Resize) preserve the message and keep its
+        //    original deadline.
+        let t_copy = clock.get();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            t_copy,
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            t_copy,
+        );
+        assert_eq!(editor.status(), " Copied");
+        assert_eq!(editor.status_message_deadline(), None);
+
+        // Display "Copied" while delivering a no-op FocusLost so the deadline
+        // is armed at `t_copy` without clearing the message.
+        events.borrow_mut().push_back(Event::FocusLost);
+        let displayed_copy = step(&mut editor, Duration::ZERO);
+        assert_eq!(displayed_copy, " Copied");
+        let copy_deadline = t_copy + super::STATUS_MESSAGE_TIMEOUT;
+        assert_eq!(editor.status_message_deadline(), Some(copy_deadline));
+
+        let t_mid = t_copy + Duration::from_secs(1);
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            80,
+            10,
+            t_mid,
+        );
+        editor.send(Event::FocusLost, 80, 10, t_mid + Duration::from_millis(500));
+        editor.send(
+            Event::Resize {
+                width: 80,
+                height: 10,
+                pixels: None,
+            },
+            80,
+            10,
+            t_mid + Duration::from_secs(1),
+        );
+        assert_eq!(editor.status(), " Copied");
+        assert_eq!(editor.status_message_deadline(), Some(copy_deadline));
+
+        // Waiting for the remaining timeout clears "Copied".
+        clock.set(t_mid + Duration::from_secs(1));
+        let while_copied = step(&mut editor, Duration::ZERO);
+        assert_eq!(while_copied, " Copied");
+        assert_eq!(clock.get(), copy_deadline);
+        assert!(editor.status().contains("^P Commands"));
+
+        // 3. Normal user input clears a transient message immediately and
+        //    cancels its timeout.
+        let t_next = clock.get();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            t_next,
+        );
+        events.borrow_mut().push_back(Event::FocusLost);
+        let _ = step(&mut editor, Duration::ZERO);
+        assert!(editor.status().starts_with(" Saved "));
+        assert!(editor.status_message_deadline().is_some());
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            80,
+            10,
+            t_next + Duration::from_millis(500),
+        );
+        assert!(editor.status().contains("^P Commands"));
+        assert_eq!(editor.status_message_deadline(), None);
+
+        // 4. Interactive confirmation and conflict prompts do not time out.
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            80,
+            10,
+            t_next + Duration::from_secs(1),
+        );
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            t_next + Duration::from_secs(1),
+        );
+        assert_eq!(editor.confirm(), Some(super::ConfirmAction::QuitAll));
+        assert_eq!(editor.status_message_deadline(), None);
+        assert!(!editor.expire_status_message(t_next + Duration::from_secs(60)));
+        assert!(editor.status().contains("Press Ctrl-Q again"));
+
+        std::fs::write(&path, "external change\n").unwrap();
+        editor.send(
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            80,
+            10,
+            t_next + Duration::from_secs(2),
+        );
+        assert!(editor.has_conflict());
+        assert_eq!(editor.status_message_deadline(), None);
+        assert!(!editor.expire_status_message(t_next + Duration::from_secs(60)));
+        assert!(editor.status().contains("Ctrl-O to overwrite"));
     }
 }
