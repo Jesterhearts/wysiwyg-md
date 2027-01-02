@@ -1012,6 +1012,7 @@ mod tests {
             crate::config::FormatConfig::default(),
             crate::config::SidebarConfig::disabled(),
             crate::theme::Theme::default_ansi(),
+            crate::cache::CacheStore::disabled(),
         );
         assert!(editor.status().contains("^P Commands"));
 

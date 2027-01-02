@@ -140,6 +140,39 @@ Key invariants:
   sidebar diff markers are disabled), and Kitty graphics/text-sizing pipeline with
   `Selection::at(usize::MAX)` so the candidate renders read-only without cursor syntax reveal and
   shows the exact bytes (including `format_on_save`) that saving will write.
+- **Lock-free debounced blind-write change caching:** Unsaved document edits (`src/cache.rs`,
+  `src/cache/`, `src/editor/cache_ops.rs`, `src/render/recovery.rs`) are cached as plain Markdown
+  text under `<cache_dir>/md-edit/changes/<sha256>.md`, keyed on demand by each document's canonical
+  normalized path (`cli::startup_path_key`). After a 1-second debounced input timeout
+  (`CACHE_DEBOUNCE`), the editor clones an `O(1)` `crop::Rope` snapshot onto a lazily spawned single
+  FIFO background worker thread (`md-edit-cache`) using a one-way `mpsc` channel so typing never
+  blocks on disk I/O. The worker writes the full document to a unique temporary file in the cache
+  directory and atomically replaces the cache entry via `persist`. Both writes and
+  save/reload/discard removals flow through the same FIFO channel, while tab-open `load`, modal
+  recovery `remove`, and editor exit send a flush barrier so no stale write can race with open or
+  cleanup. Writes are intentionally blind without file locking or entry-identity compare-and-delete:
+  multiple processes trampling each other's cache is accepted because users expect their most
+  recently edited document in the cache, and atomic rename prevents torn or corrupted files.
+  Background cache write and cleanup errors are intentionally best-effort and silent (no
+  bidirectional worker event channel, deferred warning queues, or exit stderr plumbing); only
+  foreground open/delete errors during recovery disable caching for that tab and show a status
+  message. Cache files store only raw Markdown text (no serialized editor state), so choosing
+  `(R)estore` always starts at the top of the document (byte 0) while preserving the disk baseline
+  for undo/redo (recording any line-ending change on the undo entry in `O(1)`). Re-opening a file
+  with a cache entry opens a single-layout modal recovery dialog (`44x10` minimum; smaller terminals
+  block recovery choices while allowing safe `Ctrl-Q` exit) accepting keyboard and mouse inputs for
+  `(R)estore`, `(C)ontinue without caching`, or `(D)elete` and continue. Confirming keys require
+  `KeyEventKind::Press`, while the editor intentionally stays on its base Kitty keyboard mode
+  (`CSI > 1 u`) with single-step choices and no repeat-cooldown timers (holding a key or
+  double-clicking across multiple queued dialogs is an explicitly accepted tradeoff, matching
+  `Ctrl-Q`/`Ctrl-W` prompts and non-Kitty terminals). Cleanup on save, reload, undo-to-clean, or
+  explicit discard only runs when the tab has written or restored an entry
+  (`TabCache::has_entry()`), so untouched tabs and `(C)ontinue without caching` tabs never modify or
+  delete existing cache files. Saving to a new target path (`Save As`) removes any owned entry for
+  the previous path and probes the new destination so any existing recovery draft is handled via the
+  recovery dialog (or disables caching if unreadable) instead of being overwritten by later edits.
+  Cache paths are resolved on demand rather than pinned per tab; externally retargeting a symlink on
+  disk while open in a tab is an accepted edge case.
 
 ## Placing New Code
 

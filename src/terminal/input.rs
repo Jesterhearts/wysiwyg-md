@@ -2,7 +2,7 @@
 //! `vtparse`.
 //!
 //! Targets modern terminal emulators (`term41`, Kitty, Ghostty) that implement:
-//! - Kitty keyboard protocol (`CSI > 1 u`, disambiguate escape codes)
+//! - Kitty keyboard protocol (`CSI > 1 u`)
 //! - SGR 1006 mouse tracking (`CSI ? 1006 h`, including extra buttons 8 and 9)
 //! - Bracketed paste (`CSI ? 2004 h`)
 //! - DEC mode 2048 in-band window resize notifications (`CSI ? 2048 h`)
@@ -937,5 +937,69 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn kitty_key_repeats_do_not_confirm_successive_recovery_dialogs() {
+        use std::path::PathBuf;
+
+        use crate::cache::PendingRecovery;
+        use crate::cache::RecoveryChoice;
+        use crate::cache::RecoveryDialog;
+        use crate::cache::RecoveryKeyOutcome;
+        use crate::tabs::TabId;
+
+        // When a terminal emits CSI-u event types (press=1, repeat=2,
+        // release=3), a fresh press followed by held repeats and release
+        // resolves only the first queued recovery dialog, while repeated
+        // navigation keys still move the selection on the next dialog.
+        let events =
+            drain(b"\x1b[100;1:1u\x1b[100;1:2u\x1b[100;1:3u\x1b[1;1:2B\x1b[13;1:2u\x1b[100;2:1u");
+        let mut dialog = RecoveryDialog::default();
+        dialog.enqueue(
+            PendingRecovery {
+                tab_id: TabId::for_test(1),
+                path: PathBuf::from("one.md"),
+                cached_text: "one".into(),
+            },
+            None,
+        );
+        dialog.enqueue(
+            PendingRecovery {
+                tab_id: TabId::for_test(2),
+                path: PathBuf::from("two.md"),
+                cached_text: "two".into(),
+            },
+            None,
+        );
+        dialog.enqueue(
+            PendingRecovery {
+                tab_id: TabId::for_test(3),
+                path: PathBuf::from("three.md"),
+                cached_text: "three".into(),
+            },
+            None,
+        );
+
+        let mut choices = Vec::new();
+        for event in events {
+            if let Event::Key(key) = event
+                && let RecoveryKeyOutcome::Choose(choice) = dialog.handle_key(key)
+            {
+                let popped = dialog.pop_current().unwrap();
+                choices.push((popped.path, choice));
+            }
+        }
+        // Only the two fresh presses (`d` and Shift+`D`) confirm choices;
+        // repeated `d`, released `d`, and repeated `Enter` are ignored.
+        assert_eq!(
+            choices,
+            vec![
+                (PathBuf::from("one.md"), RecoveryChoice::DeleteAndContinue),
+                (PathBuf::from("two.md"), RecoveryChoice::DeleteAndContinue),
+            ]
+        );
+        assert!(dialog.is_open());
+        assert_eq!(dialog.current_tab_id(), Some(TabId::for_test(3)));
     }
 }

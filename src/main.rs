@@ -5,6 +5,7 @@
 //! handling of `md-syntax`-produced ASTs, with no custom parsing logic of its
 //! own. See `ARCHITECTURE.md` for the high-level crate architecture.
 
+mod cache;
 mod cli;
 mod clipboard;
 mod config;
@@ -37,6 +38,7 @@ use std::env;
 use std::io;
 use std::io::IsTerminal;
 
+use cache::CacheStore;
 use cli::CliAction;
 use cli::USAGE;
 use cli::initial_tabs;
@@ -118,6 +120,7 @@ fn load_startup_theme(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_editor(
     tabs: Vec<Tab>,
     kitty: Option<bool>,
@@ -126,6 +129,7 @@ fn run_editor(
     format: FormatConfig,
     sidebar: SidebarConfig,
     theme_config: ThemeConfig,
+    cache: CacheStore,
 ) -> io::Result<()> {
     let _session = TerminalSession::enter()?;
     let kitty_mode = KittyMode::from_override(kitty);
@@ -146,6 +150,7 @@ fn run_editor(
         format,
         sidebar,
         color_theme,
+        cache,
     )
 }
 
@@ -182,6 +187,7 @@ fn main() -> io::Result<()> {
         config.format_config(),
         config.sidebar_config(),
         config.theme_config(),
+        CacheStore::default_platform(),
     )
 }
 

@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthStr;
 use super::Screen;
 use super::bars::InputGlyph;
 use super::bars::InputGlyphs;
+use super::popup;
 use crate::palette::FilteredCommand;
 use crate::palette::PaletteBodyView;
 use crate::palette::PaletteInputView;
@@ -31,7 +32,6 @@ pub(crate) fn draw_palette(
         return None;
     }
 
-    let inner_width = usize::from(width - 2);
     let popup_base = theme.popup_base_style();
     let border_style = theme.on_popup(theme.ui.popup_border);
     let title_style = theme.on_popup(theme.ui.popup_title);
@@ -61,7 +61,7 @@ pub(crate) fn draw_palette(
         PaletteBodyView::ValuePrompt { .. } => (None, false, false),
     };
 
-    draw_top_border(
+    popup::draw_top_border(
         screen,
         rect.x,
         rect.y,
@@ -90,7 +90,7 @@ pub(crate) fn draw_palette(
                 border_style,
                 theme,
             );
-            draw_separator(screen, rect.x, rect.y + 2, width, border_style);
+            popup::draw_separator(screen, rect.x, rect.y + 2, width, border_style);
             let list_rows = usize::from(height.saturating_sub(4));
             draw_command_rows(
                 screen,
@@ -115,7 +115,7 @@ pub(crate) fn draw_palette(
                 border_style,
                 theme,
             );
-            draw_separator(screen, rect.x, rect.y + 2, width, border_style);
+            popup::draw_separator(screen, rect.x, rect.y + 2, width, border_style);
             let body_rows = usize::from(height.saturating_sub(4));
             if body_rows == 1 {
                 let (text, style) = match error.as_deref() {
@@ -149,12 +149,11 @@ pub(crate) fn draw_palette(
         }
     };
 
-    draw_bottom_border(
+    popup::draw_bottom_border(
         screen,
         rect.x,
         rect.y + height - 1,
         width,
-        inner_width,
         view.footer_hint,
         view.footer_error.as_deref(),
         has_more_below,
@@ -164,102 +163,6 @@ pub(crate) fn draw_palette(
     );
 
     cursor
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_top_border(
-    screen: &mut Screen,
-    x: u16,
-    y: u16,
-    width: u16,
-    title: &str,
-    right_badge: Option<&str>,
-    has_more_above: bool,
-    border_style: Style,
-    title_style: Style,
-    badge_style: Style,
-) {
-    let inner_width = usize::from(width - 2);
-    let base_line = format!("┌{}┐", "─".repeat(inner_width));
-    screen.set_stringn(x, y, &base_line, usize::from(width), border_style);
-
-    let arrow_reserve = usize::from(has_more_above && inner_width >= 2);
-    let badge_text = right_badge.map(|b| format!(" {b} "));
-    let badge_width = badge_text.as_deref().map_or(0, UnicodeWidthStr::width);
-
-    let title_budget = inner_width.saturating_sub(2 + arrow_reserve);
-    let mut title_used = 0usize;
-    if title_budget >= 3 {
-        let label = format!(" {} ", clip_to_width(title, title_budget.saturating_sub(2)));
-        title_used = label.width();
-        screen.set_stringn(x + 2, y, &label, title_used, title_style);
-    }
-
-    if let Some(badge) = badge_text.as_deref() {
-        let right_offset = 1 + arrow_reserve + badge_width;
-        if title_used + 2 + right_offset <= inner_width {
-            let badge_x = x + width - 1 - (arrow_reserve as u16) - (badge_width as u16) - 1;
-            screen.set_stringn(badge_x, y, badge, badge_width, badge_style);
-        }
-    }
-
-    if has_more_above && inner_width >= 2 {
-        screen.set_string(x + width - 2, y, "▲", border_style);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_bottom_border(
-    screen: &mut Screen,
-    x: u16,
-    y: u16,
-    width: u16,
-    inner_width: usize,
-    hint: &str,
-    error: Option<&str>,
-    has_more_below: bool,
-    border_style: Style,
-    hint_style: Style,
-    error_style: Style,
-) {
-    let base_line = if has_more_below && inner_width >= 2 {
-        format!("└{}▼┘", "─".repeat(inner_width - 1))
-    } else {
-        format!("└{}┘", "─".repeat(inner_width))
-    };
-    screen.set_stringn(x, y, &base_line, usize::from(width), border_style);
-
-    let arrow_reserve = usize::from(has_more_below && inner_width >= 2);
-    let budget = inner_width.saturating_sub(2 + arrow_reserve);
-    if let Some(err) = error.filter(|e| !e.is_empty()) {
-        if budget >= 3 {
-            let safe: String = err
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            let label = format!(" {} ", clip_to_width(&safe, budget - 2));
-            let label_width = label.width();
-            screen.set_stringn(x + 2, y, &label, label_width, error_style);
-        }
-        return;
-    }
-    let hint_label = format!(" {hint} ");
-    let hint_width = hint_label.width();
-    if hint_width <= budget {
-        screen.set_stringn(x + 2, y, &hint_label, hint_width, hint_style);
-    }
-}
-
-fn draw_separator(
-    screen: &mut Screen,
-    x: u16,
-    y: u16,
-    width: u16,
-    border_style: Style,
-) {
-    let inner_width = usize::from(width - 2);
-    let line = format!("├{}┤", "─".repeat(inner_width));
-    screen.set_stringn(x, y, &line, usize::from(width), border_style);
 }
 
 fn draw_padded_row(
@@ -273,7 +176,7 @@ fn draw_padded_row(
 ) {
     let inner_width = usize::from(width - 2);
     let content_budget = inner_width.saturating_sub(2);
-    let clipped = clip_to_width(text, content_budget);
+    let clipped = popup::clip_to_width(text, content_budget);
     screen.set_string(x, y, "│", border_style);
     if content_budget > 0 {
         screen.set_stringn(x + 2, y, &clipped, content_budget, text_style);
@@ -580,23 +483,6 @@ fn draw_highlighted_title(
     }
 }
 
-fn clip_to_width(
-    text: &str,
-    budget: usize,
-) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for grapheme in text.graphemes(true) {
-        let w = grapheme.width();
-        if used + w > budget {
-            break;
-        }
-        out.push_str(grapheme);
-        used += w;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
@@ -728,7 +614,7 @@ mod tests {
             .iter()
             .map(|spec| {
                 let (title, _) = super::fit_title_for_budget(spec.title, 20);
-                super::clip_to_width(title, 20)
+                super::popup::clip_to_width(title, 20)
             })
             .collect();
         assert_eq!(rendered_labels.len(), crate::palette::COMMANDS.len());

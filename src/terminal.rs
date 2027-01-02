@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::cache::RecoveryDialogView;
 use crate::context_menu::ContextMenuView;
 use crate::diff;
 use crate::editor::is_selection_event;
@@ -355,8 +356,29 @@ pub enum LoopEvent {
     Input(Event),
     ImageUpdate,
     DiffUpdate,
+    CacheFlush,
     DragScrollTick,
     StatusTimeout,
+}
+
+/// Active popup that supports mouse-hover highlighting.
+#[derive(Clone, Copy)]
+pub enum PopupHover<'a> {
+    ContextMenu(&'a ContextMenuView),
+    Recovery(&'a RecoveryDialogView),
+}
+
+impl PopupHover<'_> {
+    fn has_hover_change(
+        self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        match self {
+            Self::ContextMenu(menu) => menu.hover_target(column, row).is_some(),
+            Self::Recovery(dialog) => dialog.hover_target(column, row).is_some(),
+        }
+    }
 }
 
 pub trait EventSource {
@@ -426,12 +448,14 @@ where
         None,
         None,
         None,
+        None,
         &mut source,
         Instant::now,
     )? {
         LoopEvent::Input(event) => Ok(Some(event)),
         LoopEvent::ImageUpdate
         | LoopEvent::DiffUpdate
+        | LoopEvent::CacheFlush
         | LoopEvent::DragScrollTick
         | LoopEvent::StatusTimeout => Ok(None),
     }
@@ -439,7 +463,7 @@ where
 
 fn should_dispatch_mouse(
     m: event::MouseEvent,
-    hover_menu: Option<&ContextMenuView>,
+    hover_popup: Option<PopupHover<'_>>,
 ) -> bool {
     if is_selection_event(m.kind) {
         return true;
@@ -451,7 +475,7 @@ fn should_dispatch_mouse(
         | MouseEventKind::Down(MouseButton::Back)
         | MouseEventKind::Down(MouseButton::Forward) => true,
         MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Right) => {
-            hover_menu.is_some_and(|menu| menu.hover_target(m.column, m.row).is_some())
+            hover_popup.is_some_and(|popup| popup.has_hover_change(m.column, m.row))
         }
         _ => false,
     }
@@ -465,7 +489,8 @@ pub fn poll_next_event_from<S, N>(
     drag_scroll_at: Option<Instant>,
     status_timeout_at: Option<Instant>,
     diff_debounce_at: Option<Instant>,
-    hover_menu: Option<&ContextMenuView>,
+    cache_debounce_at: Option<Instant>,
+    hover_popup: Option<PopupHover<'_>>,
     source: &mut S,
     mut now_fn: N,
 ) -> io::Result<LoopEvent>
@@ -475,10 +500,10 @@ where
 {
     loop {
         // Always drain already-queued terminal input before applying completed
-        // or failed background image updates, diff updates, drag-scroll ticks,
-        // or status message timeouts so a mouse release or move targets the
-        // rendered rows it was issued against and rapid typing is never
-        // delayed.
+        // or failed background image updates, diff updates, cache flushes,
+        // drag-scroll ticks, or status message timeouts so a mouse release or
+        // move targets the rendered rows it was issued against and rapid typing
+        // is never delayed.
         if !source.poll(Duration::ZERO)? {
             if !defer_images && drag_scroll_at.is_none() && images.poll_finished() {
                 return Ok(LoopEvent::ImageUpdate);
@@ -488,7 +513,8 @@ where
             }
             let now = (drag_scroll_at.is_some()
                 || status_timeout_at.is_some()
-                || diff_debounce_at.is_some())
+                || diff_debounce_at.is_some()
+                || cache_debounce_at.is_some())
             .then(&mut now_fn);
             if let Some(now) = now {
                 if drag_scroll_at.is_some_and(|d| d <= now) {
@@ -500,6 +526,9 @@ where
                 if diff_debounce_at.is_some_and(|d| d <= now) {
                     return Ok(LoopEvent::DiffUpdate);
                 }
+                if cache_debounce_at.is_some_and(|d| d <= now) {
+                    return Ok(LoopEvent::CacheFlush);
+                }
             }
             let image_wait = (!defer_images && drag_scroll_at.is_none() && images.has_pending())
                 .then_some(Duration::from_millis(16));
@@ -510,10 +539,13 @@ where
                 status_timeout_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
             let diff_debounce_wait =
                 diff_debounce_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
+            let cache_debounce_wait =
+                cache_debounce_at.map(|d| d.saturating_duration_since(now.expect("sampled")));
             let wait = [
                 drag_wait,
                 status_wait,
                 diff_debounce_wait,
+                cache_debounce_wait,
                 image_wait,
                 diff_in_flight_wait,
             ]
@@ -534,7 +566,7 @@ where
             {
                 continue;
             }
-            Event::Mouse(m) if !should_dispatch_mouse(m, hover_menu) => continue,
+            Event::Mouse(m) if !should_dispatch_mouse(m, hover_popup) => continue,
             input => return Ok(LoopEvent::Input(input)),
         }
     }
@@ -562,6 +594,7 @@ mod tests {
     use super::POP_TITLE;
     use super::PUSH_KITTY_KEYBOARD;
     use super::PUSH_TITLE;
+    use super::PopupHover;
     use super::disable_input_modes;
     use super::enable_input_modes;
     use super::event::Event;
@@ -865,7 +898,8 @@ mod tests {
             None,
             None,
             None,
-            Some(&view),
+            None,
+            Some(PopupHover::ContextMenu(&view)),
             &mut source,
             Instant::now,
         )
@@ -892,6 +926,7 @@ mod tests {
             &mut store,
             &mut diffs,
             false,
+            None,
             None,
             None,
             None,
@@ -959,6 +994,7 @@ mod tests {
             Some(deadline),
             None,
             None,
+            None,
             &mut source,
             || clock.get(),
         )
@@ -979,6 +1015,7 @@ mod tests {
             false,
             None,
             Some(t0),
+            None,
             None,
             None,
             &mut queued_source,
@@ -1009,11 +1046,106 @@ mod tests {
             Some(t0 + Duration::from_secs(4)),
             None,
             None,
+            None,
             &mut drag_source,
             || drag_clock.get(),
         )
         .unwrap();
         assert!(matches!(event, LoopEvent::DragScrollTick));
         assert_eq!(drag_polls, vec![Duration::from_millis(50)]);
+    }
+
+    #[test]
+    fn poll_next_event_from_handles_cache_flush_and_recovery_dialog_hover() {
+        use std::cell::Cell;
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use crate::cache::PendingRecovery;
+        use crate::cache::RecoveryDialog;
+        use crate::tabs::TabId;
+
+        let mut store = ImageStore::default();
+        let mut diffs = DiffWorker::default();
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let cache_deadline = t0 + Duration::from_secs(1);
+        let mut polls = Vec::new();
+        let mut source = FnEventSource {
+            poll_fn: |timeout: Duration| {
+                if !timeout.is_zero() {
+                    polls.push(timeout);
+                    clock.set(clock.get() + timeout);
+                }
+                Ok(false)
+            },
+            read_fn: || panic!("no input expected"),
+        };
+        let event = poll_next_event_from(
+            &mut store,
+            &mut diffs,
+            false,
+            None,
+            None,
+            None,
+            Some(cache_deadline),
+            None,
+            &mut source,
+            || clock.get(),
+        )
+        .unwrap();
+        assert!(matches!(event, LoopEvent::CacheFlush));
+        assert_eq!(polls, vec![Duration::from_secs(1)]);
+
+        // Hover filtering dispatches Moved only when hovering a different
+        // option.
+        let mut dialog = RecoveryDialog::default();
+        dialog.enqueue(
+            PendingRecovery {
+                tab_id: TabId::for_test(1),
+                path: PathBuf::from("notes.md"),
+                cached_text: "draft".into(),
+            },
+            None,
+        );
+        let view = dialog.view(80, 24).unwrap();
+        let ev = |kind: MouseEventKind, column: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let move_to_opt1 = ev(
+            MouseEventKind::Moved,
+            view.rect.x + 2,
+            view.options_top_y + 1,
+        );
+        let mut queue = VecDeque::from([
+            ev(MouseEventKind::Moved, view.rect.x + 2, view.options_top_y),
+            ev(MouseEventKind::Moved, 0, 0),
+            move_to_opt1.clone(),
+        ]);
+        let mut hover_source = FnEventSource {
+            poll_fn: |_| Ok(true),
+            read_fn: || Ok(queue.pop_front().expect("queued event")),
+        };
+        let received = poll_next_event_from(
+            &mut store,
+            &mut diffs,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(PopupHover::Recovery(&view)),
+            &mut hover_source,
+            Instant::now,
+        )
+        .unwrap();
+        assert!(matches!(received, LoopEvent::Input(e) if e == move_to_opt1));
+        assert!(queue.is_empty());
     }
 }

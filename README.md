@@ -8,11 +8,10 @@ Yet another TUI Markdown editor. What makes this one any different?
   sized and positioned rather than as simple colored elements.
 - Images render inline using the kitty image protocols, allowing for rich document presentation.
 
-> [!NOTE]
-> This targets modern terminal emulators such as term41, Kitty, and Ghostty for rich presentation
-> and requires modern input protocols (Kitty keyboard, SGR mouse, bracketed paste, and in-band
-> resize). Use `--plain` to disable rich presentation on compatible emulators; other emulators
-> should use another program.
+> [!NOTE] This targets modern terminal emulators such as term41, Kitty, and Ghostty for rich
+> presentation and requires modern input protocols (Kitty keyboard, SGR mouse, bracketed paste, and
+> in-band resize). Use `--plain` to disable rich presentation on compatible emulators; other
+> emulators should use another program.
 
 <details>
 
@@ -39,6 +38,13 @@ Yet another TUI Markdown editor. What makes this one any different?
   edits, press Ctrl-R again to discard them.
 - Press Ctrl-W to close the current tab, or Ctrl-Q to quit. If there are unsaved edits, press the
   shortcut again to discard them.
+- **In-progress changes caching**: Unsaved edits for files with a path are cached automatically in
+  `md-edit/changes/` inside your platform cache directory after a short pause in typing. Saving,
+  reloading, undoing back to the saved state, or explicitly discarding a tab removes its cache
+  entry. If you re-open a file that still has cached changes (for example after an unexpected exit
+  or while another instance has unsaved edits), a dialog prompts you with keyboard and mouse options
+  to **(R)estore** the cached document, **(C)ontinue without caching** (leaving the cache file
+  untouched), or **(D)elete** the cached document and continue.
 
 ## Markdown formatting
 

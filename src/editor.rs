@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::cache;
 use crate::cli::startup_path_key;
 use crate::clipboard;
 use crate::config;
@@ -39,6 +40,7 @@ use crate::terminal::EventSource;
 #[cfg(test)]
 use crate::terminal::FnEventSource;
 use crate::terminal::LoopEvent;
+use crate::terminal::PopupHover;
 use crate::terminal::TerminalCapabilities;
 use crate::terminal::TerminalInput;
 use crate::terminal::TerminalTheme;
@@ -52,6 +54,7 @@ use crate::terminal::terminal_geometry;
 use crate::terminal::window_pixels;
 use crate::theme;
 
+mod cache_ops;
 mod dispatch;
 mod drag;
 mod find_ops;
@@ -91,6 +94,7 @@ pub struct Editor {
     pub help: help::HelpPane,
     pub merge: Option<merge::MergeEditor>,
     pub palette: palette::CommandPalette,
+    pub recovery: cache::RecoveryDialog,
     pub(crate) absorb_left_release: bool,
     pub spell: spell::SpellChecker,
     pub context_menu: context_menu::ContextMenu,
@@ -98,6 +102,7 @@ pub struct Editor {
     pub syntax: markdown::SyntaxCache,
     pub images: images::ImageStore,
     pub diffs: diff::DiffWorker,
+    pub cache: cache::CacheStore,
     pub clipboard: clipboard::Clipboard,
     pub cell: images::CellSize,
     pub placement_sizing: images::PlacementSizing,
@@ -156,6 +161,43 @@ impl Editor {
     }
 
     #[cfg(test)]
+    pub fn with_cache(
+        tabs: Vec<Tab>,
+        kitty: bool,
+        cache: cache::CacheStore,
+    ) -> Self {
+        let caps = TerminalCapabilities {
+            sizing: kitty,
+            explicit_width: kitty,
+            graphics: kitty,
+            curly_underlines: kitty,
+            theme: TerminalTheme::Dark,
+        };
+        let kitty_mode = if kitty {
+            config::KittyMode::On
+        } else {
+            config::KittyMode::Off
+        };
+        let spell = spell::SpellChecker::lazy(spell::SpellConfig {
+            enabled: false,
+            lang: None,
+            personal_dict_path: None,
+        });
+        Self::with_session_config(
+            tabs,
+            caps,
+            kitty_mode,
+            Some(caps),
+            spell,
+            config::ProseConfig::default(),
+            config::FormatConfig::default(),
+            config::SidebarConfig::disabled(),
+            theme::Theme::default_ansi(),
+            cache,
+        )
+    }
+
+    #[cfg(test)]
     pub fn with_config(
         tabs: Vec<Tab>,
         caps: TerminalCapabilities,
@@ -183,6 +225,7 @@ impl Editor {
             config::FormatConfig::default(),
             config::SidebarConfig::disabled(),
             theme::Theme::default_ansi(),
+            cache::CacheStore::disabled(),
         )
     }
 
@@ -197,13 +240,14 @@ impl Editor {
         format: config::FormatConfig,
         sidebar: config::SidebarConfig,
         color_theme: theme::Theme,
+        cache: cache::CacheStore,
     ) -> Self {
         let history = tabs
             .first()
             .map(nav_ops::tab_location)
             .map(NavigationHistory::with_initial)
             .unwrap_or_default();
-        Self {
+        let mut editor = Self {
             tabs,
             active: 0,
             first_visible: None,
@@ -217,6 +261,7 @@ impl Editor {
             help: help::HelpPane::default(),
             merge: None,
             palette: palette::CommandPalette::default(),
+            recovery: cache::RecoveryDialog::default(),
             absorb_left_release: false,
             spell,
             context_menu: context_menu::ContextMenu::default(),
@@ -224,6 +269,7 @@ impl Editor {
             syntax: markdown::SyntaxCache::default(),
             images: images::ImageStore::default(),
             diffs: diff::DiffWorker::default(),
+            cache,
             #[cfg(test)]
             clipboard: clipboard::Clipboard::in_memory(),
             #[cfg(not(test))]
@@ -242,7 +288,9 @@ impl Editor {
             prose,
             format,
             sidebar,
-        }
+        };
+        editor.probe_initial_caches();
+        editor
     }
 
     pub(crate) fn apply_window_pixels(
@@ -272,7 +320,8 @@ impl Editor {
     }
 
     pub(crate) fn has_modal_overlay(&self) -> bool {
-        self.help.is_open()
+        self.recovery.is_open()
+            || self.help.is_open()
             || self.merge.is_some()
             || self.palette.is_open()
             || self.context_menu.is_open()
@@ -285,7 +334,8 @@ impl Editor {
         screen_width: u16,
         screen_height: u16,
     ) -> Option<context_menu::ContextMenuView> {
-        (!self.help.is_open()
+        (!self.recovery.is_open()
+            && !self.help.is_open()
             && !self.palette.is_open()
             && !self
                 .merge
@@ -293,6 +343,34 @@ impl Editor {
                 .is_some_and(merge::MergeEditor::is_preview))
         .then(|| self.context_menu.view(screen_width, screen_height))
         .flatten()
+    }
+
+    pub(crate) fn visible_recovery_dialog(
+        &self,
+        screen_width: u16,
+        screen_height: u16,
+    ) -> Option<cache::RecoveryDialogView> {
+        self.recovery.view(screen_width, screen_height)
+    }
+
+    pub(crate) fn tiny_recovery_status() -> String {
+        format!(
+            " Resize {}x{}+ or ^Q",
+            cache::MIN_DIALOG_WIDTH,
+            cache::MIN_DIALOG_HEIGHT
+        )
+    }
+
+    pub(crate) fn footer_status_for(
+        &self,
+        link: Option<&markdown::Target>,
+        recovery_visible: bool,
+    ) -> String {
+        if self.recovery.is_open() && !recovery_visible && self.status.confirm().is_none() {
+            Self::tiny_recovery_status()
+        } else {
+            self.status_for(link)
+        }
     }
 
     pub(crate) fn sidebar_layout(
@@ -970,6 +1048,12 @@ impl Editor {
                 tab.details_open.clear();
                 tab.diff.invalidate_baseline();
                 tab.stable_image_preview = None;
+                let rev = tab.document.revision();
+                let had_entry = tab.cache.has_entry();
+                tab.cache.on_reloaded(rev);
+                if had_entry {
+                    self.cache.submit_remove(path.clone());
+                }
                 self.diffs.cancel_tab(tab_id);
                 self.history.clamp_tab(tab_id, max_offset, new_cursor);
                 self.images.refresh();
@@ -1029,16 +1113,20 @@ impl Editor {
                 } else {
                     false
                 };
+                let old_path = self.tabs[active].path.clone();
                 if is_new_target {
                     self.attach_tab_path(active, path.clone());
                 }
-                self.set_message(if formatted {
-                    format!(" Formatted and saved {}", path.display())
-                } else if let Some(err) = format_skipped {
-                    format!(" Saved {} (format skipped: {err})", path.display())
-                } else {
-                    format!(" Saved {}", path.display())
-                });
+                let cache_warning =
+                    self.clear_tab_cache_after_save(active, old_path.as_deref(), is_new_target);
+                let msg = format_saved_message(
+                    &path,
+                    false,
+                    formatted,
+                    format_skipped.as_ref(),
+                    cache_warning.as_deref(),
+                );
+                self.set_message(msg);
             }
             Ok(SaveOutcome::Conflict(disk)) => {
                 let kind = if confirmed.is_some() {
@@ -1302,22 +1390,26 @@ impl Editor {
                     Ok(SaveOutcome::Saved) => {
                         self.replace_active_document_text(save_text);
                         self.tabs[active].document.mark_saved();
+                        let old_path = self.tabs[active].path.clone();
                         if is_new_target {
                             self.attach_tab_path(active, path.clone());
                         }
                         self.diffs.cancel_preview();
                         self.merge = None;
                         self.snap_to_cursor();
-                        self.set_message(if formatted {
-                            format!(" Merged, formatted, and saved {}", path.display())
-                        } else if let Some(err) = format_skipped {
-                            format!(
-                                " Merged and saved {} (format skipped: {err})",
-                                path.display()
-                            )
-                        } else {
-                            format!(" Merged and saved {}", path.display())
-                        });
+                        let cache_warning = self.clear_tab_cache_after_save(
+                            active,
+                            old_path.as_deref(),
+                            is_new_target,
+                        );
+                        let msg = format_saved_message(
+                            &path,
+                            true,
+                            formatted,
+                            format_skipped.as_ref(),
+                            cache_warning.as_deref(),
+                        );
+                        self.set_message(msg);
                     }
                     Ok(SaveOutcome::Conflict(_)) => {
                         if let Some(merge) = &mut self.merge {
@@ -1458,7 +1550,13 @@ impl Editor {
             self.rebind_path_in_history(new_id, &path);
             self.record_jump_from(origin);
         }
-        self.set_message(format!(" Opened {}", path.display()));
+        let probe_warning = self.probe_cache_for_tab(self.active);
+        if !self.recovery.is_open() {
+            self.set_message(match probe_warning {
+                Some(warn) => format!(" Opened {} ({warn})", path.display()),
+                None => format!(" Opened {}", path.display()),
+            });
+        }
     }
 
     pub(crate) fn new_untitled_tab(&mut self) {
@@ -1713,6 +1811,7 @@ impl Editor {
         }
         let origin = self.current_location();
         let origin_dist = self.origin_line_distance_to_current(&origin);
+        let existing_ids: Vec<tabs::TabId> = self.tabs.iter().map(|t| t.id).collect();
         self.first_visible = None;
         if let Err(e) = tabs::follow(&mut self.tabs, &mut self.active, target, new_tab) {
             self.set_message(format!(" Cannot follow link: {e}"));
@@ -1723,17 +1822,28 @@ impl Editor {
             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
             let dest_id = tab.id;
             let dest_path = tab.path.clone();
+            let opened_new_tab = !existing_ids.contains(&dest_id);
             if let Some(ref path) = dest_path
                 && dest_id != origin.tab_id
             {
                 self.rebind_path_in_history(dest_id, path);
             }
             let origin_still_open = self.tabs.iter().any(|t| t.id == origin.tab_id);
+            if !origin_still_open {
+                self.diffs.cancel_tab(origin.tab_id);
+            }
             if !origin_still_open && origin.path.is_none() {
                 let next_active = self.current_location();
                 self.history.replace_removed_tab(origin.tab_id, next_active);
             } else {
                 self.record_jump_with_origin_distance(origin, origin_dist);
+            }
+            if opened_new_tab
+                && let Some(warn) = self.probe_cache_for_tab(self.active)
+                && !self.recovery.is_open()
+                && let Some(ref path) = dest_path
+            {
+                self.set_message(format!(" Opened {} ({warn})", path.display()));
             }
         }
     }
@@ -2134,6 +2244,10 @@ where
     if editor.status.deadline().is_some() {
         editor.status.expire(now_fn());
     }
+    // Observe document revisions and flush pending status warnings before
+    // drawing, while deferring due cache writes to `LoopEvent::CacheFlush` so
+    // any already-queued input drains first.
+    editor.observe_caches(now_fn());
     editor.sync_active_diff(current_size.width, now_fn());
     draw_fn(editor, &page, top, current_size.width, height, &bar)?;
     if editor.status.is_pending_message() {
@@ -2143,7 +2257,13 @@ where
     let drag_scroll_at = editor.drag_scroll_deadline();
     let status_timeout_at = editor.status_message_deadline();
     let diff_debounce_at = editor.diff_debounce_deadline(current_size.width);
+    let cache_debounce_at = editor.cache_debounce_deadline();
+    let recovery_dialog = editor.visible_recovery_dialog(current_size.width, current_size.height);
     let hover_menu = editor.visible_context_menu(current_size.width, current_size.height);
+    let hover_popup = recovery_dialog
+        .as_ref()
+        .map(PopupHover::Recovery)
+        .or_else(|| hover_menu.as_ref().map(PopupHover::ContextMenu));
     match poll_next_event_from(
         &mut editor.images,
         &mut editor.diffs,
@@ -2151,13 +2271,18 @@ where
         drag_scroll_at,
         status_timeout_at,
         diff_debounce_at,
-        hover_menu.as_ref(),
+        cache_debounce_at,
+        hover_popup,
         source,
         &mut now_fn,
     )? {
         LoopEvent::ImageUpdate => Ok(false),
         LoopEvent::DiffUpdate => {
             editor.sync_active_diff(current_size.width, now_fn());
+            Ok(false)
+        }
+        LoopEvent::CacheFlush => {
+            editor.sync_caches(now_fn());
             Ok(false)
         }
         LoopEvent::DragScrollTick => {
@@ -2219,6 +2344,7 @@ pub fn edit(
     format: config::FormatConfig,
     sidebar: config::SidebarConfig,
     color_theme: theme::Theme,
+    cache: cache::CacheStore,
 ) -> io::Result<()> {
     let mut capture = Capture::enter(caps.graphics)?;
     let (mut size, initial_pixels) = terminal_geometry()?;
@@ -2233,6 +2359,7 @@ pub fn edit(
         format,
         sidebar,
         color_theme,
+        cache,
     );
     editor.apply_window_pixels(initial_pixels);
     let mut screen = render::Screen::new(0, 0);
@@ -2254,8 +2381,14 @@ pub fn edit(
                 let clear_kitty_graphics = std::mem::take(&mut editor.pending_kitty_cleanup);
                 let curly_underlines = editor.curly_underlines;
                 let footer_rows = editor.footer_height(draw_size.height, bar.height());
+                let recovery_dialog =
+                    editor.visible_recovery_dialog(draw_size.width, draw_size.height);
                 let context_menu = editor.visible_context_menu(draw_size.width, draw_size.height);
-                sync_mouse_motion(&mut io::stdout(), &mut mouse_motion, context_menu.is_some())?;
+                sync_mouse_motion(
+                    &mut io::stdout(),
+                    &mut mouse_motion,
+                    context_menu.is_some() || recovery_dialog.is_some(),
+                )?;
                 let palette_view = editor.palette.view(draw_size.width, draw_size.height);
                 let sidebar_view = editor.sidebar_view(page, top, width, height);
                 let color_theme = &editor.color_theme;
@@ -2266,6 +2399,7 @@ pub fn edit(
                     placement_mode: editor.placement_mode(),
                     context_menu: context_menu.as_ref(),
                     palette: palette_view.as_ref(),
+                    recovery: recovery_dialog.as_ref(),
                     sidebar: (sidebar_view.layout.total_width > 0).then_some(&sidebar_view),
                     theme: color_theme,
                 };
@@ -2344,7 +2478,7 @@ pub fn edit(
                     )
                 } else {
                     let link = page.link_at_cursor(editor.tabs[editor.active].selection.cursor);
-                    let status = editor.status_for(link);
+                    let status = editor.footer_status_for(link, recovery_dialog.is_some());
                     render::draw_with_options(
                         &mut screen,
                         draw_size,
@@ -2364,6 +2498,33 @@ pub fn edit(
         if quit {
             return Ok(());
         }
+    }
+}
+
+fn format_saved_message(
+    path: &Path,
+    merged: bool,
+    formatted: bool,
+    format_skipped: Option<&crate::format::FormatError>,
+    cache_warning: Option<&str>,
+) -> String {
+    let verb = match (merged, formatted) {
+        (true, true) => "Merged, formatted, and saved",
+        (true, false) => "Merged and saved",
+        (false, true) => "Formatted and saved",
+        (false, false) => "Saved",
+    };
+    let mut notes = Vec::new();
+    if let Some(err) = format_skipped {
+        notes.push(format!("format skipped: {err}"));
+    }
+    if let Some(warn) = cache_warning {
+        notes.push(warn.to_string());
+    }
+    if notes.is_empty() {
+        format!(" {verb} {}", path.display())
+    } else {
+        format!(" {verb} {} ({})", path.display(), notes.join("; "))
     }
 }
 

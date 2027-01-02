@@ -232,6 +232,14 @@ struct Change {
     after_tree: Option<DocumentTree>,
     after_selection: Selection,
     deltas: Vec<EditDelta>,
+    newline_transition: Option<(&'static str, &'static str)>,
+}
+
+/// Result returned by [`Document::restore_with_deltas`].
+pub struct RestoredHistory {
+    pub selection: Selection,
+    pub deltas: Vec<EditDelta>,
+    pub newline: Option<&'static str>,
 }
 
 pub enum History {
@@ -391,6 +399,47 @@ impl Document {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Replaces the buffer contents with a restored cached draft while keeping
+    /// the on-disk baseline intact so the document stays dirty relative to disk
+    /// and can be undone back to the on-disk text and `before_selection` while
+    /// the restored draft starts at byte 0.
+    ///
+    /// Preserves `before_newline` when `cached_text` contains no line breaks,
+    /// and records any newline transition on the undo entry so undoing or
+    /// redoing recovery restores the matching line-ending convention in O(1)
+    /// without scanning the document.
+    pub fn restore_cached(
+        &mut self,
+        cached_text: &str,
+        before_selection: Selection,
+        before_newline: &'static str,
+    ) -> &'static str {
+        let after_newline = if cached_text.contains("\r\n") {
+            "\r\n"
+        } else if cached_text.contains('\n') {
+            "\n"
+        } else {
+            before_newline
+        };
+        if self.text == cached_text {
+            return after_newline;
+        }
+        let len = self.text.byte_len();
+        let _ = self.replace_with_selection(
+            before_selection,
+            0..len,
+            cached_text,
+            Some(Selection::at(0)),
+            None,
+        );
+        if before_newline != after_newline
+            && let Some(change) = self.undo.back_mut()
+        {
+            change.newline_transition = Some((before_newline, after_newline));
+        }
+        after_newline
+    }
+
     /// Records `disk` as the verified on-disk baseline without changing the
     /// buffer text or undo history.
     ///
@@ -464,16 +513,15 @@ impl Document {
         &mut self,
         direction: History,
     ) -> Option<Selection> {
-        self.restore_with_deltas(direction)
-            .map(|(selection, _)| selection)
+        self.restore_with_deltas(direction).map(|r| r.selection)
     }
 
     pub fn restore_with_deltas(
         &mut self,
         direction: History,
-    ) -> Option<(Selection, Vec<EditDelta>)> {
+    ) -> Option<RestoredHistory> {
         self.edit_burst = None;
-        let (selection, adjustments, restored_tree) = match direction {
+        let (selection, adjustments, restored_tree, newline) = match direction {
             History::Undo => {
                 let mut change = self.undo.pop_back()?;
                 if change.after_tree.is_none() {
@@ -485,6 +533,7 @@ impl Document {
                     .as_ref()
                     .map(DocumentTree::without_derived_caches);
                 let selection = change.selection;
+                let newline = change.newline_transition.map(|(before, _)| before);
                 let mut shift: isize = 0;
                 let mut adjustments = Vec::with_capacity(change.deltas.len());
                 for d in &change.deltas {
@@ -498,7 +547,7 @@ impl Document {
                 }
                 adjustments.reverse();
                 self.redo.push(change);
-                (selection, adjustments, restored_tree)
+                (selection, adjustments, restored_tree, newline)
             }
             History::Redo => {
                 let mut change = self.redo.pop()?;
@@ -511,9 +560,10 @@ impl Document {
                     .as_ref()
                     .map(DocumentTree::without_derived_caches);
                 let selection = change.after_selection;
+                let newline = change.newline_transition.map(|(_, after)| after);
                 let adjustments = change.deltas.iter().rev().cloned().collect();
                 self.undo.push_back(change);
-                (selection, adjustments, restored_tree)
+                (selection, adjustments, restored_tree, newline)
             }
         };
         self.source.take();
@@ -522,7 +572,11 @@ impl Document {
             Some(tree) => OnceCell::from(tree),
             None => OnceCell::new(),
         };
-        Some((selection, adjustments))
+        Some(RestoredHistory {
+            selection,
+            deltas: adjustments,
+            newline,
+        })
     }
 
     pub fn replace(
@@ -684,6 +738,7 @@ impl Document {
             after_tree,
             after_selection: final_selection,
             deltas,
+            newline_transition: None,
         });
         final_selection
     }
@@ -939,11 +994,11 @@ mod tests {
         assert_eq!(doc.source(), "");
         assert_eq!(cursor, 0);
 
-        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
-        assert_eq!(sel, Selection::at(1));
+        let restored = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(restored.selection, Selection::at(1));
         assert_eq!(doc.source(), "a");
         assert_eq!(
-            deltas,
+            restored.deltas,
             vec![crate::editing::EditDelta {
                 start: 0,
                 removed_len: 0,
@@ -951,12 +1006,12 @@ mod tests {
             }]
         );
 
-        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
-        assert_eq!(sel, Selection::at("a 界!".len()));
+        let restored = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(restored.selection, Selection::at("a 界!".len()));
         assert_eq!(doc.source(), "a 界!");
         assert!(!doc.dirty());
         assert_eq!(
-            deltas,
+            restored.deltas,
             vec![crate::editing::EditDelta {
                 start: 1,
                 removed_len: 0,
@@ -981,11 +1036,11 @@ mod tests {
         }
         assert_eq!(doc.source(), "");
 
-        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
-        assert_eq!(sel, Selection::at(0));
+        let restored = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(restored.selection, Selection::at(0));
         assert_eq!(doc.source(), "!");
         assert_eq!(
-            deltas,
+            restored.deltas,
             vec![crate::editing::EditDelta {
                 start: 0,
                 removed_len: 0,
@@ -993,12 +1048,12 @@ mod tests {
             }]
         );
 
-        let (sel, deltas) = doc.restore_with_deltas(History::Undo).unwrap();
-        assert_eq!(sel, Selection::at(0));
+        let restored = doc.restore_with_deltas(History::Undo).unwrap();
+        assert_eq!(restored.selection, Selection::at(0));
         assert_eq!(doc.source(), "a 界!");
         assert!(!doc.dirty());
         assert_eq!(
-            deltas,
+            restored.deltas,
             vec![crate::editing::EditDelta {
                 start: 0,
                 removed_len: 0,

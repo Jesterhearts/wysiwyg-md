@@ -1,6 +1,7 @@
 use std::io;
 use std::io::Write;
 
+use crate::cache::RecoveryDialogView;
 use crate::context_menu::ContextMenuView;
 use crate::help::HelpView;
 use crate::images::ImageStore;
@@ -38,6 +39,8 @@ mod help;
 mod kitty;
 mod merge;
 mod palette;
+mod popup;
+mod recovery;
 mod screen;
 mod sidebar;
 
@@ -71,6 +74,7 @@ pub struct DrawOptions<'a> {
     pub placement_mode: PlacementMode,
     pub context_menu: Option<&'a ContextMenuView>,
     pub palette: Option<&'a PaletteView>,
+    pub recovery: Option<&'a RecoveryDialogView>,
     pub sidebar: Option<&'a SidebarView>,
     pub theme: &'a Theme,
 }
@@ -84,6 +88,7 @@ impl Default for DrawOptions<'_> {
             placement_mode: PlacementMode::FitCells,
             context_menu: None,
             palette: None,
+            recovery: None,
             sidebar: None,
             theme: &DEFAULT_THEME,
         }
@@ -419,10 +424,14 @@ pub(crate) fn draw_frame_with_options(
     let palette_cursor = options
         .palette
         .and_then(|view| palette::draw_palette(screen, view, theme));
+    if let Some(dialog) = options.recovery {
+        recovery::draw_recovery_dialog(screen, dialog, theme);
+    }
     flush_screen(screen, out)?;
     let excluded = options
-        .palette
-        .map(|p| p.rect)
+        .recovery
+        .map(|d| d.rect)
+        .or_else(|| options.palette.map(|p| p.rect))
         .or_else(|| options.context_menu.map(|m| m.rect));
     let mut cursor = None;
     for (index, y, row) in page.visible(top, height) {
@@ -471,7 +480,9 @@ pub(crate) fn draw_frame_with_options(
         Footer::Save(save) => cursor = save.cursor_x.zip(bottom),
         Footer::Status(_) => {}
     }
-    if options.palette.is_some() {
+    if options.recovery.is_some() {
+        // Hide the editor cursor while the modal recovery dialog is active.
+    } else if options.palette.is_some() {
         if let Some((x, y)) = palette_cursor {
             write_move_to(out, x, y)?;
             write_show_cursor(out)?;

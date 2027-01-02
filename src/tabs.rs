@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 
 use percent_encoding::percent_decode_str;
 
+use crate::cache::TabCache;
 use crate::diff::TabDiff;
 use crate::document::Document;
 use crate::find::MatchReveal;
@@ -49,6 +50,7 @@ pub struct Tab {
     pub details_open: HashMap<usize, bool>,
     pub revealed_details: Option<usize>,
     pub diff: TabDiff,
+    pub cache: TabCache,
     pub top: Anchor,
     pub newline: &'static str,
 }
@@ -86,6 +88,7 @@ impl Tab {
         } else {
             "\n"
         };
+        let initial_revision = document.revision();
         Self {
             id: TabId::next(),
             path,
@@ -100,6 +103,7 @@ impl Tab {
             details_open: HashMap::new(),
             revealed_details: None,
             diff: TabDiff::default(),
+            cache: TabCache::new(initial_revision),
             top: Anchor::default(),
         }
     }

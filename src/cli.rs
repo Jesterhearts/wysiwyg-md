@@ -1,9 +1,11 @@
 use std::collections::HashSet;
+use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::io::Read;
 use std::num::NonZeroU16;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -201,22 +203,48 @@ pub fn initial_tabs(
     Ok(tabs)
 }
 
+/// Resolves a canonical, normalized path key for a document whether or not the
+/// file already exists on disk.
+///
+/// Resolves existing symlink components left to right before traversing `..`
+/// segments so paths such as `/work/link/../draft.md` map to the same canonical
+/// directory before and after `draft.md` is created. Unverified `..` segments
+/// after a nonexistent directory are kept verbatim so nonexistent paths like
+/// `missing/../notes.md` never alias an existing `notes.md`.
 pub fn startup_path_key(path: &Path) -> PathBuf {
     if let Ok(existing) = path.canonicalize() {
         return existing;
     }
-    // A new file may have been named through two paths to the same directory.
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let directory = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(directory) = directory.canonicalize() {
-            return directory.join(name);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut resolved = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = resolved.canonicalize() {
+                    resolved = canon;
+                }
+            }
+            Component::ParentDir => {
+                resolved.push(component.as_os_str());
+                if let Ok(canon) = resolved.canonicalize() {
+                    resolved = canon;
+                }
+            }
         }
     }
-    path.to_owned()
+    resolved
 }
 
 #[cfg(test)]
@@ -252,6 +280,25 @@ mod tests {
         assert!(!new.exists());
         assert_eq!(tabs[2].path.as_deref(), Some(last.as_path()));
         assert_eq!(tabs[2].document.source(), "last");
+
+        // Unverified `..` after a missing directory must not alias an existing
+        // file in the parent directory.
+        let missing_parent = dir.path().join("missing/../notes.md");
+        assert_ne!(
+            crate::cli::startup_path_key(&missing_parent),
+            crate::cli::startup_path_key(&first)
+        );
+        let with_missing = crate::cli::initial_tabs(
+            vec![
+                crate::cli::Input::File(missing_parent),
+                crate::cli::Input::File(first.clone()),
+            ],
+            true,
+            || panic!("stdin should not be read"),
+        )
+        .unwrap();
+        assert_eq!(with_missing.len(), 2);
+        assert_eq!(with_missing[1].document.source(), "first\r\n");
     }
 
     #[test]

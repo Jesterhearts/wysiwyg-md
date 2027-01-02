@@ -12,6 +12,7 @@ use super::find_ops::active_highlights;
 use super::find_ops::set_details_open;
 use super::nav_ops::location_at;
 use super::update_stable_preview;
+use crate::cache;
 use crate::context_menu;
 use crate::document::History;
 use crate::editing;
@@ -209,7 +210,11 @@ impl Editor {
         self.tabs[self.active].document.break_edit_group();
         self.clicks = Clicks::default();
         self.finish_active_drag();
-        if !self.help.is_open() && self.merge.is_none() && !palette_was_open {
+        if !self.recovery.is_open()
+            && !self.help.is_open()
+            && self.merge.is_none()
+            && !palette_was_open
+        {
             self.snap_to_cursor();
         }
     }
@@ -254,12 +259,14 @@ impl Editor {
         let height = view.height;
         let active = self.active;
         let dirty = self.tabs[active].document.dirty();
-        if (!self.context_menu.is_open() || self.help.is_open() || self.palette.is_open())
+        if !self.recovery.is_open()
+            && (!self.context_menu.is_open() || self.help.is_open() || self.palette.is_open())
             && matches!(input, Event::Mouse(m) if m.kind == MouseEventKind::Moved)
         {
             return false;
         }
-        if !self.help.is_open()
+        if !self.recovery.is_open()
+            && !self.help.is_open()
             && self.merge.is_none()
             && !self.palette.is_open()
             && !self.context_menu.is_open()
@@ -347,7 +354,11 @@ impl Editor {
             }
         }
         if matches!(input, Event::FocusLost | Event::FocusGained) {
-            if !self.help.is_open() && self.merge.is_none() && !palette_was_open {
+            if !self.recovery.is_open()
+                && !self.help.is_open()
+                && self.merge.is_none()
+                && !palette_was_open
+            {
                 self.snap_to_cursor();
             }
             return false;
@@ -381,6 +392,9 @@ impl Editor {
             was_scrolled,
             dirty,
         };
+        if self.recovery.is_open() {
+            return self.dispatch_recovery_dialog(&input, &ctx, quitting);
+        }
         if self.help.is_open() && self.dispatch_help_pane(&input, view.width, screen_height) {
             return false;
         }
@@ -647,6 +661,58 @@ impl Editor {
         );
         next.prefer_hint(tab.preferred_caret, cursor);
         next
+    }
+
+    fn dispatch_recovery_dialog(
+        &mut self,
+        input: &Event,
+        ctx: &DispatchContext<'_>,
+        quitting: Option<ConfirmAction>,
+    ) -> bool {
+        let Some(view) = self.recovery.view(ctx.view.width, ctx.screen_height) else {
+            if let Event::Key(k) = input
+                && k.kind == crate::terminal::event::KeyEventKind::Press
+                && matches!(k.code, KeyCode::Char('q' | 'Q'))
+                && k.modifiers.contains(KeyModifiers::CONTROL)
+                && !k.modifiers.contains(KeyModifiers::ALT)
+            {
+                let quit = self.quit_editor(quitting);
+                if !quit {
+                    self.restore_scroll(ctx.was_scrolled);
+                }
+                return quit;
+            }
+            self.set_message(Self::tiny_recovery_status());
+            self.restore_scroll(ctx.was_scrolled);
+            return false;
+        };
+        match input {
+            Event::Key(k) => {
+                if let cache::RecoveryKeyOutcome::Choose(choice) = self.recovery.handle_key(*k) {
+                    self.apply_recovery_choice(choice);
+                }
+            }
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.absorb_left_release = true;
+                    if let Some(index) = view.option_at(m.column, m.row) {
+                        let choice = self.recovery.activate_index(index);
+                        self.apply_recovery_choice(choice);
+                    }
+                }
+                MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(index) = view.option_at(m.column, m.row) {
+                        self.recovery.select_index(index);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if self.recovery.is_open() {
+            self.restore_scroll(ctx.was_scrolled);
+        }
+        false
     }
 
     fn dispatch_palette(
@@ -1878,6 +1944,7 @@ impl Editor {
     ) -> bool {
         if quitting == Some(ConfirmAction::QuitAll) || !self.tabs.iter().any(|t| t.document.dirty())
         {
+            self.clear_all_caches_for_exit();
             return true;
         }
         self.status.set_confirm(ConfirmAction::QuitAll);
@@ -1919,8 +1986,10 @@ impl Editor {
             self.status.set_confirm(ConfirmAction::CloseTab);
             false
         } else if count == 1 {
+            self.clear_all_caches_for_exit();
             true
         } else {
+            self.clear_tab_cache_on_discard(&self.tabs[active]);
             let closed_id = self.tabs[active].id;
             self.tabs.remove(active);
             self.diffs.cancel_tab(closed_id);
@@ -1973,24 +2042,27 @@ impl Editor {
         direction: History,
     ) {
         let tab = &mut self.tabs[self.active];
-        if let Some((restored, deltas)) = tab.document.restore_with_deltas(direction) {
+        if let Some(restored) = tab.document.restore_with_deltas(direction) {
             let tab_id = tab.id;
             let mut adjusted_origin = tab.selection.cursor;
-            let asc_deltas: Vec<_> = deltas.iter().rev().cloned().collect();
+            let asc_deltas: Vec<_> = restored.deltas.iter().rev().cloned().collect();
             tab.adjust_details_after_deltas(&asc_deltas);
-            for d in deltas {
+            for d in restored.deltas {
                 let range = d.start..d.start + d.removed_len;
                 self.history
                     .adjust_after_edit(tab_id, &range, d.inserted_len);
                 adjusted_origin = adjust_offset(adjusted_origin, &range, d.inserted_len);
             }
-            tab.selection = restored;
+            tab.selection = restored.selection;
+            if let Some(newline) = restored.newline {
+                tab.newline = newline;
+            }
             tab.last_match = None;
             tab.preferred_caret = None;
             tab.revealed_inline_image = None;
             tab.revealed_details = None;
             tab.stable_image_preview = None;
-            let cursor = restored.cursor;
+            let cursor = restored.selection.cursor;
             let blocks = tab.document.details_blocks_if_present();
             tab.expand_details_for(&blocks, &(cursor..cursor.saturating_add(1)));
             let line_moved = tab.document.line_distance(adjusted_origin, cursor);

@@ -223,6 +223,11 @@ impl Editor {
         }
         self.first_visible = None;
         self.jump_active_to(target.offset);
+        if let Some(warn) = self.probe_cache_for_tab(self.active)
+            && !self.recovery.is_open()
+        {
+            self.set_message(format!(" Opened {} ({warn})", path.display()));
+        }
         Ok(self.current_location())
     }
 }

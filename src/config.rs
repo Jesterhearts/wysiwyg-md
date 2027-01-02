@@ -287,6 +287,16 @@ fn app_config_dir_from(base: Option<PathBuf>) -> Option<PathBuf> {
     base.map(|dir| dir.join(APP_DIR_NAME))
 }
 
+/// Returns the platform-appropriate cache directory for `md-edit`
+/// (for example `~/.cache/md-edit` on Linux).
+pub fn app_cache_dir() -> Option<PathBuf> {
+    app_cache_dir_from(dirs::cache_dir())
+}
+
+fn app_cache_dir_from(base: Option<PathBuf>) -> Option<PathBuf> {
+    base.map(|dir| dir.join(APP_DIR_NAME))
+}
+
 /// Returns the platform-appropriate path to `config.toml`.
 pub fn default_config_path() -> Option<PathBuf> {
     config_path_from(dirs::config_dir())
@@ -392,6 +402,7 @@ mod tests {
     use super::DEFAULT_LINE_WRAP;
     use super::FormatConfig;
     use super::ProseConfig;
+    use super::app_cache_dir_from;
     use super::app_config_dir_from;
     use super::config_path_from;
     use super::load_from_path;
@@ -405,6 +416,11 @@ mod tests {
             app_config_dir_from(Some(base.clone())),
             Some(PathBuf::from("/tmp/fake-config-base/md-edit"))
         );
+        assert_eq!(
+            app_cache_dir_from(Some(base.clone())),
+            Some(PathBuf::from("/tmp/fake-config-base/md-edit"))
+        );
+        assert_eq!(app_cache_dir_from(None), None);
         assert_eq!(
             config_path_from(Some(base)),
             Some(PathBuf::from("/tmp/fake-config-base/md-edit/config.toml"))
