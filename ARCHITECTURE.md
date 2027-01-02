@@ -1,203 +1,161 @@
 # Architecture
 
-`md-edit` is a Rust workspace with two primary crates: a core terminal editor (`md-edit`) and a
-syntax parser library (`md-syntax`). This split keeps all document parsing isolated from editor
-state, formatting, layout, and terminal rendering.
+`md-edit` is a terminal WYSIWYG Markdown editor organized as a Rust workspace with two primary
+crates: the editor application (`md-edit`) and the syntax parser library (`md-syntax`). Separating
+parsing from the editor keeps document syntax rules isolated from editor state, layout, background
+workers, and terminal rendering.
 
-## Crates
+A standalone fuzzing crate for `md-syntax`, excluded from default workspace builds, tests parser
+stability and incremental parsing equivalence independently of the editor.
 
-### `md-edit` (workspace root)
+## Crates and Boundaries
 
-The core editor binary crate. It contains pure editing, presentation, and application logic built on
-top of persistent syntax trees produced by `md-syntax`.
+### `md-edit` (editor application)
+
+The binary crate owns all editing, presentation, background work, and application state built on top
+of syntax trees from `md-syntax`.
 
 Responsibilities:
 
-- Managing text buffers, undo/redo history (storing `O(1)` detached `DocumentTree` snapshots),
-  selections, tabs, clipboard access, and file I/O.
-- Running editor commands, structural editing actions, search and replace, navigation, and document
-  formatting directly against `DocumentTree` Red-Node queries.
-- Translating visible `DocumentTree` ranges (`containers_overlapping`, `children_overlapping`,
-  `html_in_range`) into display styles, layout, inline media and math previews, spellcheck ranges,
-  and terminal output without parallel AST caches.
-- Handling theme-independent syntect code-fence highlighting (`SyntaxCache`, keyed by immutable
-  green `NodeId`), configuration, command-line options, and interactive UI overlays.
+- Managing multi-tab document state, rope-backed text buffers, undo and redo history, selections,
+  clipboard access, configuration, themes, and file I/O.
+- Implementing editing commands, structural Markdown editing, document formatting, search and
+  replace, navigation, spellchecking, interactive buffer-vs-disk merging, and UI overlays (command
+  palette, help, context menus, and dialogs).
+- Translating visible syntax tree ranges into styled text, viewport layout, code-fence highlighting,
+  local image and math previews, sidebar indicators, and terminal output.
+- Running background workers for non-blocking diffing, media decoding, and unsaved-change caching.
 
 Boundary:
 
-- `md-edit` must not implement custom Markdown or embedded HTML parsing logic. Any feature that
-  needs to recognize or interpret document syntax must consume `DocumentTree` queries, ASTs, or
-  syntax helpers from `md-syntax`.
+- `md-edit` must not implement custom Markdown or embedded HTML parsing. Any feature that needs to
+  recognize or interpret document syntax must query `md-syntax`.
 
-### `md-syntax` (`crates/md-syntax`)
+### `md-syntax` (parser library)
 
-The syntax parsing library crate. It owns all Markdown and embedded HTML parsing for the workspace.
+The library crate owns all Markdown and embedded HTML parsing for the workspace.
 
 Responsibilities:
 
 - Parsing CommonMark, GitHub Flavored Markdown, editor syntax extensions (such as frontmatter, math,
-  alerts, footnotes, and extra inline markup), and embedded HTML structures needed by the editor.
-- Maintaining the persistent, `Arc`-backed Green-Red `DocumentTree` backed by nested relative-offset
-  `SumTree`s (at the document root and inside nested containers such as `BlockQuote`, `List`,
-  `ListItem`, `FootnoteDefinition`, and `Table`).
-- Applying edits persistently (`DocumentTree::apply_edit`) with structural sharing of untouched
-  subtrees, lazy Phase-2 inline resolution cached on immutable green nodes, and lazily cached
-  `SumTree`-guided HTML analysis (`html_document`, `details_blocks`, `html_in_range`).
-- Providing zero-clone Red-Node views (`SyntaxNode`, `InlineList`, `InlineNode`) with `parent()`,
-  `siblings()`, `node_at_offset()`, `covering_node()`, `containers_overlapping()`, and syntax-level
-  query helpers (such as `line_containers`, `line_continuation_prefix`, marker inspection, anchor
-  generation, and plain-text extraction) so the editor does not re-parse raw Markdown text.
+  alerts, footnotes, and extra inline markup), and supported embedded HTML structures.
+- Maintaining a persistent, incrementally updated syntax tree with structural sharing,
+  relative-offset storage, lazy inline parsing, and lazy HTML analysis.
+- Providing lightweight tree views and syntax-level queries (such as block and inline traversal,
+  offset lookups, container prefixes, marker inspection, anchor generation, and plain-text
+  extraction) so the editor never re-parses raw Markdown text.
 
 Boundary:
 
 - `md-syntax` has no dependency on `md-edit`, terminal I/O, layout, rendering, or UI state.
 
-A standalone fuzzing crate under `crates/md-syntax/fuzz` (excluded from default workspace builds)
-tests parser stability and incremental equivalence independently of the editor.
+## High-Level Data Flow
 
-## Data Flow and Dependency Direction
-
-Dependencies flow in one direction: `md-edit` depends on `md-syntax`, and `md-syntax` knows nothing
-about `md-edit`.
+Dependencies flow strictly in one direction: `md-edit` depends on `md-syntax`, and `md-syntax` knows
+nothing about `md-edit`.
 
 ```text
-Source text and user edits (md-edit)
+Terminal input and file I/O (md-edit)
                 |
                 v
-Persistent Green-Red DocumentTree & HTML analysis (md-syntax)
+Document buffers and editor state (md-edit)
                 |
                 v
-Zero-clone SyntaxNode / InlineNode & viewport HTML views
+Incremental syntax tree and HTML analysis (md-syntax)
                 |
                 v
-Editing, formatting, layout, and rendering (md-edit)
+Viewport queries, layout, and styling (md-edit)
+                |
+                v
+Terminal rendering and rich media output (md-edit)
 ```
 
-Key invariants:
+On each edit, the editor updates the document text and applies the change incrementally to the
+syntax tree. Only the visible viewport (plus a modest margin) is queried, styled, and laid out for
+rendering. Background workers handle ongoing tasks such as diffing, media decoding, and
+unsaved-change caching so slow work does not block typing or scrolling.
 
-- **Single source of truth for syntax:** Display styling, structural editing, document formatting,
-  navigation, and spellcheck filtering all derive structure from `md-syntax` rather than scanning
-  Markdown text independently or maintaining shadow AST caches in `md-edit`.
-- **Exact source spans:** `md-syntax` stores relative offsets in persistent `SumTree`s and computes
-  exact absolute byte ranges on demand so `md-edit` can map between raw text, rendered views, cursor
-  positions, and edits without custom re-parsing or manual offset shifting.
-- **Reasonable-document HTML assumptions:** `md-syntax` targets normal Markdown documents with
-  modest embedded HTML rather than adversarial HTML inputs (such as 200k nested `<div>`s or bizarre
-  HTML/Markdown intermixing). HTML analysis is computed lazily once per `DocumentTree` snapshot
-  (skipping non-HTML subtrees via `SumTree` flags) and sliced in memory for viewport queries; active
-  HTML suppression does not close inside Markdown code blocks, link definitions, or heading
-  attribute blocks, and only standard HTML5 raw-text/RCDATA tags (`<script>`, `<style>`, `<iframe>`,
-  `<textarea>`, `<title>`) suppress content until their closing tag.
-- **Viewport layout assumptions:** Viewport layout uses a generous vertical line margin
-  (`2 * height.max(24) + 8`) plus collapsed `<details>` and multiline image expansion rather than
-  per-Setext window probes. Intermixed overlapping HTML `<sup>`/`<sub>` and Markdown `^`/`~` spans
-  across lines (such as `<sup>x^y</sup>\nw^`) are intentionally unsupported under the
-  reasonable-document assumption, so neither viewport layout nor single-line selection queries
-  stitch prefix script-precedence chains. Script spans check rendered viewport images
-  (`Index::images`) on the fast path and query `has_image_range_in` when a multiline script extends
-  beyond the queried viewport (assuming normal documents do not contain multi-thousand-line
-  `<sup>`/`<sub>` or `^`/`~` spans).
-- **Trusted local images:** `md-edit` only loads local image files (never remote HTTP images) and
-  assumes referenced local images are trusted user files rather than adversarial codecs or
-  polyglots. Decode memory budgets and file, dimension, or pixel caps are intentionally omitted
-  (`Limits::no_limits()`), and JPEG decoding uses `image`'s default non-strict mode (complete local
-  JPEGs assumed rather than scanning for trailing EOI markers). Upfront dimension and EXIF
-  orientation probing is cached by `FileStamp` so images reserve their true height on first load:
-  PNG, JPEG, and GIF use lightweight header scans; SVG/SVGZ uses font-free `usvg::Tree::from_data`
-  (no system font scan on the UI thread, accepting full SVG DOM parsing for trusted local SVGs
-  instead of fragile root-tag heuristics); and WebP/BMP delegate to `image::ImageReader` with a
-  single `exif_metadata()` read and `Limits::no_limits()` (accepting `image-webp`'s animated chunk
-  scanning and unbounded EXIF metadata reads on trusted local files). Decoded RGBA canvases use a
-  soft LRU cache (visible images are always admitted because a terminal viewport naturally bounds
-  how many images fit on screen, offscreen margin images prefetch while soft cache capacity remains,
-  and non-visible entries evict after each frame). Decoded canvases and header, math-metric, and
-  failure caches use `lru::LruCache::unbounded()` with O(1) tail eviction; header, math, and failure
-  caches pause eviction during mouse drag gestures alongside a per-frame filesystem cache of
-  resolved paths, file stamps, and transient probe errors. Opening images runs header validation and
-  OS launcher handoff synchronously on click, matching URL links.
-- **Debounced background sidebar diffs:** Sidebar diff computation (`src/diff.rs`) runs off the UI
-  thread on a single lazily spawned FIFO background worker (`md-edit-diff`) after a 150ms debounce
-  timeout. The worker thread owns the per-tab cached Git `HEAD` baseline map
-  (`TabId -> Option<Rope>`), probing `git cat-file blob HEAD:./<file>` only on initial load,
-  `Save As` to a new path, or `Ctrl-R` reload (it intentionally does not poll `.git/HEAD` or refs
-  between explicit refreshes). Because debouncing and FIFO execution keep the worker ordered and
-  baseline state worker-owned, completed `DiffResponse`s are applied immediately on arrival without
-  generation tracking on the UI thread (accepting that saving an untracked file clears markers after
-  the normal 150ms debounce). Consistent with the trusted-local-file and reasonable-document posture
-  above, `git cat-file blob` runs directly on the background worker thread via `Command::output()`
-  (with `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, and `GIT_TERMINAL_PROMPT=0` to avoid common
-  Git stalls) without a nested timeout-supervisor thread or artificial blob-byte/line-count caps.
-- **Normalized-line interactive merge view:** Buffer-vs-disk merging (`src/merge.rs`, `src/merge/`)
-  compares normalized lines (`\r\n` and `\n` treated equivalently via `RopeLines`, matching the
-  sidebar diff) and emits merged output using the active tab's existing newline convention
-  (`tab.newline`). Line-ending-only or trailing-newline-only differences are intentionally not
-  surfaced as separate merge hunks (use `Ctrl-O` to overwrite or `Ctrl-R` to reload for those).
-  Consistent with `md-edit`'s 80x24 minimum terminal size and reasonable-document posture, the merge
-  view renders side by side at `>= 80` columns (degrading gracefully below 80) and visualizes tabs,
-  trailing spaces, control characters, and UTF-8 BOM (`\u{FEFF}`) with distinct marker styling
-  rather than escaping arbitrary invisible Unicode codepoints. Stage 2 (`MergeStage::Preview`)
-  reuses `md-edit`'s standard WYSIWYG layout, background sidebar diff (`md-edit-diff`, skipped when
-  sidebar diff markers are disabled), and Kitty graphics/text-sizing pipeline with
-  `Selection::at(usize::MAX)` so the candidate renders read-only without cursor syntax reveal and
-  shows the exact bytes (including `format_on_save`) that saving will write.
-- **Lock-free debounced blind-write change caching:** Unsaved document edits (`src/cache.rs`,
-  `src/cache/`, `src/editor/cache_ops.rs`, `src/render/recovery.rs`) are cached as plain Markdown
-  text under `<cache_dir>/md-edit/changes/<sha256>.md`, keyed on demand by each document's canonical
-  normalized path (`cli::startup_path_key`). After a 1-second debounced input timeout
-  (`CACHE_DEBOUNCE`), the editor clones an `O(1)` `crop::Rope` snapshot onto a lazily spawned single
-  FIFO background worker thread (`md-edit-cache`) using a one-way `mpsc` channel so typing never
-  blocks on disk I/O. The worker writes the full document to a unique temporary file in the cache
-  directory and atomically replaces the cache entry via `persist`. Both writes and
-  save/reload/discard removals flow through the same FIFO channel, while tab-open `load`, modal
-  recovery `remove`, and editor exit send a flush barrier so no stale write can race with open or
-  cleanup. Writes are intentionally blind without file locking or entry-identity compare-and-delete:
-  multiple processes trampling each other's cache is accepted because users expect their most
-  recently edited document in the cache, and atomic rename prevents torn or corrupted files.
-  Background cache write and cleanup errors are intentionally best-effort and silent (no
-  bidirectional worker event channel, deferred warning queues, or exit stderr plumbing); only
-  foreground open/delete errors during recovery disable caching for that tab and show a status
-  message. Cache files store only raw Markdown text (no serialized editor state), so choosing
-  `(R)estore` always starts at the top of the document (byte 0) while preserving the disk baseline
-  for undo/redo (recording any line-ending change on the undo entry in `O(1)`). Re-opening a file
-  with a cache entry opens a single-layout modal recovery dialog (`44x10` minimum; smaller terminals
-  block recovery choices while allowing safe `Ctrl-Q` exit) accepting keyboard and mouse inputs for
-  `(R)estore`, `(C)ontinue without caching`, or `(D)elete` and continue. Confirming keys require
-  `KeyEventKind::Press`, while the editor intentionally stays on its base Kitty keyboard mode
-  (`CSI > 1 u`) with single-step choices and no repeat-cooldown timers (holding a key or
-  double-clicking across multiple queued dialogs is an explicitly accepted tradeoff, matching
-  `Ctrl-Q`/`Ctrl-W` prompts and non-Kitty terminals). Cleanup on save, reload, undo-to-clean, or
-  explicit discard only runs when the tab has written or restored an entry
-  (`TabCache::has_entry()`), so untouched tabs and `(C)ontinue without caching` tabs never modify or
-  delete existing cache files. Saving to a new target path (`Save As`) removes any owned entry for
-  the previous path and probes the new destination so any existing recovery draft is handled via the
-  recovery dialog (or disables caching if unreadable) instead of being overwritten by later edits.
-  Cache paths are resolved on demand rather than pinned per tab; externally retargeting a symlink on
-  disk while open in a tab is an accepted edge case.
-- **Source-mapped right-edge scrollbar indicator:** The vertical scrollbar (`src/scrollbar.rs`,
-  `src/render/scrollbar.rs`) is a stateless, read-only position indicator (no mouse click or drag
-  scrolling) that reserves 1 column on the right edge when enabled and the terminal has at least
-  `MIN_CONTENT_WIDTH + 1` columns (leaving that column blank when the document fits on screen so
-  editing or toggling folds across the one-screen threshold never triggers text reflow or layout
-  oscillation). Short documents whose `total_source_lines(text)` stays within
-  `layout::window_margin(height) - 1` (a position-independent guarantee that
-  `View::window_with_state` spans the entire document at every scroll position) use exact visual
-  cell heights from `page.rows`, so short files with heavy wrapping, scaled headings, or tall images
-  still display an accurate thumb without switching coordinate spaces mid-scroll. Larger documents
-  map directly to raw source lines via `crop::Rope::line_of_byte` in `O(log N)` with zero caches or
-  edit invalidation, reserving the first and last track rows strictly for BOF and EOF when at least
-  3 track rows and interior positions exist. Accepting raw source-line proportion across collapsed
-  `<details>` blocks, frontmatter, Setext underlines, wrapping, tables, and images keeps the
-  indicator stateless and preserves `md-edit`'s `O(viewport)` layout, lazy Phase-2 inline parsing,
-  and lazy image probing without drag state machines or fold-map maintenance.
+## Core Subsystems
 
-## Placing New Code
+### Syntax engine (`md-syntax`)
 
-- **Put code in `md-syntax`** when it parses Markdown or HTML syntax, interprets delimiters or line
-  prefixes, defines syntax tree nodes or structural flags, or extracts structural metadata from raw
-  source text.
-- **Put code in `md-edit`** when it edits documents, formats syntax trees back to text, computes
-  layout, renders to the terminal, manages editor state, or implements user commands using
-  `md-syntax` outputs.
-- **Extend `md-syntax` first:** If an editor feature needs syntax information that `md-syntax` does
+`md-syntax` uses an immutable, persistent syntax tree with relative offsets inside nested block
+containers. Untouched subtrees are shared across edits and undo snapshots. Inline syntax and
+embedded HTML analysis are computed lazily on demand so edits remain fast even in large documents.
+
+### Document and editing core (`md-edit`)
+
+Each open tab pairs a rope text buffer with its current persistent syntax tree. Because both support
+cheap immutable snapshots, undo and redo history stores full document states without copying the
+text or re-parsing. Structural editing commands and the document formatter read structure directly
+from the syntax tree.
+
+When a file changes on disk while open, an interactive merge view lets the user compare buffer and
+disk changes side by side, choose how to resolve each hunk (keeping the buffer, disk, or both in
+either order), and view a read-only preview of the merged document through the normal WYSIWYG
+rendering pipeline before saving.
+
+### Layout, presentation, and terminal I/O (`md-edit`)
+
+Layout operates on a vertical window around the active scroll position rather than laying out the
+whole file. Within that window, the editor resolves inline styling, syntax-highlighted code blocks,
+spellcheck ranges, collapsible HTML sections, tables, and inline media.
+
+Rendering is cursor-aware: Markdown and HTML markers hide when the cursor moves away and reappear
+while editing. The terminal layer probes capabilities at startup and uses Kitty graphics and text
+sizing protocols when available (for scaled headings, superscripts, subscripts, images, and rendered
+math), falling back cleanly to plain text presentation otherwise. A stateless, read-only scrollbar
+indicator shows scroll position without maintaining a full-document layout cache.
+
+### Background workers (`md-edit`)
+
+While explicit file open, reload, and save operations run synchronously, ongoing work that should
+not stall typing or scrolling runs on background worker threads:
+
+- **Diff worker**: Receives debounced immutable text snapshots from the editor and computes line
+  diffs for sidebar change markers against the Git `HEAD` baseline (refreshed on open, reload, or
+  path change), falling back to the document's last saved state for untracked files or when no Git
+  baseline is available.
+- **Media worker**: Decodes local images and renders math previews asynchronously, prioritizing
+  visible items over offscreen margin prefetches and caching results in memory so scrolling and
+  editing stay responsive.
+- **Change cache worker**: Receives debounced immutable text snapshots from the editor and writes
+  plain-text recovery files to the local cache directory using atomic file replacement, allowing
+  users to restore unsaved work after an unexpected exit.
+
+## Design Principles and Posture
+
+- **Single source of truth for syntax**: Styling, editing, formatting, navigation, and spellcheck
+  filtering all derive document structure from `md-syntax`. `md-edit` avoids shadow AST caches and
+  ad-hoc Markdown or HTML scanning.
+- **Exact source spans**: Relative-offset persistent trees allow fast incremental edits and exact
+  byte-range mapping between raw source text, rendered views, cursor positions, and edits.
+- **Viewport-first performance**: Layout, inline parsing, HTML slicing, media decoding, and scroll
+  tracking avoid whole-document work on every edit so large files stay responsive.
+- **Reasonable-document posture**: Both crates target normal user-authored Markdown documents rather
+  than adversarial inputs (such as pathologically nested HTML or complex cross-line syntax
+  intermixing). This keeps viewport layout, HTML analysis, and display rules simple and fast. For
+  example, the merge view highlights common invisible characters (tabs, trailing spaces, control
+  characters, and UTF-8 BOM) rather than trying to escape every invisible Unicode codepoint.
+- **Trusted local files**: Images are loaded only from local paths (never remote URLs) and treated
+  as trusted user files, so header probing and decoding avoid defensive sandboxing or artificial
+  size limits. Likewise, Git baseline lookups run directly on the background diff worker without
+  nested timeout supervisors or artificial size caps.
+- **Normalized line comparisons**: Sidebar diffs and interactive merges normalize line endings when
+  comparing text so line-ending differences do not create separate hunks, while preserving the
+  active tab's newline convention on output.
+- **Simple, non-blocking background coordination**: The editor debounces diff and unsaved-change
+  cache submissions before sending immutable text snapshots to FIFO worker queues, while media
+  decoding uses a visibility-prioritized queue that reprioritizes pending work as the viewport
+  changes. Unsaved-change caching uses best-effort atomic writes without cross-process locks,
+  keeping typing non-blocking and recovery straightforward.
+
+## Where to Put New Code
+
+- **Put code in `md-syntax`** when it parses Markdown or embedded HTML, interprets delimiters or
+  line prefixes, defines syntax tree structure, or extracts structural metadata from source text.
+- **Put code in `md-edit`** when it manages editor state, edits documents, formats syntax trees back
+  to text, computes layout, runs background tasks, or renders to the terminal.
+- **Extend `md-syntax` first**: If an editor feature needs syntax information that `md-syntax` does
   not yet expose, add that capability to `md-syntax` instead of writing ad-hoc parsing or shadow
   caches in `md-edit`.
