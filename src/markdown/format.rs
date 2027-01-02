@@ -183,22 +183,16 @@ impl Index {
                     }
                 }
                 Style::Task(state) => {
-                    if range.start >= base && range.end <= window.end {
-                        let start = range.start - base;
-                        let end = range.end - base;
-                        let is_revealed = (range.start + 1..range.end).contains(&cursor)
-                            || active_match.is_some_and(|m| overlaps(m, range.clone()));
-                        tasks.push(Task {
-                            range: range.clone(),
+                    if range.start >= base && range.end <= window.end && !range.is_empty() {
+                        tasks.push(task_item(
+                            range,
+                            base,
                             state,
-                            revealed: is_revealed,
-                        });
-                        if !is_revealed {
-                            let (glyph, color) = task_glyph_and_color(state, theme);
-                            result[start].text = FormatText::Static(glyph);
-                            result[start].foreground = color;
-                            hide(&mut result, start + 1..end, Visibility::HiddenClosing);
-                        }
+                            cursor,
+                            active_match,
+                            theme,
+                            &mut result,
+                        ));
                     }
                 }
                 Style::Bullet(depth) => {
@@ -1236,6 +1230,36 @@ fn task_glyph_and_color(
     }
 }
 
+fn task_item(
+    range: &Range<usize>,
+    base: usize,
+    state: TaskState,
+    cursor: usize,
+    active_match: Option<&Range<usize>>,
+    theme: &Theme,
+    formats: &mut [Format],
+) -> Task {
+    let start = range.start - base;
+    let end = range.end - base;
+    let is_revealed = (range.start + 1..range.end).contains(&cursor)
+        || active_match.is_some_and(|m| overlaps(m, range.clone()));
+    let (glyph, color) = task_glyph_and_color(state, theme);
+    if color != ThemeColor::Inherit {
+        for format in &mut formats[start..end] {
+            format.foreground = color;
+        }
+    }
+    if !is_revealed {
+        formats[start].text = FormatText::Static(glyph);
+        hide(formats, start + 1..end, Visibility::HiddenClosing);
+    }
+    Task {
+        range: range.clone(),
+        state,
+        revealed: is_revealed,
+    }
+}
+
 fn bullet_item(
     range: &Range<usize>,
     base: usize,
@@ -1245,18 +1269,26 @@ fn bullet_item(
     color: ThemeColor,
     formats: &mut [Format],
 ) {
+    if range.is_empty() {
+        return;
+    }
+    let start = range.start - base;
+    let end = range.end - base;
+    if color != ThemeColor::Inherit {
+        for format in &mut formats[start..end] {
+            format.foreground = color;
+        }
+    }
     if (range.start..=range.end).contains(&cursor)
         || active_match.is_some_and(|m| overlaps(m, range.clone()))
     {
         return;
     }
-    let local = range.start - base;
-    formats[local].text = FormatText::Static(match depth {
+    formats[start].text = FormatText::Static(match depth {
         0 => "\u{2022}",
         1 => "\u{25E6}",
         _ => "\u{25AA}",
     });
-    formats[local].foreground = color;
 }
 
 fn apply_theme_style(
@@ -2098,7 +2130,199 @@ mod tests {
         );
         let t3 = t2 + Duration::from_secs(1);
         click(&mut editor, 2, 2, KeyModifiers::ALT, t3);
-        assert_eq!(row_snapshot(&mut editor, 2).0, "\u{2022} [-] Dropped");
+        assert_eq!(
+            row_snapshot(&mut editor, 2),
+            (
+                "\u{2022} [-] Dropped".to_string(),
+                Some(AnsiColor::Red.into())
+            )
+        );
+    }
+
+    #[test]
+    fn revealed_list_bullets_and_checkboxes_keep_state_colors() {
+        use crate::style::Color;
+        use crate::style::RgbColor;
+        use crate::theme::DEFAULT_THEME;
+        use crate::theme::ThemeColor;
+
+        // Unordered bullets keep their bullet color when revealed by cursor
+        // placement (before or after the marker) or by an active search match.
+        let bullets = "- top\n  * nested\n    + deep\n> - quoted\n";
+        let expected_bullet = ThemeColor::Color(AnsiColor::Cyan.into());
+        for (marker_byte, expected_char, row_idx, glyph_idx) in [
+            (0usize, "-", 0usize, 0usize),
+            (bullets.find('*').unwrap(), "*", 1, 2),
+            (bullets.find('+').unwrap(), "+", 2, 4),
+            (bullets.find("- quoted").unwrap(), "-", 3, 2),
+        ] {
+            for cursor in [marker_byte, marker_byte + 1] {
+                let page = layout(bullets, cursor, 40, 10, false);
+                let glyph = &page.rows[row_idx].glyphs[glyph_idx];
+                assert_eq!(glyph.text.as_str(), expected_char);
+                assert_eq!(glyph.foreground, expected_bullet);
+                // The separating space after the bullet stays uncolored.
+                assert_eq!(
+                    page.rows[row_idx].glyphs[glyph_idx + 1].foreground,
+                    ThemeColor::Inherit
+                );
+            }
+        }
+
+        // Active search match over a bullet also keeps its color.
+        let mut cache = crate::markdown::SyntaxCache::default();
+        let bullet_idx = crate::markdown::parse(bullets, &mut cache);
+        let matched = bullet_idx.formats(bullets, 0..bullets.len(), bullets.len(), Some(&(0..1)));
+        assert!(matches!(matched.formats[0].text, super::FormatText::Source));
+        assert_eq!(matched.formats[0].foreground, expected_bullet);
+
+        // Task checkboxes keep their state color on all three characters
+        // (`[`, state char, `]`) when revealed by cursor or search match, on
+        // both bullet and ordered lists.
+        let tasks = "- [ ] open\n- [\t] tab\n- [x] done\n- [X] upper\n- [~] tilde\n- [/] slash\n- \
+                     [-] drop\n1. [x] ordered\n";
+        let cases = [
+            (
+                tasks.find("[ ]").unwrap(),
+                "[ ]",
+                ThemeColor::Color(AnsiColor::Cyan.into()),
+            ),
+            (
+                tasks.find("[\t]").unwrap(),
+                "[\t]",
+                ThemeColor::Color(AnsiColor::Cyan.into()),
+            ),
+            (
+                tasks.find("[x]").unwrap(),
+                "[x]",
+                ThemeColor::Color(AnsiColor::Green.into()),
+            ),
+            (
+                tasks.find("[X]").unwrap(),
+                "[X]",
+                ThemeColor::Color(AnsiColor::Green.into()),
+            ),
+            (
+                tasks.find("[~]").unwrap(),
+                "[~]",
+                ThemeColor::Color(AnsiColor::Yellow.into()),
+            ),
+            (
+                tasks.find("[/]").unwrap(),
+                "[/]",
+                ThemeColor::Color(AnsiColor::Yellow.into()),
+            ),
+            (
+                tasks.find("[-]").unwrap(),
+                "[-]",
+                ThemeColor::Color(AnsiColor::Red.into()),
+            ),
+            (
+                tasks.rfind("[x]").unwrap(),
+                "[x]",
+                ThemeColor::Color(AnsiColor::Green.into()),
+            ),
+        ];
+        let task_idx = crate::markdown::parse(tasks, &mut cache);
+        for (row_idx, (start, token, expected_color)) in cases.into_iter().enumerate() {
+            for cursor in [start + 1, start + 2] {
+                let md = task_idx.formats(tasks, 0..tasks.len(), cursor, None);
+                for offset in start..start + 3 {
+                    let fmt = md.formats[offset];
+                    assert!(
+                        !fmt.is_hidden(),
+                        "byte {offset} of {token:?} should be visible"
+                    );
+                    assert!(matches!(fmt.text, super::FormatText::Source));
+                    assert_eq!(
+                        fmt.foreground, expected_color,
+                        "byte {offset} of {token:?} at cursor {cursor}"
+                    );
+                }
+                assert_eq!(md.formats[start - 1].foreground, ThemeColor::Inherit);
+                assert_eq!(md.formats[start + 3].foreground, ThemeColor::Inherit);
+
+                // Verify laid-out glyphs carry the same color on `[`, state,
+                // `]`.
+                let page = layout(tasks, cursor, 40, 12, false);
+                let checkbox_glyphs: Vec<_> = page.rows[row_idx]
+                    .glyphs
+                    .iter()
+                    .filter(|g| (start..start + 3).contains(&g.offset))
+                    .collect();
+                assert_eq!(checkbox_glyphs.len(), 3, "{token:?} at cursor {cursor}");
+                for g in checkbox_glyphs {
+                    assert_eq!(g.foreground, expected_color, "{token:?} glyph {:?}", g.text);
+                }
+            }
+
+            // Active search match overlapping the checkbox reveals and colors
+            // all three bytes.
+            let matched_task = task_idx.formats(
+                tasks,
+                0..tasks.len(),
+                tasks.len(),
+                Some(&(start + 1..start + 2)),
+            );
+            for offset in start..start + 3 {
+                let fmt = matched_task.formats[offset];
+                assert!(!fmt.is_hidden());
+                assert!(matches!(fmt.text, super::FormatText::Source));
+                assert_eq!(fmt.foreground, expected_color);
+            }
+        }
+
+        // Custom theme colors (including explicit terminal default resets)
+        // apply identically when revealed and when collapsed.
+        let mut custom = DEFAULT_THEME.clone();
+        let bullet_rgb = ThemeColor::Color(Color::Rgb(RgbColor(0x11, 0x22, 0x33)));
+        let checked_rgb = ThemeColor::Color(Color::Rgb(RgbColor(0x44, 0x55, 0x66)));
+        custom.markdown.bullet = bullet_rgb;
+        custom.markdown.task_checked = checked_rgb;
+        custom.markdown.task_unchecked = ThemeColor::Default;
+
+        let sample = "- [x] Done\n- [ ] Open\n";
+        let sample_idx = crate::markdown::parse(sample, &mut cache);
+        let revealed_bullet = sample_idx.formats_for_selection_with_theme(
+            sample,
+            0..sample.len(),
+            0,
+            0,
+            None,
+            false,
+            &custom,
+        );
+        assert_eq!(revealed_bullet.formats[0].foreground, bullet_rgb);
+
+        let revealed_checked = sample_idx.formats_for_selection_with_theme(
+            sample,
+            0..sample.len(),
+            3,
+            3,
+            None,
+            false,
+            &custom,
+        );
+        for offset in 2..5 {
+            assert_eq!(revealed_checked.formats[offset].foreground, checked_rgb);
+        }
+
+        let open_start = sample.find("[ ]").unwrap();
+        let revealed_unchecked = sample_idx.formats_for_selection_with_theme(
+            sample,
+            0..sample.len(),
+            open_start + 1,
+            open_start + 1,
+            None,
+            false,
+            &custom,
+        );
+        for offset in open_start..open_start + 3 {
+            assert_eq!(
+                revealed_unchecked.formats[offset].foreground,
+                ThemeColor::Default
+            );
+        }
     }
 
     #[test]
