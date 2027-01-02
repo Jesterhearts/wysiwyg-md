@@ -1943,4 +1943,90 @@ mod tests {
             "<div>\n  hi\n</div>"
         );
     }
+
+    #[test]
+    fn table_cell_at_offset_handles_rows_delimiters_extra_empty_and_escaped_cells() {
+        let src = "| Col A | Col B |\r\n| :--- | :---: |\r\n| foo bar | **baz** |\r\n|   || extra \
+                   \\| cell |   \r\n| short |\r\n";
+        let tree = DocumentTree::from_str(src, Options::extended());
+        let table = tree.root().child(0).unwrap();
+        assert_eq!(table.kind(), SyntaxKind::Table);
+
+        let cell_content = |offset: usize| -> Option<&str> {
+            let from_leaf = tree.node_at_offset(offset).table_cell_at_offset(offset);
+            let from_table = table.table_cell_at_offset(offset);
+            assert_eq!(from_leaf, from_table, "mismatch at offset {offset}");
+            from_leaf.map(|c| c.content.slice(src))
+        };
+
+        // Opening pipe and trailing past closing pipe are outside cells.
+        assert_eq!(cell_content(0), None);
+        let header_end = src.find("\r\n").unwrap();
+        assert_eq!(cell_content(header_end), None);
+
+        // Header cells (including padding and closing pipe boundary).
+        assert_eq!(cell_content(1), Some("Col A"));
+        assert_eq!(cell_content(src.find("Col A").unwrap()), Some("Col A"));
+        assert_eq!(cell_content(src.find("| Col B").unwrap()), Some("Col A"));
+        assert_eq!(cell_content(src.find("Col B").unwrap()), Some("Col B"));
+        assert_eq!(cell_content(header_end - 1), Some("Col B"));
+
+        // Delimiter row cells.
+        assert_eq!(cell_content(src.find(":---").unwrap()), Some(":---"));
+        assert_eq!(cell_content(src.find(":---:").unwrap()), Some(":---:"));
+
+        // Body row cells.
+        assert_eq!(cell_content(src.find("foo").unwrap()), Some("foo bar"));
+        assert_eq!(cell_content(src.find("bar").unwrap()), Some("foo bar"));
+        assert_eq!(cell_content(src.find("baz").unwrap()), Some("**baz**"));
+
+        // Whitespace-only cell, zero-width empty cell, and extra cell beyond
+        // header column count (with an escaped pipe inside and trailing spaces
+        // after the closing pipe).
+        let empty_row = src.find("|   ||").unwrap();
+        assert_eq!(cell_content(empty_row), None);
+        assert_eq!(cell_content(empty_row + 1), Some(""));
+        assert_eq!(cell_content(empty_row + 4), Some(""));
+        assert_eq!(cell_content(empty_row + 5), Some(""));
+        let extra = src.find("extra").unwrap();
+        assert_eq!(cell_content(extra), Some(r"extra \| cell"));
+        assert_eq!(
+            cell_content(src.find(r"\|").unwrap()),
+            Some(r"extra \| cell")
+        );
+        let trailing_spaces = src.find("|   \r\n").unwrap() + 1;
+        assert_eq!(cell_content(trailing_spaces), None);
+
+        // Short row with fewer columns than header.
+        assert_eq!(cell_content(src.find("short").unwrap()), Some("short"));
+
+        // Table without outer pipes and single-column table.
+        let unpiped = "A | B\n--- | ---\nalpha | beta";
+        let unpiped_tree = DocumentTree::from_str(unpiped, Options::extended());
+        assert_eq!(
+            unpiped_tree
+                .node_at_offset(0)
+                .table_cell_at_offset(0)
+                .map(|c| c.content.slice(unpiped)),
+            Some("A")
+        );
+        assert_eq!(
+            unpiped_tree
+                .node_at_offset(unpiped.len())
+                .table_cell_at_offset(unpiped.len())
+                .map(|c| c.content.slice(unpiped)),
+            Some("beta")
+        );
+
+        let single_col = "| Only |\n| --- |\n||";
+        let single_tree = DocumentTree::from_str(single_col, Options::extended());
+        let empty_pos = single_col.rfind('|').unwrap();
+        let empty_cell = single_tree
+            .node_at_offset(empty_pos)
+            .table_cell_at_offset(empty_pos)
+            .unwrap();
+        assert!(empty_cell.content.is_empty());
+        assert_eq!(empty_cell.range.start(), empty_pos);
+        assert_eq!(empty_cell.range.end(), empty_pos);
+    }
 }

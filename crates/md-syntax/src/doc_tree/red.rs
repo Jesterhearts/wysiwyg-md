@@ -973,6 +973,65 @@ impl SyntaxNode {
         })
     }
 
+    /// Returns absolute source spans for the table cell covering `offset` when
+    /// this node is a `Table` or `TableRow`.
+    ///
+    /// Matches across each cell's closed range `[cell.range.start(),
+    /// cell.range.end()]`. On a `TableRow`, stored GFM cells are searched in
+    /// `O(log C)` without reading the source, falling back to scanning the row
+    /// text only for extra cells beyond the header column count. On a `Table`,
+    /// checks both the delimiter row and any child row touching `offset`.
+    pub fn table_cell_at_offset(
+        &self,
+        offset: usize,
+    ) -> Option<TableCellView> {
+        let base = self.inner.base;
+        let end = base + self.inner.green.byte_len;
+        if offset < base || offset > end {
+            return None;
+        }
+        match &self.inner.green.kind {
+            GreenKind::TableRow { cells, .. } => {
+                let rel = offset - base;
+                let idx = cells.partition_point(|c| c.range.end() < rel);
+                if let Some(c) = cells.get(idx)
+                    && c.range.start() <= rel
+                    && rel <= c.range.end()
+                {
+                    return Some(TableCellView {
+                        range: c.range.offset_by(base),
+                        content: c.content.offset_by(base),
+                    });
+                }
+                if cells.last().is_some_and(|last| rel > last.range.end()) {
+                    let row_text = self.inner.ctx.source.slice_range(TextRange::new(base, end));
+                    let cell = crate::block::find_cell_in_row(&row_text, rel)?;
+                    return Some(TableCellView {
+                        range: cell.range.offset_by(base),
+                        content: cell.content.offset_by(base),
+                    });
+                }
+                None
+            }
+            GreenKind::Table(table) => {
+                let delim = table.delimiter_range.offset_by(base);
+                if delim.start() <= offset && offset <= delim.end() {
+                    let delim_text = self.inner.ctx.source.slice_range(delim);
+                    let cell = crate::block::find_cell_in_row(&delim_text, offset - delim.start())?;
+                    return Some(TableCellView {
+                        range: cell.range.offset_by(delim.start()),
+                        content: cell.content.offset_by(delim.start()),
+                    });
+                }
+                let (idx, row_base, row_green) =
+                    child_touching_best(&table.rows, base, self.inner.green.byte_len, offset)?;
+                self.make_child(idx, row_base, row_green)
+                    .table_cell_at_offset(offset)
+            }
+            _ => None,
+        }
+    }
+
     /// Returns footnote-definition metadata with absolute spans when this node
     /// is a `FootnoteDefinition`.
     pub fn footnote_def_info(&self) -> Option<FootnoteDefInfo> {

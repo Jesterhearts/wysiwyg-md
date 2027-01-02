@@ -32,6 +32,7 @@ use crate::selection::DragAction;
 use crate::selection::DragMode;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
+use crate::selection::TripleClickTarget;
 use crate::sidebar;
 use crate::terminal::event::Event;
 use crate::terminal::event::KeyCode;
@@ -1684,13 +1685,17 @@ impl Editor {
                     .flatten();
                 let window_bounds = (m.kind == MouseEventKind::Down(MouseButton::Left))
                     .then_some(page.start..page.start + page.source.len());
-                let triple_click_bounds =
-                    self.clicks.triple_click_offset(m, now).and_then(|offset| {
-                        crate::markdown::list_item_selection_bounds_at(
-                            self.tabs[active].document.tree(),
-                            offset,
-                        )
-                    });
+                let triple_click = self.clicks.triple_click_offset(m, now).and_then(|offset| {
+                    let tree = self.tabs[active].document.tree();
+                    if let Some(range) =
+                        crate::markdown::table_cell_selection_range_at(tree, offset)
+                    {
+                        Some(TripleClickTarget::Exact(range))
+                    } else {
+                        crate::markdown::list_item_selection_bounds_at(tree, offset)
+                            .map(TripleClickTarget::Bounds)
+                    }
+                });
                 let hit_end = body_row
                     .and_then(|row| page.hit_end(m.column, row, top, height))
                     .map(|(row_idx, offset)| {
@@ -1739,7 +1744,7 @@ impl Editor {
                     ClickTargets {
                         image_range: select_image_range,
                         word_range,
-                        triple_click_bounds,
+                        triple_click,
                         reveal_match,
                         window_bounds,
                         anchor_end: hit_end,
@@ -4866,6 +4871,149 @@ mod tests {
         );
         triple_click(&mut loose_ed, 0, 1, now);
         assert_eq!(&loose[loose_ed.tabs[0].selection.range()], "\n");
+    }
+
+    #[test]
+    fn triple_clicking_in_table_cells_selects_cell_content_not_full_table() {
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+
+        let triple_click =
+            |editor: &mut super::Editor, column: u16, row: u16, width: u16, start: Instant| {
+                for step in 0..3 {
+                    let t = start + Duration::from_millis(step * 100);
+                    for kind in [
+                        MouseEventKind::Down(MouseButton::Left),
+                        MouseEventKind::Up(MouseButton::Left),
+                    ] {
+                        editor.send(
+                            Event::Mouse(MouseEvent {
+                                kind,
+                                column,
+                                row,
+                                modifiers: KeyModifiers::NONE,
+                            }),
+                            width,
+                            20,
+                            t,
+                        );
+                    }
+                }
+            };
+
+        let now = Instant::now();
+
+        // 1. Standard table: header, body with inline Markdown that reveals and
+        //    shifts columns on click 1, escaped pipe, and delimiter cell.
+        let table = "| Header One | Header Two |\n| :--- | ---: |\n| **bold** and `code` | a \\| \
+                     b |\n|   ||";
+        let mut ed = super::Editor::new(
+            vec![Tab::new("table.md".into(), Document::new(table.into()))],
+            false,
+        );
+        // Header cell 0 ("Header One") at row 0, col 2.
+        triple_click(&mut ed, 2, 0, 80, now);
+        assert_eq!(&table[ed.tabs[0].selection.range()], "Header One");
+
+        // Delimiter cell 0 (":---") at row 1, col 2.
+        triple_click(&mut ed, 2, 1, 80, now + Duration::from_millis(600));
+        assert_eq!(&table[ed.tabs[0].selection.range()], ":---");
+
+        // Body row 0, cell 0 ("**bold** and `code`") at row 2, col 3.
+        triple_click(&mut ed, 3, 2, 80, now + Duration::from_millis(1200));
+        assert_eq!(&table[ed.tabs[0].selection.range()], "**bold** and `code`");
+
+        // Body row 0, right-aligned cell 1 ("a \| b"): click on leading visual
+        // padding inside column 1 (rendered width of col 0 is 15 -> divider at
+        // col 16 -> col 1 starts at x=17).
+        triple_click(&mut ed, 18, 2, 80, now + Duration::from_millis(1800));
+        assert_eq!(&table[ed.tabs[0].selection.range()], r"a \| b");
+
+        // Body row 1 (after decorative row separator at row 3 -> visual row 4):
+        // whitespace-only cell 0 and zero-width empty cell 1 must stay empty
+        // inside the clicked cell rather than selecting the full table.
+        triple_click(&mut ed, 2, 4, 80, now + Duration::from_millis(2400));
+        let empty_start = table.rfind("|   ||").unwrap() + 1;
+        assert_eq!(ed.tabs[0].selection.range(), empty_start..empty_start);
+
+        triple_click(&mut ed, 17, 4, 80, now + Duration::from_millis(3000));
+        let zero_cell = table.rfind('|').unwrap();
+        assert_eq!(ed.tabs[0].selection.range(), zero_cell..zero_cell);
+
+        // 2. Wrapped multi-line cell and unpadded cell visual padding.
+        let wrapped =
+            "| ID | Notes |\n| --- | --- |\n|1|alpha beta gamma|\n| 2 | line 1<br>line 2 |";
+        let mut wrap_ed = super::Editor::new(
+            vec![Tab::new("wrap.md".into(), Document::new(wrapped.into()))],
+            false,
+        );
+        // At width 16: row 2 is `┃1  ┃alpha    ┃`, row 3 is `┃   ┃beta     ┃`.
+        // Clicking the blank continuation row under `1` selects "1", and
+        // clicking `beta` on row 3 selects "alpha beta gamma".
+        triple_click(&mut wrap_ed, 2, 3, 16, now);
+        assert_eq!(&wrapped[wrap_ed.tabs[0].selection.range()], "1");
+        triple_click(&mut wrap_ed, 6, 3, 16, now + Duration::from_millis(600));
+        assert_eq!(
+            &wrapped[wrap_ed.tabs[0].selection.range()],
+            "alpha beta gamma"
+        );
+        // Clicking the visual right padding of unpadded `|1|` on row 2 also
+        // selects "1".
+        triple_click(&mut wrap_ed, 3, 2, 16, now + Duration::from_millis(1200));
+        assert_eq!(&wrapped[wrap_ed.tabs[0].selection.range()], "1");
+        // Row 5 is separator, row 6 is `line 1`, row 7 is `line 2` (`<br>`).
+        triple_click(&mut wrap_ed, 6, 7, 16, now + Duration::from_millis(1800));
+        assert_eq!(
+            &wrapped[wrap_ed.tabs[0].selection.range()],
+            "line 1<br>line 2"
+        );
+
+        // 3. Table with extra cell beyond header column count and table without
+        //    outer pipes.
+        let extra = "A | B\n--- | ---\nfirst | second | extra cell";
+        let mut extra_ed = super::Editor::new(
+            vec![Tab::new("extra.md".into(), Document::new(extra.into()))],
+            false,
+        );
+        // Row 2 renders `first┃second┃extra cell` (cols 0..5, 6..12, 13..23).
+        triple_click(&mut extra_ed, 1, 2, 80, now);
+        assert_eq!(&extra[extra_ed.tabs[0].selection.range()], "first");
+        triple_click(&mut extra_ed, 15, 2, 80, now + Duration::from_millis(600));
+        assert_eq!(&extra[extra_ed.tabs[0].selection.range()], "extra cell");
+
+        // 4. Table inside a list item: triple-clicking a cell selects the cell,
+        //    while triple-clicking the list marker selects that list item.
+        let list_table = "- | A | B |\n  | --- | --- |\n  | one | two |\n- next";
+        let mut list_ed = super::Editor::new(
+            vec![Tab::new(
+                "list_table.md".into(),
+                Document::new(list_table.into()),
+            )],
+            false,
+        );
+        let one_col = list_table.lines().nth(2).unwrap().find("one").unwrap() as u16;
+        triple_click(&mut list_ed, one_col, 2, 80, now);
+        assert_eq!(&list_table[list_ed.tabs[0].selection.range()], "one");
+        triple_click(&mut list_ed, 0, 0, 80, now + Duration::from_millis(600));
+        assert_eq!(
+            &list_table[list_ed.tabs[0].selection.range()],
+            "- | A | B |\n  | --- | --- |\n  | one | two |"
+        );
+
+        // 5. Table inside a blockquote selects only the clicked cell.
+        let quote_table = "> | A | B |\n> | --- | --- |\n> | alpha | beta |";
+        let mut quote_ed = super::Editor::new(
+            vec![Tab::new(
+                "quote_table.md".into(),
+                Document::new(quote_table.into()),
+            )],
+            false,
+        );
+        let beta_col = quote_table.lines().nth(2).unwrap().find("beta").unwrap() as u16;
+        triple_click(&mut quote_ed, beta_col, 2, 80, now);
+        assert_eq!(&quote_table[quote_ed.tabs[0].selection.range()], "beta");
     }
 
     #[test]

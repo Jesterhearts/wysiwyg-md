@@ -52,6 +52,7 @@ pub use query::image_at;
 pub use query::rendered_word_range;
 pub use query::resolve_hidden_selection;
 pub use query::table_at;
+pub use query::table_cell_selection_range_at;
 pub use query::viewport_markdown;
 pub use syntax::SyntaxCache;
 

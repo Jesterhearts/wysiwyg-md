@@ -58,6 +58,7 @@ pub use line_chain::ListContainerPrefix;
 pub use line_chain::ListIndentGuide;
 pub use line_chain::PendingEmptyListItem;
 use table::count_row_cells;
+pub(crate) use table::find_cell_in_row;
 pub(crate) use table::parse_delimiter_row;
 use table::try_parse_table_row;
 

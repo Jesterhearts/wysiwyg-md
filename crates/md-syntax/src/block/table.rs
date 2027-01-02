@@ -216,3 +216,42 @@ fn is_escaped_pipe(
     // backslash unescaping, so any pipe immediately preceded by `\` is escaped.
     pipe_idx > 0 && bytes[pipe_idx - 1] == b'\\'
 }
+
+/// Locates the GFM table cell covering `rel_offset` within a single table row
+/// or delimiter row slice, including any extra cells beyond the header column
+/// count.
+///
+/// Matches across each cell's closed range `[cell.range.start(),
+/// cell.range.end()]` and returns `None` when `rel_offset` lies outside the
+/// row's outer pipe bounds or the line has no cells.
+pub(crate) fn find_cell_in_row(
+    rest: &str,
+    rel_offset: usize,
+) -> Option<GreenTableCell> {
+    let bounds = find_row_bounds(rest);
+    if rel_offset < bounds.start || rel_offset > bounds.end {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut cell_start = bounds.start;
+    let mut had_pipe = false;
+    let mut i = bounds.start;
+    while i < bounds.end {
+        if bytes[i] == b'|' && !is_escaped_pipe(bytes, i) {
+            if rel_offset <= i {
+                return Some(make_cell(rest, cell_start, i));
+            }
+            had_pipe = true;
+            cell_start = i + 1;
+        }
+        i += 1;
+    }
+    if (cell_start < bounds.end
+        || had_pipe
+        || (bounds.had_leading_pipe && bounds.had_trailing_pipe))
+        && rel_offset >= cell_start
+    {
+        return Some(make_cell(rest, cell_start, bounds.end));
+    }
+    None
+}

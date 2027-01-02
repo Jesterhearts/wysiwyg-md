@@ -91,11 +91,21 @@ pub struct Selection {
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TripleClickTarget {
+    /// Restrict paragraph selection to these byte bounds (for example, a list
+    /// item's clicked leaf block).
+    Bounds(Range<usize>),
+    /// Select this exact byte range without expanding to a paragraph (for
+    /// example, a table cell's content, including empty cells).
+    Exact(Range<usize>),
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ClickTargets {
     pub image_range: Option<Range<usize>>,
     pub word_range: Option<Range<usize>>,
-    pub triple_click_bounds: Option<Range<usize>>,
+    pub triple_click: Option<TripleClickTarget>,
     pub reveal_match: Option<Range<usize>>,
     pub window_bounds: Option<Range<usize>>,
     pub anchor_end: Option<usize>,
@@ -341,8 +351,7 @@ impl Selection {
                         return None;
                     }
                     ClickKind::Double => {
-                        let range =
-                            paragraph_in_bounds(text, click.offset, targets.triple_click_bounds);
+                        let range = resolve_triple_click(text, click.offset, targets.triple_click);
                         *self = Self {
                             anchor: range.start,
                             ..Self::at(range.end)
@@ -685,6 +694,25 @@ fn word(
     snap_range_to_graphemes(text, range)
 }
 
+fn resolve_triple_click(
+    text: &str,
+    offset: usize,
+    target: Option<TripleClickTarget>,
+) -> Range<usize> {
+    match target {
+        Some(TripleClickTarget::Exact(range))
+            if range.start <= range.end
+                && range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end) =>
+        {
+            range
+        }
+        Some(TripleClickTarget::Bounds(bounds)) => paragraph_in_bounds(text, offset, Some(bounds)),
+        _ => paragraph(text, offset),
+    }
+}
+
 fn paragraph_in_bounds(
     text: &str,
     offset: usize,
@@ -756,6 +784,50 @@ mod tests {
             let end = terminated.len();
             assert_eq!(paragraph(&terminated, end), end..end);
         }
+    }
+
+    #[test]
+    fn resolve_triple_click_respects_exact_ranges_including_empty_cells() {
+        use super::TripleClickTarget;
+        use super::resolve_triple_click;
+
+        let text = "| a |   |\n|---|---|\n| 1 | 2 |";
+        let a = text.find('a').unwrap();
+        assert_eq!(
+            resolve_triple_click(text, a, Some(TripleClickTarget::Exact(a..a + 1))),
+            a..a + 1
+        );
+        // An empty exact target stays empty instead of falling back to the full
+        // table paragraph.
+        let empty_pos = text.find("   ").unwrap();
+        assert_eq!(
+            resolve_triple_click(
+                text,
+                empty_pos,
+                Some(TripleClickTarget::Exact(empty_pos..empty_pos))
+            ),
+            empty_pos..empty_pos
+        );
+        // An out-of-bounds or inverted exact target falls back safely.
+        assert_eq!(
+            resolve_triple_click(
+                text,
+                a,
+                Some(TripleClickTarget::Exact(std::ops::Range {
+                    start: 5,
+                    end: 2
+                }))
+            ),
+            0..text.len()
+        );
+        assert_eq!(
+            resolve_triple_click(
+                text,
+                a,
+                Some(TripleClickTarget::Exact(text.len()..text.len() + 1))
+            ),
+            0..text.len()
+        );
     }
 
     use std::time::Duration;

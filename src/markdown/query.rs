@@ -300,6 +300,28 @@ pub fn table_at(
     offset..offset
 }
 
+/// Returns the byte range to select when triple-clicking at `offset` inside a
+/// Markdown table cell.
+///
+/// Returns the trimmed cell content range for non-empty cells, an empty range
+/// at `offset` for empty or whitespace-only cells (so triple-clicking an empty
+/// cell does not fall back to selecting the whole table), and `None` when
+/// `offset` is not inside a table cell.
+pub fn table_cell_selection_range_at(
+    tree: &DocumentTree,
+    offset: usize,
+) -> Option<Range<usize>> {
+    if offset > tree.doc_len() || !tree.root().content_flags().contains(ContentFlags::TABLE) {
+        return None;
+    }
+    let cell = tree.node_at_offset(offset).table_cell_at_offset(offset)?;
+    if cell.content.is_empty() {
+        Some(offset..offset)
+    } else {
+        Some(cell.content.start()..cell.content.end())
+    }
+}
+
 pub fn image_at(
     tree: &DocumentTree,
     offset: usize,
@@ -1644,5 +1666,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn table_cell_selection_range_covers_cells_containers_and_non_tables() {
+        fn slice_at(
+            text: &str,
+            offset: usize,
+        ) -> Option<&str> {
+            let tree = crate::markdown::test_tree(text);
+            table_cell_selection_range_at(&tree, offset).map(|r| &text[r])
+        }
+
+        // Standard table with empty cell, NBSP-only cell, and extra cell.
+        let doc = "| H1 | H2 |\n| --- | --- |\n| one two |   |\n| \u{00A0} | x | extra |";
+        assert_eq!(slice_at(doc, 0), None);
+        assert_eq!(slice_at(doc, doc.find("H1").unwrap()), Some("H1"));
+        assert_eq!(slice_at(doc, doc.find("one").unwrap()), Some("one two"));
+        let empty = doc.find("|   |").unwrap() + 1;
+        assert_eq!(
+            table_cell_selection_range_at(&crate::markdown::test_tree(doc), empty),
+            Some(empty..empty)
+        );
+        assert_eq!(
+            slice_at(doc, doc.find('\u{00A0}').unwrap()),
+            Some("\u{00A0}")
+        );
+        assert_eq!(slice_at(doc, doc.find("extra").unwrap()), Some("extra"));
+
+        // Table inside a list item, blockquote, and footnote definition.
+        let in_list = "- | A | B |\n  | --- | --- |\n  | cell 1 | cell 2 |\n- next";
+        assert_eq!(slice_at(in_list, 0), None);
+        assert_eq!(
+            slice_at(in_list, in_list.find("cell 1").unwrap()),
+            Some("cell 1")
+        );
+        assert_eq!(
+            slice_at(in_list, in_list.find("cell 2").unwrap()),
+            Some("cell 2")
+        );
+
+        let in_quote = "> | A | B |\n> | --- | --- |\n> | quoted cell | other |";
+        assert_eq!(slice_at(in_quote, 0), None);
+        assert_eq!(
+            slice_at(in_quote, in_quote.find("quoted").unwrap()),
+            Some("quoted cell")
+        );
+
+        let in_fn = "[^1]:\n    | A | B |\n    | --- | --- |\n    | fn cell | other |";
+        assert_eq!(
+            slice_at(in_fn, in_fn.find("fn cell").unwrap()),
+            Some("fn cell")
+        );
+
+        // Pipe tables inside fenced code blocks or frontmatter are not tables.
+        let fenced = "```md\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```";
+        assert_eq!(slice_at(fenced, fenced.find('1').unwrap()), None);
+
+        let frontmatter = "---\ntitle: | a | b |\n---\n| real | cell |\n| --- | --- |";
+        assert_eq!(slice_at(frontmatter, frontmatter.find('a').unwrap()), None);
+        assert_eq!(
+            slice_at(frontmatter, frontmatter.find("real").unwrap()),
+            Some("real")
+        );
     }
 }
