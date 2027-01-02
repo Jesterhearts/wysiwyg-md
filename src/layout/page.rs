@@ -246,6 +246,9 @@ impl Page<'_> {
             }
             return self.image_hits.iter().find(|h| h.range.start == start);
         }
+        if row.preview_only {
+            return None;
+        }
         if let Some(inline) = row
             .inline_images
             .iter()
@@ -321,6 +324,12 @@ impl Page<'_> {
         let Some(row) = self.rows.get(index) else {
             return self.anchor(index.min(self.rows.len().saturating_sub(1)));
         };
+        if row.is_table_separator() {
+            return Anchor {
+                offset: row.end,
+                kind: AnchorKind::TableSeparator,
+            };
+        }
         if row.preview_only {
             let anchor = self.anchor(index);
             let group_row = match anchor.kind {
@@ -387,6 +396,19 @@ impl Page<'_> {
         self.row_for_offset(group_offset)
     }
 
+    /// Finds the decorative table separator row anchored at `offset` (the end
+    /// byte of its preceding body row), falling back to `row_for_offset` when
+    /// the table falls back from reflow or that separator no longer exists.
+    fn table_separator_row(
+        &self,
+        offset: usize,
+    ) -> usize {
+        self.rows
+            .iter()
+            .position(|row| row.is_table_separator() && row.end == offset)
+            .unwrap_or_else(|| self.row_for_offset(offset))
+    }
+
     pub fn resolve(
         &self,
         anchor: Anchor,
@@ -396,6 +418,9 @@ impl Page<'_> {
             AnchorKind::SourceOffset => return self.row_for_offset(anchor.offset),
             AnchorKind::PreviewRow(preview_row) => {
                 return self.preview_row_in_group(anchor.offset, preview_row);
+            }
+            AnchorKind::TableSeparator => {
+                return self.table_separator_row(anchor.offset);
             }
         };
         let group = self
@@ -625,6 +650,9 @@ impl Page<'_> {
     ) -> Option<&Link> {
         // A click in the left or right margin must not activate a link.
         if !self.rows[row].contains_column(column) {
+            return None;
+        }
+        if self.rows[row].preview_only && self.rows[row].block_image.is_none() {
             return None;
         }
         if self.rows[row].table_end_x.is_some()

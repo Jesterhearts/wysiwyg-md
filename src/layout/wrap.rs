@@ -3176,7 +3176,7 @@ mod tests {
         let heading_idx = texts.iter().position(|t| t == "Hi").unwrap();
         let body_idx = texts.iter().position(|t| t == "Body").unwrap();
         let right_idx = texts.iter().position(|t| t == "Right").unwrap();
-        let table_idx = texts.iter().position(|t| t.contains("│A│B│")).unwrap();
+        let table_idx = texts.iter().position(|t| t.contains("┃A┃B┃")).unwrap();
         let after_idx = texts.iter().position(|t| t == "After").unwrap();
 
         // Scaled H1: "Hi" is 2 chars * scale 3 = 6 cells, centered in 40 cols.

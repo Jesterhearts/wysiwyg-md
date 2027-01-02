@@ -687,6 +687,13 @@ fn paint_page_body(
             draw_details_row(screen, area_width, y, row.x, row.width, details, theme);
             continue;
         }
+        if let Some(separator) = &row.table_separator {
+            if row.x < area_width {
+                let avail = usize::from(area_width.saturating_sub(row.x));
+                screen.set_stringn(row.x, y, separator, avail, base);
+            }
+            continue;
+        }
         for glyph in &row.glyphs {
             if glyph.text.is_empty() || glyph.explicit_width.is_some() || glyph.script.is_some() {
                 continue;

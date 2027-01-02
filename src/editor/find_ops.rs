@@ -850,7 +850,7 @@ mod tests {
             now,
         );
         table_editor.send(Event::Paste("alpha".into()), 40, 8, now);
-        // In reflowed "│alpha│beta│", column 3 is 'p' (source offset 4).
+        // In reflowed "┃alpha┃beta┃", column 3 is 'p' (source offset 4).
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),

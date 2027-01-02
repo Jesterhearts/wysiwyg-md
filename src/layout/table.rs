@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -304,6 +305,11 @@ pub(super) fn reflow<'a>(
         active_rows: None,
     };
     let mut border_active_rows = None;
+    let line_count = lines.len();
+    // Build the decorative body-row separator text once per table so large
+    // tables share one allocation across all separator rows instead of
+    // allocating a full glyph vector per row.
+    let separator = (line_count > 3).then(|| build_row_separator(&widths, left, right));
     for (index, line) in lines.into_iter().enumerate() {
         let first = table.rows.len();
         if (line.start..line.cells[0].range.start).contains(&selection.cursor) {
@@ -412,10 +418,10 @@ pub(super) fn reflow<'a>(
                 }
                 row.glyphs.push(Glyph {
                     text: GlyphText::Borrowed(match (index, column) {
-                        (1, 0) => "├",
-                        (1, c) if c + 1 == x => "┤",
-                        (1, _) => "┼",
-                        _ => "│",
+                        (1, 0) => "┣",
+                        (1, c) if c + 1 == x => "┫",
+                        (1, _) => "╋",
+                        _ => "┃",
                     }),
                     x: column,
                     width: 1,
@@ -457,6 +463,12 @@ pub(super) fn reflow<'a>(
             } else if edge_matched && row.break_highlight.is_none() {
                 row.break_highlight = Some((edge_x, BreakHighlight::Matched));
             }
+        }
+        if index >= 2
+            && index + 1 < line_count
+            && let Some((ref text, width)) = separator
+        {
+            table.rows.push(row_separator(text, width, line.end));
         }
     }
     // Prefer rows with matched cell text over repeated pipe borders so a match
@@ -678,7 +690,7 @@ fn delimiter_glyphs(
         let colon = (i == 0 || i + 1 == width) && marker.is_some_and(|g| g.glyph.text == ":");
         (
             Glyph {
-                text: GlyphText::Borrowed(if colon { ":" } else { "─" }),
+                text: GlyphText::Borrowed(if colon { ":" } else { "━" }),
                 x: x + i,
                 width: 1,
                 explicit_width: None,
@@ -696,6 +708,49 @@ fn delimiter_glyphs(
             marker.is_some_and(|g| g.active),
         )
     })
+}
+
+fn build_row_separator(
+    widths: &[u16],
+    left: bool,
+    right: bool,
+) -> (Arc<str>, u16) {
+    let width = u16::from(left)
+        + widths.iter().copied().sum::<u16>()
+        + (widths.len().saturating_sub(1) as u16)
+        + u16::from(right);
+    let mut text = String::with_capacity(usize::from(width) * 3);
+    if left {
+        text.push('┠');
+    }
+    for (col, &col_width) in widths.iter().enumerate() {
+        for _ in 0..col_width {
+            text.push('─');
+        }
+        if col + 1 < widths.len() {
+            text.push('╂');
+        }
+    }
+    if right {
+        text.push('┨');
+    }
+    (Arc::from(text), width)
+}
+
+fn row_separator(
+    separator: &Arc<str>,
+    width: u16,
+    offset: usize,
+) -> Row<'static> {
+    let mut row = Row::new(None, false, 0, 0);
+    // Decorative row dividers have no source line of their own, so mark them
+    // preview-only to keep keyboard vertical navigation and caret placement on
+    // editable table rows.
+    row.preview_only = true;
+    row.end = offset;
+    row.width = width;
+    row.table_separator = Some(Arc::clone(separator));
+    row
 }
 
 fn wrap_at(
@@ -784,6 +839,9 @@ mod tests {
             .rows
             .iter()
             .map(|row| {
+                if let Some(separator) = &row.table_separator {
+                    return separator.to_string();
+                }
                 let mut line = String::new();
                 for g in &row.glyphs {
                     while line.chars().count() < g.x as usize {
@@ -797,12 +855,13 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "│ID │Notes    │",
-                "├───┼─────────┤",
-                "│1  │alpha    │",
-                "│   │beta     │",
-                "│   │gamma    │",
-                "│2  │end      │",
+                "┃ID ┃Notes    ┃",
+                "┣━━━╋━━━━━━━━━┫",
+                "┃1  ┃alpha    ┃",
+                "┃   ┃beta     ┃",
+                "┃   ┃gamma    ┃",
+                "┠───╂─────────┨",
+                "┃2  ┃end      ┃",
                 "",
                 "after",
             ]
@@ -811,7 +870,7 @@ mod tests {
         assert_eq!(page.hit(6, 3, 0, 24), Some((3, beta + 1)));
         let wide = layout(text, beta, 80, 24, false);
         assert_eq!(wide.caret, (2, 11));
-        assert_eq!(wide.rows[2].glyphs[0].text, "│");
+        assert_eq!(wide.rows[2].glyphs[0].text, "┃");
     }
 
     #[test]
@@ -875,7 +934,7 @@ mod tests {
                 .rows
                 .iter()
                 .flat_map(|row| &row.glyphs)
-                .all(|g| g.text != "│")
+                .all(|g| g.text != "┃")
         );
     }
 
@@ -924,7 +983,7 @@ mod tests {
             let borders: Vec<_> = page.rows[2]
                 .glyphs
                 .iter()
-                .filter(|g| g.text == "│")
+                .filter(|g| g.text == "┃")
                 .collect();
             assert_eq!(borders.len(), pipes, "{source}");
             for border in borders {
@@ -1012,12 +1071,14 @@ mod tests {
     fn tall_cells_wrap_independently_before_the_next_record() {
         let text = "|a|b|c|\n|-|-|-|\n|abcdefgh|1234567890|z|\n|d|e|f|";
         let page = layout(text, text.find('9').unwrap(), 16, 24, false);
-        // Four separators leave 11 cells, shared as 4, 4 and 3.
+        // Four separators leave 11 cells, shared as 4, 4 and 3. Row 5 is the
+        // light body-row separator between the wrapped first record and row 6.
         assert_eq!(page.caret, (4, 6));
         assert_eq!(page.rows[3].hit(1), text.find("efgh").unwrap());
         assert_eq!(page.rows[3].hit(6), text.find('5').unwrap());
-        assert_eq!(page.rows[5].hit(1), text.rfind('d').unwrap());
-        assert_eq!(page.rows.len(), 6);
+        assert!(page.rows[5].preview_only);
+        assert_eq!(page.rows[6].hit(1), text.rfind('d').unwrap());
+        assert_eq!(page.rows.len(), 7);
     }
 
     #[test]
@@ -1116,7 +1177,7 @@ mod tests {
             page.rows
                 .iter()
                 .flat_map(|r| &r.glyphs)
-                .any(|g| g.text == "│"),
+                .any(|g| g.text == "┃"),
             "visible cell match should keep reflowed table borders"
         );
 
@@ -1186,7 +1247,7 @@ mod tests {
         assert_eq!(circle_glyph.width, 2);
         assert_eq!(circle_glyph.explicit_width, Some(2));
         let right_border = body.glyphs.last().unwrap();
-        assert_eq!(right_border.text, "│");
+        assert_eq!(right_border.text, "┃");
         assert_eq!(circle_x + 2, right_border.x);
         assert_eq!(page.caret, (2, circle_x));
 
@@ -1214,10 +1275,10 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                "│Col A│Col B│",
-                "├─────┼─────┤",
-                "│Top │Right│",
-                "│Bot │ │",
+                "┃Col A┃Col B┃",
+                "┣━━━━━╋━━━━━┫",
+                "┃Top ┃Right┃",
+                "┃Bot ┃ ┃",
                 "",
                 "end",
             ]
@@ -1241,7 +1302,7 @@ mod tests {
         let tr_page = crate::layout::test_layout(trailing, after_br, 40, 10, false);
         assert_eq!(
             crate::layout::row_texts(&tr_page),
-            vec!["│A│B│", "├─┼─┤", "│X│Y│", "│ │ │", "", "end"]
+            vec!["┃A┃B┃", "┣━╋━┫", "┃X┃Y┃", "┃ ┃ ┃", "", "end"]
         );
         assert_eq!(tr_page.caret, (3, 1));
 
@@ -1254,7 +1315,7 @@ mod tests {
         let ws_page = crate::layout::test_layout(ws_br, ws_br.len(), 10, 10, false);
         assert_eq!(
             crate::layout::row_texts(&ws_page),
-            vec!["│H1 │H2 │", "├───┼───┤", "│ABC│Z │", "│DEF│ │", "", "end"]
+            vec!["┃H1 ┃H2 ┃", "┣━━━╋━━━┫", "┃ABC┃Z ┃", "┃DEF┃ ┃", "", "end"]
         );
 
         let dbl_br = "| H1 | H2 |\n| --- | --- |\n| ABC <br><br>DEF | Z |\n\nend";
@@ -1262,11 +1323,11 @@ mod tests {
         assert_eq!(
             crate::layout::row_texts(&dbl_page),
             vec![
-                "│H1 │H2 │",
-                "├───┼───┤",
-                "│ABC│Z │",
-                "│ │ │",
-                "│DEF│ │",
+                "┃H1 ┃H2 ┃",
+                "┣━━━╋━━━┫",
+                "┃ABC┃Z ┃",
+                "┃ ┃ ┃",
+                "┃DEF┃ ┃",
                 "",
                 "end",
             ]
@@ -1278,7 +1339,344 @@ mod tests {
         let pl_page = crate::layout::test_layout(pipeless, pipeless.len(), 40, 10, false);
         assert_eq!(
             crate::layout::row_texts(&pl_page),
-            vec!["A│B", "─┼─", "L│X", " │ ", "", "end"]
+            vec!["A┃B", "━╋━", "L┃X", " ┃ ", "", "end"]
         );
+    }
+
+    #[test]
+    fn table_separators_match_pipe_geometry_and_row_counts() {
+        let render = |text: &str, width: u16| -> Vec<String> {
+            let page = layout(text, 0, width, 24, false);
+            page.rows
+                .iter()
+                .map(|row| {
+                    if let Some(separator) = &row.table_separator {
+                        return separator.to_string();
+                    }
+                    let mut line = String::new();
+                    for g in &row.glyphs {
+                        while line.chars().count() < g.x as usize {
+                            line.push(' ');
+                        }
+                        line.push_str(&g.text);
+                    }
+                    line
+                })
+                .collect()
+        };
+
+        // Header-only and single-body-row tables emit no light body separator.
+        assert_eq!(render("| A | B |\n| - | - |", 20), vec!["┃A┃B┃", "┣━╋━┫"]);
+        assert_eq!(
+            render("| A | B |\n| - | - |\n| 1 | 2 |", 20),
+            vec!["┃A┃B┃", "┣━╋━┫", "┃1┃2┃"]
+        );
+
+        // Multiple body rows with alignment markers keep `:` on the heavy
+        // header line and separate body rows with light lines.
+        assert_eq!(
+            render(
+                "| L | C | R |\n| :--- | :---: | ---: |\n| a | b | c |\n| d | e | f |\n| g | h | \
+                 i |",
+                40,
+            ),
+            vec![
+                "┃L   ┃  C  ┃   R┃",
+                "┣:━━━╋:━━━:╋━━━:┫",
+                "┃a   ┃  b  ┃   c┃",
+                "┠────╂─────╂────┨",
+                "┃d   ┃  e  ┃   f┃",
+                "┠────╂─────╂────┨",
+                "┃g   ┃  h  ┃   i┃",
+            ]
+        );
+
+        // Pipeless, left-only, right-only, and single-column tables match
+        // their outer border presence on both heavy and light separators.
+        assert_eq!(
+            render("A | B\n- | -\n1 | 2\n3 | 4", 20),
+            vec!["A┃B", "━╋━", "1┃2", "─╂─", "3┃4"]
+        );
+        assert_eq!(
+            render("| A | B\n| - | -\n| 1 | 2\n| 3 | 4", 20),
+            vec!["┃A┃B", "┣━╋━", "┃1┃2", "┠─╂─", "┃3┃4"]
+        );
+        assert_eq!(
+            render("A | B |\n- | - |\n1 | 2 |\n3 | 4 |", 20),
+            vec!["A┃B┃", "━╋━┫", "1┃2┃", "─╂─┨", "3┃4┃"]
+        );
+        assert_eq!(
+            render("| Col |\n| --- |\n| 1 |\n| 2 |", 20),
+            vec!["┃Col┃", "┣━━━┫", "┃1  ┃", "┠───┨", "┃2  ┃"]
+        );
+    }
+
+    #[test]
+    fn table_row_separators_skip_vertical_navigation_and_keep_sidebar_and_mouse_clean() {
+        use std::num::NonZeroU16;
+        use std::time::Instant;
+
+        use crate::config::SidebarConfig;
+        use crate::document::Document;
+        use crate::editor::Editor;
+        use crate::layout::ProseMode;
+        use crate::layout::View;
+        use crate::sidebar;
+        use crate::tabs::Tab;
+        use crate::terminal::event::Event;
+        use crate::terminal::event::MouseButton;
+        use crate::terminal::event::MouseEvent;
+        use crate::terminal::event::MouseEventKind;
+        use crate::theme::Theme;
+
+        let text = "| A | B |\n| --- | --- |\n| [one](https://example.com) | x |\n| two | y |";
+        let link_start = text.find("[one]").unwrap();
+        let one_pos = text.find("one").unwrap();
+        let two_pos = text.find("two").unwrap();
+        let row1_end = text.find("\n| two").unwrap();
+
+        let page = layout(text, one_pos, 40, 24, false);
+        // Row 0: header, Row 1: heavy delimiter, Row 2: body 1,
+        // Row 3: light separator (preview_only), Row 4: body 2.
+        assert!(page.rows[3].preview_only);
+        assert_eq!(page.rows[3].source_line_range, None);
+        assert_eq!(page.row_below(2), Some(4));
+        assert_eq!(page.row_above(4), Some(2));
+        assert_eq!(page.link(2, (3, page.rows[3].hit(2))), None);
+
+        // Down and Up skip directly between body rows over the separator.
+        // With the cursor inside the link, `[` is revealed at column 1 so
+        // `one` starts at column 2 and Down lands on `w` (`two_pos + 1`).
+        let Action::Move(down_offset) = key_action(
+            KeyCode::Down,
+            &page,
+            || text,
+            Selection::at(one_pos),
+            "\n",
+            KeyModifiers::NONE,
+        ) else {
+            panic!("Down should move to the next body row");
+        };
+        assert_eq!(down_offset, two_pos + 1);
+
+        let page_row2 = layout(text, two_pos, 40, 24, false);
+        let Action::Move(up_offset) = key_action(
+            KeyCode::Up,
+            &page_row2,
+            || text,
+            Selection::at(two_pos),
+            "\n",
+            KeyModifiers::NONE,
+        ) else {
+            panic!("Up should move to the previous body row");
+        };
+        assert_eq!(up_offset, one_pos);
+
+        // Selecting across both body rows never marks separator glyphs as
+        // selected.
+        let cross_sel = Selection {
+            anchor: one_pos,
+            cursor: two_pos + 2,
+            drag_reveal: None,
+        };
+        let sel_page = selected_layout(text, cross_sel, 40, 24, false);
+        assert!(sel_page.rows[3].glyphs.iter().all(|g| !g.selected));
+
+        // Clicking the separator row moves the cursor to the end of body row 1
+        // without opening the link on row 1, and dragging across the separator
+        // selects smoothly into body row 2.
+        let now = Instant::now();
+        let mut editor = Editor::new(
+            vec![Tab::new("t.md".into(), Document::new(text.into()))],
+            false,
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.send(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                40,
+                12,
+                now,
+            );
+        }
+        assert_eq!(editor.tabs[0].selection, Selection::at(row1_end));
+
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            12,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 2,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.range(), link_start..row1_end);
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 2,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            12,
+            now,
+        );
+        editor.send(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            }),
+            40,
+            12,
+            now,
+        );
+        assert_eq!(editor.tabs[0].selection.range(), link_start..two_pos + 1);
+
+        // Sidebar leaves line numbers blank on the separator row, and centered
+        // prose mode aligns the separator with the rest of the table.
+        let doc = Document::new(text.into());
+        let sb_layout = sidebar::compute_layout(
+            SidebarConfig {
+                enabled: true,
+                line_numbers: true,
+                diff: false,
+            },
+            sidebar::total_source_lines(&doc.text),
+            50,
+        );
+        let view = View {
+            width: 50,
+            height: 12,
+            kitty: false,
+            explicit_width: false,
+            prose: ProseMode::Centered {
+                wrap_width: NonZeroU16::new(20).unwrap(),
+            },
+        };
+        let empty = std::collections::HashMap::new();
+        let window = view.window_with_state(&doc.text, doc.tree(), two_pos, None, &empty);
+        let centered_page = view.page_with_gutter(
+            &window,
+            doc.tree(),
+            None,
+            Selection::at(two_pos),
+            Default::default(),
+            None,
+            None,
+            None,
+            &Theme::default_ansi(),
+            sb_layout.total_width,
+        );
+        assert_eq!(centered_page.rows[3].x, centered_page.rows[0].x);
+        assert_eq!(centered_page.rows[3].width, centered_page.rows[0].width);
+        let sb_view =
+            sidebar::build_view(sb_layout, &doc.text, two_pos, &centered_page, 0, 12, None);
+        let line_numbers: Vec<_> = sb_view.rows.iter().map(|r| r.line_number).collect();
+        assert_eq!(line_numbers, vec![Some(1), Some(2), Some(3), None, Some(4)]);
+        assert!(!sb_view.rows[3].is_current_line);
+        assert!(sb_view.rows[4].is_current_line);
+    }
+
+    #[test]
+    fn table_separator_wrap_anchor_survives_width_changes_and_fallback() {
+        let text = "| A | Notes |\n| - | ----- |\n| 1 | short |\n| 2 | alpha beta gamma delta \
+                    |\n| 3 | end |";
+        let row2_end = text.find("\n| 3").unwrap();
+
+        // At width 40 every body row fits on one line:
+        // 0: header, 1: heavy rule, 2: body 1, 3: sep 1, 4: body 2, 5: sep 2,
+        // 6: body 3.
+        let wide = layout(text, 0, 40, 24, false);
+        assert!(wide.rows[3].is_table_separator());
+        assert!(wide.rows[5].is_table_separator());
+        assert_eq!(wide.rows[5].end, row2_end);
+        let anchor_from_wide = wide.wrap_anchor(5);
+
+        // At width 14 body row 2 wraps across multiple lines, shifting sep 2
+        // further down from sep 1. Resolving `anchor_from_wide` must still land
+        // on sep 2 rather than inside body row 2.
+        let narrow = layout(text, 0, 14, 24, false);
+        let narrow_sep2 = narrow
+            .rows
+            .iter()
+            .position(|row| row.is_table_separator() && row.end == row2_end)
+            .expect("second separator should exist in narrow reflowed table");
+        assert!(narrow_sep2 > 5);
+        assert_eq!(narrow.resolve(anchor_from_wide), narrow_sep2);
+
+        // Resolving back from narrow to wide restores row 5.
+        let anchor_from_narrow = narrow.wrap_anchor(narrow_sep2);
+        assert_eq!(wide.resolve(anchor_from_narrow), 5);
+
+        // At width 5 the table cannot reflow and falls back to source lines;
+        // resolving the separator anchor lands on the last wrapped row of body
+        // row 2 rather than jumping to the top of the table.
+        let fallback = layout(text, 0, 5, 24, false);
+        assert!(fallback.rows.iter().all(|row| !row.is_table_separator()));
+        let resolved_fallback = fallback.resolve(anchor_from_wide);
+        assert!(resolved_fallback > 0);
+        assert_eq!(fallback.rows[resolved_fallback].end, row2_end);
+
+        // Multiple separator rows in the same table share one string buffer
+        // without allocating per-column glyph arrays, and render onto Screen at
+        // the shifted table column.
+        let sep1 = wide.rows[3].table_separator.as_ref().unwrap();
+        let sep2 = wide.rows[5].table_separator.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(sep1, sep2));
+        assert!(wide.rows[3].glyphs.is_empty());
+        assert!(wide.rows[5].glyphs.is_empty());
+
+        let mut screen = crate::render::Screen::new(0, 0);
+        let mut wire = Vec::new();
+        crate::render::draw_frame_with_options(
+            &mut screen,
+            &mut wire,
+            crate::style::Size::new(40, 10),
+            &wide,
+            0,
+            9,
+            crate::render::Footer::Status(""),
+            &crate::render::TabBar::default(),
+            crate::render::DrawOptions::default(),
+            None,
+        )
+        .unwrap();
+        let screen_row = |y: u16| -> String {
+            (0..40)
+                .map(|x| screen[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(screen_row(0), "┃A┃Notes                 ┃");
+        assert_eq!(screen_row(1), "┣━╋━━━━━━━━━━━━━━━━━━━━━━┫");
+        assert_eq!(screen_row(2), "┃1┃short                 ┃");
+        assert_eq!(screen_row(3), "┠─╂──────────────────────┨");
+        assert_eq!(screen_row(4), "┃2┃alpha beta gamma delta┃");
+        assert_eq!(screen_row(5), "┠─╂──────────────────────┨");
+        assert_eq!(screen_row(6), "┃3┃end                   ┃");
     }
 }

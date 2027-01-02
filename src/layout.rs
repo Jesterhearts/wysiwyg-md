@@ -3,6 +3,7 @@ use std::fmt;
 use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::ops::Range;
+use std::sync::Arc;
 
 use md_syntax::DocumentTree;
 use unicode_width::UnicodeWidthStr;
@@ -299,6 +300,7 @@ pub struct Row<'a> {
     pub break_highlight: Option<(u16, BreakHighlight)>,
     pub block_image: Option<BlockImageRow>,
     pub details_row: Option<DetailsRow>,
+    pub table_separator: Option<Arc<str>>,
     pub inline_images: Vec<InlineImageSpan>,
     pub preview_only: bool,
 }
@@ -351,6 +353,7 @@ impl Row<'_> {
             break_highlight: None,
             block_image: None,
             details_row: None,
+            table_separator: None,
             inline_images: Vec::new(),
             preview_only: false,
         }
@@ -365,6 +368,10 @@ impl Row<'_> {
         column: u16,
     ) -> bool {
         column >= self.x && column < self.end_x()
+    }
+
+    pub(super) fn is_table_separator(&self) -> bool {
+        self.table_separator.is_some()
     }
 
     pub(super) fn shift_x(
@@ -532,6 +539,7 @@ pub(super) enum AnchorKind {
     Row(usize),
     SourceOffset,
     PreviewRow(usize),
+    TableSeparator,
 }
 
 impl Default for AnchorKind {
@@ -1027,6 +1035,12 @@ pub(crate) fn test_preview(
 pub(crate) fn row_texts(page: &Page<'_>) -> Vec<String> {
     page.rows
         .iter()
-        .map(|row| row.glyphs.iter().map(|g| g.text).collect())
+        .map(|row| {
+            if let Some(separator) = &row.table_separator {
+                separator.to_string()
+            } else {
+                row.glyphs.iter().map(|g| g.text).collect()
+            }
+        })
         .collect()
 }

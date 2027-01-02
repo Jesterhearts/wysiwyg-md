@@ -983,7 +983,7 @@ mod tests {
         let after_tbs = editor.tabs[0].document.source().to_owned();
         assert_eq!(after_tbs, "A|B\n-|-\nx&#92;|ok");
         let page = crate::layout::test_layout(&after_tbs, 0, 80, 10, false);
-        let borders = page.rows[2].glyphs.iter().filter(|g| g.text == "│").count();
+        let borders = page.rows[2].glyphs.iter().filter(|g| g.text == "┃").count();
         assert_eq!(borders, 1);
         let tbs_tree =
             md_syntax::DocumentTree::from_str(&after_tbs, crate::markdown::md_syntax_options());
