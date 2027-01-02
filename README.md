@@ -8,10 +8,11 @@ Yet another TUI Markdown editor. What makes this one any different?
   sized and positioned rather than as simple colored elements.
 - Images render inline using the kitty image protocols, allowing for rich document presentation.
 
-> [!NOTE] This targets modern terminal emulators such as term41, Kitty, and Ghostty for rich
-> presentation and requires modern input protocols (Kitty keyboard, SGR mouse, bracketed paste, and
-> in-band resize). Use `--plain` to disable rich presentation on compatible emulators; other
-> emulators should use another program.
+> [!NOTE]
+> This targets modern terminal emulators such as term41, Kitty, and Ghostty for rich presentation
+> and requires modern input protocols (Kitty keyboard, SGR mouse, bracketed paste, and in-band
+> resize). Use `--plain` to disable rich presentation on compatible emulators; other emulators
+> should use another program.
 
 <details>
 
