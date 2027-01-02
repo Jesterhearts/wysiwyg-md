@@ -9,6 +9,7 @@ use md_syntax::LineContainerKind;
 use md_syntax::LineListItem;
 use md_syntax::ListKind;
 use md_syntax::TextRange;
+use md_syntax::parse_list_marker;
 use md_syntax::rebase_list_item;
 use md_syntax::text::advance_columns;
 use md_syntax::text::consume_indent;
@@ -270,8 +271,7 @@ fn enter_on_started_list_item(
     if context == BlockContext::FencedCodeOpening {
         return active_quote_enter(chain, cursor, newline);
     }
-    let next_prefix = chain.next_list_item_prefix.as_deref()?;
-    Some(insert_continuation(cursor, newline, next_prefix))
+    insert_next_list_item(chain, cursor, line_start, line, newline)
 }
 
 fn active_quote_enter(
@@ -351,6 +351,39 @@ fn enclosing_list_continuation(
     let content_start = quote_end + trimmed_start;
     if cursor < content_start || cursor <= quote_end {
         return None;
+    }
+    insert_next_list_item(chain, cursor, line_start, line, newline)
+}
+
+fn leading_list_marker_offset(tail: &str) -> Option<usize> {
+    let parsed = parse_list_marker(tail, 0, None)?;
+    if thematic_break_marker(&tail[parsed.indent_bytes..]).is_some() {
+        return None;
+    }
+    Some(parsed.indent_bytes)
+}
+
+fn insert_next_list_item(
+    chain: &LineContainerChain,
+    cursor: usize,
+    line_start: usize,
+    line: &str,
+    newline: &str,
+) -> Option<EditOp> {
+    let tail = &line[cursor.saturating_sub(line_start).min(line.len())..];
+    if let Some(marker_rel) = leading_list_marker_offset(tail) {
+        let before_marker = chain
+            .list_item_container_prefix
+            .as_ref()?
+            .before_marker
+            .as_str();
+        let inserted = format!("{newline}{before_marker}");
+        let next_cursor = cursor + inserted.len();
+        return Some(EditOp::single(
+            cursor..cursor + marker_rel,
+            inserted,
+            Selection::at(next_cursor),
+        ));
     }
     let next_prefix = chain.next_list_item_prefix.as_deref()?;
     Some(insert_continuation(cursor, newline, next_prefix))
@@ -3481,6 +3514,236 @@ mod tests {
         assert_eq!(
             switch_ed.tabs[0].document.source(),
             "1. first\n2. second\n3. "
+        );
+    }
+
+    #[test]
+    fn smart_enter_before_inline_list_item_promotes_it_without_duplicating_prefix() {
+        use crate::terminal::event::Event;
+        use crate::terminal::event::KeyEvent;
+
+        let now = Instant::now();
+        let press = |editor: &mut crate::editor::Editor, code: KeyCode, mods: KeyModifiers| {
+            editor.send(Event::Key(KeyEvent::new(code, mods)), 80, 24, now);
+        };
+
+        // Cursor marker `|` marks the insertion point before pressing Enter,
+        // and the expected cursor position in `expected`.
+        let split_marker = |s: &str| -> (String, usize) {
+            let pos = s.find('|').expect("missing cursor marker");
+            let mut out = String::with_capacity(s.len() - 1);
+            out.push_str(&s[..pos]);
+            out.push_str(&s[pos + 1..]);
+            (out, pos)
+        };
+
+        for (initial, expected) in [
+            // Task items and bullet items inside list text become the next list
+            // item instead of being prefixed with the current list prefix.
+            ("- [ ] first|- [ ] second", "- [ ] first\n|- [ ] second"),
+            ("- [ ] first|- [ ] ", "- [ ] first\n|- [ ] "),
+            ("- [x] done|- [ ] next", "- [x] done\n|- [ ] next"),
+            ("- [ ] first|- [x] done", "- [ ] first\n|- [x] done"),
+            ("- [ ] first|- [~] wip", "- [ ] first\n|- [~] wip"),
+            ("- [ ] first|- [/] wip", "- [ ] first\n|- [/] wip"),
+            ("- [ ] first|- [-] dropped", "- [ ] first\n|- [-] dropped"),
+            ("- [ ] first|- second", "- [ ] first\n|- second"),
+            ("- first|- [ ] second", "- first\n|- [ ] second"),
+            ("- first|- second", "- first\n|- second"),
+            ("- first|* second", "- first\n|* second"),
+            ("- first|+ second", "- first\n|+ second"),
+            ("- first|- ", "- first\n|- "),
+            ("- first|-", "- first\n|-"),
+            // Ordered items and cross-type markers.
+            ("1. first|2. second", "1. first\n|2. second"),
+            ("1. first|1. second", "1. first\n|1. second"),
+            ("1. first|2) second", "1. first\n|2) second"),
+            ("1. [x] first|1. [ ] second", "1. [x] first\n|1. [ ] second"),
+            ("1. first|- [ ] second", "1. first\n|- [ ] second"),
+            ("- [ ] first|1. second", "- [ ] first\n|1. second"),
+            // Horizontal whitespace after the cursor before the marker is
+            // replaced by the container prefix; whitespace before the cursor is
+            // preserved.
+            ("- [ ] first| - [ ] second", "- [ ] first\n|- [ ] second"),
+            ("- [ ] first |- [ ] second", "- [ ] first \n|- [ ] second"),
+            ("- [ ] first|\t- [ ] second", "- [ ] first\n|- [ ] second"),
+            ("- [ ] |- [ ] second", "- [ ] \n|- [ ] second"),
+            ("- [ ] | - [ ] second", "- [ ] \n|- [ ] second"),
+            // Indented, nested, same-line nested, blockquoted, and footnote
+            // lists preserve the enclosing container prefix.
+            (
+                "  - [ ] first|- [ ] second",
+                "  - [ ] first\n  |- [ ] second",
+            ),
+            (
+                "  - [ ] first|  - [ ] second",
+                "  - [ ] first\n  |- [ ] second",
+            ),
+            (
+                "- outer\n  - [ ] first|- [ ] second",
+                "- outer\n  - [ ] first\n  |- [ ] second",
+            ),
+            (
+                "> - [ ] first|- [ ] second",
+                "> - [ ] first\n> |- [ ] second",
+            ),
+            (">- [ ] first|- [ ] second", ">- [ ] first\n>|- [ ] second"),
+            (">- [ ] first| - [ ] second", ">- [ ] first\n>|- [ ] second"),
+            (
+                "- > - [ ] first|- [ ] second",
+                "- > - [ ] first\n  > |- [ ] second",
+            ),
+            (
+                "10. - [x] first|- [ ] second",
+                "10. - [x] first\n    |- [ ] second",
+            ),
+            (
+                "[^note]: - [ ] first|- [ ] second",
+                "[^note]: - [ ] first\n    |- [ ] second",
+            ),
+            ("- - first|- second", "- - first\n  |- second"),
+            // Continuation lines of multiline list items.
+            (
+                "- [ ] first\n  more|- [ ] second",
+                "- [ ] first\n  more\n|- [ ] second",
+            ),
+            (
+                "- [ ] first\n  more| - [ ] second",
+                "- [ ] first\n  more\n|- [ ] second",
+            ),
+            (
+                "> - [ ] first\n>   more|- [ ] second",
+                "> - [ ] first\n>   more\n> |- [ ] second",
+            ),
+            (
+                "- outer\n  - [ ] first\n    more|- [ ] second",
+                "- outer\n  - [ ] first\n    more\n  |- [ ] second",
+            ),
+            (
+                "- [ ] first\nmore|- [ ] second",
+                "- [ ] first\nmore\n|- [ ] second",
+            ),
+            ("- [ ] first\n  |2. second", "- [ ] first\n  \n|2. second"),
+            (
+                "- outer\n  - inner\n\n  outer para|- [ ] second",
+                "- outer\n  - inner\n\n  outer para\n|- [ ] second",
+            ),
+            // UTF-8 text around the split point.
+            ("- [ ] 日本語|- [ ] テスト", "- [ ] 日本語\n|- [ ] テスト"),
+            ("- [ ] 日本語| - [ ] テスト", "- [ ] 日本語\n|- [ ] テスト"),
+            // Non-list text, thematic breaks, escaped markers, and invalid
+            // markers continue to insert the current list prefix.
+            ("- [ ] first|second", "- [ ] first\n- [ ] |second"),
+            ("- [ ] first|-second", "- [ ] first\n- [ ] |-second"),
+            ("- [ ] first|1.second", "- [ ] first\n- [ ] |1.second"),
+            ("- [ ] first|[ ] second", "- [ ] first\n- [ ] |[ ] second"),
+            ("- [ ] first|---", "- [ ] first\n- [ ] |---"),
+            ("- [ ] first|- - -", "- [ ] first\n- [ ] |- - -"),
+            ("- [ ] first|  - - -", "- [ ] first\n- [ ] |  - - -"),
+            ("- [ ] first|* * *", "- [ ] first\n- [ ] |* * *"),
+            (
+                "- [ ] first|1234567890. too long",
+                "- [ ] first\n- [ ] |1234567890. too long",
+            ),
+            ("- first|\\- second", "- first\n- |\\- second"),
+        ] {
+            let (src, cursor) = split_marker(initial);
+            let (exp_src, exp_cursor) = split_marker(expected);
+            let mut editor = crate::editor::Editor::new(
+                vec![Tab::new("inline_list.md".into(), Document::new(src))],
+                false,
+            );
+            editor.tabs[0].selection = Selection::at(cursor);
+            press(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                editor.tabs[0].document.source(),
+                exp_src,
+                "source for {initial:?}"
+            );
+            assert_eq!(
+                editor.tabs[0].selection,
+                Selection::at(exp_cursor),
+                "cursor for {initial:?}"
+            );
+        }
+
+        // Verify the split document parses as two sibling list items.
+        let mut parsed_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "parsed.md".into(),
+                Document::new("- [ ] first - [ ] second".into()),
+            )],
+            false,
+        );
+        parsed_ed.tabs[0].selection = Selection::at(11);
+        press(&mut parsed_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            parsed_ed.tabs[0].document.source(),
+            "- [ ] first\n- [ ] second"
+        );
+        let item_count = parsed_ed.tabs[0]
+            .document
+            .tree()
+            .root()
+            .walk()
+            .filter(|n| n.kind() == md_syntax::SyntaxKind::ListItem)
+            .count();
+        assert_eq!(item_count, 2);
+
+        // Undo/redo restores the leading whitespace consumed before the marker
+        // in a single step.
+        press(&mut parsed_ed, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(
+            parsed_ed.tabs[0].document.source(),
+            "- [ ] first - [ ] second"
+        );
+        press(&mut parsed_ed, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(
+            parsed_ed.tabs[0].document.source(),
+            "- [ ] first\n- [ ] second"
+        );
+
+        // CRLF documents preserve CRLF line endings.
+        let mut crlf_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "crlf.md".into(),
+                Document::new("- [ ] first- [ ] second\r\n".into()),
+            )],
+            false,
+        );
+        crlf_ed.tabs[0].selection = Selection::at(11);
+        press(&mut crlf_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            crlf_ed.tabs[0].document.source(),
+            "- [ ] first\r\n- [ ] second\r\n"
+        );
+        assert_eq!(crlf_ed.tabs[0].selection, Selection::at(13));
+
+        // Suppressed contexts and Shift+Enter remain unaffected.
+        let fenced = "```\n- [ ] first- [ ] second\n```";
+        let mut fenced_ed = crate::editor::Editor::new(
+            vec![Tab::new("fenced.md".into(), Document::new(fenced.into()))],
+            false,
+        );
+        fenced_ed.tabs[0].selection = Selection::at(15);
+        press(&mut fenced_ed, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            fenced_ed.tabs[0].document.source(),
+            "```\n- [ ] first\n- [ ] second\n```"
+        );
+
+        let mut shift_ed = crate::editor::Editor::new(
+            vec![Tab::new(
+                "shift.md".into(),
+                Document::new("  - [ ] first - [ ] second".into()),
+            )],
+            false,
+        );
+        shift_ed.tabs[0].selection = Selection::at(13);
+        press(&mut shift_ed, KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(
+            shift_ed.tabs[0].document.source(),
+            "  - [ ] first\n - [ ] second"
         );
     }
 }

@@ -86,13 +86,15 @@ Yet another TUI Markdown editor. What makes this one any different?
   toggle its state (`[ ]` or partial to `[x]`, `[x]` or canceled to `[ ]`), or Alt-click or arrow
   inside to edit the raw brackets. Pressing Enter continues lists and blockquotes; ordered lists
   repeat the `1.` auto-number syntax when the list uses it (or has a single item starting with
-  `1.`), and increment otherwise. Pressing Enter on an empty list item continues the previous list
-  item with matching indentation, and pressing Enter a third time restores the cursor to the
-  beginning of the line (or enclosing blockquote prefix); pressing Enter on an empty blockquote or
-  first empty list item clears the prefix. Press Tab or Shift-Tab on list lines to indent or outdent
-  them. Pasting a list item of the same type (bullet into bullet or ordered into ordered) into an
-  empty list entry replaces the empty item while keeping its indentation and enclosing blockquote
-  prefix. Saving keeps your original Markdown.
+  `1.`), and increment otherwise. Pressing Enter before a list marker inside list text (such as
+  `- [ ] `) moves that marker to the next list item without duplicating the current list's prefix.
+  Pressing Enter on an empty list item continues the previous list item with matching indentation,
+  and pressing Enter a third time restores the cursor to the beginning of the line (or enclosing
+  blockquote prefix); pressing Enter on an empty blockquote or first empty list item clears the
+  prefix. Press Tab or Shift-Tab on list lines to indent or outdent them. Pasting a list item of the
+  same type (bullet into bullet or ordered into ordered) into an empty list entry replaces the empty
+  item while keeping its indentation and enclosing blockquote prefix. Saving keeps your original
+  Markdown.
 - **Blockquotes, callouts, and rules**: Blockquotes render with vertical bars, and GitHub alerts
   (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) color their bars and
   bold header labels. Horizontal rules (`---`, `***`, `___`, or standalone `<hr>`) draw across the

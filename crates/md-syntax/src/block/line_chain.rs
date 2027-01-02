@@ -96,6 +96,9 @@ pub struct LineContainerChain {
 /// enclosing container chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListContainerPrefix {
+    /// Exact line prefix before the list item's marker (for example `""`,
+    /// `"  "`, `"> "`, `">"`, `"  > "`, or `"    "`).
+    pub before_marker: String,
     /// Prefix for non-blank continuation lines at the list marker's container
     /// level, including the optional separating space after a trailing `>` so
     /// subsequent indentation is not consumed as the blockquote separator.
@@ -963,7 +966,8 @@ fn detect_pending_empty_list_item(
 }
 
 fn build_list_container_prefix(raw_before_marker: &str) -> ListContainerPrefix {
-    let mut continuation = raw_before_marker.to_owned();
+    let before_marker = raw_before_marker.to_owned();
+    let mut continuation = before_marker.clone();
     // CommonMark consumes one optional space after `>` as part of the
     // blockquote marker. Ensure a trailing `>` has a separating space so
     // continuation indentation after it is preserved.
@@ -975,6 +979,7 @@ fn build_list_container_prefix(raw_before_marker: &str) -> ListContainerPrefix {
         None => String::new(),
     };
     ListContainerPrefix {
+        before_marker,
         continuation,
         blank,
     }

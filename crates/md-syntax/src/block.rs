@@ -3442,6 +3442,7 @@ mod tests {
             .list_item_container_prefix
             .as_ref()
             .expect("nested prefix");
+        assert_eq!(nested_prefix.before_marker, ">   ");
         assert_eq!(nested_prefix.continuation, ">   ");
         assert_eq!(nested_prefix.blank, ">");
         assert!(!nested_chain.interrupts_paragraph);
@@ -3454,6 +3455,7 @@ mod tests {
             .pending_empty_list_item
             .as_ref()
             .expect("tight quote pending");
+        assert_eq!(tight_pending.container_prefix.before_marker, ">");
         assert_eq!(tight_pending.container_prefix.continuation, "> ");
         assert_eq!(tight_pending.container_prefix.blank, ">");
 
@@ -3539,6 +3541,7 @@ mod tests {
         long_line.push('x');
         let long_leading = parse_leading_list_item(&long_line).expect("long list line");
         let empty_prefix = super::ListContainerPrefix {
+            before_marker: String::new(),
             continuation: String::new(),
             blank: String::new(),
         };
