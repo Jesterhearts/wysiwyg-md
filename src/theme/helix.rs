@@ -594,6 +594,18 @@ fn map_helix_scopes(
     } else {
         dim_style
     };
+    let scroll_scope = lookup_exact_style(scopes, "ui.menu.scroll");
+    let scrollbar_track = ThemeStyle {
+        bg: scroll_scope.map_or(ThemeColor::Inherit, |s| s.bg),
+        ..dim_style
+    };
+    let scrollbar_thumb_fg = scroll_scope
+        .and_then(|s| (s.fg != ThemeColor::Inherit).then_some(s.fg))
+        .unwrap_or(sidebar_border_fg);
+    let scrollbar_thumb = ThemeStyle {
+        fg: scrollbar_thumb_fg,
+        ..ThemeStyle::inherit()
+    };
 
     let diff_added = lookup_color(scopes, &["diff.plus.gutter", "diff.plus"], |s| s.fg)
         .or_color(Color::Ansi(AnsiColor::Green));
@@ -630,6 +642,8 @@ fn map_helix_scopes(
         line_number,
         line_number_selected,
         sidebar_border,
+        scrollbar_track,
+        scrollbar_thumb,
         diff_added,
         diff_removed,
         diff_modified,

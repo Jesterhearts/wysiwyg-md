@@ -173,6 +173,22 @@ Key invariants:
   recovery dialog (or disables caching if unreadable) instead of being overwritten by later edits.
   Cache paths are resolved on demand rather than pinned per tab; externally retargeting a symlink on
   disk while open in a tab is an accepted edge case.
+- **Source-mapped right-edge scrollbar indicator:** The vertical scrollbar (`src/scrollbar.rs`,
+  `src/render/scrollbar.rs`) is a stateless, read-only position indicator (no mouse click or drag
+  scrolling) that reserves 1 column on the right edge when enabled and the terminal has at least
+  `MIN_CONTENT_WIDTH + 1` columns (leaving that column blank when the document fits on screen so
+  editing or toggling folds across the one-screen threshold never triggers text reflow or layout
+  oscillation). Short documents whose `total_source_lines(text)` stays within
+  `layout::window_margin(height) - 1` (a position-independent guarantee that
+  `View::window_with_state` spans the entire document at every scroll position) use exact visual
+  cell heights from `page.rows`, so short files with heavy wrapping, scaled headings, or tall images
+  still display an accurate thumb without switching coordinate spaces mid-scroll. Larger documents
+  map directly to raw source lines via `crop::Rope::line_of_byte` in `O(log N)` with zero caches or
+  edit invalidation, reserving the first and last track rows strictly for BOF and EOF when at least
+  3 track rows and interior positions exist. Accepting raw source-line proportion across collapsed
+  `<details>` blocks, frontmatter, Setext underlines, wrapping, tables, and images keeps the
+  indicator stateless and preserves `md-edit`'s `O(viewport)` layout, lazy Phase-2 inline parsing,
+  and lazy image probing without drag state machines or fold-map maintenance.
 
 ## Placing New Code
 

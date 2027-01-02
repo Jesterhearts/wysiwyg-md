@@ -407,6 +407,8 @@ pub struct UiTheme {
     pub line_number: ThemeStyle,
     pub line_number_selected: ThemeStyle,
     pub sidebar_border: ThemeStyle,
+    pub scrollbar_track: ThemeStyle,
+    pub scrollbar_thumb: ThemeStyle,
     pub diff_added: ThemeColor,
     pub diff_removed: ThemeColor,
     pub diff_modified: ThemeColor,
@@ -437,6 +439,8 @@ impl UiTheme {
             line_number: dim,
             line_number_selected: ThemeStyle::from_style(Style::new().bold()),
             sidebar_border: dim,
+            scrollbar_track: dim,
+            scrollbar_thumb: ThemeStyle::inherit(),
             diff_added: ThemeColor::Color(Color::Ansi(AnsiColor::Green)),
             diff_removed: ThemeColor::Color(Color::Ansi(AnsiColor::Red)),
             diff_modified: ThemeColor::Color(Color::Ansi(AnsiColor::Yellow)),
@@ -569,6 +573,26 @@ impl Theme {
         style: ThemeStyle,
     ) -> Style {
         let resolved = style.layer_over(self.gutter_base_style());
+        if self.use_background {
+            resolved
+        } else {
+            resolved.bg_color(None)
+        }
+    }
+
+    /// Effective style for the shaded scrollbar track cells.
+    pub const fn scrollbar_track_style(&self) -> Style {
+        let resolved = self.on_canvas(self.ui.scrollbar_track);
+        if self.use_background {
+            resolved
+        } else {
+            resolved.bg_color(None)
+        }
+    }
+
+    /// Effective style for the solid scrollbar thumb cells.
+    pub const fn scrollbar_thumb_style(&self) -> Style {
+        let resolved = self.on_canvas(self.ui.scrollbar_thumb);
         if self.use_background {
             resolved
         } else {

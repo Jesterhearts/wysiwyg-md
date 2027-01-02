@@ -25,6 +25,7 @@ pub struct ConfigSnapshot {
     pub sidebar: bool,
     pub sidebar_line_numbers: bool,
     pub sidebar_diff: bool,
+    pub scrollbar: bool,
 }
 
 /// Directly executable editor action surfaced in the command palette.
@@ -39,6 +40,7 @@ pub enum EditorCommand {
     ToggleSidebar,
     ToggleSidebarLineNumbers,
     ToggleSidebarDiff,
+    ToggleScrollbar,
     // Files and tabs
     OpenFile,
     Save,
@@ -234,6 +236,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Config: Sidebar Diff Indicators",
         shortcut: "",
         keywords: "setting option sidebar_diff git gutter changes plus minus tilde toggle",
+    },
+    CommandSpec {
+        entry: PaletteEntry::Command(EditorCommand::ToggleScrollbar),
+        title: "Config: Scrollbar",
+        shortcut: "",
+        keywords: "setting option scrollbar scroll thumb track right edge toggle",
     },
     // Files and tabs
     CommandSpec {
@@ -503,6 +511,9 @@ pub(crate) fn command_badge(
         ),
         PaletteEntry::Command(EditorCommand::ToggleSidebarDiff) => {
             Some(if config.sidebar_diff { "on" } else { "off" }.into())
+        }
+        PaletteEntry::Command(EditorCommand::ToggleScrollbar) => {
+            Some(if config.scrollbar { "on" } else { "off" }.into())
         }
         _ => None,
     }

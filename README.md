@@ -199,6 +199,10 @@ renders equation text to match.
   files, refreshed on Ctrl-R reload, and against the last saved state otherwise). It automatically
   hides when the terminal is too narrow. You can also toggle the sidebar and each indicator from the
   Ctrl-P command palette.
+- **Scrollbar**: A right-edge vertical scrollbar indicator (shaded track with a solid thumb) shows
+  your position in documents that overflow the viewport, and stays blank when the whole document
+  fits on screen. Start with `--scrollbar` / `--no-scrollbar`, set `scrollbar = false` in
+  `config.toml`, or toggle **Config: Scrollbar** in the Ctrl-P command palette.
 - **Spellcheck**: Misspelled words in prose, headings, lists, blockquotes, tables, and link text
   appear with a red curly underline (or a red underline in `--plain` mode). Code blocks, inline
   code, `<kbd>` tags, YAML and TOML frontmatter, math equations, HTML tags, URLs, emails, and
@@ -222,7 +226,7 @@ renders equation text to match.
   `--format-width COLS`, or **Config: Format Width**. Formatting is undoable with Ctrl-Z.
 - **Command palette**: Press Ctrl-P to open a searchable command palette. Type to fuzzy-filter
   editor actions (files, tabs, search, formatting, navigation, and help) and session configuration
-  options (`centered`, `line_wrap`, `sidebar`, `sidebar_line_numbers`, `sidebar_diff`,
+  options (`centered`, `line_wrap`, `sidebar`, `sidebar_line_numbers`, `sidebar_diff`, `scrollbar`,
   `format_on_save`, `format_width`, `spellcheck`, `lang`, `kitty` mode, `theme`, and
   `theme_background`). Use Up/Down, Tab, Page Up/Page Down, or the mouse wheel to move through
   matches, Enter or click to run an item, and Esc or Ctrl-P to close.
@@ -308,6 +312,9 @@ sidebar_line_numbers = true
 
 # Show diff indicators (+, -, ~) inside the sidebar (default: true)
 sidebar_diff = true
+
+# Show the right-edge vertical scrollbar indicator on startup (default: true)
+scrollbar = true
 ```
 
 </details>

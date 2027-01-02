@@ -792,6 +792,7 @@ mod tests {
             sidebar: true,
             sidebar_line_numbers: true,
             sidebar_diff: true,
+            scrollbar: true,
         }
     }
 
@@ -1011,6 +1012,7 @@ mod tests {
             ProseConfig::default(),
             crate::config::FormatConfig::default(),
             crate::config::SidebarConfig::disabled(),
+            false,
             crate::theme::Theme::default_ansi(),
             crate::cache::CacheStore::disabled(),
         );

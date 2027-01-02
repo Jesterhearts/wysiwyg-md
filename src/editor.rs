@@ -27,6 +27,7 @@ use crate::navigation::NavigationHistory;
 use crate::palette;
 use crate::render;
 use crate::save_as;
+use crate::scrollbar;
 use crate::selection::Clicks;
 use crate::selection::DragScroll;
 use crate::selection::Selection;
@@ -118,6 +119,7 @@ pub struct Editor {
     pub prose: config::ProseConfig,
     pub format: config::FormatConfig,
     pub sidebar: config::SidebarConfig,
+    pub scrollbar: bool,
 }
 
 impl Editor {
@@ -192,6 +194,7 @@ impl Editor {
             config::ProseConfig::default(),
             config::FormatConfig::default(),
             config::SidebarConfig::disabled(),
+            false,
             theme::Theme::default_ansi(),
             cache,
         )
@@ -224,6 +227,7 @@ impl Editor {
             prose,
             config::FormatConfig::default(),
             config::SidebarConfig::disabled(),
+            false,
             theme::Theme::default_ansi(),
             cache::CacheStore::disabled(),
         )
@@ -239,6 +243,7 @@ impl Editor {
         prose: config::ProseConfig,
         format: config::FormatConfig,
         sidebar: config::SidebarConfig,
+        scrollbar: bool,
         color_theme: theme::Theme,
         cache: cache::CacheStore,
     ) -> Self {
@@ -288,6 +293,7 @@ impl Editor {
             prose,
             format,
             sidebar,
+            scrollbar,
         };
         editor.probe_initial_caches();
         editor
@@ -373,10 +379,18 @@ impl Editor {
         }
     }
 
+    pub(crate) fn scrollbar_layout(
+        &self,
+        screen_width: u16,
+    ) -> scrollbar::ScrollbarLayout {
+        scrollbar::compute_layout(self.scrollbar, screen_width)
+    }
+
     pub(crate) fn sidebar_layout(
         &self,
         screen_width: u16,
     ) -> sidebar::SidebarLayout {
+        let body_width = screen_width.saturating_sub(self.scrollbar_layout(screen_width).width());
         let total_lines =
             if let Some(preview) = self.merge.as_ref().and_then(merge::MergeEditor::preview) {
                 sidebar::total_source_lines(&preview.rope)
@@ -385,7 +399,35 @@ impl Editor {
                     .get(self.active)
                     .map_or(1, |tab| sidebar::total_source_lines(&tab.document.text))
             };
-        sidebar::compute_layout(self.sidebar, total_lines, screen_width)
+        sidebar::compute_layout(self.sidebar, total_lines, body_width)
+    }
+
+    pub(crate) fn scrollbar_view(
+        &self,
+        page: &layout::Page<'_>,
+        top: usize,
+        screen_width: u16,
+        body_height: u16,
+    ) -> scrollbar::ScrollbarView {
+        let layout = self.scrollbar_layout(screen_width);
+        if layout.width() == 0 || body_height == 0 {
+            return scrollbar::ScrollbarView {
+                layout,
+                thumb: None,
+            };
+        }
+        let text = if let Some(preview) = self.merge.as_ref().and_then(merge::MergeEditor::preview)
+        {
+            &preview.rope
+        } else if let Some(tab) = self.tabs.get(self.active) {
+            &tab.document.text
+        } else {
+            return scrollbar::ScrollbarView {
+                layout,
+                thumb: None,
+            };
+        };
+        scrollbar::build_view(layout, text, page, top, body_height)
     }
 
     pub(crate) fn sidebar_view(
@@ -487,6 +529,7 @@ impl Editor {
             sidebar: self.sidebar.enabled,
             sidebar_line_numbers: self.sidebar.line_numbers,
             sidebar_diff: self.sidebar.diff,
+            scrollbar: self.scrollbar,
         }
     }
 
@@ -657,6 +700,26 @@ impl Editor {
             " Sidebar on"
         } else {
             " Sidebar off"
+        });
+        if was_scrolled {
+            self.tabs[self.active].top = wrap_anchor;
+        }
+    }
+
+    pub(crate) fn toggle_scrollbar(
+        &mut self,
+        wrap_anchor: layout::Anchor,
+        was_scrolled: bool,
+    ) {
+        self.context_menu.close();
+        for tab in &mut self.tabs {
+            tab.preferred_caret = None;
+        }
+        self.scrollbar = !self.scrollbar;
+        self.set_message(if self.scrollbar {
+            " Scrollbar on"
+        } else {
+            " Scrollbar off"
         });
         if was_scrolled {
             self.tabs[self.active].top = wrap_anchor;
@@ -1888,7 +1951,12 @@ impl Editor {
             explicit_width: self.explicit_width,
             prose: self.prose.mode(),
         };
+        let scrollbar_layout = self.scrollbar_layout(width);
         let sidebar_layout = self.sidebar_layout(width);
+        let margins = layout::PageMargins {
+            left: sidebar_layout.total_width,
+            right: scrollbar_layout.width(),
+        };
         let window;
         let mut page;
         let dragging = self.is_dragging();
@@ -1916,7 +1984,7 @@ impl Editor {
                 open: &preview.details_open,
                 revealed: None,
             };
-            page = view.page_with_gutter(
+            page = view.page_with_margins(
                 &window,
                 &preview.tree,
                 Some(&self.syntax),
@@ -1926,7 +1994,7 @@ impl Editor {
                 Some(&details_ctx),
                 None,
                 &self.color_theme,
-                sidebar_layout.total_width,
+                margins,
             );
             let mut resolved = match preview.scroll {
                 merge::PreviewScroll::At(anchor) => page.resolve(anchor),
@@ -1969,7 +2037,7 @@ impl Editor {
                 open: &tab.details_open,
                 revealed: tab.revealed_details,
             };
-            page = view.page_with_gutter(
+            page = view.page_with_margins(
                 &window,
                 tree,
                 Some(&self.syntax),
@@ -1979,7 +2047,7 @@ impl Editor {
                 Some(&details_ctx),
                 Some(&mut self.spell),
                 &self.color_theme,
-                sidebar_layout.total_width,
+                margins,
             );
             page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
             let mut resolved = page.resolve(tab.top);
@@ -1997,7 +2065,17 @@ impl Editor {
             tab.top = page.anchor(resolved);
             resolved
         };
-        let quit = self.dispatch(input, &bar, view, sidebar_layout, height, page, top, now);
+        let quit = self.dispatch(
+            input,
+            &bar,
+            view,
+            sidebar_layout,
+            scrollbar_layout,
+            height,
+            page,
+            top,
+            now,
+        );
         self.images.set_gesture_frozen(self.is_dragging());
         quit
     }
@@ -2132,7 +2210,12 @@ where
         explicit_width: editor.explicit_width,
         prose: editor.prose.mode(),
     };
+    let scrollbar_layout = editor.scrollbar_layout(current_size.width);
     let sidebar_layout = editor.sidebar_layout(current_size.width);
+    let margins = layout::PageMargins {
+        left: sidebar_layout.total_width,
+        right: scrollbar_layout.width(),
+    };
     let window;
     let mut page;
     let top = if preview_mode {
@@ -2159,7 +2242,7 @@ where
             open: &preview.details_open,
             revealed: None,
         };
-        page = view.page_with_gutter(
+        page = view.page_with_margins(
             &window,
             &preview.tree,
             Some(&editor.syntax),
@@ -2169,7 +2252,7 @@ where
             Some(&details_ctx),
             None,
             &editor.color_theme,
-            sidebar_layout.total_width,
+            margins,
         );
         let mut resolved = match preview.scroll {
             merge::PreviewScroll::At(anchor) => page.resolve(anchor),
@@ -2213,7 +2296,7 @@ where
             open: &tab.details_open,
             revealed: tab.revealed_details,
         };
-        page = view.page_with_gutter(
+        page = view.page_with_margins(
             &window,
             tree,
             Some(&editor.syntax),
@@ -2223,7 +2306,7 @@ where
             Some(&details_ctx),
             Some(&mut editor.spell),
             &editor.color_theme,
-            sidebar_layout.total_width,
+            margins,
         );
         page.prefer_hint(tab.preferred_caret, tab.selection.cursor);
         let mut resolved = page.resolve(tab.top);
@@ -2314,6 +2397,7 @@ where
                 &bar,
                 view,
                 sidebar_layout,
+                scrollbar_layout,
                 current_size.height,
                 page,
                 top,
@@ -2343,6 +2427,7 @@ pub fn edit(
     prose: config::ProseConfig,
     format: config::FormatConfig,
     sidebar: config::SidebarConfig,
+    scrollbar: bool,
     color_theme: theme::Theme,
     cache: cache::CacheStore,
 ) -> io::Result<()> {
@@ -2358,6 +2443,7 @@ pub fn edit(
         prose,
         format,
         sidebar,
+        scrollbar,
         color_theme,
         cache,
     );
@@ -2391,6 +2477,7 @@ pub fn edit(
                 )?;
                 let palette_view = editor.palette.view(draw_size.width, draw_size.height);
                 let sidebar_view = editor.sidebar_view(page, top, width, height);
+                let scrollbar_view = editor.scrollbar_view(page, top, width, height);
                 let color_theme = &editor.color_theme;
                 let draw_options = render::DrawOptions {
                     kitty_graphics,
@@ -2401,6 +2488,7 @@ pub fn edit(
                     palette: palette_view.as_ref(),
                     recovery: recovery_dialog.as_ref(),
                     sidebar: (sidebar_view.layout.total_width > 0).then_some(&sidebar_view),
+                    scrollbar: (scrollbar_view.layout.width() > 0).then_some(&scrollbar_view),
                     theme: color_theme,
                 };
                 if editor.help.is_open() {

@@ -160,8 +160,17 @@ pub enum ProseMode {
     },
 }
 
-/// Column geometry derived from the terminal width, optional left gutter
-/// width, and [`ProseMode`].
+/// Horizontal margins reserved outside the document content area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageMargins {
+    /// Left sidebar width in terminal columns (`0` when hidden).
+    pub left: u16,
+    /// Right scrollbar width in terminal columns (`0` when hidden).
+    pub right: u16,
+}
+
+/// Column geometry derived from the terminal width, optional left/right
+/// margins, and [`ProseMode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColumnLayout {
     pub screen_width: u16,
@@ -177,11 +186,13 @@ pub(crate) struct ColumnLayout {
 impl ColumnLayout {
     pub fn new(
         screen_width: u16,
-        gutter_width: u16,
+        margins: PageMargins,
         prose: ProseMode,
     ) -> Self {
-        let gutter_width = gutter_width.min(screen_width.saturating_sub(1));
-        let content_width = screen_width.saturating_sub(gutter_width);
+        let right_margin = margins.right.min(screen_width.saturating_sub(1));
+        let usable_width = screen_width.saturating_sub(right_margin);
+        let gutter_width = margins.left.min(usable_width.saturating_sub(1));
+        let content_width = usable_width.saturating_sub(gutter_width);
         let full_limit = content_width.saturating_sub(1).max(1);
         match prose {
             ProseMode::FullWidth => Self {
@@ -314,7 +325,8 @@ pub(super) fn row_scale(
         Some(_) => 2,
         None => 1,
     };
-    let effective_width = ColumnLayout::new(view.width, 0, view.prose).prose_view_width;
+    let effective_width =
+        ColumnLayout::new(view.width, PageMargins::default(), view.prose).prose_view_width;
     if view.kitty && effective_width > scale * 2 && view.height >= scale {
         scale
     } else {
@@ -600,6 +612,12 @@ fn line_end_byte(
     }
 }
 
+/// Returns the vertical line margin used by [`View::window_with_state`] above
+/// and below the active focus line.
+pub(crate) fn window_margin(height: u16) -> usize {
+    usize::from(height).max(24).saturating_mul(2) + 8
+}
+
 impl View {
     #[cfg(test)]
     pub fn window(
@@ -638,7 +656,7 @@ impl View {
         // because column widths depend on every row, and extend past collapsed
         // `<details>` blocks and multi-line image/math spans so consecutive
         // collapsed tags cannot underfill the viewport.
-        let margin = usize::from(self.height).max(24).saturating_mul(2) + 8;
+        let margin = window_margin(self.height);
         let center_table = markdown::table_at(tree, focus);
         let center_image = markdown::image_at(tree, focus);
         let center_details = markdown::details_at(tree, focus, details_open);
@@ -825,11 +843,21 @@ impl View {
         spell: Option<&mut SpellChecker>,
         theme: &Theme,
     ) -> Page<'a> {
-        self.page_with_gutter(
-            window, tree, syntax, selection, highlights, images, details, spell, theme, 0,
+        self.page_with_margins(
+            window,
+            tree,
+            syntax,
+            selection,
+            highlights,
+            images,
+            details,
+            spell,
+            theme,
+            PageMargins::default(),
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn page_with_gutter<'a>(
         self,
@@ -844,13 +872,44 @@ impl View {
         theme: &Theme,
         gutter_width: u16,
     ) -> Page<'a> {
+        self.page_with_margins(
+            window,
+            tree,
+            syntax,
+            selection,
+            highlights,
+            images,
+            details,
+            spell,
+            theme,
+            PageMargins {
+                left: gutter_width,
+                right: 0,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn page_with_margins<'a>(
+        self,
+        window: &'a Window,
+        tree: &DocumentTree,
+        syntax: Option<&SyntaxCache>,
+        selection: Selection,
+        highlights: Highlights<'_>,
+        images: Option<&mut ImageContext<'_>>,
+        details: Option<&DetailsContext<'_>>,
+        spell: Option<&mut SpellChecker>,
+        theme: &Theme,
+        margins: PageMargins,
+    ) -> Page<'a> {
         let range = window.start..window.start + window.text.len();
         rows(
             &window.text,
             selection,
             highlights,
             self,
-            gutter_width,
+            margins,
             tree,
             syntax,
             range,
@@ -901,7 +960,7 @@ pub fn layout_with_images<'a>(
             explicit_width: kitty,
             prose: ProseMode::FullWidth,
         },
-        0,
+        PageMargins::default(),
         &tree,
         Some(cache),
         0..text.len(),
@@ -987,7 +1046,7 @@ pub(crate) fn test_layout_with_caps(
             explicit_width,
             prose: crate::layout::ProseMode::FullWidth,
         },
-        0,
+        PageMargins::default(),
         &tree,
         Some(&cache),
         0..text.len(),

@@ -39,6 +39,7 @@ pub struct Config {
     pub sidebar: bool,
     pub sidebar_line_numbers: bool,
     pub sidebar_diff: bool,
+    pub scrollbar: bool,
 }
 
 impl Default for Config {
@@ -58,6 +59,7 @@ impl Default for Config {
             sidebar: true,
             sidebar_line_numbers: true,
             sidebar_diff: true,
+            scrollbar: true,
         }
     }
 }
@@ -193,6 +195,7 @@ pub struct CliOverrides {
     pub sidebar: Option<bool>,
     pub sidebar_line_numbers: Option<bool>,
     pub sidebar_diff: Option<bool>,
+    pub scrollbar: Option<bool>,
 }
 
 impl Config {
@@ -223,6 +226,7 @@ impl Config {
                 .sidebar_line_numbers
                 .unwrap_or(self.sidebar_line_numbers),
             sidebar_diff: overrides.sidebar_diff.unwrap_or(self.sidebar_diff),
+            scrollbar: overrides.scrollbar.unwrap_or(self.scrollbar),
         }
     }
 
@@ -275,6 +279,7 @@ struct RawConfig {
     sidebar: Option<bool>,
     sidebar_line_numbers: Option<bool>,
     sidebar_diff: Option<bool>,
+    scrollbar: Option<bool>,
 }
 
 /// Returns the platform-appropriate configuration directory for `md-edit`
@@ -347,6 +352,7 @@ pub fn parse_str(input: &str) -> io::Result<Config> {
             .sidebar_line_numbers
             .unwrap_or(defaults.sidebar_line_numbers),
         sidebar_diff: raw.sidebar_diff.unwrap_or(defaults.sidebar_diff),
+        scrollbar: raw.scrollbar.unwrap_or(defaults.scrollbar),
     })
 }
 
@@ -457,6 +463,7 @@ mod tests {
             sidebar = false
             sidebar_line_numbers = false
             sidebar_diff = false
+            scrollbar = false
             "#,
         )
         .unwrap();
@@ -477,6 +484,7 @@ mod tests {
                 sidebar: false,
                 sidebar_line_numbers: false,
                 sidebar_diff: false,
+                scrollbar: false,
             }
         );
         assert_eq!(
@@ -563,6 +571,7 @@ mod tests {
             sidebar: true,
             sidebar_line_numbers: true,
             sidebar_diff: true,
+            scrollbar: true,
         };
         let merged = base.clone().with_overrides(CliOverrides {
             kitty: Some(false),
@@ -577,6 +586,7 @@ mod tests {
             sidebar: Some(false),
             sidebar_line_numbers: Some(false),
             sidebar_diff: Some(false),
+            scrollbar: Some(false),
         });
         assert_eq!(
             merged,
@@ -595,6 +605,7 @@ mod tests {
                 sidebar: false,
                 sidebar_line_numbers: false,
                 sidebar_diff: false,
+                scrollbar: false,
             }
         );
 

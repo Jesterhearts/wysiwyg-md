@@ -25,6 +25,7 @@ use crate::navigation::adjust_offset;
 use crate::palette;
 use crate::render;
 use crate::save_as;
+use crate::scrollbar;
 use crate::selection;
 use crate::selection::ClickTargets;
 use crate::selection::Clicks;
@@ -187,6 +188,7 @@ struct DispatchContext<'a> {
     bar: &'a render::TabBar,
     view: layout::View,
     sidebar_layout: sidebar::SidebarLayout,
+    scrollbar_layout: scrollbar::ScrollbarLayout,
     page: &'a layout::Page<'a>,
     top: usize,
     screen_height: u16,
@@ -227,6 +229,7 @@ impl Editor {
         bar: &render::TabBar,
         view: layout::View,
         sidebar_layout: sidebar::SidebarLayout,
+        scrollbar_layout: scrollbar::ScrollbarLayout,
         screen_height: u16,
         page: layout::Page<'_>,
         top: usize,
@@ -238,6 +241,7 @@ impl Editor {
             bar,
             view,
             sidebar_layout,
+            scrollbar_layout,
             screen_height,
             page,
             top,
@@ -252,6 +256,7 @@ impl Editor {
         bar: &render::TabBar,
         view: layout::View,
         sidebar_layout: sidebar::SidebarLayout,
+        scrollbar_layout: scrollbar::ScrollbarLayout,
         screen_height: u16,
         page: layout::Page<'_>,
         top: usize,
@@ -325,8 +330,11 @@ impl Editor {
             ) {
             let cursor = self.tabs[active].selection.cursor;
             caret_window = self.build_caret_window(view, cursor);
-            caret_page =
-                self.build_page_for_window(view, sidebar_layout.total_width, &caret_window, cursor);
+            let margins = layout::PageMargins {
+                left: sidebar_layout.total_width,
+                right: scrollbar_layout.width(),
+            };
+            caret_page = self.build_page_for_window(view, margins, &caret_window, cursor);
             &caret_page
         } else {
             &page
@@ -386,6 +394,7 @@ impl Editor {
             bar,
             view,
             sidebar_layout,
+            scrollbar_layout,
             page,
             top,
             screen_height,
@@ -630,7 +639,7 @@ impl Editor {
     fn build_page_for_window<'a>(
         &mut self,
         view: layout::View,
-        gutter_width: u16,
+        margins: layout::PageMargins,
         window: &'a layout::Window,
         cursor: usize,
     ) -> layout::Page<'a> {
@@ -648,7 +657,7 @@ impl Editor {
             open: &tab.details_open,
             revealed: tab.revealed_details,
         };
-        let mut next = view.page_with_gutter(
+        let mut next = view.page_with_margins(
             window,
             tab.document.tree(),
             Some(&self.syntax),
@@ -658,7 +667,7 @@ impl Editor {
             Some(&details_ctx),
             Some(&mut self.spell),
             &self.color_theme,
-            gutter_width,
+            margins,
         );
         next.prefer_hint(tab.preferred_caret, cursor);
         next
@@ -890,6 +899,10 @@ impl Editor {
                 self.toggle_sidebar_diff(ctx.wrap_anchor, ctx.was_scrolled);
                 self.restore_scroll(ctx.was_scrolled);
             }
+            palette::EditorCommand::ToggleScrollbar => {
+                self.toggle_scrollbar(ctx.wrap_anchor, ctx.was_scrolled);
+                self.restore_scroll(ctx.was_scrolled);
+            }
             palette::EditorCommand::OpenFile => {
                 self.open_file_prompt();
             }
@@ -1113,6 +1126,9 @@ impl Editor {
         m: MouseEvent,
         ctx: &DispatchContext<'_>,
     ) {
+        if ctx.scrollbar_layout.column == Some(m.column) {
+            return;
+        }
         let Some(body_row) = m.row.checked_sub(ctx.bar.height()) else {
             return;
         };
@@ -1551,6 +1567,18 @@ impl Editor {
                 self.restore_scroll(was_scrolled);
             }
             kind if is_selection_event(kind) => {
+                if m.kind == MouseEventKind::Down(MouseButton::Left)
+                    && ctx.scrollbar_layout.column == Some(m.column)
+                    && m.row >= bar.height()
+                    && m.row < bar.height().saturating_add(ctx.view.height)
+                {
+                    self.clicks = Clicks::default();
+                    self.tabs[active].selection.drag_reveal = None;
+                    self.drag_scroll.reset();
+                    self.absorb_left_release = true;
+                    self.restore_scroll(was_scrolled);
+                    return;
+                }
                 if m.row < bar.height() && m.kind == MouseEventKind::Down(MouseButton::Left) {
                     self.clicks = Clicks::default();
                     self.tabs[active].selection.drag_reveal = None;
@@ -2150,8 +2178,11 @@ impl Editor {
             return;
         }
         let caret_window = self.build_caret_window(view, cursor);
-        let caret_page =
-            self.build_page_for_window(view, ctx.sidebar_layout.total_width, &caret_window, cursor);
+        let margins = layout::PageMargins {
+            left: ctx.sidebar_layout.total_width,
+            right: ctx.scrollbar_layout.width(),
+        };
+        let caret_page = self.build_page_for_window(view, margins, &caret_window, cursor);
         if let Some(range) = caret_page.misspelling_at_cursor(cursor).cloned() {
             let caret_top = caret_page.follow(caret_page.resolve(self.tabs[active].top), height);
             let anchor = caret_page

@@ -17,8 +17,9 @@ pub const USAGE: &str = concat!(
     env!("CARGO_PKG_NAME"),
     " [--kitty|--plain] [--centered|--no-centered] [--line-wrap COLS] [--sidebar|--no-sidebar] \
      [--sidebar-line-numbers|--no-sidebar-line-numbers] [--sidebar-diff|--no-sidebar-diff] \
-     [--format-on-save|--no-format-on-save] [--format-width COLS] [--spell|--no-spell] [--lang \
-     LANG] [--theme NAME] [--theme-background|--no-theme-background] [FILE|- ...]"
+     [--scrollbar|--no-scrollbar] [--format-on-save|--no-format-on-save] [--format-width COLS] \
+     [--spell|--no-spell] [--lang LANG] [--theme NAME] [--theme-background|--no-theme-background] \
+     [FILE|- ...]"
 );
 
 #[derive(Debug, PartialEq)]
@@ -140,6 +141,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("--no-sidebar-line-numbers") => overrides.sidebar_line_numbers = Some(false),
             Some("--sidebar-diff") => overrides.sidebar_diff = Some(true),
             Some("--no-sidebar-diff") => overrides.sidebar_diff = Some(false),
+            Some("--scrollbar") => overrides.scrollbar = Some(true),
+            Some("--no-scrollbar") => overrides.scrollbar = Some(false),
             Some("-h" | "--help") => return Ok(CliAction::Help),
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(io::Error::other(format!("Usage: {USAGE}")));
@@ -367,6 +370,7 @@ mod tests {
                 "--no-sidebar",
                 "--no-sidebar-line-numbers",
                 "--no-sidebar-diff",
+                "--no-scrollbar",
                 "notes.md"
             ])
             .unwrap(),
@@ -384,6 +388,7 @@ mod tests {
                     sidebar: Some(false),
                     sidebar_line_numbers: Some(false),
                     sidebar_diff: Some(false),
+                    scrollbar: Some(false),
                 },
                 inputs: vec![Input::File(PathBuf::from("notes.md"))],
             }
@@ -400,7 +405,8 @@ mod tests {
                 "--theme-background",
                 "--sidebar",
                 "--sidebar-line-numbers",
-                "--sidebar-diff"
+                "--sidebar-diff",
+                "--scrollbar"
             ])
             .unwrap(),
             CliAction::Open {
@@ -417,6 +423,7 @@ mod tests {
                     sidebar: Some(true),
                     sidebar_line_numbers: Some(true),
                     sidebar_diff: Some(true),
+                    scrollbar: Some(true),
                 },
                 inputs: vec![],
             }

@@ -308,7 +308,7 @@ pub(crate) fn scaled(
     row: &Row,
     y: u16,
 ) -> io::Result<()> {
-    scaled_excluding(out, row, y, true, None, &Theme::default_ansi())
+    scaled_excluding(out, row, y, u16::MAX, true, None, &Theme::default_ansi())
 }
 
 fn heading_fraction(
@@ -399,6 +399,7 @@ pub(crate) fn scaled_excluding(
     out: &mut impl Write,
     row: &Row,
     y: u16,
+    area_width: u16,
     curly_underlines: bool,
     excluded: Option<Rect>,
     theme: &Theme,
@@ -409,6 +410,9 @@ pub(crate) fn scaled_excluding(
             continue;
         }
         let glyph_cols = glyph.width.max(1);
+        if glyph.x >= area_width || glyph_cols > area_width - glyph.x {
+            continue;
+        }
         if excluded.is_some_and(|rect| rect.intersects(glyph.x, y, glyph_cols, row.scale)) {
             continue;
         }
@@ -1225,6 +1229,7 @@ mod tests {
             &mut h1_excluded,
             h1,
             0,
+            u16::MAX,
             true,
             Some(crate::context_menu::MenuRect {
                 x: 7,

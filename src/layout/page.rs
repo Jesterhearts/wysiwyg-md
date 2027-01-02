@@ -314,6 +314,32 @@ impl Page<'_> {
         }
     }
 
+    /// Returns a source byte offset on the physical source line that owns
+    /// visual row `index` in `O(1)` (or `O(log R)` for preview-only slices),
+    /// without scanning preceding wrapped continuations.
+    pub fn row_source_offset(
+        &self,
+        index: usize,
+    ) -> usize {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return self.start;
+        };
+        let clamped = index.min(last);
+        let row = &self.rows[clamped];
+        if let Some(ref range) = row.source_line_range {
+            return range.start;
+        }
+        if row.is_table_separator() {
+            return row.end;
+        }
+        if row.preview_only {
+            return self.anchor(clamped).offset;
+        }
+        row.wrap_start
+            .or_else(|| row.glyphs.first().map(|g| g.offset))
+            .unwrap_or(row.end)
+    }
+
     /// Builds a wrap-width-independent anchor for `index` so toggling prose
     /// mode preserves the visible source line or revealed preview slice on the
     /// next frame without running an extra layout pass.

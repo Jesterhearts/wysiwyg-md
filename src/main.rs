@@ -26,6 +26,7 @@ mod navigation;
 mod palette;
 mod render;
 mod save_as;
+mod scrollbar;
 mod selection;
 mod sidebar;
 mod spell;
@@ -128,6 +129,7 @@ fn run_editor(
     prose: ProseConfig,
     format: FormatConfig,
     sidebar: SidebarConfig,
+    scrollbar: bool,
     theme_config: ThemeConfig,
     cache: CacheStore,
 ) -> io::Result<()> {
@@ -149,6 +151,7 @@ fn run_editor(
         prose,
         format,
         sidebar,
+        scrollbar,
         color_theme,
         cache,
     )
@@ -186,6 +189,7 @@ fn main() -> io::Result<()> {
         config.prose_config(),
         config.format_config(),
         config.sidebar_config(),
+        config.scrollbar,
         config.theme_config(),
         CacheStore::default_platform(),
     )

@@ -16,6 +16,7 @@ use crate::layout::Page;
 use crate::merge::MergePreviewChrome;
 use crate::merge::MergeView;
 use crate::palette::PaletteView;
+use crate::scrollbar::ScrollbarView;
 use crate::sidebar::SidebarView;
 use crate::style::CURLY_SPELL_EFFECTS;
 use crate::style::Effects;
@@ -42,6 +43,7 @@ mod palette;
 mod popup;
 mod recovery;
 mod screen;
+mod scrollbar;
 mod sidebar;
 
 pub(crate) use bars::FindBar;
@@ -76,6 +78,7 @@ pub struct DrawOptions<'a> {
     pub palette: Option<&'a PaletteView>,
     pub recovery: Option<&'a RecoveryDialogView>,
     pub sidebar: Option<&'a SidebarView>,
+    pub scrollbar: Option<&'a ScrollbarView>,
     pub theme: &'a Theme,
 }
 
@@ -90,6 +93,7 @@ impl Default for DrawOptions<'_> {
             palette: None,
             recovery: None,
             sidebar: None,
+            scrollbar: None,
             theme: &DEFAULT_THEME,
         }
     }
@@ -297,6 +301,9 @@ pub(crate) fn draw_merge_preview_frame(
     if header_rows > 0 && size.width > 0 {
         merge::draw_preview_header(screen, 0, size.width, chrome, theme);
     }
+    let body_width = size
+        .width
+        .saturating_sub(options.scrollbar.map_or(0, |s| s.layout.width()));
     if height > 0 {
         paint_page_body(
             screen,
@@ -305,6 +312,7 @@ pub(crate) fn draw_merge_preview_frame(
             height,
             header_rows,
             options.sidebar,
+            options.scrollbar,
             options.curly_underlines,
             theme,
         );
@@ -319,13 +327,21 @@ pub(crate) fn draw_merge_preview_frame(
         for (_, y, row) in page.visible(top, height) {
             let y = y + header_rows;
             if row.scale > 1 {
-                scaled_excluding(out, row, y, options.curly_underlines, None, theme)?;
+                scaled_excluding(
+                    out,
+                    row,
+                    y,
+                    body_width,
+                    options.curly_underlines,
+                    None,
+                    theme,
+                )?;
             } else if y < size.height {
                 unscaled_osc66_excluding(
                     out,
                     row,
                     y,
-                    size.width,
+                    body_width,
                     options.curly_underlines,
                     None,
                     theme,
@@ -415,6 +431,7 @@ pub(crate) fn draw_frame_with_options(
         &footer,
         bar,
         options.sidebar,
+        options.scrollbar,
         options.curly_underlines,
         theme,
     );
@@ -428,6 +445,9 @@ pub(crate) fn draw_frame_with_options(
         recovery::draw_recovery_dialog(screen, dialog, theme);
     }
     flush_screen(screen, out)?;
+    let body_width = size
+        .width
+        .saturating_sub(options.scrollbar.map_or(0, |s| s.layout.width()));
     let excluded = options
         .recovery
         .map(|d| d.rect)
@@ -437,13 +457,21 @@ pub(crate) fn draw_frame_with_options(
     for (index, y, row) in page.visible(top, height) {
         let y = y + bar.height();
         if row.scale > 1 {
-            scaled_excluding(out, row, y, options.curly_underlines, excluded, theme)?;
+            scaled_excluding(
+                out,
+                row,
+                y,
+                body_width,
+                options.curly_underlines,
+                excluded,
+                theme,
+            )?;
         } else if y < size.height {
             unscaled_osc66_excluding(
                 out,
                 row,
                 y,
-                size.width,
+                body_width,
                 options.curly_underlines,
                 excluded,
                 theme,
@@ -574,6 +602,7 @@ pub(crate) fn body(
         footer,
         bar,
         None,
+        None,
         false,
         &DEFAULT_THEME,
     );
@@ -588,6 +617,7 @@ fn paint_body(
     footer: &Footer<'_>,
     bar: &TabBar,
     sidebar_view: Option<&SidebarView>,
+    scrollbar_view: Option<&ScrollbarView>,
     curly_underlines: bool,
     theme: &Theme,
 ) {
@@ -614,6 +644,7 @@ fn paint_body(
         height,
         bar.height(),
         sidebar_view,
+        scrollbar_view,
         curly_underlines,
         theme,
     );
@@ -655,14 +686,19 @@ fn paint_page_body(
     height: u16,
     top_offset: u16,
     sidebar_view: Option<&SidebarView>,
+    scrollbar_view: Option<&ScrollbarView>,
     curly_underlines: bool,
     theme: &Theme,
 ) {
-    let area_width = screen.width();
+    let scrollbar_width = scrollbar_view.map_or(0, |s| s.layout.width());
+    let area_width = screen.width().saturating_sub(scrollbar_width);
     let area_height = screen.height();
     let base = theme.base_style();
     if let Some(sidebar_view) = sidebar_view {
         sidebar::draw_sidebar(screen, top_offset, height, sidebar_view, theme);
+    }
+    if let Some(scrollbar_view) = scrollbar_view {
+        scrollbar::draw_scrollbar(screen, top_offset, height, scrollbar_view, theme);
     }
     for (_, y, row) in page.visible(top, height) {
         let y = y + top_offset;

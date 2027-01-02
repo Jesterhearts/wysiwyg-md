@@ -12,6 +12,7 @@ use super::ImageContext;
 use super::ImageLabelKind;
 use super::InlineImageSpan;
 use super::Page;
+use super::PageMargins;
 use super::ProseMode;
 use super::Row;
 use super::View;
@@ -1110,7 +1111,7 @@ pub(super) fn rows<'a>(
     selection: Selection,
     highlights: Highlights<'_>,
     view: View,
-    gutter_width: u16,
+    margins: PageMargins,
     tree: &DocumentTree,
     syntax: Option<&SyntaxCache>,
     window: Range<usize>,
@@ -1145,7 +1146,7 @@ pub(super) fn rows<'a>(
     let tasks = markdown.tasks;
     let code_blocks = markdown.code_blocks;
     let no_spell = markdown.no_spell;
-    let cols = ColumnLayout::new(view.width, gutter_width, view.prose);
+    let cols = ColumnLayout::new(view.width, margins, view.prose);
     let full_view = View {
         width: cols.content_width,
         prose: ProseMode::FullWidth,

@@ -513,6 +513,7 @@ mod tests {
             sidebar: true,
             sidebar_line_numbers: true,
             sidebar_diff: true,
+            scrollbar: true,
         }
     }
 
